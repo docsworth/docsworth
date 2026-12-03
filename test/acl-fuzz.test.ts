@@ -21,6 +21,12 @@ import { acmeOnGitHub, NOW } from "./helpers.js";
 // 2. Every tool, on random repos: random team ACLs, links and `supersedes`, and random
 //    identities. No response may hold a hidden page's id, title, path or description,
 //    read as a person would (character references, escapes and percent-encoding decoded).
+//
+// No seed's time is the check. The slowest, a seed of routes, takes about 7 s alone and went
+// past the default 20 s on a machine busy with other work, while the suite runs its files side
+// by side; with two suites at once and other work on the machine, a seed of routes that took
+// 2 to 5 s alone went past 60 s (2026-12-02). Each test here gets 120 s.
+const FUZZ_MS = 120_000;
 
 describe("link redaction, fuzzed against commonmark.js", () => {
   const { repo, cleanup } = fuzzRepo();
@@ -54,7 +60,7 @@ describe("link redaction, fuzzed against commonmark.js", () => {
     expect(missed.join("\n---\n")).toBe("");
     expect(reaching, "the run reached hidden pages").toBeGreaterThan(150);
     expect(overRedacted / clean, `${overRedacted} of ${clean} texts reaching only visible pages were redacted`).toBeLessThan(0.005);
-  });
+  }, FUZZ_MS);
 });
 
 // The same on a docs site (the owner's decision, 2026-11-13): links as routes, by slug, id,
@@ -95,10 +101,13 @@ describe("link redaction of routes, fuzzed against an independent model of Docus
     expect(missed.join("\n---\n")).toBe("");
     expect(reaching, "the run reached hidden pages").toBeGreaterThan(150);
     expect(overRedacted / clean, `${overRedacted} of ${clean} texts reaching only visible pages were redacted`).toBeLessThan(0.005);
-  });
+  }, FUZZ_MS);
 });
 
-/** A random repo: the acme example plus pages with random audiences, links and supersedes. */
+/**
+ * A random repo: the acme example plus pages with random audiences, links and supersedes, and
+ * titles that may name a random page by its path, as free text does.
+ */
 function randomRepo(r: Rng) {
   const acme = acmeOnGitHub();
   const base = loadRepo(acme.root);
@@ -114,6 +123,9 @@ function randomRepo(r: Rng) {
   }));
   const ids = [...base.pages.map((p) => p.id), ...extra.map((p) => p.id)];
   const paths = [...base.pages.map((p) => p.path), ...base.invalid.map((p) => p.path), ...extra.map((p) => p.path)];
+  // Mostly a page that may be a team's: the extra pages, whose audience is random, and acme's team pages.
+  const teamPaths = [...extra.map((p) => p.path), ...base.pages.filter((p) => p.acl !== "internal").map((p) => p.path)];
+  for (const p of extra) if (r() < 0.75) p.title += ` see ${pick(r() < 0.8 ? teamPaths : paths)}`;
   for (const p of extra) {
     const verified = pick(["2026-10-20", "2026-01-05"]); // fresh, or past its SLA
     const supersedes = Array.from({ length: Math.floor(r() * 3) }, () => pick(ids));
@@ -121,7 +133,7 @@ function randomRepo(r: Rng) {
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(
       abs,
-      `---\ntitle: ${p.title}\nid: ${p.id}\ntype: ${pick(["runbook", "guide"])}\nstatus: ${pick(["canonical", "canonical", "draft"])}\nowner_team: ${pick(teams.slice(2))}\nlast_verified: ${verified}\nreview_every: 90d\nacl: ${p.acl}\ndescription: ${p.description}\n${supersedes.length ? `supersedes: [${supersedes.join(", ")}]\n` : ""}---\n# ${p.title}\n\n${body(r, p.path, paths, "knowledge", 2 + Math.floor(r() * 4))}\n`,
+      `---\ntitle: ${JSON.stringify(p.title)}\nid: ${p.id}\ntype: ${pick(["runbook", "guide"])}\nstatus: ${pick(["canonical", "canonical", "draft"])}\nowner_team: ${pick(teams.slice(2))}\nlast_verified: ${verified}\nreview_every: 90d\nacl: ${p.acl}\ndescription: ${p.description}\n${supersedes.length ? `supersedes: [${supersedes.join(", ")}]\n` : ""}---\n# ${p.title}\n\n${body(r, p.path, paths, "knowledge", 2 + Math.floor(r() * 4))}\n`,
     );
   }
   return acme;
@@ -162,11 +174,13 @@ describe("every tool, on random repos", () => {
       const gh = new FakeGitHub("acme/knowledge", "acme", { tok: { login: "u", teams: [], push: true } }, acme.root);
       const identities: Identity[] = [LOCAL_IDENTITY, ...FUZZ_IDENTITIES.slice(1), { mode: "github", login: "sre", teams: new Set(["sre", "security"]), repoAccess: true, canWrite: true }];
       let hiddenSeen = 0;
+      let titlesNaming = 0;
       for (const who of identities) {
         const s = new KnowledgeService(acme.root, { get: async () => who, fresh: async () => who, github: who.mode === "github" ? new GitHubClient("tok", { fetch: gh.fetch }) : null }, () => NOW);
         const hidden = repo.pages.filter((p) => !canSee(p, who));
         const visible = repo.pages.filter((p) => canSee(p, who));
         hiddenSeen += hidden.length;
+        titlesNaming += visible.filter((v) => hidden.some((h) => v.title.includes(h.path))).length;
         const check = (what: string, response: unknown) => {
           const strings = readable(response);
           for (const p of hidden)
@@ -180,7 +194,10 @@ describe("every tool, on random repos", () => {
         for (const p of visible) {
           check(`read(${p.id})`, await s.read({ id: p.id }));
           check(`read(${p.id}, include_stale)`, await s.read({ id: p.id, include_stale: true }));
+          check(`ui_page(${p.id})`, await s.uiPage({ id: p.id }));
         }
+        check("ui_overview()", await s.uiOverview());
+        check("ui_graph()", await s.uiGraph());
         for (const p of hidden) {
           for (const query of [p.title, p.id, p.description ?? p.title, "kestrel otter lynx fuzz page"]) {
             check(`search(${query})`, await s.search({ query }));
@@ -192,9 +209,10 @@ describe("every tool, on random repos", () => {
         }
       }
       expect(hiddenSeen, "the identities had pages hidden from them").toBeGreaterThan(20);
+      expect(titlesNaming, "visible pages' titles named pages hidden from them").toBeGreaterThan(5);
       expect(gh.violations).toEqual([]);
     } finally {
       acme.cleanup();
     }
-  });
+  }, FUZZ_MS);
 });

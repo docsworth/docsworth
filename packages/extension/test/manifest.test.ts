@@ -22,7 +22,7 @@ describe("the manifest", () => {
   });
 
   it("reaches only the local server, and runs in Gmail's top frame alone", () => {
-    expect(manifest.host_permissions).toEqual(["http://127.0.0.1/*", "http://localhost/*"]);
+    expect(manifest.host_permissions).toEqual(["http://127.0.0.1/*"]);
     expect(manifest.content_scripts).toEqual([{ matches: ["https://mail.google.com/*"], js: ["gmail.js"], run_at: "document_idle", all_frames: false }]);
   });
 
@@ -36,7 +36,7 @@ describe("the manifest", () => {
     const directives = Object.fromEntries(csp.split(";").map((d) => d.trim().split(/\s+/)).map(([k, ...v]) => [k!, v]));
     expect(directives["script-src"]).toEqual(["'self'"]);
     expect(directives["default-src"]).toEqual(["'self'"]);
-    expect(directives["connect-src"]).toEqual(["http://127.0.0.1:*", "http://localhost:*"]);
+    expect(directives["connect-src"]).toEqual(["http://127.0.0.1:*"]);
     expect(directives["object-src"]).toEqual(["'none'"]);
     expect(csp).not.toMatch(/unsafe|https?:\/\/(?!127\.0\.0\.1|localhost)/);
   });

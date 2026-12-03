@@ -1,4 +1,4 @@
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify } from "yaml";
 
 export interface SplitDoc {
   /** Parsed frontmatter mapping, or null when absent/unparseable (see `error`). */
@@ -63,4 +63,17 @@ export function frontmatterSpan(text: string): FrontmatterSpan | null {
 /** Serialize frontmatter + body back to a markdown file (used by writes and promote). */
 export function joinFrontmatter(yaml: string, body: string): string {
   return `---\n${yaml.trimEnd()}\n---\n${body.startsWith("\n") ? body : `\n${body}`}`;
+}
+
+/**
+ * A string as a YAML scalar on one line, quoted only where YAML needs it. With `yaml11`, also
+ * where YAML 1.1 would read something else: a date (`2026-01-01`) or a boolean (`yes`, `no`).
+ * Docusaurus and Jekyll read frontmatter as 1.1, while Docsworth's core schema reads both as
+ * strings, so the library writes them plain. Never ends with a line break: `stringify` does,
+ * and a splice that kept it would push the rest of the line (a comment) onto the next.
+ */
+export function yamlScalar(value: string, yaml11: boolean): string {
+  const plain = stringify(value, { lineWidth: 0 }).trimEnd();
+  if (yaml11 && parseYaml(plain, { schema: "yaml-1.1" }) !== value) return JSON.stringify(value);
+  return plain;
 }

@@ -9,7 +9,7 @@ import { replaceBody } from "../src/core/writes.js";
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
-import { ACME, acmeOnGitHub, NOW } from "./helpers.js";
+import { ACME, acmeOnGitHub, bestInTurns, NOW, threadMs } from "./helpers.js";
 import { ALL_SPACES, SEC_PAGE, serveMirror, writeMirror } from "./mirror-helpers.js";
 
 const PAGE = `---
@@ -446,22 +446,17 @@ describe("polish guard: markdown forms", () => {
 // size, timed at the same moment, so a busy runner slows both alike (CI ran a linear
 // shape at 521 ms beside the fuzz test). Within 10× of that, and 250 ms at least: every
 // quadratic this guards against ran 50 to 1,000 times slower (1.8 s to 22 s at the cap).
-// Best of up to three each: a stall hits one run, a quadratic every run.
+// Best of up to three each, taken in turns (`bestInTurns`): a stall hits one run, a quadratic
+// every run.
 const BENIGN_LINE = "Wait 5 minutes, then run `make deploy` and read [the guide](g.md). Don't skip it.\n";
-function timeBest(page: string): number {
-  let best = Infinity;
-  for (let r = 0; r < 3; r++) {
-    const t0 = performance.now();
-    polishChanges(page, page);
-    best = Math.min(best, performance.now() - t0);
-    if (best < 50) break;
-  }
-  return best;
-}
 function expectLinear(page: string, what: string) {
-  const hostile = timeBest(page);
+  const check = (text: string) => polishChanges(text, text);
+  // One run first: under 250 ms, the best of more is too, and nothing is asserted.
+  const t0 = threadMs();
+  check(page);
+  if (threadMs() - t0 < 250) return;
+  const [hostile, benign] = bestInTurns(check, [page, `${fm}${BENIGN_LINE.repeat(Math.ceil(page.length / BENIGN_LINE.length))}`.slice(0, page.length)]);
   if (hostile < 250) return;
-  const benign = timeBest(`${fm}${BENIGN_LINE.repeat(Math.ceil(page.length / BENIGN_LINE.length))}`.slice(0, page.length));
   expect(hostile, `${what}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms for a benign page`).toBeLessThan(Math.max(250, 10 * benign));
 }
 

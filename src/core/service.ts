@@ -1,12 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, statSync, watch, type FSWatcher } from "node:fs";
+import { appendFileSync, mkdirSync, statSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { Worker } from "node:worker_threads";
 import { canSee, type Identity, redactLinks, RESTRICTED, visibleMirror, visiblePages } from "./acl.js";
 import { stateDir } from "./audit-log.js";
 import { type MirrorPage, redactHiddenLinks, redactMirror, servedMirror, stillOwned } from "./mirror-view.js";
 import { CODEOWNERS_LOCATIONS } from "./codeowners.js";
-import { CONFIG_PATH } from "./config.js";
+import { CONFIG_PATH, loadConfig } from "./config.js";
 import { formatDate, utcToday } from "./duration.js";
 import { pageStatus } from "./gate.js";
 import { polishChanges, polishSummary } from "./polish.js";
@@ -16,12 +18,12 @@ import { type Policy, toolRefusal } from "./policy.js";
 import { WRITE_TOOLS } from "./tool-registry.js";
 import { BlobTooLargeError, type GitHubClient, GitHubError, type PullDetail } from "./github.js";
 import { EXTERNAL, linkPath, pageLinks } from "./links.js";
-import { extractLinks, isPage, loadRepo, type Page, parsePage, type Repo, resolveLink } from "./repo.js";
+import { extractHeadings, extractLinks, isPage, loadRepo, type Page, pagesStamp, parsePage, type Repo, resolveLink } from "./repo.js";
 import { ACL_INTERNAL, PAGE_TYPES, type PageType } from "./schema.js";
-import { splitFrontmatter } from "./frontmatter.js";
+import { frontmatterSpan, splitFrontmatter } from "./frontmatter.js";
 import { plainText, SearchIndex, snippet } from "./search.js";
 import { listStale, type StaleEntry } from "./stale.js";
-import { applyEdits, assertProtectedFieldsUnchanged, DOCSWORTH_BRANCH, type Edit, openPagePr, replaceBody, setLastVerified, WriteError } from "./writes.js";
+import { applyEdits, assertProtectedFieldsUnchanged, checkFields, DOCSWORTH_BRANCH, type Edit, EMPTY_CHANGE, type FieldChanges, isOneLine, openPagePr, replaceBody, setFields, setLastVerified, WriteError } from "./writes.js";
 
 export type ToolErrorCode = "not_found" | "forbidden" | "invalid" | "unavailable";
 
@@ -55,6 +57,15 @@ export interface CheckPrResult {
   note: string;
 }
 const count = (text: string, needle: string) => text.split(needle).length - 1;
+
+/**
+ * openPagePr, with a change that leaves the file as it is said as `invalid`: it's the caller's
+ * change, and as a bare WriteError it reached MCP clients as an internal error.
+ */
+const openPr = (gh: GitHubClient, req: Parameters<typeof openPagePr>[1]) =>
+  openPagePr(gh, req).catch((err: unknown) => {
+    throw err instanceof WriteError && err.message === EMPTY_CHANGE ? new ToolError("invalid", EMPTY_CHANGE) : err;
+  });
 
 export class ToolError extends Error {
   constructor(
@@ -131,9 +142,31 @@ export interface Excluded {
  * Invariant: every page a method touches comes from `visiblePages(repo, identity)`.
  * Unknown ids and ids the caller cannot see raise the same not_found error.
  */
-/** How long after starting a watcher to reload once anyway. A write 500 ms after a restart
- *  was always reported (20 of 20); this leaves room on a loaded machine. */
-export const WATCH_SETTLE_MS = 2000;
+/**
+ * How often, at most, a call of a watching loader stats every page, to find a change its watcher
+ * didn't report. On macOS a watcher misses changes, and nothing says so. A new watch stream
+ * starts when fseventsd gets to it, and a change before then is never reported (3 of 20 writes
+ * right after a restart, on a quiet machine; with fseventsd busy, first reports came 1.3 to 89 s
+ * after the watch began). And when fseventsd or the kernel drops events, FSEvents says so with a
+ * flag that libuv's watcher skips: with fseventsd busy, 4 of 20 writes to a watched directory
+ * whose stream had already reported weren't reported in 150 s (2026-12-02). Stats of 3,000
+ * pages took 25 to 90 ms on a loaded machine; of a few hundred, a few.
+ */
+export const WATCH_SWEEP_MS = 5000;
+
+/**
+ * The file watcher, in a worker thread of its own. On macOS, Node closes a watch's FSEvents
+ * stream by waiting, on the thread that closes it, for the stream's own thread, which waits on
+ * fseventsd (for a stream still starting, until it has started). With fseventsd busy, one close
+ * held the event loop 24 s (2026-12-02): every tab of `docsworth serve` waited, at Ctrl-C and
+ * when the config moved the knowledge root, and a client that stops `docsworth mcp` two seconds
+ * after closing its input lost the audit log's server_stop. A worker's close holds only the
+ * worker.
+ */
+const WATCHER = `
+const { parentPort, workerData } = require("node:worker_threads");
+require("node:fs").watch(workerData, { recursive: true }, () => parentPort.postMessage(null));
+`;
 
 /** A draft_page body's limit, and how many fresh names it tries before giving up. */
 export const DRAFT_MAX_CHARS = 512 * 1024;
@@ -149,13 +182,18 @@ const LOCAL_IDENTITY_FOR_POLICY: Identity = { mode: "local", login: null, teams:
 const MIRROR_ORIGIN = ".knowledge/mirror";
 
 type MirrorView = { pages: MirrorPage[]; origin: MirrorPage[]; hidden: MirrorPage[]; index: SearchIndex };
+/**
+ * Who sees what: repo access and teams, as `canSee` reads them (as given, not lowercased), so
+ * two identities with the same key see the same pages and can share what's cached for one.
+ */
+const audience = (who: Identity) => `${who.repoAccess}|${[...who.teams].sort().join(",")}`;
 type Snapshot = { commit: string | null; dirty: boolean | null; content_sha256: string };
 
 /**
  * One load of the repo: the pages, their search index and the served mirror. Never changed
- * after it is built, except two caches filled on first use: the mirror's views (one per
- * audience) and the snapshot. A reload builds a new one, so a call that took this one keeps
- * a consistent view.
+ * after it is built, except three caches filled on first use: the mirror's views and the
+ * titles as shown (each per audience), and the snapshot. A reload builds a new one, so a call
+ * that took this one keeps a consistent view.
  */
 interface Loaded {
   readonly repo: Repo;
@@ -163,8 +201,12 @@ interface Loaded {
   readonly mirror: MirrorPage[];
   /** Keyed by audience (repo access and teams), so services with any identity can share it. */
   readonly mirrorViews: Map<string, MirrorView>;
+  /** Each page's title as an audience is shown it, by the same key: a listing names them all. */
+  readonly titles: Map<string, WeakMap<Page, string>>;
   /** mtimes of the non-page inputs (config, CODEOWNERS) it was built from. */
   readonly inputs: string;
+  /** The pages' stamp (pagesStamp), taken before they were read. */
+  readonly pages: string;
   snap: Snapshot | null;
 }
 
@@ -179,8 +221,13 @@ export class RepoLoader {
   private dirty = false;
   /** watch() was asked for, and close() hasn't stopped it. */
   private watching = false;
-  private watcher: FSWatcher | null = null;
-  private settle: NodeJS.Timeout | null = null;
+  private watcher: Worker | null = null;
+  /** The watcher has reported a change since it started. */
+  private reported = false;
+  /** When a call last compared the pages' stamp with the load's (Date.now()). */
+  private swept = 0;
+  /** A lost watcher is started again no sooner than this (Date.now()). */
+  private retryAt = 0;
   /** The directory being watched, or to be once it exists (tests read it). */
   watchedDir: string | null = null;
   /** How many times the repo was loaded (tests). */
@@ -192,12 +239,15 @@ export class RepoLoader {
 
   /** The current load: the same object until a change is seen, then a new one, built once. */
   current(): Loaded {
-    if (!this.loaded || this.dirty || this.inputsStamp(this.loaded.repo) !== this.loaded.inputs) this.load();
-    // A knowledge root that couldn't be watched (the config named one that didn't exist
-    // yet): try again on every call, and load it as soon as it can be watched.
-    if (this.watching && !this.watcher) {
-      this.follow(this.loaded!.repo);
-      if (this.watcher) this.load();
+    if (!this.loaded || this.dirty || this.inputsStamp(this.loaded.repo) !== this.loaded.inputs || this.missed(this.loaded)) this.load();
+    // Nothing watching: a knowledge root the config named before it existed, tried again on every
+    // call, or a watcher lost, tried again WATCH_SWEEP_MS later (the sweep stands in meanwhile), so a
+    // watch that keeps failing doesn't start a worker on every call. Watching again, it loads only
+    // if a page changed while nothing watched (the root appeared, say).
+    if (this.watching && !this.watcher && Date.now() >= this.retryAt) {
+      const loaded = this.loaded!;
+      this.follow(loaded.repo);
+      if (this.watcher && pagesStamp(this.root, loaded.repo.config) !== loaded.pages) this.load();
     }
     return this.loaded!;
   }
@@ -212,8 +262,24 @@ export class RepoLoader {
     return this.dirty;
   }
 
+  /** Has the watcher reported a change since it started, so its stream is running (tests). */
+  get live(): boolean {
+    return this.reported;
+  }
+
+  /** While watching, at most every WATCH_SWEEP_MS: has a page changed that the watcher missed? */
+  private missed(loaded: Loaded): boolean {
+    if (!this.watching || Date.now() - this.swept < WATCH_SWEEP_MS) return false;
+    this.swept = Date.now();
+    return pagesStamp(this.root, loaded.repo.config) !== loaded.pages;
+  }
+
   private load(): void {
-    const repo = loadRepo(this.root);
+    // Stamped before the pages are read, so a page written while they are read differs from it.
+    const config = loadConfig(this.root);
+    const pages = pagesStamp(this.root, config);
+    this.swept = Date.now();
+    const repo = loadRepo(this.root, config);
     // Index bodies with links to non-internal pages already redacted, so a team page's
     // title in a public page's link text can't surface through ranking or snippets.
     const publicView: Identity = { mode: "local", login: null, teams: new Set(), repoAccess: true, canWrite: false };
@@ -221,16 +287,16 @@ export class RepoLoader {
     // Links to mirrored pages outside the public view are redacted from the index too.
     const teamMirror = mirror.filter((m) => !canSee(m, publicView));
     const index = new SearchIndex(
-      repo.pages.map((p) => ({
-        title: p.title,
-        headings: p.headings,
-        description: p.description,
-        body: redactHiddenLinks(redactLinks(p.body, p.path, repo, publicView), teamMirror, RESTRICTED),
-        keywords: [p.id, ...(p.applies_to ?? [])],
-      })),
+      repo.pages.map((p) => {
+        const redact = (text: string) => redactHiddenLinks(redactLinks(text, p.path, repo, publicView), teamMirror, RESTRICTED);
+        const body = redact(p.body);
+        // The title, the description and the headings as the body: a link in them to a hidden
+        // page ranks nothing. The headings are read from the redacted body.
+        return { title: redact(p.title), headings: extractHeadings(body), description: p.description && redact(p.description), body, keywords: [p.id, ...(p.applies_to ?? [])] };
+      }),
     );
     // The snapshot is recomputed on first use, so it always names what is being served.
-    this.loaded = { repo, index, mirror, mirrorViews: new Map(), inputs: this.inputsStamp(repo), snap: null };
+    this.loaded = { repo, index, mirror, mirrorViews: new Map(), titles: new Map(), inputs: this.inputsStamp(repo), pages, snap: null };
     this.dirty = false;
     this.loads++;
     this.onLoad?.();
@@ -268,19 +334,29 @@ export class RepoLoader {
   /** Watch `repo`'s knowledge root, in place of whatever was watched before. */
   private follow(repo: Repo): void {
     this.stop();
-    this.watchedDir = join(this.root, repo.config.knowledge_root);
+    const dir = join(this.root, repo.config.knowledge_root);
+    this.watchedDir = dir;
     try {
-      this.watcher = watch(this.watchedDir, { recursive: true }, () => {
-        this.dirty = true;
-      });
+      statSync(dir);
     } catch {
       return; // not there yet: current() tries again on every call
     }
-    // macOS drops events for changes made while a new watch stream is still starting
-    // (3 of 20 writes made right after a restart were never reported). Reload once the
-    // stream has had time to start, so a page changed in that window is not served stale.
-    this.settle = setTimeout(() => (this.dirty = true), WATCH_SETTLE_MS);
-    this.settle.unref();
+    const w = new Worker(WATCHER, { eval: true, workerData: dir });
+    w.on("message", () => {
+      // A worker stopped since may still have a report on its way, about another stream.
+      if (this.watcher !== w) return;
+      this.dirty = true;
+      this.reported = true;
+    });
+    // A watch that failed (the root gone again, say) is tried again later (current).
+    const lost = () => {
+      if (this.watcher !== w) return;
+      this.stop();
+      this.retryAt = Date.now() + WATCH_SWEEP_MS;
+    };
+    w.on("error", lost);
+    w.on("exit", lost);
+    this.watcher = w;
   }
 
   close(): void {
@@ -289,10 +365,10 @@ export class RepoLoader {
   }
 
   private stop(): void {
-    this.watcher?.close();
+    // Not waited for: the worker's own close can take seconds (WATCHER).
+    void this.watcher?.terminate();
     this.watcher = null;
-    if (this.settle) clearTimeout(this.settle);
-    this.settle = null;
+    this.reported = false;
   }
 }
 
@@ -361,6 +437,9 @@ export class KnowledgeService {
   private get dirty(): boolean {
     return this.loader.pending;
   }
+  private get live(): boolean {
+    return this.loader.live;
+  }
 
   /**
    * The mirrored pages `who` may see, each with links to the ones they can't see
@@ -370,7 +449,7 @@ export class KnowledgeService {
    */
   private mirrorView(who: Identity) {
     const pages = visibleMirror(this.mirror, who);
-    const key = `${who.repoAccess}|${[...who.teams].map((t) => t.toLowerCase()).sort().join(",")}`;
+    const key = audience(who);
     let view = this.mirrorViews.get(key);
     if (!view) {
       const seen = new Set(pages);
@@ -462,11 +541,12 @@ export class KnowledgeService {
     if (why) throw new ToolError("forbidden", why);
   }
 
-  private summary(page: Page): PageSummary {
+  /** A page as every listing shows it to `who`: its title as they may see it (`titleOf`). */
+  private summary(page: Page, who: Identity): PageSummary {
     const s = pageStatus(page, this.repo, this.now());
     return {
       id: page.id,
-      title: page.title,
+      title: this.titleOf(page, who),
       path: page.path,
       type: page.type,
       status: page.status,
@@ -476,6 +556,21 @@ export class KnowledgeService {
       sla_state: s.sla.state,
       citable: s.citable,
     };
+  }
+
+  /**
+   * A page's title as `who` may see it. It's free text in a page they can see, so a page it
+   * names that they can't see reads `[restricted page]`, as the same text in the body does.
+   */
+  private titleOf(page: Page, who: Identity): string {
+    // Kept per load and audience: a 3,000-page list redacted every title on every call (about
+    // 25 ms). Weakly, so a PR head's page (`check_pr`) isn't kept.
+    const key = audience(who);
+    let shown = this.loaded.titles.get(key);
+    if (!shown) this.loaded.titles.set(key, (shown = new WeakMap()));
+    let title = shown.get(page);
+    if (title === undefined) shown.set(page, (title = this.pageText(page, who, page.title)));
+    return title;
   }
 
   private resolve(id: unknown, who: Identity): Page {
@@ -543,12 +638,12 @@ export class KnowledgeService {
       const page = repo.pages[hit.index]!;
       const status = pageStatus(page, repo, now);
       if (!status.citable && !includeStale) {
-        if (excluded.length < 5) excluded.push({ id: page.id, title: page.title, owner_team: page.owner_team, reason: status.gate_reason! });
+        if (excluded.length < 5) excluded.push({ id: page.id, title: this.titleOf(page, who), owner_team: page.owner_team, reason: status.gate_reason! });
         continue;
       }
       if (results.length >= limit) continue;
       results.push({
-        ...this.summary(page),
+        ...this.summary(page, who),
         snippet: cut(this.pageText(page, who)),
         score: hit.score,
         ...(status.citable ? {} : { gate: status.gate_reason }),
@@ -610,30 +705,60 @@ export class KnowledgeService {
     const denied = repo.config.policy.include_stale === "denied";
     const withText = s.citable || alwaysText || (Boolean(args.include_stale) && !denied);
     const shown: ReadPage = {
-      ...this.summary(page),
+      ...this.summary(page, who),
       review_every: page.review_every,
       acl: page.acl,
       // Only ids the caller could look up: a hidden page's id would name it, and so would
       // the id of a page that didn't load (its ACL can't be read). A mirrored page's id
       // can't be here: `supersedes` holds canonical ids, which can't hold the `:` every
       // mirror id has (schema.ts `ID`), so a page that names one doesn't load at all.
-      supersedes: (page.supersedes ?? []).filter((id) => {
-        const p = this.repo.byId.get(id);
-        return p ? canSee(p, who) : !this.repo.invalid.some((i) => i.id === id);
-      }),
+      supersedes: (page.supersedes ?? []).filter((id) => this.showsId(id, who)),
       applies_to: page.applies_to ?? [],
       flags,
       ...(s.citable ? {} : { gate_reason: s.gate_reason }),
       // A page that isn't citable: its owner and why, never its text, as search's `excluded`.
       ...(withText ? { content: this.pageText(page, who) } : { note: args.include_stale && denied ? WITHHELD_BY_POLICY_NOTE : WITHHELD_NOTE }),
     };
-    return { kind: "page" as const, shown, page, who, repo };
+    // The description as `who` may see it, for ui_page: free text, so a link in it to a page
+    // they can't see is redacted as the body's is. From this same look at the repo.
+    const description = typeof page.description === "string" ? this.pageText(page, who, page.description) : null;
+    return { kind: "page" as const, shown, page, who, repo, description };
   }
 
-  /** A repo page's text as `who` may see it: links to pages, or mirrored pages, they can't see redacted. */
+  /**
+   * May `who` be told page id `id` (in `supersedes`, say)? Only a page they can see, or an id
+   * that is no page at all: a hidden page's id would name it, and so would the id of a page that
+   * didn't load (its ACL can't be read).
+   */
+  private showsId(id: unknown, who: Identity): boolean {
+    if (typeof id !== "string") return false;
+    const p = this.repo.byId.get(id);
+    return p ? canSee(p, who) : !this.repo.invalid.some((i) => i.id === id);
+  }
+
+  /**
+   * Does frontmatter `data` name a page `who` can't see, where their view of it shows nothing:
+   * a `supersedes` id `read` leaves out, or a value (the description, or a field `read` never
+   * shows) that redaction changes for them? Every string is read as parsed, so a YAML escape
+   * can't hide a path; each value once, as an anchor's alias can hold the anchor itself.
+   */
+  private frontmatterHides(page: Page, who: Identity, data: Record<string, unknown>): boolean {
+    const supersedes = data.supersedes ?? [];
+    if ((Array.isArray(supersedes) ? supersedes : [supersedes]).some((id) => !this.showsId(id, who))) return true;
+    const seen = new Set<object>();
+    const strings = (v: unknown): string[] =>
+      typeof v === "string" ? [v] : v && typeof v === "object" && !seen.has(v) ? (seen.add(v), Object.values(v).flatMap(strings)) : [];
+    return strings(data).some((v) => this.pageText(page, who, v) !== v);
+  }
+
+  /**
+   * A repo page's text as `who` may see it: links to pages, or mirrored pages, they can't see
+   * redacted. The mirrored pages hidden from them are worked out here, not taken from their
+   * mirror view: an audience that is only asked about (ui_page's taint) needs no index built.
+   */
   private pageText(page: Page, who: Identity, body = page.body): string {
     const text = redactLinks(body, page.path, this.repo, who);
-    return this.mirror.length ? redactHiddenLinks(text, this.mirrorView(who).hidden, RESTRICTED) : text;
+    return this.mirror.length ? redactHiddenLinks(text, this.mirror.filter((m) => !canSee(m, who)), RESTRICTED) : text;
   }
 
   /** A mirrored page, as context: never citable. Hidden and unknown ids read the same. */
@@ -672,7 +797,7 @@ export class KnowledgeService {
       if (!PAGE_TYPES.includes(args.type)) throw new ToolError("invalid", `unknown type \`${args.type}\``);
       const pages = visible.filter((p) => p.type === args.type);
       this.taint(pages);
-      return { type: args.type, pages: pages.map((p) => this.summary(p)) };
+      return { type: args.type, pages: pages.map((p) => this.summary(p, who)) };
     }
 
     const root = repo.config.knowledge_root;
@@ -695,8 +820,8 @@ export class KnowledgeService {
     this.taint(inDir);
     return {
       path: rel,
-      index: index ? this.summary(index) : null,
-      pages: inDir.filter((p) => p !== index).map((p) => this.summary(p)),
+      index: index ? this.summary(index, who) : null,
+      pages: inDir.filter((p) => p !== index).map((p) => this.summary(p, who)),
       dirs: dirs.map((d) => (rel === "." ? d : `${rel}/${d}`)),
     };
   }
@@ -705,9 +830,18 @@ export class KnowledgeService {
     const who = await this.identity.get();
     this.permit("stale", who);
     const repo = this.current();
-    const pages = listStale(visiblePages(repo, who), repo, this.now(), args.owner_team);
+    const pages = this.titled(listStale(visiblePages(repo, who), repo, this.now(), args.owner_team), who);
     this.taint(pages.map((p) => repo.byId.get(p.id)!));
     return { pages };
+  }
+
+  /**
+   * Stale entries with each title as `who` may see it (`titleOf`). The page is found by its
+   * path, not its id: two pages can share an id (lint refuses it, the loader keeps both), and
+   * `byId` has only the first, which may be one `who` can't see.
+   */
+  private titled(entries: StaleEntry[], who: Identity): StaleEntry[] {
+    return entries.map((e) => ({ ...e, title: this.titleOf(this.repo.byPath.get(e.path)!, who) }));
   }
 
   // The web app's views (HTTP sessions only; tool-registry.ts). Each answers to the `list`
@@ -769,7 +903,7 @@ export class KnowledgeService {
     this.permit("ui_overview", who);
     const repo = this.current();
     const visible = visiblePages(repo, who);
-    const pages = visible.map((p) => ({ page: p, s: this.summary(p) }));
+    const pages = visible.map((p) => ({ page: p, s: this.summary(p, who) }));
     // A deprecated page is retired, not up for review: like coverage and stale, the review
     // counts leave it out, so they agree with the stale list below.
     const sla = (xs: typeof pages, state: "overdue" | "due_soon") => xs.filter((x) => x.s.status !== "deprecated" && x.s.sla_state === state);
@@ -790,7 +924,7 @@ export class KnowledgeService {
       totals: { ...tally(pages), draft: pages.filter((x) => x.s.status === "draft").length, deprecated: pages.filter((x) => x.s.status === "deprecated").length },
       teams: [...new Set(pages.map((x) => x.s.owner_team))].sort().map((team) => ({ team, ...tally(pages.filter((x) => x.s.owner_team === team)) })),
       due_soon: dueShown.map((x) => x.s),
-      stale: staleShown,
+      stale: this.titled(staleShown, who),
       due_soon_total: dueSoon.length,
       stale_total: stale.length,
       // Files under the knowledge root that aren't valid pages, which nothing here serves: a
@@ -813,7 +947,14 @@ export class KnowledgeService {
     // The links come from the look at the repo the read took, with its caller: the links in
     // what the caller is shown, never a later look that a reload could have changed.
     const { page, who, repo } = r;
-    const shown = { ...r.shown, content: r.shown.content ?? "" }; // always there: read with alwaysText
+    const shown = {
+      ...r.shown,
+      content: r.shown.content ?? "", // always there: read with alwaysText
+      description: r.description,
+      // Said, not inferred from the placeholder: a hidden reference definition leaves none.
+      ...(r.shown.title !== page.title ? { title_redacted: true } : {}),
+      ...(r.description !== (page.description ?? null) ? { description_redacted: true } : {}),
+    };
     // The links in what the caller is shown: redaction can drop a whole line, and a link to
     // a visible page on it with it, which then names nothing and taints nothing.
     const linked = new Map<string, Page>();
@@ -825,7 +966,25 @@ export class KnowledgeService {
       if (target && target !== page && canSee(target, who)) linked.set(target.path, target);
     }
     this.taint(linked.values());
+    // The body and the description can name a team's page in forms those collectors don't read
+    // (an HTML anchor, an absolute URL), and the title and the description get no routes at
+    // all: the app shows them as text. Redaction reads every form, so ask it.
+    this.taint(this.teamsNamed(page, who, page.body, shown.content));
+    this.taint(this.teamsNamed(page, who, page.title, shown.title));
+    if (typeof page.description === "string") this.taint(this.teamsNamed(page, who, page.description, shown.description!));
     return { ...shown, links: Object.fromEntries([...linked].map(([path, p]) => [path, p.id])) };
+  }
+
+  /**
+   * The caller's teams whose pages `text` of `page` names where `who` is shown it (`shown`), as
+   * ACLs to taint with. Being on a team is the only way to see its pages, so the text as a
+   * reader without that team sees it differs from what `who` sees only where it names one of
+   * them, in whatever form redaction reads. One redaction per team the caller is on.
+   */
+  private teamsNamed(page: Page, who: Identity, text: string, shown: string): { acl: string }[] {
+    return [...who.teams]
+      .filter((team) => this.pageText(page, { ...who, teams: new Set([...who.teams].filter((t) => t !== team)) }, text) !== shown)
+      .map((acl) => ({ acl }));
   }
 
   /**
@@ -867,7 +1026,7 @@ export class KnowledgeService {
     for (const p of all) teams.set(p.owner_team, (teams.get(p.owner_team) ?? 0) + 1);
     this.taint(shown);
     return {
-      nodes: shown.map((p) => ({ ...this.summary(p), has_restricted_links: this.pageText(p, who).includes(RESTRICTED) })),
+      nodes: shown.map((p) => ({ ...this.summary(p, who), has_restricted_links: this.pageText(p, who).includes(RESTRICTED) })),
       edges: edges.map((e) => ({ from: e.from.id, to: e.to.id })),
       total: visible.length,
       teams: [...teams].sort(([a], [b]) => a.localeCompare(b)).map(([team, pages]) => ({ team, pages })),
@@ -923,10 +1082,37 @@ export class KnowledgeService {
       );
   }
 
-  async proposeEdit(args: { id: string; edits?: Edit[]; body?: string; content?: string; append?: string; reason: string; draft?: boolean; polish?: boolean }) {
+  async proposeEdit(args: {
+    id: string;
+    edits?: Edit[];
+    body?: string;
+    content?: string;
+    append?: string;
+    /** Fields set on the frontmatter as it is on the default branch, alone or with a change to the text. */
+    frontmatter?: FieldChanges;
+    reason: string;
+    draft?: boolean;
+    polish?: boolean;
+  }) {
     if (!args.reason?.trim()) throw new ToolError("invalid", "a reason is required");
-    if ((args.edits ? 1 : 0) + (args.body !== undefined ? 1 : 0) + (args.content !== undefined ? 1 : 0) + (args.append !== undefined ? 1 : 0) !== 1)
-      throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`");
+    const modes = (args.edits ? 1 : 0) + (args.body !== undefined ? 1 : 0) + (args.content !== undefined ? 1 : 0) + (args.append !== undefined ? 1 : 0);
+    if (modes > 1) throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`");
+    if (modes === 0 && args.frontmatter === undefined) throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`, or `frontmatter`");
+    // Checked before GitHub is asked anything, so a refusal leaves no branch.
+    let fields: FieldChanges | undefined;
+    if (args.frontmatter !== undefined) {
+      if (args.content !== undefined) throw new ToolError("invalid", "`frontmatter` can't go with `content`, which is the whole file: set the fields in it");
+      if (args.polish) throw new ToolError("invalid", "a polish keeps the frontmatter as it is, so it can't set `frontmatter`");
+      try {
+        fields = checkFields(args.frontmatter);
+      } catch (err) {
+        throw new ToolError("invalid", (err as Error).message);
+      }
+      // In `read`, the placeholder stands where a link the caller can't see is: in the
+      // frontmatter it would read as one, and a hidden-link page's count check would trip on it.
+      for (const k of ["title", "description"] as const)
+        if (fields[k]?.includes(RESTRICTED)) throw new ToolError("invalid", `\`${k}\` can't hold \`${RESTRICTED}\`, which \`read\` shows in place of a link you can't see`);
+    }
     if (args.append !== undefined) {
       if (!args.append.trim()) throw new ToolError("invalid", "`append` is empty");
       if (args.polish) throw new ToolError("invalid", "an `append` adds text, so it can't be a polish");
@@ -941,7 +1127,11 @@ export class KnowledgeService {
     this.refuseLeak("propose_edit", page.acl, "target pages with the same audience");
 
     let checked: string | undefined;
-    const pr = await openPagePr(gh, {
+    // The `frontmatter` fields the PR changes from the default branch's, by whichever argument:
+    // one already holding its value isn't one.
+    let changedFields: string[] = [];
+    const retiring = () => changedFields.includes("status") && fields?.status === "deprecated";
+    const pr = await openPr(gh, {
       repo: repoSlug,
       baseBranch: base,
       verb: "propose",
@@ -950,31 +1140,66 @@ export class KnowledgeService {
       transform: (current) => {
         // A link the caller can't see shows in `read` as a placeholder. Checked before
         // anything is applied, so neither a refusal nor whether an edit matched can tell
-        // the caller anything about it. On such a page only `edits` are taken: a whole
-        // new body or file written from the redacted view would overwrite or drop those
-        // links, and a polish refusal would name them.
-        const currentBody = splitFrontmatter(current).body;
+        // the caller anything about it. On such a page no whole new body or file is taken,
+        // and no polish: written from the redacted view, they would overwrite or drop those
+        // links, and a polish refusal would name them. `edits`, an append and `frontmatter` are.
+        // An append alone adds to the page as it is on the default branch, and writes nothing
+        // else: as before `frontmatter`, nothing of the rest is checked, the frontmatter included.
+        if (args.append !== undefined && !fields) return `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`;
+        const { data, body: currentBody } = splitFrontmatter(current);
         // As `read` shows it: links to hidden repo pages and, when the mirror is served,
         // to hidden mirrored pages.
-        // An append adds to the page as it is on the default branch: the caller's view of
-        // the rest, redacted or stale, never goes back into it.
-        if (args.append !== undefined) return `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`;
         const hidesLinks = this.pageText(page, who, currentBody) !== currentBody;
-        if (hidesLinks && (args.polish || !args.edits))
+        // A whole new body or file, written from a view with links redacted, would overwrite or
+        // drop them. An append and `frontmatter` write none of the caller's view of the body.
+        if (hidesLinks && (args.polish || args.body !== undefined || args.content !== undefined))
           throw new ToolError(
             "invalid",
             `this page links to pages you can't see (\`${RESTRICTED}\` in \`read\`), so ${args.polish ? "it can't be polished from your view" : "a whole new `body` or `content` written from your view would overwrite or drop those links"}; propose specific changes with \`edits\` instead`,
           );
-        let next: string;
+        // The frontmatter, as the default branch has it, can name a page the caller can't see
+        // where their view shows nothing of it (a `supersedes` id `read` leaves out). A whole new
+        // file written from that view would drop it. `body` keeps the frontmatter as it is.
+        if (args.content !== undefined && !data)
+          throw new ToolError("invalid", "this page's frontmatter on the default branch can't be read, so a whole new `content` can't be checked against it; propose the change with `edits` instead");
+        if (args.content !== undefined && this.frontmatterHides(page, who, data!))
+          throw new ToolError(
+            "invalid",
+            "this page's frontmatter names pages you can't see, so a whole new `content` written from your view would drop them; propose the text with `body` or `edits`, and fields with `frontmatter`, instead",
+          );
+        // The same for the description, as the default branch has it: one the caller sees
+        // redacted can't be replaced from that view. Only a string is compared: pageText reads
+        // the page's body when given none.
+        const description = data?.description;
+        if (fields && "description" in fields && typeof description === "string" && this.pageText(page, who, description) !== description)
+          throw new ToolError("invalid", "this page's description links to a page you can't see, so it can't be replaced from your view");
+        // And the title: shown redacted (`titleOf`), it can't be replaced from that view either.
+        const title = data?.title;
+        if (fields && "title" in fields && typeof title === "string" && this.pageText(page, who, title) !== title)
+          throw new ToolError("invalid", "this page's title links to a page you can't see, so it can't be replaced from your view");
+        let next = current;
         try {
-          next = args.edits ? applyEdits(current, args.edits) : args.body !== undefined ? replaceBody(current, args.body) : args.content!;
+          if (args.edits) next = applyEdits(current, args.edits);
+          else if (args.body !== undefined) next = replaceBody(current, args.body);
+          else if (args.content !== undefined) next = args.content;
+          // An append adds to the page as it is on the default branch: the caller's view of
+          // the rest, redacted or stale, never goes back into it.
+          else if (args.append !== undefined) next = `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`;
+          if (fields) {
+            const unset = next;
+            // The caller's `edits` may have changed the frontmatter: a refusal then names them.
+            const head = (t: string) => t.slice(0, frontmatterSpan(t)?.bodyStart ?? 0);
+            next = setFields(next, fields, undefined, head(unset) === head(current) ? "main" : "edits");
+            const [was, now] = [data ?? {}, splitFrontmatter(next).data ?? {}];
+            changedFields = Object.keys(fields).filter((k) => !isDeepStrictEqual(was[k], now[k])).sort();
+          }
           assertProtectedFieldsUnchanged(current, next);
         } catch (err) {
           throw new ToolError("invalid", (err as Error).message);
         }
         // An edit that writes the placeholder would leave it where a reader expects a link.
         // Each edit's own text is checked: a total could balance a literal one removed.
-        if (hidesLinks && (args.edits!.some((e) => e.new.includes(RESTRICTED)) || count(next, RESTRICTED) > count(current, RESTRICTED)))
+        if (hidesLinks && ((args.edits ?? []).some((e) => e.new.includes(RESTRICTED)) || count(next, RESTRICTED) > count(current, RESTRICTED)))
           throw new ToolError("invalid", `the proposal contains \`${RESTRICTED}\`, which \`read\` shows in place of a link you can't see; writing it would replace that link. Leave those parts out: use \`edits\` and change only the text around them`);
         // A polish keeps the frontmatter byte for byte and every link target, so the page
         // stays as valid as it was: lint's page checks read only those.
@@ -986,14 +1211,19 @@ export class KnowledgeService {
         }
         return next;
       },
-      commitMessage: `docs(${page.id}): ${args.polish ? "polish" : args.append !== undefined ? "proposed addition" : "proposed edit"}\n\n${args.reason.trim()}`,
-      title: args.polish ? `polish(${page.id}): ${page.title}` : args.append !== undefined ? `Proposed addition: ${page.title}` : `Proposed edit: ${page.title}`,
+      // Worked out after the transform, which finds what the fields change.
+      commitMessage: () => `docs(${page.id}): ${args.polish ? "polish" : retiring() ? "retire" : args.append !== undefined ? "proposed addition" : "proposed edit"}\n\n${args.reason.trim()}`,
+      title: () => (args.polish ? `polish(${page.id}): ${page.title}` : retiring() ? `Retire: ${page.title}` : args.append !== undefined ? `Proposed addition: ${page.title}` : `Proposed edit: ${page.title}`),
       body: () => [
         `**Page:** \`${page.id}\` (${page.path}), owned by @${this.repo.config.github.org}/${page.owner_team}`,
         "",
-        "**Reason given by the agent:**",
+        // Not "by the agent": a person may have written it in the web app, and the server
+        // can't tell who did (any client can call serve's /mcp and name itself).
+        "**Reason given:**",
         "",
         args.reason.trim(),
+        // The names only: the diff shows the values, and page text here would render, mentions included.
+        ...(changedFields.length ? ["", `**Fields changed:** ${changedFields.join(", ")}`] : []),
         ...(checked
           ? [
               "",
@@ -1029,8 +1259,7 @@ export class KnowledgeService {
   }) {
     if (!args.reason?.trim()) throw new ToolError("invalid", "a reason is required");
     const oneLine = (v: string | undefined, name: string, max: number) => {
-      if (v === undefined) return;
-      if (!v.trim() || v.length > max || /[\u0000-\u001f\u007f\u2028\u2029]/.test(v)) throw new ToolError("invalid", `\`${name}\` must be one line of 1 to ${max} characters`);
+      if (v !== undefined && !isOneLine(v, max)) throw new ToolError("invalid", `\`${name}\` must be one line of 1 to ${max} characters`);
     };
     oneLine(args.title, "title", 200);
     oneLine(args.description, "description", 280);
@@ -1131,7 +1360,7 @@ export class KnowledgeService {
     if (!who.teams.has(page.owner_team.toLowerCase()))
       throw new ToolError("forbidden", `only members of @${this.repo.config.github.org}/${page.owner_team} can verify \`${page.id}\``);
     const today = formatDate(utcToday(this.now()));
-    const pr = await openPagePr(gh, {
+    const pr = await openPr(gh, {
       repo: repoSlug,
       baseBranch: base,
       verb: "verify",
@@ -1224,7 +1453,7 @@ export class KnowledgeService {
       if (!isPage(head) || !canSee(head, who)) throw notFound();
       if (seen && head.id !== seen.id) throw notFound();
       const from = seen ?? head;
-      pages.push({ id: from.id, title: from.title, path: f.filename, owner_team: from.owner_team, change: f.status, on_default: Boolean(seen) });
+      pages.push({ id: from.id, title: this.titleOf(from, who), path: f.filename, owner_team: from.owner_team, change: f.status, on_default: Boolean(seen) });
       acls.push(head.acl, ...(seen ? [seen.acl] : []));
     }
 

@@ -143,7 +143,9 @@ describe("adopt, then verify: search cites the pages (R5, R6)", () => {
   });
 });
 
-describe("the CLI: adopt, then verify", () => {
+// Each test runs the CLI through npx three to five times: about 3 to 4 s alone, and past the default
+// 20 s on a loaded machine (33 s, 2026-12-02). Their time isn't what they check.
+describe("the CLI: adopt, then verify", { timeout: 120_000 }, () => {
   it("adopts as drafts, says what it left and that nothing is committed; verify then makes the pages canonical", () => {
     const { root, read } = fixture({
       "knowledge/index.md": fm("index", "canonical", "2026-10-01").replace("title: T", "title: Home"),

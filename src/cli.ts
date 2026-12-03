@@ -10,15 +10,19 @@ import { actorOf, createAuditLog, type AuditLog, stateDir } from "./core/audit-l
 import { type Config, CONFIG_PATH, ConfigError, loadConfig } from "./core/config.js";
 import { computeCoverage, formatCoverage } from "./core/coverage.js";
 import { parseDate } from "./core/duration.js";
-import { IdentityProvider } from "./core/identity.js";
-import { githubRemote, initRepo } from "./core/init.js";
+import { adoptionLines, formatFreshness, freshness } from "./core/freshness.js";
+import { GitHubClient } from "./core/github.js";
+import { IdentityProvider, resolveToken } from "./core/identity.js";
+import { checkGithubOrg, githubApiFor, githubRemote, initRepo, missingOrgMessage } from "./core/init.js";
 import { localOnlyRepo } from "./core/git.js";
-import { formatDiagnostics, lintRepo } from "./core/lint.js";
+import { formatDiagnostics, lintRepo, lintTeams, teamsApi, withDiagnostics } from "./core/lint.js";
 import { auditTransport } from "./core/mcp/audit-transport.js";
 import { createMcpServer } from "./core/mcp/server.js";
 import { policySummary } from "./core/policy.js";
 import { loadRepo } from "./core/repo.js";
 import { EXTENSION_ID } from "./core/serve/auth.js";
+import { pairingAsk, sanitizeLabel } from "./core/serve/dialog.js";
+import { maybeOpen } from "./core/serve/open-browser.js";
 import { DEFAULT_PORT, startServer } from "./core/serve/server.js";
 import { loadToken } from "./core/serve/token.js";
 import { KnowledgeService } from "./core/service.js";
@@ -204,30 +208,54 @@ program
   .description("scaffold a knowledge repo here: config, CODEOWNERS, root map and a writing guide (never overwrites)")
   .argument("[dir]", "repo root", ".")
   .option("--org <org>", "GitHub org owning the teams (default: from the origin remote)")
-  .option("--team <team>", "team that owns knowledge/ to start with", "docs")
+  .option("--team <team>", "team that owns the knowledge root to start with", "docs")
   .option("--repo <owner/name>", "GitHub repo; enables GitHub ACLs and PR tools (default: from the origin remote)")
   .option("--local", "do not set github.repo even if a GitHub remote exists")
+  .option("--knowledge-root <dir>", "the folder of pages, such as an existing docs/ (default: knowledge)")
   .option("--ci", "also add .github/workflows/knowledge.yml")
-  .action((dir: string, opts: { org?: string; team: string; repo?: string; local?: boolean; ci?: boolean }) => {
+  .action(async (dir: string, opts: { org?: string; team: string; repo?: string; local?: boolean; knowledgeRoot?: string; ci?: boolean }) => {
     const root = resolve(dir);
     const remote = githubRemote(root);
     const org = opts.org ?? remote?.owner;
-    if (!org) throw new ConfigError("no GitHub remote found; pass --org <org>");
+    if (!org) throw new ConfigError(missingOrgMessage(root));
     const repo = opts.local ? undefined : (opts.repo ?? (remote ? `${remote.owner}/${remote.name}` : undefined));
-    const r = initRepo(root, { org, team: opts.team, repo, ci: opts.ci, now: now() });
+    // GitHub mode needs teams, so an organization: asked before anything is written, of the
+    // GitHub that holds the repo, when init can tell which.
+    const apiUrl = repo ? githubApiFor(root, { fromRemote: remote !== null }) : null;
+    const checked = !repo
+      ? []
+      : apiUrl
+        ? await checkGithubOrg(org, { token: resolveToken(), apiUrl })
+        : [`couldn't tell which GitHub holds ${org}, so init didn't ask whether it's an organization; GitHub mode needs one, since a user account has no teams (on GitHub Enterprise, set DOCSWORTH_GITHUB_API_URL)`];
+    const r = initRepo(root, { org, team: opts.team, repo, ci: opts.ci, knowledgeRoot: opts.knowledgeRoot, now: now() });
     for (const f of r.created) console.log(`created  ${f}`);
     for (const f of r.skipped) console.log(`exists   ${f}`);
-    for (const h of r.hints) console.log(`hint     ${h}`);
-    console.log(`\nNext: docsworth lint ${dir === "." ? "." : dir}, then install the Claude Code plugin (see README).`);
+    for (const h of [...checked, ...r.hints]) console.log(printable(`hint     ${h}`));
+    const at = dir === "." ? "." : dir;
+    console.log(`\nNext: ${r.firstRun && r.existingPages > 0 ? `docsworth adopt ${at}, then ` : ""}docsworth lint ${at}, then install the Claude Code plugin (see README).`);
   });
 
 program
   .command("lint")
-  .description("validate frontmatter, CODEOWNERS ownership and links; exits 1 on errors")
+  .description("validate frontmatter, CODEOWNERS ownership and links, and in GitHub mode ask GitHub about CODEOWNERS teams; exits 1 on errors")
   .argument("[dir]", "knowledge repo root", ".")
+  .option("--offline", "in GitHub mode, don't ask GitHub whether each CODEOWNERS team exists and can write")
   .option("--json", "machine-readable output")
-  .action((dir: string, opts: { json?: boolean }) => {
-    const result = lintRepo(repoAt(dir), now());
+  .action(async (dir: string, opts: { offline?: boolean; json?: boolean }) => {
+    const repo = repoAt(dir);
+    let result = lintRepo(repo, now());
+    if (repo.config.github.repo && !opts.offline) {
+      const api = teamsApi(repo.config);
+      const token = "url" in api ? resolveToken() : null;
+      let github: GitHubClient | null = null;
+      try {
+        // A short timeout: lint shouldn't wait half a minute on a network that isn't there.
+        github = token && "url" in api ? new GitHubClient(token, { baseUrl: api.url, timeoutMs: 10_000 }) : null;
+      } catch (err) {
+        throw new ConfigError((err as Error).message); // an API URL a token may not go to
+      }
+      result = withDiagnostics(result, await lintTeams(repo, github, "why" in api ? api.why : undefined));
+    }
     console.log(opts.json ? printableJson(result) : formatDiagnostics(result));
     process.exitCode = result.errors > 0 ? 1 : 0;
   });
@@ -305,6 +333,19 @@ program
   });
 
 program
+  .command("freshness")
+  .description(
+    "how long since each page changed, from git alone: no init, no config, any repository's docs folder. Read-only; in a partial clone it needs git 2.44.1, 2.45.1, or 2.46 or later, which fetch nothing",
+  )
+  .argument("[dir]", "a folder of pages in a git repository", ".")
+  .option("--older-than <period>", "count a page unchanged for longer than this: 365d, 26w, 6m, 1y", "365d")
+  .option("--json", "machine-readable output")
+  .action((dir: string, opts: { olderThan: string; json?: boolean }) => {
+    const run = freshness(dir, { now: now(), olderThan: opts.olderThan });
+    console.log(opts.json ? printableJson(run.report) : formatFreshness(run, adoptionLines(run, process.cwd())));
+  });
+
+program
   .command("drafts")
   .description("the verify queue: draft pages, newest content first (a draft with invalid frontmatter is a lint error, not listed: run lint first)")
   .argument("[dir]", "knowledge repo root", ".")
@@ -371,6 +412,38 @@ program
     const audit = await openAuditLog(root, config);
     // A required audit log that can't record the start refuses to serve at all.
     await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy) } });
+    // From here on, stdin's end, SIGINT and SIGTERM, in any order, share one stop, which
+    // records server_stop once. The MCP SDK's client ends stdin, waits 2 s, then sends
+    // SIGTERM (and SIGKILL 2 s later), and a client may signal without ending stdin at all.
+    let stopping: Promise<void> | undefined;
+    const stop = () =>
+      (stopping ??= (async () => {
+        // The fs watcher keeps the event loop alive; closing it lets the process end.
+        service.close();
+        // The same details as server_start, for the config in force at the end. A stop that a
+        // required log can't take is said on stderr, and the process exits 1, however it was
+        // stopped, rather than lose it silently.
+        await audit
+          ?.emit({ kind: "server_stop", actor: actorOf(who), snapshot: service.snapshot(), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(service.policy()) } })
+          .catch((err: unknown) => {
+            process.stderr.write(`docsworth: couldn't record server_stop: ${(err as Error).message}\n`);
+            process.exitCode = 1;
+          });
+        await audit?.flush();
+      })());
+    // The client went away: stop, and let in-flight responses drain; the process then exits
+    // on its own.
+    process.stdin.once("end", () => void stop());
+    // A signal asks for the process to end, so it exits, but only once the stop is recorded:
+    // with 0, as `serve` does (or 1, above). A signal is the ordinary way a client stops its
+    // server, and the stop was orderly, as on stdin's end; 128 + n would report a kill that
+    // didn't happen. Once a signal has been read, a repeat of it finds no handler and kills at
+    // once, if the stop hangs; while the process is blocked (the load, the snapshot's git),
+    // signals wait for it, and only SIGKILL ends it. These go in before the repo loads below: a
+    // signal during a long load is then held until the load ends (`service` is set by then,
+    // since nothing here yields before connect()), instead of killing the process with
+    // server_start recorded and no stop.
+    for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => void stop().then(() => process.exit()));
     const service = new KnowledgeService(root, identity, now);
     service.watch();
     const stdio = new StdioServerTransport();
@@ -380,17 +453,6 @@ program
             known: () => service.knownValues(),
             snapshot: () => service.snapshot(),
           }) : stdio;
-    // The fs watcher keeps the event loop alive. When the client goes away, close it and
-    // let in-flight responses drain; the process then exits on its own.
-    process.stdin.once("end", () => {
-      service.close();
-      // The same details as server_start, for the config in force at the end; a stop the
-      // log can't take is said on stderr rather than lost silently.
-      void audit
-        ?.emit({ kind: "server_stop", actor: actorOf(who), snapshot: service.snapshot(), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(service.policy()) } })
-        .catch((err: unknown) => process.stderr.write(`docsworth: couldn't record server_stop: ${(err as Error).message}\n`))
-        .then(() => audit.flush());
-    });
     await createMcpServer(service, { who, whoami: () => identity.get() }).connect(transport);
     process.stderr.write(`docsworth: serving ${root} (${who.mode}${who.login ? ` as ${who.login}` : ""}) over stdio\n`);
   });
@@ -410,7 +472,8 @@ program
   }, [] as string[])
   .option("--rotate-token", "replace the access token first (pair the extension again afterwards)")
   .option("--print-token", "print the access token, for pairing the extension, and exit")
-  .action(async (dir: string | undefined, opts: { port: number; allowExtension: string[]; rotateToken?: boolean; printToken?: boolean }) => {
+  .option("--no-open", "don't open the web app in your browser (on macOS, run in a terminal, serve opens it connected)")
+  .action(async (dir: string | undefined, opts: { port: number; allowExtension: string[]; rotateToken?: boolean; printToken?: boolean; open: boolean }) => {
     const root = resolve(dir ?? (process.env.DOCSWORTH_KNOWLEDGE_DIR || "."));
     const config = loadConfig(root);
     // In this user's state directory, outside the repo: it can't be committed.
@@ -427,6 +490,7 @@ program
     const token = loadToken(tokenDir, { rotate: opts.rotateToken });
     // The built web app sits next to the built CLI (dist/web); from source there is none.
     const web = join(dirname(fileURLToPath(import.meta.url)), "web");
+    const webRoot = existsSync(join(web, "index.html")) ? web : null;
     const serving = await startServer({
       root,
       identity,
@@ -437,15 +501,20 @@ program
       port: opts.port,
       token,
       extensions: new Set(opts.allowExtension),
-      webRoot: existsSync(join(web, "index.html")) ? web : null,
+      webRoot,
       proCommands: await proForServe(),
+      // The extension pairs through a native dialog, on macOS; elsewhere it pastes the link.
+      pairing: { ask: pairingAsk(process.platform), label: sanitizeLabel(config.github.repo ?? config.github.org) },
+      log: (msg) => process.stderr.write(`docsworth: ${msg}\n`),
     }).catch((err: NodeJS.ErrnoException) => {
       if (err.code === "EADDRINUSE") throw new ConfigError(`port ${opts.port} is in use; pick another with --port`);
       throw err;
     });
     // The URL carries the token in its fragment, which the browser never sends to a server.
     process.stderr.write(`docsworth: serving ${root} (${who.mode}${who.login ? ` as ${who.login}` : ""}) at ${serving.url}\n`);
+    let opener: { kill(): void } | null = null;
     const stop = async () => {
+      opener?.kill();
       await serving.close();
       await audit
         ?.emit({ kind: "server_stop", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } })
@@ -454,6 +523,16 @@ program
       process.exit(0);
     };
     for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => void stop());
+    // After the handlers, so Ctrl-C always stops cleanly; not awaited, so a slow browser holds nothing up.
+    opener = maybeOpen({
+      open: opts.open,
+      isTTY: process.stderr.isTTY === true,
+      platform: process.platform,
+      hasApp: webRoot !== null,
+      env: process.env,
+      link: () => serving.connectLink(),
+      log: (msg) => process.stderr.write(`docsworth: ${msg}\n`),
+    });
   });
 
 function configHash(root: string): string {

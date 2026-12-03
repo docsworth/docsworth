@@ -144,6 +144,25 @@ export function loadRepo(root: string, config: Config = loadConfig(root)): Repo 
   };
 }
 
+/**
+ * The pages under the knowledge root as stat sees them, the ones `loadRepo` reads: each one's path,
+ * size, inode, and modification and change times, hashed. A write sets a file's change time (no
+ * call sets it back), so two stamps differ when a page was added, removed, renamed or written
+ * between them.
+ */
+export function pagesStamp(root: string, config: Config): string {
+  const h = createHash("sha256");
+  for (const abs of walkMarkdown(join(root, config.knowledge_root)).sort()) {
+    try {
+      const s = statSync(abs, { bigint: true });
+      h.update(`${abs}\0${s.size}\0${s.ino}\0${s.mtimeNs}\0${s.ctimeNs}\0`);
+    } catch {
+      h.update(`${abs}\0gone\0`); // removed since it was listed
+    }
+  }
+  return h.digest("hex");
+}
+
 /** Latest mtime under the knowledge dir; the MCP server uses it to detect edits. */
 export function knowledgeMtime(root: string, config: Config): number {
   return walkMarkdown(join(root, config.knowledge_root)).reduce((max, f) => Math.max(max, statSync(f).mtimeMs), 0);

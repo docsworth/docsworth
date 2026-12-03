@@ -3,8 +3,12 @@ import { DocsworthClient } from "@docsworth/ui";
 import { render } from "preact";
 import { extract, pendingFrom } from "../capture.js";
 import { PENDING_PREFIX } from "../contract.js";
+import { Connector } from "../connect.js";
 import { donePending, takePending } from "../pending.js";
-import { loadSettings, sessionKey } from "../settings.js";
+import { prove, provingStoredToken } from "../prove.js";
+import { loadSettings, PAIRED, sessionKey } from "../settings.js";
+import { indexedDbTokenStore } from "../token-store.js";
+import { watchSession } from "../watch.js";
 import { Panel } from "./app.js";
 
 // The side panel's wiring to Chrome. One panel document per window; its MCP session is kept
@@ -12,13 +16,17 @@ import { Panel } from "./app.js";
 
 async function main() {
   const windowId = (await chrome.windows.getCurrent()).id!;
-  const { server, token } = await loadSettings(chrome.storage);
+  const tokens = indexedDbTokenStore();
+  const { server, token } = await loadSettings(chrome.storage, tokens);
+  const fetchImpl = fetch.bind(globalThis);
   const key = sessionKey(windowId);
   const kept = (await chrome.storage.session.get(key))[key];
+  // Every request first has the server prove it holds the kept token, so a program that
+  // took the port while serve was stopped never sees it.
   const client = token
     ? new DocsworthClient({
         url: server,
-        token,
+        token: provingStoredToken(server, tokens, fetchImpl),
         name: "docsworth-extension",
         session: typeof kept === "string" ? kept : null,
         onSession: (id) => void chrome.storage.session.set({ [key]: id }),
@@ -43,9 +51,9 @@ async function main() {
     return () => chrome.storage.onChanged.removeListener(onChanged);
   };
 
-  // Connected again from the options page (another token or server): start over.
+  // Connected again, here or from the options page (another token or server): start over.
   chrome.storage.onChanged.addListener((changes, area) => {
-    if ((area === "session" && "token" in changes) || (area === "local" && "server" in changes)) location.reload();
+    if ((area === "session" && PAIRED in changes) || (area === "local" && "server" in changes)) location.reload();
   });
 
   render(
@@ -71,6 +79,12 @@ async function main() {
           return pendingFrom(await extract(chrome, { tabId: tab.id, frameId: 0 }, mode), { window: windowId, source: mode, at: Date.now() });
         },
         extensionId: chrome.runtime.id,
+        server,
+        connector: (onView) => new Connector({ server, fetch: fetchImpl, session: chrome.storage.session, tokens, watch: watchSession }, onView),
+        reprove: async () => {
+          const kept = await tokens.get();
+          return kept ? prove(server, kept, fetchImpl) : "unrecognised";
+        },
       }}
     />,
     document.getElementById("app")!,

@@ -2,7 +2,8 @@
 // (packages/ui/src/markdown.ts), and search's text snippets read (`plainText` in
 // search.ts), so a snippet holds exactly the words the page shows.
 
-import { Node, Parser } from "commonmark";
+import { Node } from "commonmark";
+import { Parser } from "./commonmark.js";
 
 // commonmark.js reads a table as a paragraph of pipes. A paragraph's text is kept as it was
 // written (container prefixes gone, reference definitions taken out) until its inlines are
@@ -22,9 +23,15 @@ import { Node, Parser } from "commonmark";
 // or `===` a heading, so a heading that holds a table is rebuilt too, and its underline read
 // as GitHub reads it: three or more dashes are a rule; anything else is one more row, or,
 // after the table ended early, a paragraph of its own.
+// The blocks rebuilt around a table keep the page's own line numbers in `sourcepos`: the
+// paragraph before it, the table, the blocks after it (parsed again from line 1, then moved to
+// their lines) and a rule or paragraph its underline becomes. The web app proves where a
+// Docusaurus admonition's fences are from them; their columns are only approximate.
 // `inlineParser` (and its `parseReference`), `addLine`, `processInlines`, `allClosed`,
-// `indent`, `tip`, `refmap` and `_string_content` are commonmark.js internals (0.31). If they're ever missing, tables stay paragraphs as
-// before; the table tests fail loudly on an upgrade.
+// `indent`, `tip`, `refmap`, `_string_content` and `_sourcepos` are commonmark.js internals
+// (0.31). If they're ever missing, tables stay paragraphs as before, or the rebuilt blocks have
+// no positions (and the web app shows no admonitions on the page); the table and position tests
+// (packages/ui's markdown and admonition tests) fail loudly on an upgrade.
 
 type Align = "left" | "center" | "right" | null;
 type InlineParser = { parse(block: Node): void; parseReference?: (s: string, refmap: Record<string, unknown>) => number };
@@ -73,6 +80,27 @@ function delimiterRow(line: string): Align[] | null {
   return cells.map((c) => (c.startsWith(":") ? (c.endsWith(":") ? "center" : "left") : c.endsWith(":") ? "right" : null));
 }
 
+type Positioned = Node & { _sourcepos?: [[number, number], [number, number]] | null };
+
+/** Give a rebuilt block its source lines, `start` to `end`, if commonmark.js still keeps them so. */
+function setLines(n: Node, start: number | null, end: number, source: readonly string[]): Node {
+  if (start !== null && "_sourcepos" in n) (n as Positioned)._sourcepos = [[start, 1], [end, source[end - 1]?.length ?? 0]];
+  return n;
+}
+
+/**
+ * Move every block in `root` (parsed from line 1) `by` lines down the page. Each position is
+ * copied first: commonmark.js shares one end between a list, its last item and that item's last
+ * block, which shifting in place would move three times.
+ */
+function shiftLines(root: Node, by: number): void {
+  const walker = root.walker();
+  for (let e = walker.next(); e; e = walker.next()) {
+    const p = (e.node as Positioned)._sourcepos;
+    if (e.entering && p) (e.node as Positioned)._sourcepos = [[p[0][0] + by, p[0][1]], [p[1][0] + by, p[1][1]]];
+  }
+}
+
 /** A node that renders as the given fixed tags around its children. Blocks get their own line. */
 function custom(type: "custom_block" | "custom_inline", onEnter: string, onExit: string): Node {
   const n = new Node(type);
@@ -83,9 +111,10 @@ function custom(type: "custom_block" | "custom_inline", onEnter: string, onExit:
 
 /**
  * Replace `block` (a paragraph, or a setext heading with its `underline`) with the table its
- * text holds, if it holds one. `info[i]` is what line i was.
+ * text holds, if it holds one. `info[i]` is what line i was; `base`, the source line of its first
+ * (null when the block has no position).
  */
-function rebuildTable(block: Node, text: string, info: readonly LineInfo[], underline: string, budget: Budget, inlines: (text: string) => Node, blocks: (text: string) => Node): void {
+function rebuildTable(block: Node, text: string, info: readonly LineInfo[], underline: string, budget: Budget, inlines: (text: string) => Node, blocks: (text: string) => Node, base: number | null, source: readonly string[]): void {
   const lines = text.replace(/\n$/, "").split("\n");
   const endsTable = (i: number) => info[i]?.lazy || startsBlock(lines[i]!, info[i]?.indent ?? 0);
   for (let h = 0; h + 1 < lines.length; h++) {
@@ -115,6 +144,9 @@ function rebuildTable(block: Node, text: string, info: readonly LineInfo[], unde
       return tr;
     };
     const table = custom("custom_block", '<div class="dw-table-scroll"><table>', "</table></div>");
+    // Line numbers: the text's line i is the page's `base + i`, and its underline the one after.
+    const at = (i: number) => (base === null ? null : base + i);
+    setLines(table, at(h), at(setext && !rule && !early ? lines.length : end - 1) ?? 0, source);
     const head = custom("custom_block", "<thead>", "</thead>");
     head.appendChild(row(lines[h]!, "th"));
     table.appendChild(head);
@@ -123,15 +155,16 @@ function rebuildTable(block: Node, text: string, info: readonly LineInfo[], unde
       for (const line of bodyLines) body.appendChild(row(line, "td"));
       table.appendChild(body);
     }
-    if (h > 0) block.insertBefore(inlines(lines.slice(0, h).join("\n")));
+    if (h > 0) block.insertBefore(setLines(inlines(lines.slice(0, h).join("\n")), at(0), at(h - 1) ?? 0, source));
     block.insertBefore(table);
     if (early) {
       // The lines after the table, indented as they were, read as blocks again.
       const rest = blocks(lines.slice(end).map((line, i) => " ".repeat(info[end + i]?.indent ?? 0) + line).join("\n"));
+      if (base !== null) shiftLines(rest, base + end - 1);
       while (rest.firstChild) block.insertBefore(rest.firstChild);
     }
-    if (rule) block.insertBefore(new Node("thematic_break"));
-    else if (setext && early) block.insertBefore(inlines(underline));
+    if (rule) block.insertBefore(setLines(new Node("thematic_break"), at(lines.length), at(lines.length) ?? 0, source));
+    else if (setext && early) block.insertBefore(setLines(inlines(underline), at(lines.length), at(lines.length) ?? 0, source));
     block.unlink();
     return;
   }
@@ -196,13 +229,14 @@ function parse(markdown: string, refmap?: Record<string, unknown>, budget: Budge
     const lines = text.replace(/\n$/, "").split("\n").length;
     // A setext heading ends on its underline's line, at the underline's last character.
     const [endLine = 0, endCol = 0] = block.sourcepos?.[1] ?? [];
+    const base = block.sourcepos ? endLine - (block.type === "heading" ? 1 : 0) - lines + 1 : null;
     const underline = block.type === "heading" ? (/([=-]+)\s*$/.exec(source[endLine - 1]?.slice(0, endCol) ?? "")?.[1] ?? "") : "";
     const blocks = (rest: string) => {
       if (rest.length > budget.left || depth >= 16) return new Parser().parse(rest);
       budget.left -= rest.length;
       return parse(rest, internals.refmap, budget, depth + 1);
     };
-    rebuildTable(block, text, ((block.sourcepos && lineInfo.get(block.sourcepos)) || []).slice(-lines), underline, budget, inlines, blocks);
+    rebuildTable(block, text, ((block.sourcepos && lineInfo.get(block.sourcepos)) || []).slice(-lines), underline, budget, inlines, blocks, base, source);
   }
   return doc;
 }

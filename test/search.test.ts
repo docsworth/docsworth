@@ -7,7 +7,7 @@ import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { WITHHELD_NOTE } from "../src/core/mcp/text.js";
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService } from "../src/core/service.js";
-import { copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
+import { acmeOnGitHub, copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
 
 // A copy, because acme has usage_log on and reads append to .knowledge/usage.jsonl.
 const acme = copyAcme();
@@ -91,6 +91,45 @@ describe("search and read: link redaction", () => {
     const r = await service().search({ query: "credentials", include_stale: true });
     expect(r.results).toEqual([]);
     expect(r.excluded).toEqual([]);
+  });
+
+  // The index serves every audience, so it's built from the public view. The body went in
+  // redacted, but the description and the headings went in as written: a word only in a
+  // visible page's link to a hidden page, there, lifted that page in the ranking (found by
+  // the frontmatter form's reviews). Snippets come from the body, so no text showed.
+  it.each([
+    ["description", (link: string) => ["description: See " + link + " first."], "# Quokka notes\n\nNotes.\n"],
+    ["heading", () => [], (link: string) => "# Quokka notes\n\n## Then " + link + "\n\nNotes.\n"],
+  ] as const)("doesn't rank a page on a word only in its %s's link to a hidden page", async (_, extra, body) => {
+    const acme = acmeOnGitHub();
+    try {
+      const write = (link: string) =>
+        writeFileSync(
+          join(acme.root, "knowledge/runbooks/zz-notes.md"),
+          [
+            "---",
+            "title: Rotation notes",
+            "id: rb-zz-notes",
+            "type: runbook",
+            "status: canonical",
+            "owner_team: platform",
+            "last_verified: 2026-10-20",
+            "review_every: 90d",
+            ...(typeof extra === "function" ? extra(link) : extra),
+            "---",
+            typeof body === "function" ? body(link) : body,
+          ].join("\n"),
+        );
+      const alice: Identity = { mode: "github", login: "alice", teams: new Set(["platform"]), repoAccess: true, canWrite: true };
+      const search = () => new KnowledgeService(acme.root, fixedIdentity(alice), () => NOW).search({ query: "wombat", include_stale: true });
+      write("[the wombat rotation](../security/rotate-db-credentials.md)");
+      expect(await search()).toMatchObject({ results: [], excluded: [] });
+      // The control: the same word in a link to a page alice can see ranks it.
+      write("[the wombat rollback](rollback-deploy.md)");
+      expect((await search()).results.map((r) => r.id)).toEqual(["rb-zz-notes"]);
+    } finally {
+      acme.cleanup();
+    }
   });
 
   it("cannot surface a team page's title through public link text", async () => {

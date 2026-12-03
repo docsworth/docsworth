@@ -10,6 +10,13 @@ import { tokenMatches } from "./token.js";
 /** A Chromium extension id: 32 letters a to p. */
 export const EXTENSION_ID = /^[a-p]{32}$/;
 
+/**
+ * The Docsworth extension's id. Its manifest carries the public key this id is derived from,
+ * so every install has it. It is public and proves nothing (an extension can forge its
+ * Origin); it only lets the extension reach this server without --allow-extension.
+ */
+export const DOCSWORTH_EXTENSION_ID = "nlfifcijdhblbcbkgcaceejecdhknnic";
+
 export interface AccessRules {
   port: number;
   token: string;
@@ -23,16 +30,49 @@ export type Verdict =
 
 const own = (port: number) => [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
 
-/** Host and Origin, checked on every request, static files included. */
-export function checkOrigin(req: IncomingMessage, rules: AccessRules): Verdict {
+const allowedExtension = (id: string | undefined, rules: AccessRules) => id !== undefined && (id === DOCSWORTH_EXTENSION_ID || rules.extensions.has(id));
+
+function checkHost(req: IncomingMessage, rules: AccessRules): Verdict {
   const host = req.headers.host;
   if (host !== `127.0.0.1:${rules.port}` && host !== `localhost:${rules.port}`)
     return { ok: false, status: 403, message: "this server answers only to 127.0.0.1 and localhost on its own port" };
+  return { ok: true };
+}
+
+/** Host and Origin, checked on every request but pairing's and /connect's, static files included. */
+export function checkOrigin(req: IncomingMessage, rules: AccessRules): Verdict {
+  const host = checkHost(req, rules);
+  if (!host.ok) return host;
   const origin = req.headers.origin;
   if (origin === undefined || own(rules.port).includes(origin)) return { ok: true };
-  const ext = /^chrome-extension:\/\/([a-p]{32})$/.exec(origin)?.[1];
-  if (ext && rules.extensions.has(ext)) return { ok: true, cors: origin };
+  if (allowedExtension(/^chrome-extension:\/\/([a-p]{32})$/.exec(origin)?.[1], rules)) return { ok: true, cors: origin };
   return { ok: false, status: 403, message: "requests from this origin are not allowed; an extension must be allowed with --allow-extension" };
+}
+
+/**
+ * Host and Origin for the pairing routes, which need no token: only the Docsworth
+ * extension or one allowed with --allow-extension, named in an Origin that is present. Not
+ * this server's own pages, and not a request without an Origin.
+ */
+export function checkPairOrigin(req: IncomingMessage, rules: AccessRules): Verdict {
+  const host = checkHost(req, rules);
+  if (!host.ok) return host;
+  const origin = req.headers.origin;
+  if (origin !== undefined && allowedExtension(/^chrome-extension:\/\/([a-p]{32})$/.exec(origin)?.[1], rules)) return { ok: true, cors: origin };
+  return { ok: false, status: 403, message: "only the Docsworth browser extension can pair with this server" };
+}
+
+/**
+ * Host and Origin for /connect, which needs no token: only this server's own pages, named in
+ * an Origin that is present. Not an extension (it pairs instead), not another site, and not a
+ * request without an Origin, which a browser's POST from a page always sends.
+ */
+export function checkConnectOrigin(req: IncomingMessage, rules: AccessRules): Verdict {
+  const host = checkHost(req, rules);
+  if (!host.ok) return host;
+  const origin = req.headers.origin;
+  if (origin !== undefined && own(rules.port).includes(origin)) return { ok: true };
+  return { ok: false, status: 403, message: "only this server's own pages can connect" };
 }
 
 /** The bearer token, checked on every /mcp request after checkOrigin. */

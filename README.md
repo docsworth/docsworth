@@ -1,5 +1,7 @@
 # Docsworth
 
+[![docsworth/docsworth MCP server](https://glama.ai/mcp/servers/docsworth/docsworth/badges/score.svg)](https://glama.ai/mcp/servers/docsworth/docsworth)
+
 **Your runbooks, owned, verified and executable by every agent.**
 
 Docsworth is a git-native knowledge layer for coding agents. Pages are markdown in your
@@ -28,6 +30,8 @@ page. So the gap is visible rather than silently stale.
   execute.
 - **Agents read free.** No metering on reads.
 
+Setting it up for a team? [We'll help, free](#using-it-with-a-team).
+
 ## 5-minute quickstart
 
 You need Node 22.12+, a GitHub repo for your knowledge, and Claude Code.
@@ -42,11 +46,23 @@ npm install --global @docsworth/cli
 ```bash
 cd your-knowledge-repo
 docsworth init --team platform     # config, CODEOWNERS, root map, a guide
-docsworth lint .                   # 3 pages, 0 errors, 0 warnings
+docsworth lint .                   # 3 pages, 0 errors, once GitHub has the team (below)
 ```
 
-`init` reads your GitHub org from the repo's remote; in a repo without one yet, add
-`--org <your-org>`. Add `--ci` for a workflow that lints every PR and every push to `main`.
+`init` reads your GitHub org and repo from the repo's remote, an SSH alias for github.com
+included; in a repo without one yet, add `--org <your-org>`. Add `--ci` for a workflow that
+lints every PR and every push to `main`.
+
+- **GitHub mode needs an organization.** Pages are owned by teams, and only a GitHub
+  organization has teams. For a repo under your own account, `init` stops and says so: add
+  `--local`, and a team is a label Docsworth keeps itself, with no GitHub permissions behind
+  it.
+- **The team must exist, and be able to write to the repo,** or GitHub ignores it in
+  CODEOWNERS. In GitHub mode, `lint` asks GitHub, so until you've given `platform` write
+  access it fails on `team-missing` or `team-no-write`. Without a token that can read the
+  org's teams, it warns instead (`--offline` skips the check).
+- **Docs you already have,** an MkDocs or Docusaurus site's `docs/` say: see
+  [Adopting existing docs](#adopting-existing-docs).
 
 Install the Claude Code plugin from this repo's marketplace:
 
@@ -69,21 +85,74 @@ Start Claude Code in the knowledge repo, or set `DOCSWORTH_KNOWLEDGE_DIR` to its
 The server uses your own GitHub identity (`GITHUB_TOKEN`, `GH_TOKEN` or `gh auth
 token`), so your repo and team permissions decide what you see.
 
-## Adopting existing docs
-
-Docs you already have, a Docusaurus site's say, become pages without moving a URL. With
-them under `knowledge/` (or `knowledge_root` in `.knowledge/config.yaml` set to where they
-are), after `init`:
+**Codex, or another MCP client.** The server is plain stdio:
 
 ```bash
-docsworth adopt --team docs        # the frontmatter each page lacks, as drafts
+codex mcp add docsworth -- npx -y @docsworth/cli mcp /path/to/your-knowledge-repo
+```
+
+Codex starts MCP servers with a minimal environment, so a `GITHUB_TOKEN` exported in your
+shell doesn't reach Docsworth. If you've run `gh auth login`, there's nothing to do.
+Otherwise add `env_vars = ["GITHUB_TOKEN"]` under `[mcp_servers.docsworth]` in
+`~/.codex/config.toml`.
+
+## A knowledge repo per project
+
+The quickstart installs the plugin for every project you open. If each project has its own
+knowledge repo, install the plugin in each project instead, at local scope:
+
+```bash
+cd ~/src/api
+claude plugin install docsworth@docsworth --scope local
+```
+
+Then point it at that project's knowledge repo in `.claude/settings.local.json`, the
+project's settings that are yours alone and not committed:
+
+```json
+{
+  "env": {
+    "DOCSWORTH_KNOWLEDGE_DIR": "~/src/api-knowledge",
+    "DOCSWORTH_BIN": "/usr/local/bin/docsworth"
+  }
+}
+```
+
+- **`~` works in `DOCSWORTH_KNOWLEDGE_DIR`,** which the plugin reads as a shell would.
+- **`DOCSWORTH_BIN` is an absolute path,** and optional: without it, the plugin runs the
+  published CLI. The plugin runs it as written, so `~`, `$(npm prefix -g)` and a bare
+  `docsworth` that Claude Code's `PATH` may not reach don't work. `echo "$(npm prefix
+  -g)/bin/docsworth"` prints the path to paste.
+- **A default for every other project:** set `DOCSWORTH_KNOWLEDGE_DIR` in
+  `~/.claude/settings.json` as well.
+- **A tool that starts Claude itself** (a script, a CI job, one Claude session starting
+  another) sets `DOCSWORTH_KNOWLEDGE_DIR` for each run:
+  `DOCSWORTH_KNOWLEDGE_DIR=~/src/api-knowledge claude -p "…"`. A value Claude inherits from
+  its environment beats the settings at every scope, so without it a run in one project
+  serves the knowledge repo its parent had.
+
+## Adopting existing docs
+
+Docs you already have, an MkDocs or Docusaurus site's say, become pages without moving a
+URL. Name their folder when you run `init`:
+
+```bash
+docsworth init --knowledge-root docs --team docs   # config and CODEOWNERS; no pages of its own
+docsworth adopt                                     # the frontmatter each page lacks, as drafts
 docsworth lint .
 ```
+
+If the repo's root holds an `mkdocs.yml` (its `docs_dir`) or a `docusaurus.config.*` (its
+`docs/`) with pages in that folder, `init` without `--knowledge-root` stops before writing
+anything, and asks: the site's folder, or `--knowledge-root knowledge` to start a new one
+beside it. A site elsewhere in the repo isn't looked for: name its folder yourself.
 
 `adopt` gives each page the fields it lacks, and keeps everything it has:
 
 - a page's `id` is its own, else its file name, a Docusaurus number prefix removed, so the
   site's URLs stay where they are;
+- on an MkDocs site, a directory's `index.md` or `README.md` takes its directory's id:
+  MkDocs serves it there, whatever its id;
 - its owner comes from CODEOWNERS, else `--team`;
 - a route link like `/guides/setup` becomes a relative link to the file,
   `../guides/setup.md`;
@@ -92,8 +161,8 @@ docsworth lint .
   `static_dirs` line to add, after which lint reads them there.
 
 A page or link it can't settle stays as it is, listed, and lint fails it until it's fixed
-by hand: a category index like `guides/index.md`, two pages with one file name, a link to
-nothing. `--dry-run` reports and writes nothing.
+by hand: a Docusaurus category index like `guides/index.md` (an id would move its URL), two
+pages with one file name, a link to nothing. `--dry-run` reports and writes nothing.
 
 **Pages copied in from other repos.** A page's date (`last_verified`) is when its content
 last changed: its last commit here, else today. A file copied in from elsewhere has no
@@ -134,16 +203,17 @@ reads `[restricted page]` too: a route can't be told from a hidden page's.
 
 | Command | What it does |
 | --- | --- |
-| `docsworth init [dir]` | Scaffold config, CODEOWNERS, `knowledge/index.md`, a glossary and a writing guide. Never overwrites. |
-| `docsworth lint [dir]` | Frontmatter, CODEOWNERS ownership, links and duplicate ids. Exit 1 on errors; overdue pages only warn. |
+| `docsworth init [dir]` | Scaffold config, CODEOWNERS, `knowledge/index.md`, a glossary and a writing guide. `--knowledge-root docs` makes an existing folder the knowledge root, and writes no page into one that has pages. In GitHub mode, refuses an org that isn't a GitHub organization. Never overwrites. |
+| `docsworth lint [dir]` | Frontmatter, CODEOWNERS ownership, links and duplicate ids. In GitHub mode, also asks GitHub whether each CODEOWNERS team exists, is visible and can write to the repo, since GitHub ignores one that can't (`--offline` skips it). Exit 1 on errors; overdue pages only warn. |
 | `docsworth adopt [dir] [--team t] [--dates-from repo…]` | Existing pages get the frontmatter they lack, as drafts, and route links become `.md` links; lists what it can't settle. `--dates-from` dates pages copied from other repos by their content's history there. Working tree only; `--dry-run`. |
 | `docsworth verify <paths…>` | The draft or canonical pages under the paths become canonical, verified today. Working tree only; `--dry-run`. |
 | `docsworth drafts [dir]` | The verify queue: draft pages, newest content first, with each one's owner and SLA state. |
 | `docsworth stale [dir]` | Pages past their review SLA or without a team owner. |
+| `docsworth freshness [dir] [--older-than 365d]` | No init needed: in any git repository's docs folder, how many pages no commit has changed in over a year, by folder, and how many are past a review date in their frontmatter (Docsworth's, or the tech-docs gem's `last_reviewed_on`). A page moved without edits keeps its date. Read-only; `--json`. |
 | `docsworth coverage [dir] [--html f]` | Percentage team-owned and percentage verified within SLA, by team; optional static dashboard (`--html`, pro). |
 | `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: due, overdue, most read by agents. Prints unless `--send`. |
 | `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
-| `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). |
+| `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). On macOS, started in a terminal, serve opens the web app in your browser already connected (`--no-open` skips it); a tab without the token asks you to paste the printed link. On macOS the extension connects with a click: serve shows a dialog for the code it displays. |
 | `docsworth compile [dir] [--check]` | **Pro.** Canonical runbooks → `skills/<id>/SKILL.md`; `--check` exits 1 on drift. |
 | `docsworth mirror [dir]` | **Pro.** Read-only Confluence and Notion mirror into `.knowledge/mirror`, scored. |
 | `docsworth promote <mirror-id> --owner-team t` | **Pro.** Draft PR copying a mirrored page into `knowledge/`. |
@@ -218,16 +288,22 @@ npm run build -w @docsworth/extension
 ```
 
 1. In Chrome, open `chrome://extensions`, turn on **Developer mode**, choose **Load
-   unpacked** and pick `packages/extension/dist`. Note the extension's id.
-2. Start the server so it answers the extension:
+   unpacked** and pick `packages/extension/dist`. Its id is fixed by the key in its
+   manifest, so the server answers it as it is.
+2. Start the server:
 
    ```bash
-   docsworth serve --allow-extension <the extension's id>
+   docsworth serve
    ```
 
-3. Open the extension's options (its toolbar icon, then **Options**). Paste the link `serve`
-   printed, then choose **Connect**. Chrome forgets the token when it quits; paste it again
-   then (`docsworth serve --print-token` shows it).
+3. In the side panel (or the extension's options), choose **Connect**. On macOS, Docsworth
+   shows a dialog: type the 4-character code the extension shows, and choose **Allow**. The
+   extension keeps the token, across Chrome restarts, until you choose **Disconnect** in its
+   options.
+
+   Without the dialog (off macOS, or with no display), open **Advanced** in the extension's
+   options and paste the link `serve` printed (`docsworth serve --print-token` shows the
+   token). A development build with another id also needs `--allow-extension <its id>`.
 
 What it can reach and keep, and why the token is safe from pages:
 [docs/security-model.md](docs/security-model.md#the-browser-extension).
@@ -245,6 +321,23 @@ fixtures, so check these by hand, signed in, after loading a new build:
 - [ ] A thread with collapsed messages captures only the expanded ones: expand what you
   want in the draft first.
 
+## Using it with a team?
+
+We'd like a few teams to run Docsworth on their real docs, and we'll help:
+
+- **A free 30-minute setup.** We pair with you on your own docs: adopt the pages you
+  already have, put an owning team on each, and see which are past their review date. You
+  keep it running.
+- **Design partners.** A team that wants to go further gets six months of Docsworth pro free
+  (the Confluence and Notion mirror, the weekly owner digest, the admin reports), in return
+  for 25 real questions with the pages that answer them, and a case study.
+- **A pro trial.** 30 days of pro, on request, before you buy anything.
+
+To ask for any of these, open a
+[Try it with us](https://github.com/docsworth/docsworth/issues/new?template=try-it-with-us.yml)
+issue. Issues are public, so a line about your team and where your docs live is enough. We'll
+set up a call from there.
+
 ## Development
 
 The one verify target is `npm test`: a typecheck and the vitest suite, including an MCP
@@ -253,13 +346,15 @@ See [AGENTS.md](AGENTS.md), and [docs/releasing.md](docs/releasing.md) for relea
 
 ## Status
 
-v0.5. What's in it, and what hasn't been verified against the real thing yet, is in the
+v0.6. What's in it, and what hasn't been verified against the real thing yet, is in the
 release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-notes/v0.3.1.md),
 [0.3.2](docs/release-notes/v0.3.2.md), [0.3.3](docs/release-notes/v0.3.3.md),
-[0.4.0](docs/release-notes/v0.4.0.md) and [0.5.0](docs/release-notes/v0.5.0.md).
+[0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md) and
+[0.6.0](docs/release-notes/v0.6.0.md).
 
 ## License
 
 Apache-2.0. Docsworth pro (`@docsworth-pro/pro`: the mirror connectors, digest, reports,
 the SIEM audit sink and the benchmark) is a separate package under its own, proprietary
-licence.
+licence. The web app and the browser extension bundle open-source packages, and each one's
+licence ships beside them, in `THIRD-PARTY-NOTICES.txt`.

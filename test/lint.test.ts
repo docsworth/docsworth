@@ -1,9 +1,12 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { formatDiagnostics, lintRepo } from "../src/core/lint.js";
+import { type FetchLike, GitHubClient } from "../src/core/github.js";
+import { formatDiagnostics, lintRepo, lintTeams, withDiagnostics } from "../src/core/lint.js";
 import { loadRepo } from "../src/core/repo.js";
 import { REQUIRED_FIELDS } from "../src/core/schema.js";
 import { ACME, DEFAULT_CONFIG, INDEX, makeRepo, NOW, page } from "./helpers.js";
@@ -340,5 +343,182 @@ describe("lint: R4 duplicate ids and structure", () => {
     const r = lint({ "knowledge/x.md": page({ id: "x", last_verified: "2025-01-01" }) });
     expect(r.errors).toBe(0);
     expect(rules(r, "warning")).toContain("overdue");
+  });
+});
+
+// GitHub mode: GitHub assigns no code owner from a team that doesn't exist, isn't visible, or
+// can't write to the repo (dogfood finding 11, 2026-11-24). Answers as GitHub gave them on
+// 2026-11-26: an org member lists the org's visible teams (a non-member gets 403), and a
+// team with no access to the repo is a 404 on the team's repo permission.
+describe("lint: CODEOWNERS teams on GitHub (finding 11)", () => {
+  const GITHUB_MODE = "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n  repo: acme/kb\n";
+  // As people write them: GitHub reads an org and a team in any case.
+  const CODEOWNERS = "/knowledge/ @Acme/Platform\n/knowledge/runbooks/ @acme/sre\n/knowledge/ops/ @acme/ops\n/knowledge/hidden/ @acme/hush\n/knowledge/vendor/ @other/team\n";
+  type Route = { status: number; body: unknown };
+  const github = (routes: Record<string, Route>) => {
+    const asked: string[] = [];
+    const fetch: FetchLike = async (url) => {
+      const path = new URL(url).pathname;
+      asked.push(path);
+      const r = routes[path] ?? { status: 404, body: { message: "Not Found" } };
+      return new Response(JSON.stringify(r.body), { status: r.status });
+    };
+    return { asked, client: new GitHubClient("t0k", { fetch, sleep: async () => {} }) };
+  };
+  const ok = (body: unknown): Route => ({ status: 200, body });
+  const canPush = (push: boolean) => ok({ permissions: { pull: true, push } });
+  const visible = ok([{ slug: "Platform", privacy: "closed" }, { slug: "sre", privacy: "closed" }, { slug: "ops", privacy: "closed" }, { slug: "hush", privacy: "secret" }]);
+  // A page under each rule's path: lint asks about the teams that own pages.
+  const PAGES = Object.fromEntries(["runbooks/r", "ops/o", "hidden/h", "vendor/v", "a/x", "b/y"].map((p) => [`knowledge/${p}.md`, page({ id: p.replace("/", "-") })]));
+  const repoWith = (codeowners = CODEOWNERS, config = GITHUB_MODE) => {
+    const repo = makeRepo({ ...INDEX, ...PAGES }, { config, codeowners });
+    cleanups.push(repo.cleanup);
+    return repo;
+  };
+
+  it("errs on each team GitHub would ignore, by its CODEOWNERS line, and on nothing else", async () => {
+    const { asked, client } = github({
+      "/orgs/acme/teams": visible,
+      "/repos/acme/kb": ok({ full_name: "acme/kb" }),
+      "/orgs/acme/teams/platform/repos/acme/kb": canPush(true),
+      "/orgs/acme/teams/sre/repos/acme/kb": canPush(false),
+      // ops: no access, a 404
+    });
+    const found = await lintTeams(repoWith(), client);
+    expect(found).toEqual([
+      { severity: "error", path: "CODEOWNERS", rule: "team-no-write", message: "line 2: @acme/sre can read acme/kb but not write to it, so GitHub assigns no code owner from it; give it write access" },
+      { severity: "error", path: "CODEOWNERS", rule: "team-no-write", message: "line 3: @acme/ops has no access to acme/kb, so GitHub assigns no code owner from it; give it write access" },
+      { severity: "error", path: "CODEOWNERS", rule: "team-secret", message: "line 4: @acme/hush is a secret team, and GitHub assigns code owners only from visible ones; make it visible" },
+    ]);
+    // Another org's team is lint's own business (foreign org), not GitHub's here.
+    expect(asked.filter((p) => p.includes("/other/"))).toEqual([]);
+  });
+
+  it("errs on a team that isn't in the org, once per team, at its first line", async () => {
+    const { client } = github({ "/orgs/acme/teams": ok([{ slug: "platform", privacy: "closed" }]), "/repos/acme/kb": ok({}), "/orgs/acme/teams/platform/repos/acme/kb": canPush(true) });
+    const found = await lintTeams(repoWith("/knowledge/ @acme/platform\n/knowledge/a/ @acme/plaform\n/knowledge/b/ @acme/plaform\n"), client);
+    expect(found).toEqual([
+      { severity: "error", path: "CODEOWNERS", rule: "team-missing", message: "line 2: @acme/plaform isn't a team in acme that GitHub shows (no such team, or a secret one), so GitHub assigns no code owner from it; create it, fix the name, or make it visible" },
+    ]);
+  });
+
+  it("asks only about the teams whose rules own a page, as GitHub applies them (last match wins)", async () => {
+    // A code repo with its docs as the knowledge root: the code's teams are another team's business.
+    const { asked, client } = github({ "/orgs/acme/teams": ok([{ slug: "platform", privacy: "closed" }]), "/repos/acme/kb": ok({}), "/orgs/acme/teams/platform/repos/acme/kb": canPush(true) });
+    const codeowners = "/knowledge/ @acme/shadowed\n/knowledge/ @acme/platform\n/src/ @acme/payments\n/knowledge/nothing-here/ @acme/ghost\n";
+    expect(await lintTeams(repoWith(codeowners), client)).toEqual([]);
+    expect(asked.filter((p) => /shadowed|payments|ghost/.test(p))).toEqual([]);
+  });
+
+  it("warns, rather than failing every team, when GitHub lists no teams at all", async () => {
+    const { client } = github({ "/orgs/acme/teams": ok([]), "/repos/acme/kb": ok({}) });
+    expect(await lintTeams(repoWith(), client)).toEqual([
+      { severity: "warning", path: "CODEOWNERS", rule: "teams-unchecked", message: "couldn't ask GitHub about the CODEOWNERS teams (GitHub listed no teams in acme: a token that can't see them, or an org with none); `lint --offline` skips this" },
+    ]);
+  });
+
+  it("errs once, on the config, when the org is a user account or no account (finding 10, set by hand)", async () => {
+    const user = github({ "/orgs/acme/teams": { status: 404, body: { message: "Not Found" } }, "/users/acme": ok({ login: "acme", type: "User" }) });
+    expect(await lintTeams(repoWith(), user.client)).toEqual([
+      { severity: "error", path: ".knowledge/config.yaml", rule: "github-org", message: "github.org acme is a GitHub user account, which has no teams, so GitHub assigns no CODEOWNERS team of it; use local mode (no github.repo), or a repo an organization owns" },
+    ]);
+    const none = github({});
+    expect((await lintTeams(repoWith(), none.client))[0]).toMatchObject({ rule: "github-org", message: expect.stringMatching(/^GitHub has no account named acme, /) });
+  });
+
+  it("warns once, and passes, when GitHub can't be asked", async () => {
+    const unchecked = (why: string) => [{ severity: "warning", path: "CODEOWNERS", rule: "teams-unchecked", message: `couldn't ask GitHub about the CODEOWNERS teams (${why}); \`lint --offline\` skips this` }];
+    expect(await lintTeams(repoWith(), null)).toEqual(unchecked("no GitHub token: set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`"));
+    // Not a member, or a token without read:org: 403 on the list, and the org is an org.
+    const outsider = github({ "/orgs/acme/teams": { status: 403, body: { message: "Must be an organization member" } }, "/users/acme": ok({ type: "Organization" }) });
+    expect(await lintTeams(repoWith(), outsider.client)).toEqual(unchecked("GitHub said 403 listing acme's teams: Must be an organization member; a token of a member of acme with read:org can"));
+    // A repo the token can't see makes every team's 404 meaningless.
+    const noRepo = github({ "/orgs/acme/teams": visible });
+    expect(await lintTeams(repoWith(), noRepo.client)).toEqual(unchecked("no access to acme/kb with this token: GitHub said 404"));
+    const down: FetchLike = async () => {
+      throw new TypeError("fetch failed");
+    };
+    expect(await lintTeams(repoWith(), new GitHubClient("t0k", { fetch: down, sleep: async () => {} }))).toEqual(unchecked("GitHub GET /orgs/acme/teams?per_page=100 → no answer: network error (fetch failed)"));
+  });
+
+  it("asks nothing in local mode, or when CODEOWNERS names no team of the org", async () => {
+    const { asked, client } = github({});
+    expect(await lintTeams(repoWith(CODEOWNERS, DEFAULT_CONFIG), client)).toEqual([]);
+    expect(await lintTeams(repoWith("/knowledge/ @other/team\n"), client)).toEqual([]);
+    expect(asked).toEqual([]);
+  });
+
+  it("adds what GitHub found to a lint result, counted", () => {
+    const base = lintRepo(repoWith(), NOW);
+    const merged = withDiagnostics(base, [{ severity: "error", path: "CODEOWNERS", rule: "team-missing", message: "m" }, { severity: "warning", path: "CODEOWNERS", rule: "teams-unchecked", message: "w" }]);
+    expect(merged).toMatchObject({ errors: base.errors + 1, warnings: base.warnings + 1, pages: base.pages });
+    expect(merged.diagnostics.slice(-2).map((d) => d.rule)).toEqual(["team-missing", "teams-unchecked"]);
+  });
+
+  it("is what the real lint command asks in GitHub mode, and --offline skips it", async () => {
+    const asked: string[] = [];
+    const server = createServer((req, res) => {
+      asked.push(req.url!);
+      res.setHeader("content-type", "application/json");
+      if (req.url!.startsWith("/orgs/acme/teams?")) return res.end(JSON.stringify([{ slug: "platform", privacy: "closed" }]));
+      if (req.url === "/repos/acme/kb") return res.end(JSON.stringify({ full_name: "acme/kb" }));
+      res.statusCode = 404;
+      res.end(JSON.stringify({ message: "Not Found" }));
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    try {
+      const repo = repoWith("/knowledge/ @acme/platform\n");
+      const env = { ...process.env, GITHUB_TOKEN: "test-token", DOCSWORTH_GITHUB_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+      const run = (...args: string[]) =>
+        new Promise<{ status: number | null; stdout: string }>((done) => {
+          const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "lint", repo.root, ...args], { env, stdio: ["ignore", "pipe", "ignore"] });
+          let stdout = "";
+          child.stdout.on("data", (d) => (stdout += d));
+          child.on("close", (status) => done({ status, stdout }));
+        });
+      const online = await run();
+      expect(online.status).toBe(1);
+      expect(online.stdout).toContain("CODEOWNERS: error [team-no-write] line 1: @acme/platform has no access to acme/kb");
+      expect(asked).toEqual(["/orgs/acme/teams?per_page=100", "/repos/acme/kb", "/orgs/acme/teams/platform/repos/acme/kb"]);
+      const offline = await run("--offline");
+      expect(offline).toMatchObject({ status: 0 });
+      expect(offline.stdout).not.toContain("team-");
+      expect(asked).toHaveLength(3);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("sends no token to an API only the config names: lint runs on branches under review", async () => {
+    const asked: string[] = [];
+    const server = createServer((req, res) => {
+      asked.push(`${req.url} ${req.headers.authorization ?? ""}`);
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify([]));
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    try {
+      const api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      // A pull request can point the config's api_url anywhere https (or loopback, here).
+      const repo = repoWith("/knowledge/ @acme/platform\n", `${GITHUB_MODE}  api_url: ${api}\n`);
+      const run = (env: NodeJS.ProcessEnv) =>
+        new Promise<{ status: number | null; stdout: string }>((done) => {
+          const child = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "lint", repo.root], { env: { ...process.env, GITHUB_TOKEN: "test-token", ...env }, stdio: ["ignore", "pipe", "ignore"] });
+          let stdout = "";
+          child.stdout.on("data", (d) => (stdout += d));
+          child.on("close", (status) => done({ status, stdout }));
+        });
+      const r = await run({ DOCSWORTH_GITHUB_API_URL: "" });
+      expect(r.status).toBe(0);
+      expect(r.stdout).toContain(
+        `CODEOWNERS: warning [teams-unchecked] couldn't ask GitHub about the CODEOWNERS teams (the config's github.api_url, ${api}, isn't github.com's API, and lint sends a token only there or to DOCSWORTH_GITHUB_API_URL: set DOCSWORTH_GITHUB_API_URL to the config's github.api_url to check the teams there); \`lint --offline\` skips this`,
+      );
+      expect(asked).toEqual([]);
+      // Named by the environment, the same API is asked.
+      await run({ DOCSWORTH_GITHUB_API_URL: api });
+      expect(asked[0]).toBe("/orgs/acme/teams?per_page=100 Bearer test-token");
+    } finally {
+      server.close();
+    }
   });
 });

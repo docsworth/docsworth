@@ -1,8 +1,10 @@
 import { render } from "preact";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VerifyAction } from "../src/components/forms.js";
 import { LinkGraph } from "../src/components/graph.js";
-import { PageView, plainSnippet, ResultList } from "../src/components/pages.js";
-import type { Graph, MirrorReadResponse, ReadResponse, SearchResponse } from "../src/types.js";
+import { PageDetails, PageView, plainSnippet, Prose, ResultList } from "../src/components/pages.js";
+import type { Target } from "../src/headings.js";
+import type { Capabilities, Graph, MirrorReadResponse, ReadResponse, SearchResponse } from "../src/types.js";
 
 let root: HTMLElement;
 afterEach(() => {
@@ -73,6 +75,30 @@ describe("PageView", () => {
   it("doesn't link a mirrored page's source unless it is http or https", () => {
     const el = mount(<PageView page={{ ...MIRROR, source_url: "javascript:alert(1)" }} pageIds={new Map()} navigate={() => {}} />);
     expect([...el.querySelectorAll("a")].some((a) => a.textContent === "the original")).toBe(false);
+  });
+
+  // The title line was dropped by a regex that backtracked cubically on a run of spaces: 4 s at
+  // 2,000 spaces, 51 s at 4,000, in every viewer's tab. Held against prose of the same size.
+  it("drops the title line in linear time: a first line of 2,000 spaces", { timeout: 120_000 }, () => {
+    // The best of up to three mounts of each, taken in turns (hostile, benign, hostile, …), so a
+    // stretch of load falls on both; the rounds stop once both have had one under 50 ms.
+    const best = (...contents: [string, string]): [number, number] => {
+      const ms: [number, number] = [Infinity, Infinity];
+      for (let i = 0; i < 3 && Math.max(...ms) >= 50; i++) {
+        for (const k of [0, 1] as const) {
+          const t0 = performance.now();
+          mount(<PageView page={{ ...PAGE, title: "a", content: contents[k] }} pageIds={new Map()} navigate={() => {}} />);
+          ms[k] = Math.min(ms[k], performance.now() - t0);
+          render(null, root);
+          root.remove();
+        }
+      }
+      mount(null);
+      return ms;
+    };
+    const line = `# a${" ".repeat(2000)}b\n\nText.\n`;
+    const [hostile, benign] = best(line, `${"word ".repeat(line.length / 5)}\n`);
+    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 10 * benign));
   });
 });
 
@@ -150,5 +176,222 @@ describe("plainSnippet", () => {
     expect(plainSnippet("Notes in [draft")).toBe("Notes in [draft");
     // Cut, but inside an index, not a link: a bracket right after a word isn't a link's.
     expect(plainSnippet("…index array[0…")).toBe("…index array[0…");
+  });
+});
+
+describe("VerifyAction", () => {
+  const caps: Capabilities = { mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", writes: true, write_tools: ["verify"], teams: [], pro: [] };
+  const pr = { pr_url: "https://github.com/acme/knowledge/pull/9", pr_number: 9, branch: "docsworth/verify/rb-deploy-prod-x" };
+
+  it("asks the owner to confirm the page is still true, then opens the verify PR", async () => {
+    const onVerify = vi.fn(async () => pr);
+    const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={onVerify} />);
+    const verify = [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!;
+    verify.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Confirm that “Deploy to production” is still true as it stands."));
+    expect(onVerify).not.toHaveBeenCalled();
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Open the verify PR")!.click();
+    await vi.waitFor(() => expect(root.querySelector("a[href='https://github.com/acme/knowledge/pull/9']")?.textContent).toBe("PR #9"));
+    expect(onVerify).toHaveBeenCalledOnce();
+  });
+
+  it("is off, with the reason, when this server can't verify", () => {
+    const onVerify = vi.fn();
+    const root = mount(<VerifyAction caps={{ ...caps, writes: false, write_tools: [], writes_off: "writes need github.repo in .knowledge/config.yaml and a GitHub token" }} page={PAGE} onVerify={onVerify} />);
+    expect([...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.disabled).toBe(true);
+    expect(root.textContent).toContain("Verifying is off here: writes need github.repo in .knowledge/config.yaml and a GitHub token.");
+  });
+});
+
+describe("PageDetails", () => {
+  it("names the file, the review cadence and the next review date", () => {
+    const root = mount(<PageDetails page={PAGE} repo={null} />);
+    expect(root.textContent).toContain("knowledge/runbooks/deploy-production.md");
+    expect(root.textContent).toContain("every 90d, next due 2027-01-13");
+    expect(root.querySelector("a")).toBeNull();
+  });
+
+  it("links the file on GitHub when there's a repository, each part of its path encoded", () => {
+    const root = mount(<PageDetails page={{ ...PAGE, path: "knowledge/run books/a#b?.md" }} repo="acme/knowledge" />);
+    const a = root.querySelector("a")!;
+    expect(a.getAttribute("href")).toBe("https://github.com/acme/knowledge/blob/HEAD/knowledge/run%20books/a%23b%3F.md");
+    expect(a.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+});
+
+describe("Prose: links within the page, and the heading a navigation scrolls to", () => {
+  const MD = "## Setup\n\ntext\n\n## Top\n\n[to setup](#setup) [missing](#missing) [top](#) [page](x.md)\n";
+  // `x.md` is page `x`, so its link is `/p/x`.
+  const PAGES = new Map([["x.md", "x"]]);
+  let into: ReturnType<typeof vi.spyOn>;
+  let top: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    top = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    (document.activeElement as HTMLElement | null)?.blur?.();
+  });
+  /** The ids of the elements scrolled into view, in order. */
+  const scrolled = () => into.mock.contexts.map((el: unknown) => (el as Element).id);
+  /** Clicks the link reading `text`; whether the app took the click (the browser's own default is stopped either way). */
+  function click(root: HTMLElement, text: string, init: MouseEventInit = {}): boolean {
+    const a = [...root.querySelectorAll("a")].find((x) => x.textContent === text)!;
+    let taken = false;
+    const see = (e: Event) => ((taken = e.defaultPrevented), e.preventDefault());
+    document.addEventListener("click", see, { once: true });
+    a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, ...init }));
+    return taken;
+  }
+  const at = (fragment: string, over: Partial<Target> = {}): Target => ({ page: "p", fragment, key: 1, ...over });
+
+  it("hosted: hands a link within the page to the host, and scrolls nothing itself", () => {
+    const navigate = vi.fn();
+    const root = mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={navigate} target={null} />);
+    expect([click(root, "to setup"), click(root, "missing"), click(root, "top"), click(root, "page")]).toEqual([true, true, true, true]);
+    expect(navigate.mock.calls).toEqual([["#setup"], ["#missing"], ["#"], ["/p/x"]]);
+    expect([into.mock.calls.length, top.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it("standalone (an edit or capture preview): scrolls within itself, and navigates nowhere", () => {
+    const navigate = vi.fn();
+    const root = mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={navigate} />);
+    expect(click(root, "to setup")).toBe(true);
+    expect(scrolled()).toEqual(["dw-h-setup"]);
+    expect(document.activeElement?.id).toBe("dw-h-setup");
+    // Its top, not the page's: an edit preview scrolls by itself.
+    expect(click(root, "top")).toBe(true);
+    expect(into.mock.contexts.at(-1)).toBe(root.querySelector(".dw-prose"));
+    expect([top.mock.calls.length, navigate.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it.each([
+    ["whose page overflows it", 1000, "auto", "16px", 273],
+    ["whose page fits, which needs no scroll at all", 300, "auto", "16px", 273],
+    ["(`overflow-y: scroll`), to a heading with no scroll margin", 1000, "scroll", "", 289],
+  ])("standalone, in a box that scrolls by itself %s: scrolls only the box, never the page", (_what, height, overflow, margin, to) => {
+    const root = mount(
+      <div class="box" style={`overflow-y: ${overflow}`}>
+        <Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} />
+      </div>,
+    );
+    const box = root.querySelector<HTMLElement>(".box")!;
+    const heading = root.querySelector<HTMLElement>("#dw-h-setup")!;
+    if (margin) heading.style.scrollMarginTop = margin;
+    // happy-dom lays nothing out: the box (a 1 px border, 300 px tall) at 100, the heading at 340.
+    let scrollTop = 50;
+    const set: number[] = [];
+    Object.defineProperties(box, {
+      scrollHeight: { value: height },
+      clientHeight: { value: 300 },
+      clientTop: { value: 1 },
+      scrollTop: { get: () => scrollTop, set: (v: number) => void set.push((scrollTop = v)) },
+    });
+    box.getBoundingClientRect = () => ({ top: 100 }) as DOMRect;
+    heading.getBoundingClientRect = () => ({ top: 340 }) as DOMRect;
+    expect(click(root, "to setup")).toBe(true);
+    expect(click(root, "top")).toBe(true);
+    // 50 + (340 - 100) - 1 - the margin: the heading that far inside the box's border. A browser clamps it.
+    expect(set).toEqual([to, 0]);
+    expect(document.activeElement?.id).toBe("dw-h-setup");
+    expect([into.mock.calls.length, top.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it.each<[string, MouseEventInit]>([
+    ["meta", { metaKey: true }],
+    ["ctrl", { ctrlKey: true }],
+    ["shift", { shiftKey: true }],
+    ["alt", { altKey: true }],
+    ["middle button", { button: 1 }],
+  ])("leaves a %s click to the browser", (_what, init) => {
+    const navigate = vi.fn();
+    for (const target of [null, undefined]) {
+      const root = mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={navigate} target={target} />);
+      expect([click(root, "to setup", init), click(root, "page", init)]).toEqual([false, false]);
+      render(null, root);
+      root.remove();
+    }
+    mount(null);
+    expect([navigate.mock.calls.length, into.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it("scrolls to a target made by a click on the page, moves focus there, and says it's done", () => {
+    const settled = vi.fn();
+    mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={at("setup", { key: 7, focus: true })} onTargetSettled={settled} />);
+    expect(scrolled()).toEqual(["dw-h-setup"]);
+    expect(document.activeElement?.id).toBe("dw-h-setup");
+    expect(settled.mock.calls).toEqual([[7]]);
+  });
+
+  it("scrolls to another page's target without moving focus", () => {
+    mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={at("setup")} />);
+    expect(scrolled()).toEqual(["dw-h-setup"]);
+    expect(document.activeElement?.id).not.toBe("dw-h-setup");
+  });
+
+  it("settles a fragment no heading has without scrolling", () => {
+    const settled = vi.fn();
+    mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={at("missing")} onTargetSettled={settled} />);
+    expect([into.mock.calls.length, top.mock.calls.length, settled.mock.calls]).toEqual([0, 0, [[1]]]);
+  });
+
+  it("goes to the top for `#`, though a heading is `top`; for `#TOP`, as no heading is; and to `## Top` for `#top`", () => {
+    for (const [fragment, heading, up] of [["", [], 1], ["TOP", [], 1], ["top", ["dw-h-top"], 0]] as const) {
+      into.mockClear();
+      top.mockClear();
+      const root = mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={at(fragment)} />);
+      expect([scrolled(), top.mock.calls], fragment).toEqual([heading, up ? [[0, 0]] : []]);
+      render(null, root);
+      root.remove();
+    }
+    mount(null);
+  });
+
+  it("scrolls once for a target, however often it renders, and not at all without one", () => {
+    const target = at("setup");
+    const root = mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={target} />);
+    render(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={target} />, root);
+    render(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={null} />, root);
+    render(null, root);
+    render(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={null} />, root);
+    expect(scrolled()).toEqual(["dw-h-setup"]);
+    render(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={at("setup", { key: 2 })} />, root);
+    expect(scrolled()).toEqual(["dw-h-setup", "dw-h-setup"]);
+  });
+
+  it("scrolls only within itself: two of them with the same heading", () => {
+    const root = mount(
+      <>
+        <div class="one">
+          <Prose markdown="## Setup" pagePath="" pageIds={PAGES} navigate={() => {}} target={null} />
+        </div>
+        <div class="two">
+          <Prose markdown="## Setup" pagePath="" pageIds={PAGES} navigate={() => {}} target={at("setup")} />
+        </div>
+      </>,
+    );
+    // toBe: toEqual takes two headings of the same markup for equal.
+    expect(into.mock.contexts).toHaveLength(1);
+    expect(into.mock.contexts[0]).toBe(root.querySelector(".two h2"));
+  });
+
+  it("adds hash links only when asked", () => {
+    expect(mount(<Prose markdown="## Setup" pagePath="" pageIds={PAGES} navigate={() => {}} />).querySelector("a.dw-hash-link")).toBeNull();
+    render(null, root);
+    root.remove();
+    expect(mount(<Prose markdown="## Setup" pagePath="" pageIds={PAGES} navigate={() => {}} hashLinks />).querySelector("a.dw-hash-link")?.getAttribute("href")).toBe("#setup");
+  });
+
+  it("PageView: takes only its own page's target, and counts the title line it drops", () => {
+    const page = { ...PAGE, title: "Docker", content: "# Docker\n\n## Docker\n" };
+    const settled = vi.fn();
+    const root = mount(<PageView page={page} pageIds={PAGES} navigate={() => {}} target={at("docker-1", { page: "another-page" })} onTargetSettled={settled} />);
+    expect(root.querySelector(".dw-prose h2")?.id).toBe("dw-h-docker-1");
+    expect([into.mock.calls.length, settled.mock.calls.length]).toEqual([0, 0]);
+    render(<PageView page={page} pageIds={PAGES} navigate={() => {}} target={at("docker-1", { page: page.id })} onTargetSettled={settled} hashLinks />, root);
+    expect(scrolled()).toEqual(["dw-h-docker-1"]);
+    expect(settled.mock.calls).toEqual([[1]]);
+    expect(root.querySelector(".dw-prose a.dw-hash-link")?.getAttribute("href")).toBe("#docker-1");
   });
 });

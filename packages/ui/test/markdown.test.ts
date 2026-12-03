@@ -1,6 +1,11 @@
+import { setImmediate } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import { plainText } from "../../../src/core/search.js";
-import { renderMarkdown, resolveRelative } from "../src/markdown.js";
+import { Node } from "commonmark";
+import { parseGfm } from "../../../src/core/gfm.js";
+import { regroupAdmonitions } from "../src/admonitions.js";
+import { explicitId, fragmentOf, hashFor, isHeadingId } from "../src/headings.js";
+import { renderDocument, renderMarkdown, resolveRelative } from "../src/markdown.js";
 
 const PAGE = "knowledge/runbooks/deploy-production.md";
 const IDS = new Map([
@@ -8,6 +13,8 @@ const IDS = new Map([
   ["knowledge/runbooks/rollback-deploy.md", "rb-rollback-deploy"],
 ]);
 const render = (md: string) => renderMarkdown(md, { pagePath: PAGE, pageIds: IDS });
+/** As the web app's page view renders: each h2–h6 with an id gets a hash link. */
+const renderWeb = (md: string) => renderMarkdown(md, { pagePath: PAGE, pageIds: IDS, hashLinks: true });
 
 /** The output as a browser parses it. */
 function dom(html: string): HTMLElement {
@@ -21,7 +28,27 @@ function assertInert(html: string) {
   const root = dom(html);
   expect(root.querySelectorAll("script, img, iframe, object, embed, style, link, svg, video, audio, source, form, base, meta").length, html).toBe(0);
   for (const el of root.querySelectorAll("*")) for (const attr of el.getAttributeNames()) expect(attr, `${el.tagName} ${attr}`).not.toMatch(/^on|^style$|^src$|^srcset$/i);
-  for (const a of root.querySelectorAll("a")) expect(a.getAttribute("href") ?? "", a.outerHTML).toMatch(/^(?:\/p\/|#|https?:\/\/|mailto:)/i);
+  for (const a of root.querySelectorAll("a")) {
+    const href = a.getAttribute("href") ?? "";
+    expect(href, a.outerHTML).toMatch(/^(?:\/p\/|#|https?:\/\/|mailto:)/i);
+    // A fragment the app writes is `#` alone, or one hashFor wrote: never the token's `#t=`.
+    const hash = /^(?:#|\/p\/)/i.test(href) ? href.indexOf("#") : -1;
+    if (hash >= 0) expect(href.slice(hash), a.outerHTML).not.toMatch(/^#t=/i);
+    if (hash >= 0 && href.length > hash + 1) expect(hashFor(fragmentOf(href.slice(hash + 1)) ?? ""), a.outerHTML).toBe(href.slice(hash));
+  }
+  // Page text reaches an id only on a heading, prefixed, in the alphabet; and a hash link is
+  // exactly its constants and a link to its own heading.
+  for (const el of root.querySelectorAll("[id]")) {
+    expect(el.tagName, el.outerHTML).toMatch(/^H[2-6]$/);
+    expect(el.id.startsWith("dw-h-") && isHeadingId(el.id.slice(5)), el.outerHTML).toBe(true);
+  }
+  for (const a of root.querySelectorAll("a.dw-hash-link")) {
+    const heading = a.parentElement!;
+    expect(a.getAttributeNames().sort(), a.outerHTML).toEqual(["aria-label", "class", "href", "title"]);
+    expect([a.getAttribute("class"), a.getAttribute("aria-label"), a.getAttribute("title"), a.textContent]).toEqual(["dw-hash-link", "Link to this section", "Link to this section", ""]);
+    expect(heading.id.startsWith("dw-h-") && a.getAttribute("href") === hashFor(heading.id.slice(5)), a.outerHTML).toBe(true);
+    expect(heading.lastElementChild).toBe(a);
+  }
 }
 
 describe("safe markdown (R12)", () => {
@@ -67,8 +94,34 @@ describe("safe markdown (R12)", () => {
 
   it("routes a relative link to a visible page inside the app", () => {
     const a = dom(render("See [the ADR](../decisions/ADR-0002-argo-rollouts.md#context).")).querySelector("a");
-    expect(a?.getAttribute("href")).toBe("/p/adr-0002");
+    expect(a?.getAttribute("href")).toBe("/p/adr-0002#context");
     expect(a?.getAttribute("target")).toBeNull();
+  });
+
+  // A fragment the app would take for a token (`#t=` and 43 characters) reloaded the tab with
+  // the page's token, so a click logged the reader out. An in-page link now stays a link only
+  // when its fragment could name a heading: github-slugger's letters, marks, numbers, `_`, `-`.
+  it.each([
+    ["#t=", `[sign in](#t=${"A".repeat(43)})`, "sign in"],
+    ["a second #", "[x](#a#b)", "x"],
+    ["a % that isn't an escape", "[x](#a%ZZ)", "x"],
+    ["an escape that isn't UTF-8", "[x](#%C3)", "x"],
+    ["punctuation", "[x](#a.b)", "x"],
+    ["an image's link", `![x](#t=${"A".repeat(43)})`, "image: x"],
+  ])("keeps only the text of an in-page link whose fragment no heading could have: %s", (_what, md, text) => {
+    const root = dom(render(md));
+    expect(root.querySelector("a"), root.innerHTML).toBeNull();
+    expect(root.textContent?.trim()).toBe(text);
+  });
+
+  it.each([
+    ["[x](#setup)", "#setup"],
+    ["[x](#größe)", "#gr%C3%B6%C3%9Fe"],
+    ["[x](#gr%C3%B6%C3%9Fe)", "#gr%C3%B6%C3%9Fe"],
+    ["[x](#)", "#"],
+    ["[x](#top)", "#top"],
+  ])("keeps an in-page link whose fragment could name a heading: %s", (md, href) => {
+    expect(dom(render(md)).querySelector("a")?.getAttribute("href")).toBe(href);
   });
 
   it("keeps only the text of a relative link to anything else", () => {
@@ -334,5 +387,165 @@ describe("search's text snippets (src/core/search.ts)", () => {
     "See [restricted page] now.\n\n[restricted page]: https://evil.example/phish",
   ])("has exactly the words the page shows: %j", (md) => {
     expect(plainText(md).match(/[\p{L}\p{N}_]+/gu) ?? []).toEqual(shownWords(md));
+  });
+});
+
+describe("heading ids and hash links", () => {
+  const LINK = 'class="dw-hash-link" aria-label="Link to this section" title="Link to this section"';
+
+  it("gives an h2 its id, prefixed, and in the web app's page view a hash link to it", () => {
+    expect(renderWeb("## Set it up")).toBe(`<h2 id="dw-h-set-it-up">Set it up<a ${LINK} href="#set-it-up"></a></h2>\n`);
+    expect(render("## Set it up")).toBe('<h2 id="dw-h-set-it-up">Set it up</h2>\n');
+    // An h1 has neither, as in Docusaurus.
+    expect(renderWeb("# Title")).toBe("<h1>Title</h1>\n");
+  });
+
+  it("encodes a hash link's fragment, and cuts an explicit id from the text", () => {
+    expect(renderWeb("## Größe {#größe}")).toBe(`<h2 id="dw-h-größe">Größe<a ${LINK} href="#gr%C3%B6%C3%9Fe"></a></h2>\n`);
+  });
+
+  it("removes what cutting an explicit id empties: a node, and the link or emphasis it was in", () => {
+    expect(render("## x [{#a}](https://example.com)")).toBe('<h2 id="dw-h-a">x</h2>\n');
+    expect(render("## x *[{#a}](https://example.com)*")).toBe('<h2 id="dw-h-a">x</h2>\n');
+    expect(render("## *a* {#b}")).toBe('<h2 id="dw-h-b"><em>a</em></h2>\n');
+    expect(render("## {#a}")).toBe('<h2 id="dw-h-a"></h2>\n');
+  });
+
+  it("gives each hash link one href of its own", () => {
+    const html = renderWeb("## a\n## b\n## c");
+    const tags = html.match(/<a [^>]*>/g)!;
+    expect(tags).toHaveLength(3);
+    for (const tag of tags) expect(tag.match(/ href=/g), tag).toHaveLength(1);
+    expect(tags.map((t) => /href="([^"]*)"/.exec(t)![1])).toEqual(["#a", "#b", "#c"]);
+  });
+
+  it("still opens a heading's external link in a new tab", () => {
+    const a = dom(renderWeb("## See [docs](https://example.com)")).querySelector("a:not(.dw-hash-link)");
+    expect([a?.getAttribute("target"), a?.getAttribute("rel")]).toEqual(["_blank", "noopener noreferrer"]);
+  });
+
+  it("counts the title line the page view drops", () => {
+    expect(renderMarkdown("## Docker", { pagePath: PAGE, pageIds: IDS, before: "# Docker\n" })).toBe('<h2 id="dw-h-docker-1">Docker</h2>\n');
+  });
+
+  it("writes no id it wouldn't give: a map entry outside the alphabet", () => {
+    const doc = parseGfm("## a\n");
+    expect(renderDocument(doc, { pagePath: PAGE, pageIds: IDS, hashLinks: true }, new Map([[doc.firstChild!, 'x"y']]))).toBe("<h2>a</h2>\n");
+  });
+
+  it("names no element as a script could reach it: every id has a `-`", () => {
+    const root = dom(renderWeb("## app\n## chrome\n## location\n## t\n## `__proto__`\n## x {#app}"));
+    const ids = [...root.querySelectorAll("[id]")].map((el) => el.id);
+    expect(ids).toEqual(["dw-h-app", "dw-h-chrome", "dw-h-location", "dw-h-t", "dw-h-__proto__", "dw-h-app"]);
+    for (const id of ids) expect(id).not.toMatch(/^[A-Za-z_$][\w$]*$/);
+  });
+
+  it.each([
+    ["an attribute in the text", '## " onmouseover="alert(1)'],
+    ["raw HTML", "## <img src=x onerror=alert(1)> <script>alert(1)</script>"],
+    ["markup in an explicit id", '## x {#"><script>alert(1)</script>}'],
+    ["an attribute in an explicit id", '## x {#a" onclick="alert(1)}'],
+    ["an entity-made quote in an explicit id", "## x {#a&quot; onclick=&quot;alert(1)}"],
+    ["the token's fragment as an explicit id", `## x {#t=${"A".repeat(43)}}`],
+    ["a scheme", "## javascript:alert(1)"],
+  ])("leaves nothing that runs, and only ids it may give: %s", (_what, md) => {
+    assertInert(renderWeb(md));
+  });
+
+  it("keeps the placeholder as text in a heading", () => {
+    const root = dom(renderWeb("## See [restricted page]"));
+    expect(root.querySelector("a:not(.dw-hash-link)")).toBeNull();
+    expect(root.querySelector("h2")?.textContent).toBe("See [restricted page]");
+  });
+
+  it.each([
+    ["an encoded fragment", "../decisions/ADR-0002-argo-rollouts.md#caf%C3%A9", "/p/adr-0002#caf%C3%A9"],
+    ["a fragment commonmark.js encodes", "../decisions/ADR-0002-argo-rollouts.md#größe", "/p/adr-0002#gr%C3%B6%C3%9Fe"],
+    ["the token's fragment, dropped", "../decisions/ADR-0002-argo-rollouts.md#t=x", "/p/adr-0002"],
+    ["punctuation, dropped", "../decisions/ADR-0002-argo-rollouts.md#a.b", "/p/adr-0002"],
+    ["an escape that isn't UTF-8, dropped", "../decisions/ADR-0002-argo-rollouts.md#%C3", "/p/adr-0002"],
+    ["an empty fragment, dropped", "../decisions/ADR-0002-argo-rollouts.md#", "/p/adr-0002"],
+  ])("keeps a page link's fragment only if a heading could have it: %s", (_what, dest, href) => {
+    expect(dom(render(`[x](${dest})`)).querySelector("a")?.getAttribute("href")).toBe(href);
+  });
+});
+
+// The heading pass, over random pages: it changes ids, hash links and the explicit ids it cuts,
+// and nothing else the page shows.
+describe("heading ids: a property over random pages", () => {
+  function random(seed: number) {
+    return () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rand = random(17);
+  const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rand() * xs.length)]!;
+  const WORDS = ["Setup", "setup", "a", "a", "Größe", "設定", "x_y", "API", "`code`", "*em*", "[link](https://example.com)", "[page](../decisions/ADR-0002-argo-rollouts.md#context)", "![img](x.png)", "<kbd>K</kbd>", "&amp;", "!!!", "\u{1f389}", "a\\_b", "Top", "t=x", "app"] as const;
+  const IDS_ = ["{#setup}", "{#a_b}", "\\{#x\\}", "{#a.b}", "{#}", "{#b c}", "{#{#a}", "{#t=AAAA}", "{#größe}"] as const;
+  const text = () => Array.from({ length: 1 + Math.floor(rand() * 3) }, () => pick(WORDS)).join(pick([" ", " ", "-", ""]));
+  const id = () => (rand() < 0.3 ? ` ${pick(IDS_)}` : "");
+  function page(): string {
+    const lines: string[] = [];
+    for (let i = 0, n = 1 + Math.floor(rand() * 8); i < n; i++) {
+      const r = rand();
+      if (r < 0.4) lines.push(`${"#".repeat(1 + Math.floor(rand() * 6))} ${text()}${id()}`);
+      else if (r < 0.5) lines.push(text(), ...(rand() < 0.5 ? [`${text()}${id()}`] : []), pick(["---", "==="]));
+      else if (r < 0.6) lines.push(`- ## ${text()}${id()}`);
+      else if (r < 0.65) lines.push(`> ## ${text()}${id()}`);
+      else if (r < 0.7) lines.push(":::note", `## ${text()}${id()}`, ":::");
+      else if (r < 0.8) lines.push(`[to](#${pick(["setup", "a", "t=x", "größe", "a.b"])})`);
+      else lines.push(text());
+      lines.push("");
+    }
+    return lines.join("\n");
+  }
+  const OPTS = { pagePath: PAGE, pageIds: IDS };
+  const withoutIds = (md: string) => {
+    const doc = parseGfm(md);
+    regroupAdmonitions(doc, md);
+    return dom(renderDocument(doc, OPTS));
+  };
+  const outside = (root: HTMLElement) => {
+    const copy = root.cloneNode(true) as HTMLElement;
+    for (const h of copy.querySelectorAll("h1, h2, h3, h4, h5, h6")) h.remove();
+    return copy.textContent;
+  };
+  const anchors = (root: HTMLElement) => [...root.querySelectorAll("a:not(.dw-hash-link)")].map((a) => [a.getAttribute("href"), a.textContent]);
+
+  it("changes only ids, hash links and the explicit ids it cuts: 5,000 pages", { timeout: 120_000 }, async () => {
+    let withAnId = 0;
+    for (let i = 0; i < 5000; i++) {
+      // happy-dom keeps each query's result in a WeakRef, and V8 keeps a WeakRef's target alive
+      // until the task that made it ends. In one task, the 5,000 pages' trees all stayed, past
+      // CI's 2 GB heap. Ending the task every 100 pages lets them go: setImmediate does, but an
+      // await of a resolved promise doesn't (measured), as its microtask runs in the same task.
+      if (i % 100 === 99) await setImmediate();
+      const md = page();
+      const html = renderMarkdown(md, { ...OPTS, hashLinks: true });
+      assertInert(html);
+      const ours = dom(html);
+      const theirs = withoutIds(md);
+      const [hs, ps] = [[...ours.querySelectorAll("h1, h2, h3, h4, h5, h6")], [...theirs.querySelectorAll("h1, h2, h3, h4, h5, h6")]];
+      expect(hs.map((h) => h.tagName), md).toEqual(ps.map((h) => h.tagName));
+      const auto: string[] = [];
+      hs.forEach((h, k) => {
+        const [mine, plain] = [h.textContent!, ps[k]!.textContent!];
+        // Either the same text, or less the explicit id at its end, as Docusaurus reads it.
+        if (mine !== plain) {
+          const cut = explicitId(plain);
+          expect(cut, md).not.toBeNull();
+          expect(plain.slice(0, cut!.index), md).toBe(mine);
+        }
+        if (h.id && !explicitId(plain)) auto.push(h.id);
+      });
+      expect(new Set(auto).size, md).toBe(auto.length);
+      expect(outside(ours), md).toBe(outside(theirs));
+      expect(anchors(ours), md).toEqual(anchors(theirs));
+      if (ours.querySelector("[id]")) withAnId++;
+    }
+    expect(withAnId).toBeGreaterThan(2500);
   });
 });

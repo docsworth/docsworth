@@ -1,21 +1,13 @@
 import "@docsworth/ui/theme.css";
-import { DocsworthClient } from "@docsworth/ui";
 import { render } from "preact";
-import { App } from "./app.js";
-import { forgetSession, keepSession, keptSession, reloadOnNewToken, takeToken } from "./auth.js";
+import { reloadOnNewToken } from "./auth.js";
+import { booter, tabStorage } from "./boot.js";
 
-const token = takeToken(location, sessionStorage, history);
-const client = token
-  ? new DocsworthClient({
-      url: location.origin,
-      token,
-      name: "docsworth-web",
-      session: keptSession(sessionStorage),
-      onSession: (id) => keepSession(sessionStorage, id),
-      // The session ended after it answered: the reload that follows starts a new one.
-      onSessionLost: () => forgetSession(sessionStorage),
-    })
-  : null;
-render(<App client={client} />, document.getElementById("app")!);
-
+const root = document.getElementById("app")!;
+const tab = booter({ storage: tabStorage(() => sessionStorage), location, history, show: (view) => render(view, root) });
+// Whatever goes wrong starting, the tab ends on the connect screen, never on "Connecting…".
+tab.start().catch((err: unknown) => {
+  console.error("docsworth: this tab couldn't start", err);
+  tab.boot(null);
+});
 reloadOnNewToken(window);

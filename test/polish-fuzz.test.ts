@@ -13,11 +13,13 @@ describe("polish guard: differential fuzzing against commonmark.js", () => {
     expect(oracleDiff(`${fm}Do not.\n`, `${fm}Do.\n`)).toContain("negations");
   });
 
+  // No seed's time is the check: each takes 2 to 3 s alone, and seed 3 went past the default 20 s
+  // with two suites running at once (2026-12-02). Each gets 60 s, as the ACL fuzz's seeds do.
   it.each([
     [1, 2, 1],
     [2, 6, 2],
     [3, 10, 4],
-  ])("seed %i, depth %i, edits %i: no miss in 8000 pairs", (seed, depth, edits) => {
+  ])("seed %i, depth %i, edits %i: no miss in 8000 pairs", { timeout: 60_000 }, (seed, depth, edits) => {
     const { misses, changed } = fuzzRun(pages, seed, 8000, depth, edits);
     // A quarter to a half of mutations change something that renders (measured: 2048,
     // 2739 and 3739 of 8000); if few did, the run proved little.

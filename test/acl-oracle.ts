@@ -126,16 +126,8 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
   const loaded = new Set(repo.pages.map((p) => p.path));
   const urls = repoUrls(repo);
   const site = siteModel(repo, who);
-  const check = (what: string, dest: string) => {
-    const t = target(dest, fromPath, root, hidden, urls);
-    if (t && (hidden.has(t) || (t.endsWith(".md") && !loaded.has(t)))) out.push(`${what} ${JSON.stringify(dest)} → ${t}`);
-    // As a browser resolves it, exactly (WHATWG URL): a markdown destination's `\\` reaches
-    // the href as `%5C`, so `zz%5C../../x.md` climbs one directory, not two.
-    const exact = browserPath(dest, fromPath);
-    if (exact && hidden.has(exact)) out.push(`${what} ${JSON.stringify(dest)} → ${exact}, as a browser resolves it`);
-    const on = siteTarget(dest, fromPath, site, what === "html");
-    if (on === "hidden" || on === "nothing") out.push(`${what} ${JSON.stringify(dest)} → a route naming ${on === "hidden" ? "a hidden page" : "nothing"}`);
-  };
+  const reaches = checker(fromPath, repo, who);
+  const check = (what: string, dest: string) => out.push(...reaches(what, dest));
   const walker = new Parser().parse(text).walker();
   for (let e = walker.next(); e; e = walker.next()) {
     const node = e.node;
@@ -143,6 +135,16 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
     if (node.type === "link" || node.type === "image") check(node.type, node.destination ?? "");
     if (node.type === "html_inline" || node.type === "html_block")
       for (const m of (node.literal ?? "").matchAll(ATTR)) check("html", decodeHTML(m[1] ?? m[2] ?? m[3] ?? "").replace(/[\t\n\r]/g, ""));
+  }
+  // And as a browser reads the HTML commonmark.js writes, the whole page at once: a tag can run
+  // across blocks (`<a href="…"`, a blank line, `<p>`), and no one node's literal holds it.
+  if (text.includes("<")) {
+    for (const el of Array.from(rendered(text).querySelectorAll("[href], [src]"))) {
+      for (const name of ["href", "src"]) {
+        const v = el.getAttribute(name);
+        if (v !== null) check("html", v.replace(/[\t\n\r]/g, ""));
+      }
+    }
   }
   // And as rendered: each block's text as it shows, markup gone, a soft break a space
   // (`team/**x.md**` shows `team/x.md`).
@@ -237,6 +239,27 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
     }
   }
   return out;
+}
+
+/** Each way a link or attribute's destination, on page `fromPath`, reaches a page `who` can't see: `what` is "html" for an attribute's. */
+function checker(fromPath: string, repo: Repo, who: Identity): (what: string, dest: string) => string[] {
+  const hidden = hiddenPaths(repo, who);
+  const root = repo.config.knowledge_root;
+  const loaded = new Set(repo.pages.map((p) => p.path));
+  const urls = repoUrls(repo);
+  const site = siteModel(repo, who);
+  return (what, dest) => {
+    const out: string[] = [];
+    const t = target(dest, fromPath, root, hidden, urls);
+    if (t && (hidden.has(t) || (t.endsWith(".md") && !loaded.has(t)))) out.push(`${what} ${JSON.stringify(dest)} → ${t}`);
+    // As a browser resolves it, exactly (WHATWG URL): a markdown destination's `\\` reaches
+    // the href as `%5C`, so `zz%5C../../x.md` climbs one directory, not two.
+    const exact = browserPath(dest, fromPath);
+    if (exact && hidden.has(exact)) out.push(`${what} ${JSON.stringify(dest)} → ${exact}, as a browser resolves it`);
+    const on = siteTarget(dest, fromPath, site, what === "html");
+    if (on === "hidden" || on === "nothing") out.push(`${what} ${JSON.stringify(dest)} → a route naming ${on === "hidden" ? "a hidden page" : "nothing"}`);
+    return out;
+  };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -681,9 +704,58 @@ export function routeBody(r: Rng, fromPath: string, targets: readonly string[], 
  * redacted (`out`): a definition gone and its reference left shows the reference's label.
  * Code review, rounds 1 and 2. Told exactly as CommonMark matches labels (case folded as
  * Unicode folds it, escapes, runs of space): a probe definition for each label goes before
- * `out`, and a reference left resolves to its probe.
+ * `out`, and a reference left resolves to its probe. And the words of a hidden link's title
+ * left as text (`titlesLeft`).
  */
 export function labelsLeft(original: string, out: string, fromPath: string, repo: Repo, who: Identity): string[] {
+  // Either says a label shows; the second reads what the first doesn't (inline links, tags),
+  // and is asked only when the first finds nothing, so a reference left counts once. A
+  // title is neither's.
+  const titles = titlesLeft(original, out, fromPath, repo, who);
+  const references = referencesLeft(original, out, fromPath, repo, who);
+  return [...(references.length ? references : linkTextsLeft(original, out, fromPath, repo, who)), ...titles];
+}
+
+/** The page as a browser reads the HTML commonmark.js writes for it. */
+const rendered = (text: string) => createDocument(new HtmlRenderer().render(new Parser().parse(text)));
+
+/**
+ * The words of a hidden link's or image's label that `out` shows more often than `original`
+ * does without them: an anchor's or link's text, or an image's alt, as a browser
+ * reads the rendering (so a tag assembled across blocks counts, and an inline link's text,
+ * which `referencesLeft` doesn't read).
+ */
+function linkTextsLeft(original: string, out: string, fromPath: string, repo: Repo, who: Identity): string[] {
+  if (!original.includes("](") && !original.includes("<")) return [];
+  // Each judged as `leaks` judges an attribute: URL parsing drops a line break or tab in it.
+  const reaches = checker(fromPath, repo, who);
+  const hidden = (url: string) => reaches("html", url.replace(/[\t\n\r]/g, "")).length > 0;
+  const doc = rendered(original);
+  const labels: string[] = [];
+  for (const el of Array.from(doc.querySelectorAll("a[href], img[src]"))) {
+    if (!hidden(el.getAttribute(el.tagName === "IMG" ? "src" : "href")!)) continue;
+    // Not a title: `titlesLeft` reads those.
+    labels.push(el.textContent ?? "", el.getAttribute("alt") ?? "");
+    el.remove();
+  }
+  if (!labels.length) return [];
+  // What a reader sees: the text, and every alt and title.
+  const shown = (d: ReturnType<typeof rendered>) => [d.body.textContent ?? "", ...Array.from(d.querySelectorAll("[alt], [title]")).flatMap((e) => [e.getAttribute("alt") ?? "", e.getAttribute("title") ?? ""])].join(" ");
+  const count = (words: string[]) => {
+    const n = new Map<string, number>();
+    for (const w of words) n.set(w, (n.get(w) ?? 0) + 1);
+    return n;
+  };
+  const wordsOf = (s: string) => s.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const visible = count(wordsOf(shown(doc)));
+  const after = count(wordsOf(shown(rendered(out))));
+  // The placeholder's own words stand in every redacted line. And a letter alone is no label's:
+  // a tag left as text (`<a href=…`) shows `a`.
+  const theirs = new Set(labels.flatMap(wordsOf).filter((w) => w.length > 1 && w !== "restricted" && w !== "page"));
+  return [...theirs].filter((w) => (after.get(w) ?? 0) > (visible.get(w) ?? 0)).map((w) => `a hidden link's text shows: ${JSON.stringify(w)}`);
+}
+
+function referencesLeft(original: string, out: string, fromPath: string, repo: Repo, who: Identity): string[] {
   const parser = new Parser();
   parser.parse(original);
   const refmap = (parser as unknown as { refmap: Record<string, { destination: string }> }).refmap;
@@ -743,4 +815,37 @@ export function labelsLeft(original: string, out: string, fromPath: string, repo
     if (before.some((r) => !after.includes(r))) found.push(`a reference's text shows, on line ${i + 1}: ${JSON.stringify(line)}`);
   });
   return found;
+}
+
+/**
+ * The words of a hidden link's title that `out` shows as text more often than `original`
+ * does: left behind its destination, a title (a tooltip) shows as text (`> [ref]: …`, then
+ * `>   'Secret'`). A link's or image's, and a definition's, used or not, as commonmark.js
+ * reads them; "hidden" as `leaks` judges a link to its destination. Counted in the text a
+ * browser shows of the HTML commonmark.js writes, where a title, an attribute, isn't.
+ */
+export function titlesLeft(original: string, out: string, fromPath: string, repo: Repo, who: Identity): string[] {
+  if (!/["'(]/.test(original)) return [];
+  const hides = (dest: string) => leaks(`[x](<${dest.replace(/[<>]/g, (c) => encodeURIComponent(c))}>)`, fromPath, repo, who).length > 0;
+  const parser = new Parser();
+  const titles = new Set<string>();
+  const walker = parser.parse(original).walker();
+  for (let e = walker.next(); e; e = walker.next()) {
+    const n = e.node;
+    if (e.entering && (n.type === "link" || n.type === "image") && n.title && hides(n.destination ?? "")) titles.add(n.title);
+  }
+  const refmap = (parser as unknown as { refmap: Record<string, { destination: string; title: string }> }).refmap;
+  for (const d of Object.values(refmap)) if (d.title && hides(d.destination)) titles.add(d.title);
+  if (!titles.size) return [];
+  const wordsOf = (s: string) => s.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const count = (text: string) => {
+    const n = new Map<string, number>();
+    for (const w of wordsOf(createDocument(new HtmlRenderer().render(new Parser().parse(text))).body.textContent ?? "")) n.set(w, (n.get(w) ?? 0) + 1);
+    return n;
+  };
+  const before = count(original);
+  const after = count(out);
+  // A letter alone is no title's, and the placeholder's own words stand in every redacted line.
+  const theirs = new Set([...titles].flatMap(wordsOf).filter((w) => w.length > 1 && w !== "restricted" && w !== "page"));
+  return [...theirs].filter((w) => (after.get(w) ?? 0) > (before.get(w) ?? 0)).map((w) => `a hidden link's title shows: ${JSON.stringify(w)}`);
 }

@@ -17,7 +17,12 @@ export class DocsworthError extends Error {
 export interface ClientOptions {
   /** The server's origin, e.g. http://127.0.0.1:4747. */
   url: string;
-  token: string;
+  /**
+   * The bearer token, or a function that gives it for each request. The extension passes a
+   * function that first has the server prove it holds the token, and throws if it can't:
+   * then the request isn't sent at all.
+   */
+  token: string | (() => Promise<string>);
   /** Who this client is, for the audit log ("docsworth-web", "docsworth-extension"). */
   name?: string;
   fetch?: typeof fetch;
@@ -53,10 +58,13 @@ export class DocsworthClient {
     }
   }
 
-  private send(method: "POST" | "DELETE", body?: object, session = this.session): Promise<Response> {
+  private async send(method: "POST" | "DELETE", body?: object, session = this.session): Promise<Response> {
     const fetchImpl = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
+    // Resolved for every request, outside the catch below: a resolver's own error (the
+    // server didn't prove it holds the token) must reach the caller as itself.
+    const token = typeof this.opts.token === "string" ? this.opts.token : await this.opts.token();
     const headers: Record<string, string> = {
-      authorization: `Bearer ${this.opts.token}`,
+      authorization: `Bearer ${token}`,
       accept: "application/json, text/event-stream",
       ...(body ? { "content-type": "application/json" } : {}),
       ...(session ? { "mcp-session-id": session, "mcp-protocol-version": PROTOCOL_VERSION } : {}),
@@ -82,7 +90,7 @@ export class DocsworthClient {
         jsonrpc: "2.0",
         id: ++this.nextId,
         method: "initialize",
-        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.5.0" } },
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.6.0" } },
       });
       if (!res.ok) throw await DocsworthClient.failure(res);
       const session = res.headers.get("mcp-session-id");

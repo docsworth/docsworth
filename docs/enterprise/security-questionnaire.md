@@ -26,8 +26,10 @@ are the customer's own vendors.
 
 **Can it run in our network, or air-gapped?** [both]
 It runs wherever the user or server can reach GitHub. GitHub Enterprise Server is
-supported through `github.api_url`; that path is covered by tests but hasn't yet been
-run against a live GHES instance. With no `github.repo` configured it runs fully
+supported through `github.api_url` and, wherever Docsworth runs, `DOCSWORTH_GITHUB_API_URL`:
+a GitHub token goes only to github.com's API or to `DOCSWORTH_GITHUB_API_URL`, never to an
+API that only a config names.
+That path is covered by tests but hasn't yet been run against a live GHES instance. With no `github.repo` configured it runs fully
 offline in local-only mode, serving only `internal` pages and refusing writes.
 
 **Which data residency options do you offer?** [both]
@@ -122,7 +124,8 @@ or audit files need disk encryption, which is the customer's.
 
 **Do you mirror content from other systems?** [both, Pro]
 Only if configured. `docsworth mirror` reads Confluence or Notion, read-only, with the account
-the customer configures. Pages with read restrictions in Confluence, and their
+the customer configures. Confluence credentials go only to `CONFLUENCE_BASE_URL`, which each
+source's `base_url` must agree with, so a branch's config can't send them elsewhere. Pages with read restrictions in Confluence, and their
 descendants, are never written. Nothing is written back to the source. Mirrored pages
 are never citable, and are served to agents only with `mirror.serve: true`, to the same
 audience rules as pages.

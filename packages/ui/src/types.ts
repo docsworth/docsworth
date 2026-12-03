@@ -47,6 +47,25 @@ export interface ReadResponse extends PageSummary {
   content: string;
 }
 
+/** `ui_page`'s answer for a repo page: `read`'s view, plus the description, which `read` doesn't return. */
+export interface UiReadResponse extends ReadResponse {
+  /** Set when the title (redacted as the body is, in every answer) shows other than it's written. */
+  title_redacted?: true;
+  /** Redacted as the body is: a link to a page the reader can't see shows as the placeholder. */
+  description: string | null;
+  /** Set when that redaction changed it (a hidden reference definition leaves no placeholder). */
+  description_redacted?: true;
+}
+
+/** What propose_edit's `frontmatter` takes: the page's own fields; `description: null` removes it. */
+export interface FieldChanges {
+  title?: string;
+  type?: PageType;
+  status?: PageStatus;
+  review_every?: string;
+  description?: string | null;
+}
+
 /** A mirrored wiki page (mirror.serve): context only, never citable, never edited here. */
 export interface MirrorReadResponse {
   id: string;

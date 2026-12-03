@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -70,6 +72,21 @@ describe("docsworth mcp (local-only repo)", () => {
     expect(schema.properties.polish?.type).toBe("boolean");
   });
 
+  it("takes frontmatter in propose_edit, and refuses a protected field in it by name", async () => {
+    const { tools } = await s.client.listTools();
+    const tool = tools.find((t) => t.name === "propose_edit")!;
+    const fm = (tool.inputSchema as { properties: Record<string, { type: string; properties?: Record<string, unknown> }> }).properties.frontmatter;
+    expect(fm?.type).toBe("object");
+    expect(Object.keys(fm?.properties ?? {}).sort()).toEqual(["description", "review_every", "status", "title", "type"]);
+    expect(tool.description).toMatch(/To retire a page, set `frontmatter: \{ status: "deprecated" \}`/);
+    // Over the real MCP boundary: a schema that stripped unknown keys would leave only the status,
+    // which this local server then refuses for want of GitHub, and one that refused them would
+    // answer with the SDK's own message.
+    const r = await s.call("propose_edit", { id: "rb-deploy-prod", frontmatter: { status: "deprecated", acl: "security" }, reason: "r" });
+    expect(r.isError).toBe(true);
+    expect(r.data).toEqual({ error: { code: "invalid", message: "propose_edit may not change `acl`" } });
+  });
+
   it("states the citation rules in the server instructions", () => {
     // Cite only what was read: every bad citation in bench rounds baseline and v1 was a page the agent never opened.
     expect(s.client.getInstructions()).toMatch(/only after opening it with `read` and seeing `citable: true`/);
@@ -134,8 +151,10 @@ describe("docsworth mcp (local-only repo)", () => {
 });
 
 describe("docsworth mcp without a dir", () => {
-  // The plugin launcher passes the repo in DOCSWORTH_KNOWLEDGE_DIR, not on the command line.
-  it("serves the repo DOCSWORTH_KNOWLEDGE_DIR names, an argument over it, and else the current directory", async () => {
+  // The plugin launcher passes the repo in DOCSWORTH_KNOWLEDGE_DIR, not on the command line. Five
+  // servers, each started and stopped: 4 to 10 s alone, and past the default 20 s on a loaded
+  // machine (2026-12-02). Its time isn't what it checks.
+  it("serves the repo DOCSWORTH_KNOWLEDGE_DIR names, an argument over it, and else the current directory", { timeout: 120_000 }, async () => {
     const full = copyAcme();
     const gone = copyAcme();
     rmSync(join(gone.root, "knowledge/runbooks/scale-k8s-cluster.md"));
@@ -224,4 +243,45 @@ describe("docsworth mcp (GitHub-backed repo, fake GitHub over HTTP)", () => {
     expect(r.status).toBe(2);
     expect(r.stderr).toMatch(/a GitHub token is required/);
   });
+
+  it("sends no token to an API only the config names: a branch under review can't choose where it goes", async () => {
+    // Anything that answers on loopback, recording the token each request carried.
+    const seen: string[] = [];
+    const elsewhere = createServer((req, res) => {
+      seen.push(req.headers.authorization ?? "");
+      res.writeHead(401, { "content-type": "application/json" }).end("{}");
+    });
+    await new Promise<void>((r) => elsewhere.listen(0, "127.0.0.1", r));
+    const branch = withApiUrl(`http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}`);
+    try {
+      const r = await runCli(branch.root, { GITHUB_TOKEN: "alice" });
+      expect(r.status).toBe(2);
+      expect(r.stderr).toContain("isn't github.com's API, and Docsworth sends your token only there or to DOCSWORTH_GITHUB_API_URL");
+      expect(seen).toEqual([]);
+    } finally {
+      elsewhere.close();
+      branch.cleanup();
+    }
+  });
+
+  it("on GitHub Enterprise, DOCSWORTH_GITHUB_API_URL lets the config's github.api_url have the token", async () => {
+    const ghe = withApiUrl(url);
+    try {
+      const r = await runCli(ghe.root, { GITHUB_TOKEN: "alice", DOCSWORTH_GITHUB_API_URL: url });
+      expect(r.stderr).toContain("(github as alice) over stdio");
+      expect(r.status).toBe(0);
+    } finally {
+      ghe.cleanup();
+    }
+  });
 });
+
+/** The GitHub-backed example, its config naming `api` as github.api_url. */
+function withApiUrl(api: string) {
+  const copy = acmeOnGitHub();
+  const cfg = join(copy.root, ".knowledge/config.yaml");
+  const text = readFileSync(cfg, "utf8").replace("repo: acme/knowledge", `repo: acme/knowledge\n  api_url: ${api}`);
+  expect(text).toContain(`api_url: ${api}`);
+  writeFileSync(cfg, text);
+  return copy;
+}

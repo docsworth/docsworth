@@ -135,6 +135,50 @@ describe("adopt: id is the page's own, else its file name (R1, decision 5)", () 
   });
 });
 
+describe("adopt: on an MkDocs site (the GTM trial, 2026-11-26)", () => {
+  // MkDocs serves a page at its file's path, whatever its id: a directory's index.md (or
+  // README.md) at the directory. So an index takes its id from its directory, and no reason
+  // speaks of Docusaurus's routes or slugs.
+  const mkdocs = (docsDir?: string) => ({ "mkdocs.yml": `site_name: Runbooks\n${docsDir ? `docs_dir: ${docsDir}\n` : ""}theme:\n  name: material\n` });
+
+  it("gives a directory index its directory's id", () => {
+    const { root, read } = fixture({ ...mkdocs("knowledge"), "knowledge/index.md": "# Home\n", "knowledge/meetup/index.md": "# Meetups\n", "knowledge/03-ops/README.md": "# Ops\n" });
+    const r = adopt(root);
+    expect(r.left).toEqual([]);
+    const ids = Object.fromEntries(loadRepo(root).pages.map((p) => [p.path, p.id]));
+    expect(ids).toEqual({ "knowledge/index.md": "index", "knowledge/meetup/index.md": "meetup", "knowledge/03-ops/README.md": "ops" });
+    expect(read("knowledge/meetup/index.md")).toMatch(/^---\ntitle: Meetups\nid: meetup\n/);
+    expect(lintRepo(loadRepo(root), NOW).errors).toBe(0);
+  });
+
+  it("says, in MkDocs's terms, why it leaves a page whose id it can't settle", () => {
+    const files = {
+      ...mkdocs("knowledge"),
+      "knowledge/guides/index.md": "# Guides\n",
+      // Not an index on MkDocs, which serves it at guides/guides/: its file name makes its id.
+      "knowledge/guides/guides.md": "# Guides, again\n",
+      "knowledge/google_chat.md": "# Google Chat\n",
+    };
+    const { root, read } = fixture(files);
+    const left = reasons(adopt(root));
+    expect(left).toEqual({
+      "knowledge/guides/index.md": "its directory makes the id `guides`, which knowledge/guides/guides.md has or would get too: set an `id` by hand",
+      "knowledge/guides/guides.md": "its file name makes the id `guides`, which knowledge/guides/index.md has or would get too: set an `id` by hand",
+      "knowledge/google_chat.md": "its file name doesn't make an id (`google_chat`: lowercase letters, digits and dashes only): set an `id` by hand",
+    });
+    for (const path of Object.keys(left)) expect(read(path)).toBe(files[path as keyof typeof files]);
+  });
+
+  it("finds the site by its docs_dir, from the knowledge root's parent, and docs by default", () => {
+    // docs_dir defaults to docs; here, the site is in handbook/, its pages in handbook/docs.
+    const nested = fixture({ "handbook/mkdocs.yml": "site_name: S\n", "handbook/docs/index.md": "# Home\n" }, { config: "format: 1\nknowledge_root: handbook/docs\ngithub:\n  org: acme\n", codeowners: "/handbook/docs/ @acme/platform\n" });
+    expect(adopt(nested.root).left).toEqual([]);
+    // An mkdocs.yml that builds other pages is someone else's site: the general reason stays.
+    const other = fixture({ ...mkdocs("elsewhere"), "knowledge/index.md": "# Home\n" });
+    expect(reasons(adopt(other.root))["knowledge/index.md"]).toMatch(/^a category index: Docusaurus routes it by its directory/);
+  });
+});
+
 describe("adopt: title, type, owner and dates (R1)", () => {
   it("takes the title from the first level-one heading outside code, else the file name", () => {
     const { root, read } = fixture({
@@ -217,7 +261,7 @@ describe("adopt: what it leaves alone", () => {
       "knowledge/broken.md": "---\ntitle: [\n---\n# x\n",
       "knowledge/open.md": "---\ntitle: x\n# x\n",
       "knowledge/indented.md": "---\n  title: x\n---\n# x\n",
-      "knowledge/bom.md": "﻿---\ntitle: x\n---\n# x\n",
+      "knowledge/bom.md": "\ufeff---\ntitle: x\n---\n# x\n",
       "knowledge/tutorial.md": "---\ntype: tutorial\n---\n# x\n",
     };
     const { root, read } = fixture(files);

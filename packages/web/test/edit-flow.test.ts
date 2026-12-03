@@ -1,0 +1,307 @@
+import { detailsOf, EditRefused, fieldChanges, PLACEHOLDER_CHANGED, proposeChange, proposePage } from "@docsworth/ui/edit";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { loadConfig } from "../../../src/core/config.js";
+import { GitHubClient } from "../../../src/core/github.js";
+import { IdentityProvider } from "../../../src/core/identity.js";
+import { KnowledgeService } from "../../../src/core/service.js";
+import { FakeGitHub } from "../../../test/fake-github.js";
+import { acmeOnGitHub, NOW } from "../../../test/helpers.js";
+
+// The web editor's write path against core's real service and write flow, with GitHub faked at
+// the HTTP boundary (as test/github-write.test.ts does): the page as ui_page shows it, the
+// person's change, the edits the app computes, and the file the PR branch ends up with.
+
+const DEPLOY = "knowledge/runbooks/deploy-production.md";
+const PAYMENTS = "knowledge/services/payments/index.md";
+
+// Pages this file adds to its temporary checkout (never to examples/acme), before the fake
+// GitHub seeds its main branch from it.
+const FIXTURES: Record<string, string> = {
+  "knowledge/runbooks/crlf-page.md": [
+    "---",
+    "title: A CRLF page",
+    "id: rb-crlf",
+    "type: runbook",
+    "status: canonical",
+    "owner_team: platform",
+    "last_verified: 2026-10-20",
+    "review_every: 90d",
+    "---",
+    "# A CRLF page",
+    "",
+    "1. First step.",
+    "2. Second step.",
+    "3. Third step.",
+    "",
+  ].join("\r\n"),
+  "knowledge/runbooks/restart-workers.md": [
+    "---",
+    "title: Restart the workers",
+    "id: rb-restart-workers",
+    "type: runbook",
+    "status: canonical",
+    "owner_team: platform",
+    "last_verified: 2026-10-20",
+    "review_every: 90d",
+    "description: Restart the worker pool.",
+    "---",
+    "# Restart the workers",
+    "",
+    "Restart the worker pool.",
+    "",
+    "Then check the queue drains.",
+    "",
+  ].join("\n"),
+  // A reference definition to a page alice can't see, used nowhere: `read` shows an empty line.
+  "knowledge/runbooks/vault-notes.md": [
+    "---",
+    "title: Vault notes",
+    "id: rb-vault-notes",
+    "type: runbook",
+    "status: canonical",
+    "owner_team: platform",
+    "last_verified: 2026-10-20",
+    "review_every: 90d",
+    "---",
+    "# Vault notes",
+    "",
+    "See the vault notes.",
+    "",
+    "[vault]: ../security/rotate-db-credentials.md",
+    "",
+    "Last line.",
+    "",
+  ].join("\n"),
+  // A body line equal to a frontmatter line.
+  "knowledge/runbooks/review-config.md": [
+    "---",
+    "title: Review config",
+    "id: rb-review-config",
+    "type: runbook",
+    "status: canonical",
+    "owner_team: platform",
+    "last_verified: 2026-10-20",
+    "review_every: 90d",
+    "---",
+    "# Review config",
+    "",
+    "Set this in the page:",
+    "",
+    "review_every: 90d",
+    "",
+    "Done.",
+    "",
+  ].join("\n"),
+};
+
+let acme: ReturnType<typeof acmeOnGitHub>;
+let gh: FakeGitHub;
+beforeEach(() => {
+  acme = acmeOnGitHub();
+  for (const [path, text] of Object.entries(FIXTURES)) writeFileSync(join(acme.root, path), text);
+  gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
+});
+afterEach(() => {
+  acme.cleanup();
+  // No test here may ever write to the default branch.
+  expect(gh.violations).toEqual([]);
+});
+
+const alice = () => new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch })), () => NOW);
+
+/** Opens `id` in the editor as alice, changes it with `edit`, and proposes it as the app does. */
+async function propose(id: string, edit: (content: string) => string) {
+  const svc = alice();
+  const page = await svc.uiPage({ id });
+  const sent: unknown[] = [];
+  const pr = await proposeChange(page.content, edit(page.content), (change) => {
+    sent.push(change);
+    return svc.proposeEdit({ id, ...change, reason: "an edit in the web app" });
+  });
+  return { page, pr, sent };
+}
+
+/** The indexes of the lines that differ between two texts of the same line count. */
+function changedLines(a: string, b: string): number[] {
+  const x = a.split("\n");
+  const y = b.split("\n");
+  expect(y).toHaveLength(x.length);
+  return x.flatMap((l, i) => (l === y[i] ? [] : [i]));
+}
+
+describe("the web editor's edits through the real write path", () => {
+  it("changes exactly the line that was edited, on a new branch, and leaves main as it was", async () => {
+    const before = gh.file(DEPLOY)!;
+    const { pr, sent } = await propose("rb-deploy-prod", (t) => t.replace("for at least 30 minutes", "for at least 45 minutes"));
+    expect(sent).toEqual([{ edits: [{ old: "\n1. Confirm the commit is green on CI and has passed staging for at least 30 minutes.\n", new: "\n1. Confirm the commit is green on CI and has passed staging for at least 45 minutes.\n" }] }]);
+    const after = gh.file(DEPLOY, pr.branch)!;
+    expect(changedLines(before, after)).toHaveLength(1);
+    expect(after).toBe(before.replace("for at least 30 minutes", "for at least 45 minutes"));
+    expect(gh.file(DEPLOY)).toBe(before);
+  });
+
+  it("keeps a CRLF page's line endings: ui_page shows its exact body, and only the edited line changes", async () => {
+    const path = "knowledge/runbooks/crlf-page.md";
+    const before = gh.file(path)!;
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-crlf" });
+    expect(page.content).toBe(before.slice(before.indexOf("# A CRLF page")));
+    // An editor gives "\n" line endings.
+    const edited = page.content.replace(/\r\n/g, "\n").replace("2. Second step.", "2. The second step.");
+    const pr = await proposeChange(page.content, edited, (change) => svc.proposeEdit({ id: "rb-crlf", ...change, reason: "r" }));
+    expect(gh.file(path, pr.branch)).toBe(before.replace("2. Second step.", "2. The second step."));
+  });
+
+  it("on a page that shows a hidden link as [restricted page], edits elsewhere and keeps the real link", async () => {
+    const { page, pr } = await propose("svc-payments", (t) => t.replace("under 400 ms", "under 350 ms"));
+    expect(page.content).toContain("- The [restricted page] for every balance change.");
+    const after = gh.file(PAYMENTS, pr.branch)!;
+    expect(after).toContain("under 350 ms");
+    expect(after).toContain("- The [Ledger](../ledger/index.md) for every balance change.");
+    expect(after).not.toContain("[restricted page]");
+  });
+
+  it("refuses a change to the line holding [restricted page] before anything is sent", async () => {
+    const run = propose("svc-payments", (t) => t.replace("for every balance change", "for every balance update"));
+    await expect(run).rejects.toBeInstanceOf(EditRefused);
+    await expect(run).rejects.toThrow(PLACEHOLDER_CHANGED);
+    expect(gh.requests.filter((q) => q.method !== "GET")).toEqual([]);
+    expect(gh.createdBranches.size).toBe(0);
+  });
+
+  it("keeps a change made upstream to another line since the page was loaded", async () => {
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-deploy-prod" });
+    // Someone merges a change to a different line on main after the editor opened.
+    const upstream = gh.file(DEPLOY)!.replace("# Deploy to production", "# Deploy to production (v2)");
+    gh.push("main", DEPLOY, upstream);
+    const pr = await proposeChange(page.content, page.content.replace("for at least 30 minutes", "for at least 45 minutes"), (change) =>
+      svc.proposeEdit({ id: "rb-deploy-prod", ...change, reason: "r" }),
+    );
+    expect(gh.file(DEPLOY, pr.branch)).toBe(upstream.replace("for at least 30 minutes", "for at least 45 minutes"));
+  });
+
+  it("refuses, rather than reverts, a change to a line that changed upstream, and opens no branch", async () => {
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-deploy-prod" });
+    gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace("for at least 30 minutes", "for at least 20 minutes"));
+    const run = proposeChange(page.content, page.content.replace("for at least 30 minutes", "for at least 45 minutes"), (change) =>
+      svc.proposeEdit({ id: "rb-deploy-prod", ...change, reason: "r" }),
+    );
+    await expect(run).rejects.toMatchObject({ code: "invalid", message: "edit 1: `old` text not found in the current page" });
+    expect(gh.createdBranches.size).toBe(0);
+  });
+
+  it("edits a body line that repeats the description, and leaves the frontmatter alone", async () => {
+    const path = "knowledge/runbooks/restart-workers.md";
+    const before = gh.file(path)!;
+    const { pr, sent } = await propose("rb-restart-workers", (t) => t.replace("Restart the worker pool.", "Restart the whole worker pool."));
+    // At the first try: anchored to whole lines, the body line doesn't match `description: …`.
+    expect(sent).toHaveLength(1);
+    const after = gh.file(path, pr.branch)!;
+    expect(after).toContain("description: Restart the worker pool.\n");
+    expect(after).toBe(before.replace("\nRestart the worker pool.\n", "\nRestart the whole worker pool.\n"));
+  });
+
+  it("refuses an edit next to a hidden reference definition (an empty line to the reader), and takes one elsewhere", async () => {
+    const path = "knowledge/runbooks/vault-notes.md";
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-vault-notes" });
+    expect(page.content).not.toContain("rotate-db-credentials");
+    expect(page.content).toContain("See the vault notes.\n\n\n\nLast line.");
+    // Removing the blank lines between them takes in the line the reader sees as empty.
+    const near = proposeChange(page.content, page.content.replace("See the vault notes.\n\n\n\nLast line.", "See the vault notes.\nLast line."), (change) =>
+      svc.proposeEdit({ id: "rb-vault-notes", ...change, reason: "r" }),
+    );
+    await expect(near).rejects.toMatchObject({ code: "invalid", message: expect.stringContaining("not found in the current page") });
+    expect(gh.createdBranches.size).toBe(0);
+    const pr = await proposeChange(page.content, page.content.replace("Last line.", "Final line."), (change) => svc.proposeEdit({ id: "rb-vault-notes", ...change, reason: "r" }));
+    expect(gh.file(path, pr.branch)).toBe(gh.file(path)!.replace("Last line.", "Final line."));
+  });
+
+  it("anchors an edit to a body line equal to a frontmatter line on a line the frontmatter can't have", async () => {
+    const path = "knowledge/runbooks/review-config.md";
+    const before = gh.file(path)!;
+    const { pr, sent } = await propose("rb-review-config", (t) => t.replace("review_every: 90d", "review_every: 30d"));
+    expect(sent).toHaveLength(1);
+    expect(gh.file(path, pr.branch)).toBe(before.replace("\n\nreview_every: 90d\n", "\n\nreview_every: 30d\n"));
+    expect(gh.file(path, pr.branch)).toContain("\nreview_every: 90d\n---\n");
+  });
+
+  it("refuses that edit, and leaves the frontmatter alone, when the body's copy changed upstream", async () => {
+    const path = "knowledge/runbooks/review-config.md";
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-review-config" });
+    // Main's body line moved on; only the frontmatter still says 90d.
+    gh.push("main", path, gh.file(path)!.replace("\n\nreview_every: 90d\n", "\n\nreview_every: 60d\n"));
+    const run = proposeChange(page.content, page.content.replace("review_every: 90d", "review_every: 30d"), (change) => svc.proposeEdit({ id: "rb-review-config", ...change, reason: "r" }));
+    await expect(run).rejects.toMatchObject({ code: "invalid", message: expect.stringContaining("not found in the current page") });
+    expect(gh.createdBranches.size).toBe(0);
+  });
+
+  it("retries with more context when upstream made the edited text occur twice", async () => {
+    const path = "knowledge/runbooks/restart-workers.md";
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-restart-workers" });
+    const upstream = gh.file(path)!.replace("Then check the queue drains.\n", "Then check the queue drains.\n\nThen check the queue drains.\n");
+    gh.push("main", path, upstream);
+    const sent: unknown[] = [];
+    const pr = await proposeChange(page.content, page.content.replace("Restart the worker pool.\n\nThen", "Restart the worker pool now.\n\nThen"), (change) => {
+      sent.push(change);
+      return svc.proposeEdit({ id: "rb-restart-workers", ...change, reason: "r" });
+    });
+    expect(sent).toHaveLength(1);
+    expect(gh.file(path, pr.branch)).toBe(upstream.replace("Restart the worker pool.\n\nThen", "Restart the worker pool now.\n\nThen"));
+    // An edit of the line upstream duplicated: it matches twice on main, so it's sent again with
+    // more context, here twice, until its old text is unique there.
+    const sent2: { edits: { old: string }[] }[] = [];
+    const pr2 = await proposeChange(page.content, page.content.replace("Then check the queue drains.", "Then check that the queue drains."), (change) => {
+      sent2.push(change as { edits: { old: string }[] });
+      return svc.proposeEdit({ id: "rb-restart-workers", ...change, reason: "r" });
+    });
+    expect(sent2.map((c) => c.edits[0]!.old)).toEqual([
+      "\nThen check the queue drains.\n",
+      "\n\nThen check the queue drains.\n",
+      "\nRestart the worker pool.\n\nThen check the queue drains.\n",
+    ]);
+    expect(gh.file(path, pr2.branch)).toBe(upstream.replace("pool.\n\nThen check the queue drains.", "pool.\n\nThen check that the queue drains."));
+  });
+});
+
+/** A repo page as ui_page shows it, for the details form: a mirrored page has none. */
+async function repoPage(svc: KnowledgeService, id: string) {
+  const page = await svc.uiPage({ id });
+  if ("source" in page) throw new Error(`${id} is mirrored`);
+  return page;
+}
+
+describe("the web editor's details through the real write path", () => {
+  it("sends a text change and a field change as one propose_edit, and the PR holds both", async () => {
+    const svc = alice();
+    const page = await repoPage(svc, "rb-deploy-prod");
+    const loaded = detailsOf(page);
+    const main = gh.file(DEPLOY)!;
+    const calls: unknown[] = [];
+    const pr = await proposePage(page.content, page.content.replace("for at least 30 minutes", "for at least 45 minutes"), fieldChanges(loaded, { ...loaded, review_every: "30d" }), (p) => {
+      calls.push(p);
+      return svc.proposeEdit({ id: "rb-deploy-prod", ...p, reason: "r" });
+    });
+    expect(calls).toHaveLength(1);
+    expect(gh.pulls).toHaveLength(1);
+    expect(gh.file(DEPLOY, pr.branch)).toBe(main.replace("for at least 30 minutes", "for at least 45 minutes").replace("review_every: 90d", "review_every: 30d"));
+  });
+
+  it("keeps a field someone changed upstream since the page was loaded, when this one didn't touch it", async () => {
+    const svc = alice();
+    const page = await repoPage(svc, "rb-deploy-prod");
+    const loaded = detailsOf(page);
+    const upstream = gh.file(DEPLOY)!.replace("title: Deploy to production", "title: Deploying to production").replace("review_every: 90d", "review_every: 60d");
+    gh.push("main", DEPLOY, upstream);
+    // The person retires the page; the title and cadence they saw are the old ones.
+    const pr = await proposePage(page.content, page.content, fieldChanges(loaded, { ...loaded, status: "deprecated" }), (p) => svc.proposeEdit({ id: "rb-deploy-prod", ...p, reason: "r" }));
+    expect(gh.file(DEPLOY, pr.branch)).toBe(upstream.replace("status: canonical", "status: deprecated"));
+    expect(gh.pulls[0]?.title).toBe("Retire: Deploy to production");
+  });
+});

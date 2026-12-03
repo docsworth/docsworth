@@ -38,7 +38,8 @@ function Field(props: { label: string; hint?: string; children: ComponentChildre
   );
 }
 
-function PrDone({ result, what }: { result: WriteResult; what: string }) {
+/** A PR a write opened: where it is, and that nothing changes until its owners merge it. */
+export function PrDone({ result, what }: { result: WriteResult; what: string }) {
   return (
     <div class="dw-note" role="status">
       {what}:{" "}
@@ -50,8 +51,18 @@ function PrDone({ result, what }: { result: WriteResult; what: string }) {
   );
 }
 
-/** A new page as a draft PR (draft_page). The server names it and checks every rule again. */
-export function CaptureForm(props: { caps: Capabilities | null; teams: string[]; initial?: Partial<DraftInput>; onSubmit: (input: DraftInput) => Promise<DraftResult> }) {
+/**
+ * A new page as a draft PR (draft_page). The server names it and checks every rule again.
+ * `bodyEditor` shows the body in an editor of the host's choosing (the web app's Markdown
+ * editor); without it, the body is a textarea.
+ */
+export function CaptureForm(props: {
+  caps: Capabilities | null;
+  teams: string[];
+  initial?: Partial<DraftInput>;
+  onSubmit: (input: DraftInput) => Promise<DraftResult>;
+  bodyEditor?: (body: string, setBody: (body: string) => void) => ComponentChildren;
+}) {
   const { caps, teams } = props;
   const [v, setV] = useState<DraftInput>({ type: "runbook", title: "", owner_team: teams[0] ?? "", body: "", reason: "", acl: "internal", ...props.initial });
   const [busy, setBusy] = useState(false);
@@ -129,9 +140,19 @@ export function CaptureForm(props: { caps: Capabilities | null; teams: string[];
       <Field label="Description" hint="optional, one line">
         <input value={v.description ?? ""} maxLength={280} onInput={set("description")} />
       </Field>
-      <Field label="Body" hint="markdown">
-        <textarea value={v.body} onInput={set("body")} required />
-      </Field>
+      {props.bodyEditor ? (
+        // Not in a <label>: a click in the editor or its preview would go to the label's control.
+        <div class="dw-field">
+          <span>
+            Body<span class="dw-muted"> · markdown</span>
+          </span>
+          {props.bodyEditor(v.body, (body) => setV((cur) => ({ ...cur, body })))}
+        </div>
+      ) : (
+        <Field label="Body" hint="markdown">
+          <textarea value={v.body} onInput={set("body")} required />
+        </Field>
+      )}
       <div class="dw-row">
         <Field label="Source" hint="optional link">
           <input type="url" value={v.source_url ?? ""} onInput={set("source_url")} placeholder="https://" />
@@ -200,5 +221,50 @@ export function AppendForm(props: { caps: Capabilities | null; pageTitle: string
         </button>
       </div>
     </form>
+  );
+}
+
+/**
+ * For the page's owners: confirm it's still true as it stands, as a PR that sets its review date
+ * to today (verify). The server refuses anyone not on the owning team, and says so.
+ */
+export function VerifyAction(props: { caps: Capabilities | null; page: { title: string; owner_team: string }; onVerify: () => Promise<WriteResult> }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [done, setDone] = useState<WriteResult | null>(null);
+  const blocked = writeBlocked(props.caps, "verify");
+  if (done) return <PrDone result={done} what="Verification opened" />;
+  const verify = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setDone(await props.onVerify());
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button type="button" class="secondary" disabled={Boolean(blocked) || busy || asking} onClick={() => setAsking(true)}>
+        Verify (still true)
+      </button>
+      {blocked && <span class="dw-muted">Verifying is off here: {blocked}.</span>}
+      {asking && !blocked && (
+        <div class="dw-note dw-confirm">
+          Confirm that “{props.page.title}” is still true as it stands. This opens a PR that sets its review date to today, for {props.page.owner_team} to merge;
+          only members of {props.page.owner_team} can do this.{" "}
+          <button type="button" disabled={busy} onClick={verify}>
+            {busy ? "Opening the PR…" : "Open the verify PR"}
+          </button>{" "}
+          <button type="button" class="secondary" disabled={busy} onClick={() => setAsking(false)}>
+            Not now
+          </button>
+        </div>
+      )}
+      {error ? <ErrorNotice error={error} /> : null}
+    </>
   );
 }

@@ -63,7 +63,7 @@ gets it from GitHub or their IdP once they configure it; the prerequisite is lis
 | Encryption at rest | Customer's | Docsworth encrypts nothing itself. GitHub encrypts the repository; machines need disk encryption for clones, the mirror cache and audit files. |
 | Retention and deletion | Built | [data-inventory.md](data-inventory.md), with `retention_days`, `docsworth mirror-purge` and a git-history erasure procedure. |
 | Data residency | Customer's | Data stays in the customer's GitHub, machines and connected systems. |
-| Deployment in the customer's network | Partly | Local mode runs anywhere the user does, including GitHub Enterprise Server (`github.api_url`; not yet tested against a live instance). Central mode is planned. |
+| Deployment in the customer's network | Partly | Local mode runs anywhere the user does, including GitHub Enterprise Server (`github.api_url` and `DOCSWORTH_GITHUB_API_URL`; not yet tested against a live instance). Central mode is planned. |
 | Resilience to GitHub outages and limits | Built | Reads retry what passes (no answer within 30 s, a 5xx, a rate limit GitHub says lifts within 10 s) up to three times; writes never retry, since a second try could open a second PR. A rate limit is named as one, with when it lifts, not as "no access". When GitHub can't confirm access, the call fails closed. |
 | Vulnerability disclosure | Built | [SECURITY.md](../../SECURITY.md). |
 | Signed releases, provenance | Planned | CI produces an SBOM today. Signing and provenance come with the first published release. |

@@ -122,6 +122,7 @@ describe("one load shared by many services", () => {
       utimesSync(co, later, later);
       // The new root isn't there: nothing to serve, but no failure either.
       expect(loader.current().repo.pages).toHaveLength(0);
+      expect((loader as unknown as { watcher: unknown }).watcher, "no watcher started for a root that isn't there").toBeNull();
       cpSync(join(acme.root, "knowledge"), join(acme.root, "later-kb"), { recursive: true });
       await expect.poll(() => loader.current().repo.pages.length, { timeout: 5000 }).toBeGreaterThan(20);
       expect(loader.watchedDir).toBe(join(acme.root, "later-kb"));

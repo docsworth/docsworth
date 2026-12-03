@@ -27,6 +27,12 @@ Inside the knowledge root, a directory whose name starts with a dot (an editor's
 errors. The knowledge root itself is read whatever its name, and a file whose name starts
 with a dot is a page like any other.
 
+A page's body is CommonMark, with GitHub's tables. The web app also shows Docusaurus's
+admonitions (`:::tip` … `:::`, and its other eight types) as boxes; to everything else,
+GitHub, lint and agents included, they're the paragraphs CommonMark reads. Its headings get
+the ids Docusaurus gives them, an explicit `{#id}` included (taken off the heading's text), so
+a link to `page.md#section` lands on that section.
+
 ## Frontmatter
 
 At most 16 KB of YAML between the `---` lines; a page over that is reported by lint and
@@ -132,7 +138,8 @@ The gate is fixed by this spec; configuration cannot widen it.
 - **A team slug:** only members of `@<org>/<slug>`.
 
 In a page the caller can see, a reference to a page they can't see (a link in any form,
-a URL, or its path in text) reads `[restricted page]`. A page that doesn't load counts as
+a URL, or its path in text) reads `[restricted page]`: in its body, and in its title and
+description wherever they're shown. A page that doesn't load counts as
 one they can't see, and so does a link to a path under the knowledge root that is no page
 at all: relative, or, with `github.repo` set, a GitHub URL into the repo on any branch.
 
@@ -228,6 +235,48 @@ refusal would name them. An edit that writes `[restricted page]` is refused too.
 `append` is taken there: it adds to the end of the page as it is on the default branch,
 so nothing written from the redacted view goes back into it.
 
+The frontmatter can name a page the caller can't see too: a `supersedes` id that `read`
+leaves out, or a link in the description or another field. On such a page, as the default
+branch has it, `propose_edit` takes no whole `content`, which would drop them. A `body`
+keeps the frontmatter as it is, and `frontmatter` sets fields. A `content` is refused too
+where the default branch's frontmatter doesn't parse.
+
+## Changing frontmatter fields
+
+`propose_edit` with `frontmatter` sets any of a page's `title`, `type`, `status`,
+`review_every` and `description` on the page as it is on the default branch, and opens a
+PR like any other edit. `description: null` removes the description. To retire a page,
+set `status: deprecated`.
+
+- **Only the values change.** Each is written where YAML has the old one. So the other
+  fields, comments (a changed value keeps its line's own), quoting, order and line endings
+  stay byte for byte. A field that already holds the value isn't touched, and a missing
+  one is added as the block's last line. `description: null` removes an empty
+  `description:` too.
+- **Values are checked.**
+  - `type` and `status` must be from their lists, and `review_every` a period.
+  - A title must be one line of 1 to 200 characters, and a description one line of 1 to
+    280.
+  - A string that YAML 1.1 would read as something else (`yes`, `2026-01-01`) is quoted,
+    for site generators that read frontmatter that way.
+- **With other changes.** It may come with `edits`, `body` or `append`, in one PR, or
+  alone. It isn't taken with `content` (the whole file) or `polish`.
+- **Refused:**
+  - the protected fields (`id`, `owner_team`, `acl`, `last_verified`), by name, and any
+    other key;
+  - a value holding `[restricted page]`;
+  - a page whose frontmatter on the default branch is a flow mapping, uses anchors or
+    aliases, has a duplicate or quoted key, has a list or a map as the value of a field being
+    set, or doesn't parse. Edit its text with `edits` there;
+  - a page whose frontmatter is over 16 KB, which isn't parsed at all (as a page that big
+    isn't served), and a change that takes it over;
+  - a page with another field that's invalid on the default branch. The refusal names that
+    field.
+- **Pages with hidden links.** `frontmatter` writes none of the caller's view of the body,
+  so it's taken on a page that hides links. Through `frontmatter`, a title or description
+  that links to a page the caller can't see can't be replaced (or, for a description,
+  removed) by them. A `supersedes` id that `read` leaves out stays in the file.
+
 ## New pages (`draft_page`)
 
 `draft_page` opens a draft PR that adds one page, on a `docsworth/draft/<id>-…` branch.
@@ -313,7 +362,7 @@ github:
   org: acme                 # required: team owners resolve to @acme/<team>
   repo: acme/knowledge      # optional: makes GitHub the ACL authority; enables PR tools
   default_branch: main      # optional: otherwise read from GitHub
-  api_url: https://ghe.example.com/api/v3   # optional: GitHub Enterprise Server
+  api_url: https://ghe.example.com/api/v3   # optional: GitHub Enterprise Server; a token goes to it only when DOCSWORTH_GITHUB_API_URL names it; otherwise, with repo set, the server refuses to start
 sla:
   due_soon_days: 14
 usage_log: true             # page-id-only read log for the owner digest
@@ -335,7 +384,7 @@ policy:                     # org policy; every default keeps v0.1 behaviour
   identity_cache_seconds: 300     # team-membership cache for reads (30-3600)
 audit_http:                 # pro: ship each event to a collector (SIEM) as it happens
   url_env: DOCSWORTH_AUDIT_URL    # env var with the https:// URL (http only on loopback)
-  token_env: DOCSWORTH_AUDIT_TOKEN
+  token_env: DOCSWORTH_AUDIT_TOKEN  # both names start with DOCSWORTH_AUDIT_
   required: false
 skills:
   out_dir: skills
@@ -344,7 +393,7 @@ mirror:
   serve: false              # true: search lists matching mirrored pages under `mirrored` (never citable)
   sources:
     - kind: confluence
-      base_url: https://acme.atlassian.net
+      base_url: https://acme.atlassian.net   # CONFLUENCE_BASE_URL's site: the credentials go only there
       spaces: [{ key: ENG, acl: internal }]
     - kind: notion
       root_page_ids: []     # empty: everything shared with the integration

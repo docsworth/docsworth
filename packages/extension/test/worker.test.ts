@@ -174,14 +174,16 @@ describe("the time limit", () => {
   it("a capture's alarm removes every capture past ten minutes, and nothing else", async () => {
     const w = worker();
     const now = 1_800_000_000_000;
-    w.session.data.set("token", "t".repeat(43));
+    // The pairing in flight, and the marker panels reload on, live here too: never pruned.
+    w.session.data.set(`pairing:${"R".repeat(22)}`, { server: "http://127.0.0.1:4747", request: "R".repeat(22), code: "K7Q4", expires: now });
+    w.session.data.set("paired", now);
     await writePending(w.session, { window: 1, source: "gmail", title: "old", text: "x", url: THREAD, at: now - PENDING_TTL_MS - 1 }, "old").written;
     await writePending(w.session, { window: 2, source: "selection", title: "older", text: "x", url: "https://wiki.example.com/", at: now - PENDING_TTL_MS - 60_000 }, "older").written;
     await writePending(w.session, { window: 1, source: "gmail", title: "new", text: "x", url: THREAD, at: now }, "new").written;
     await onAlarm(w.api, { name: "something-else" }, now);
-    expect(w.session.data.size).toBe(4);
+    expect(w.session.data.size).toBe(5);
     await onAlarm(w.api, { name: "pending:new" }, now);
-    expect([...w.session.data.keys()].sort()).toEqual(["pending:new", "token"]);
+    expect([...w.session.data.keys()].sort()).toEqual(["paired", `pairing:${"R".repeat(22)}`, "pending:new"]);
     expect(w.alarm).not.toHaveBeenCalled();
   });
 

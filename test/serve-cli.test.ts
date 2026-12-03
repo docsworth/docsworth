@@ -1,5 +1,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -28,8 +30,8 @@ function env() {
   return { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", XDG_STATE_HOME: state, DOCSWORTH_NO_GH_CLI: "1" };
 }
 
-/** Starts serve and resolves with the URL it prints, or rejects with what it said instead. */
-function start(dir: string, e: Record<string, string>, args: string[] = []): Promise<{ child: ChildProcess; url: URL; token: string }> {
+/** Starts serve and resolves with the URL it prints (and all it has said so far), or rejects with what it said instead. */
+function start(dir: string, e: Record<string, string>, args: string[] = []): Promise<{ child: ChildProcess; url: URL; token: string; said: () => string }> {
   return new Promise((done, fail) => {
     const child = spawn(process.execPath, [...CLI, dir, "--port", "0", ...args], { env: e, stdio: ["ignore", "ignore", "pipe"] });
     cleanups.push(() => void child.kill("SIGKILL"));
@@ -37,7 +39,7 @@ function start(dir: string, e: Record<string, string>, args: string[] = []): Pro
     child.stderr!.on("data", (d: Buffer) => {
       stderr += d;
       const m = / at (http:\/\/127\.0\.0\.1:\d+\/#t=([A-Za-z0-9_-]{43}))\n/.exec(stderr);
-      if (m) done({ child, url: new URL(m[1]!), token: m[2]! });
+      if (m) done({ child, url: new URL(m[1]!), token: m[2]!, said: () => stderr });
     });
     child.on("exit", (code) => fail(new Error(`exited ${code}: ${stderr}`)));
   });
@@ -68,6 +70,19 @@ describe("docsworth serve (CLI)", () => {
     expect(await exited).toBe(0);
   }, 60_000);
 
+  it("takes --no-open, and from source with its output piped opens nothing (the conditions themselves are shouldOpen's tests)", async () => {
+    const acme = copyAcme();
+    cleanups.push(acme.cleanup);
+    for (const args of [[], ["--no-open"]]) {
+      const { child, said } = await start(acme.root, env(), args);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(said(), args.join(" ")).not.toContain("opening it in your browser");
+      const exited = new Promise<number | null>((r) => child.on("exit", r));
+      child.kill("SIGTERM");
+      expect(await exited).toBe(0);
+    }
+  }, 60_000);
+
   it("refuses to start in GitHub mode without a token, before listening", async () => {
     const acme = acmeOnGitHub();
     cleanups.push(acme.cleanup);
@@ -76,6 +91,34 @@ describe("docsworth serve (CLI)", () => {
     expect(r.status).toBe(2);
     expect(r.stderr).toContain("github.repo is acme/knowledge, so a GitHub token is required");
     expect(r.stderr).not.toContain("http://127.0.0.1");
+  }, 60_000);
+
+  it("sends no token to an API only the config names, and doesn't listen", async () => {
+    const seen: string[] = [];
+    const elsewhere = createServer((req, res) => {
+      seen.push(req.headers.authorization ?? "");
+      res.writeHead(401, { "content-type": "application/json" }).end("{}");
+    });
+    await new Promise<void>((r) => elsewhere.listen(0, "127.0.0.1", r));
+    cleanups.push(() => new Promise<void>((r) => elsewhere.close(() => r())));
+    const branch = acmeOnGitHub();
+    cleanups.push(branch.cleanup);
+    const cfg = join(branch.root, ".knowledge/config.yaml");
+    const api = `http://127.0.0.1:${(elsewhere.address() as AddressInfo).port}`;
+    const text = readFileSync(cfg, "utf8").replace("repo: acme/knowledge", `repo: acme/knowledge\n  api_url: ${api}`);
+    expect(text).toContain(`api_url: ${api}`);
+    writeFileSync(cfg, text);
+    // Async, so this process's server can answer if serve does ask it.
+    const r = await new Promise<{ status: number | null; stderr: string }>((done) => {
+      const child = spawn(process.execPath, [...CLI, branch.root, "--port", "0"], { env: { ...env(), GITHUB_TOKEN: "alice" }, stdio: ["ignore", "ignore", "pipe"] });
+      let stderr = "";
+      child.stderr!.on("data", (d: Buffer) => (stderr += d));
+      child.on("close", (status) => done({ status, stderr }));
+    });
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("isn't github.com's API, and Docsworth sends your token only there or to DOCSWORTH_GITHUB_API_URL");
+    expect(r.stderr).not.toContain("/#t="); // the URL serve prints once it listens
+    expect(seen).toEqual([]);
   }, 60_000);
 
   it("refuses an extension id that isn't one", () => {

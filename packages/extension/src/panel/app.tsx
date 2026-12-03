@@ -8,6 +8,7 @@ import {
   type DraftResult,
   ErrorNotice,
   type Graph,
+  hashTarget,
   isMirror,
   Link,
   Loaded,
@@ -19,13 +20,17 @@ import {
   ResultList,
   SearchBox,
   type SearchResponse,
+  type Target,
   useCall,
   type WriteResult,
 } from "@docsworth/ui";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Mode } from "../capture.js";
+import { ConnectBox, useConnector, useRetry } from "../connect-box.js";
+import { type ConnectView, type Connector, MESSAGES } from "../connect.js";
 import { type Pending, PENDING_TTL_MS } from "../contract.js";
 import type { Taken } from "../pending.js";
+import { type ProofResult, unrecognised } from "../prove.js";
 
 // The side panel: search, read, add to a page, and save a capture (the panel's Save buttons,
 // the context menu or the Gmail button) as an addition to a page or a new draft. Like a
@@ -52,9 +57,18 @@ export type PanelEnv = {
   /** Reads this window's active tab (its main content, or its selection) as a capture. */
   capture: (mode: Mode) => Promise<Pending>;
   extensionId: string;
+  /** The server the extension talks to. */
+  server?: string;
+  /** The pairing flow, for Connect. Without it, Connect opens the options page. */
+  connector?: (onView: (v: ConnectView) => void) => Connector;
+  /** Proves the kept token again; and starts the panel over once it passes. */
+  reprove?: () => Promise<ProofResult>;
+  reconnect?: () => void;
+  retryMs?: number;
 };
 
-type View = { name: "search"; q: string } | { name: "page"; id: string } | { name: "team"; team: string } | { name: "capture" };
+/** A page's `fragment` is the heading a link named, for its view to scroll to. */
+type View = { name: "search"; q: string } | { name: "page"; id: string; fragment?: string } | { name: "team"; team: string } | { name: "capture" };
 
 type UiPage = (ReadResponse | MirrorReadResponse) & { links: Record<string, string> };
 
@@ -62,12 +76,17 @@ type UiPage = (ReadResponse | MirrorReadResponse) & { links: Record<string, stri
 export function viewFor(href: string): View | null {
   const u = new URL(href, "https://panel.invalid");
   const page = /^\/p\/(.+)$/.exec(u.pathname)?.[1];
-  if (page) return { name: "page", id: decodeURIComponent(page) };
+  if (page) {
+    const fragment = hashTarget(href);
+    return fragment === null ? { name: "page", id: decodeURIComponent(page) } : { name: "page", id: decodeURIComponent(page), fragment };
+  }
   const team = /^\/t\/(.+)$/.exec(u.pathname)?.[1];
   if (team) return { name: "team", team: decodeURIComponent(team) };
   if (u.pathname === "/search") return { name: "search", q: u.searchParams.get("q") ?? "" };
   return null;
 }
+
+let keys = 0;
 
 /** Within its ten minutes now: a capture past them is never shown, whatever the events say. */
 const fresh = (t: Taken) => Date.now() - t.capture.at <= PENDING_TTL_MS;
@@ -79,17 +98,41 @@ const asQuery = (s: string) => s.replace(/^(\s*(re|fwd?|aw|wg)\s*:\s*)+/i, "").t
 
 export function Panel({ env }: { env: PanelEnv }) {
   if (!env.client) {
+    // Nothing from a page is shown here: no capture, no tab title, only the panel's own words.
     return (
       <main class="dw-main">
         <h1>Docsworth</h1>
-        <p class="dw-sub">Not connected to docsworth serve yet.</p>
-        <button type="button" onClick={env.openOptions}>
-          Connect
-        </button>
+        <p class="dw-sub">Not connected to Docsworth yet.</p>
+        <PanelConnect env={env} />
       </main>
     );
   }
   return <Connected client={env.client} env={env} />;
+}
+
+/** Connect here, or in the options page when there's no pairing flow to hand. */
+function PanelConnect({ env }: { env: PanelEnv }) {
+  if (!env.connector)
+    return (
+      <button type="button" onClick={env.openOptions}>
+        Connect
+      </button>
+    );
+  return <PairHere env={env} make={env.connector} />;
+}
+
+function PairHere({ env, make }: { env: PanelEnv; make: NonNullable<PanelEnv["connector"]> }) {
+  const pairing = useConnector(make);
+  return (
+    <>
+      <ConnectBox {...pairing} />
+      <p>
+        <button type="button" class="secondary" onClick={env.openOptions}>
+          Connection settings
+        </button>
+      </p>
+    </>
+  );
 }
 
 function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) {
@@ -125,12 +168,24 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
     );
   }, [connected]);
 
+  // Where the page view should scroll: set by each navigation, cleared once it has.
+  const [target, setTarget] = useState<Target | null>(null);
   const navigate: Navigate = (href) => {
+    // A link within the page names no view: it scrolls the page on screen.
+    if (href.startsWith("#")) {
+      const fragment = hashTarget(href);
+      if (view.name === "page" && fragment !== null) setTarget({ page: view.id, fragment, key: ++keys, focus: true });
+      return;
+    }
     const next = viewFor(href);
     if (!next) return;
     show(null);
     setView(next);
+    // A link to this page's own heading moves focus too, as one within the page does.
+    const same = view.name === "page" && next.name === "page" && view.id === next.id;
+    setTarget(next.name === "page" && next.fragment !== undefined ? { page: next.id, fragment: next.fragment, key: ++keys, focus: same } : null);
   };
+  const settled = (key: number) => setTarget((t) => (t?.key === key ? null : t));
   const openNext = () => {
     const live = waiting.filter(fresh);
     show(live[0] ?? null);
@@ -144,7 +199,7 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
   if (caps.error) body = <ConnectError error={caps.error} env={env} />;
   else if (view.name === "capture" && capture)
     body = <CaptureView key={capture.key} client={client} caps={c ?? null} capture={capture.capture} navigate={navigate} onDrafted={() => env.done(capture.key)} />;
-  else if (view.name === "page") body = <PageRoute client={client} caps={c ?? null} id={view.id} navigate={navigate} />;
+  else if (view.name === "page") body = <PageRoute client={client} caps={c ?? null} id={view.id} navigate={navigate} target={target} onTargetSettled={settled} />;
   else if (view.name === "team") body = <TeamView client={client} team={view.team} navigate={navigate} />;
   else body = <SearchView client={client} q={view.name === "search" ? view.q : ""} navigate={navigate} />;
 
@@ -228,6 +283,41 @@ function SaveBar({ capture, onCaptured }: { capture: (mode: Mode) => Promise<Pen
 
 function ConnectError({ error, env }: { error: unknown; env: PanelEnv }) {
   const code = error instanceof DocsworthError ? error.code : "";
+  // Not running, or not recognised: prove the kept token again on a schedule, and start over
+  // once it passes, so the right serve coming back needs no new pairing.
+  // Start over once it passes; and from "isn't running", once something answers at all, so a
+  // server that can't prove shows Connect.
+  const changed = (r: ProofResult) => r === "ok" || (code === "unreachable" && r === "unrecognised");
+  useRetry(
+    Boolean(env.reprove) && ["unreachable", "unrecognised", "unauthorized"].includes(code),
+    () => env.reprove!(),
+    (r) => changed(r) && (env.reconnect ?? (() => location.reload()))(),
+    changed,
+    env.retryMs,
+  );
+  // The kept token isn't this server's (rotated, another repo's serve, or another program),
+  // or the server refused it after proving it holds it: connect again. Never a serve hint.
+  if (code === "unrecognised" || code === "unauthorized")
+    return (
+      <>
+        <p class="dw-error" role="alert">
+          {code === "unrecognised" ? (error as DocsworthError).message : unrecognised(env.server ?? "http://127.0.0.1:4747").message}
+        </p>
+        <PanelConnect env={env} />
+      </>
+    );
+  if (code === "unreachable")
+    return (
+      <>
+        <p class="dw-error" role="alert">
+          {MESSAGES.notRunning}
+        </p>
+        <p>A capture sent here is kept for ten minutes from when you made it: reopen this panel with Docsworth running, and it opens.</p>
+        <button type="button" onClick={() => location.reload()}>
+          Try again
+        </button>
+      </>
+    );
   return (
     <>
       <ErrorNotice error={error} />
@@ -258,15 +348,18 @@ function SearchResults({ client, q, navigate, limit = 10, action }: { client: Do
   return <Loaded call={call}>{(r) => <ResultList response={r} navigate={navigate} action={action} />}</Loaded>;
 }
 
-function PageRoute({ client, caps, id, navigate }: { client: DocsworthClient; caps: Capabilities | null; id: string; navigate: Navigate }) {
+function PageRoute(props: { client: DocsworthClient; caps: Capabilities | null; id: string; navigate: Navigate; target: Target | null; onTargetSettled: (key: number) => void }) {
+  const { client, caps, id, navigate } = props;
   const call = useCall(() => client.call<UiPage>("ui_page", { id }), id);
+  // Once per answer, so a target set and settled doesn't render the page's markdown again.
+  const pageIds = useMemo(() => new Map(Object.entries(call.data?.links ?? {})), [call.data]);
   const [adding, setAdding] = useState(false);
   useEffect(() => setAdding(false), [id]);
   return (
     <Loaded call={call}>
       {(page) => (
         <>
-          <PageView page={page} pageIds={new Map(Object.entries(page.links))} navigate={navigate} />
+          <PageView page={page} pageIds={pageIds} navigate={navigate} target={props.target} onTargetSettled={props.onTargetSettled} />
           {!isMirror(page) && (
             <div style={{ marginTop: "20px" }}>
               {adding ? (

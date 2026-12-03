@@ -3,15 +3,17 @@ import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { type Node, Parser } from "commonmark";
+import type { Node } from "commonmark";
+import { Parser } from "./commonmark.js";
 import { Document, isMap, isSeq, parse as parseYaml, parseDocument, stringify } from "yaml";
 import { type Codeowners, describeOwnershipProblem, loadCodeowners, parseCodeowners, resolveTeamOwner } from "./codeowners.js";
 import { CONFIG_PATH, type Config, ConfigSchema, loadConfig } from "./config.js";
 import { DURATION_RE, formatDate, utcToday } from "./duration.js";
+import { siteBuilding } from "./docs-site.js";
 import { applyEdits, type Edit } from "./edits.js";
 import { UserError } from "./errors.js";
 import { gitAt } from "./git.js";
-import { frontmatterSpan, splitFrontmatter } from "./frontmatter.js";
+import { frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
 import { EXTERNAL, isAttachment, isCategoryIndex, type LinkSpan, linkFault, linkPath, linkSpans, pageLinks, readDestination, routePages, servedFrom, shownPath, siteRoute, unprefixed } from "./links.js";
 
 export { unprefixed };
@@ -259,13 +261,6 @@ function newestIn(index: ContentIndex, bytes: Buffer): string {
   return best;
 }
 
-/** A YAML scalar for one field. Title and id are quoted where Docusaurus's YAML 1.1 would read a date or a boolean. */
-function scalar(value: string, docusaurusString: boolean): string {
-  const plain = stringify(value, { lineWidth: 0 }).trimEnd();
-  if (docusaurusString && parseYaml(plain, { schema: "yaml-1.1" }) !== value) return JSON.stringify(value);
-  return plain;
-}
-
 type Field = (typeof REQUIRED_FIELDS)[number];
 const KNOWN_FIELDS = new Set<string>([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
 
@@ -339,7 +334,7 @@ function read(abs: string, repo: string, knowledge: string): Source {
     const doc = splitFrontmatter(text);
     return { ...src, data: doc.data, body: doc.body, problem: shared };
   }
-  if (text.startsWith("﻿")) return { ...src, problem: "it starts with a byte-order mark, which Docsworth doesn't read frontmatter past; remove it, then rerun adopt" };
+  if (text.startsWith("\ufeff")) return { ...src, problem: "it starts with a byte-order mark, which Docsworth doesn't read frontmatter past; remove it, then rerun adopt" };
   const doc = splitFrontmatter(text);
   if (!doc.data) {
     if (doc.error === "missing frontmatter block") return { ...src, data: {} };
@@ -352,15 +347,20 @@ function read(abs: string, repo: string, knowledge: string): Source {
   return { ...src, data: doc.data, body: doc.body };
 }
 
-/** Each page's id, or why it gets none: its own, else its file name, unique across the root. */
-function assignIds(sources: Source[]): Map<Source, { id: string } | { problem: string }> {
+/**
+ * Each page's id, or why it gets none: its own, else its file name, unique across the root.
+ * On an MkDocs site (`mkdocs`), a directory's index.md or README.md takes its directory's.
+ */
+function assignIds(sources: Source[], mkdocs: boolean): Map<Source, { id: string } | { problem: string }> {
   const out = new Map<Source, { id: string } | { problem: string }>();
   const holders = new Map<string, Source[]>(); // id → pages with it as their own
-  const wanting = new Map<string, Source[]>(); // id → pages whose file name makes it
+  const wanting = new Map<string, Source[]>(); // id → pages whose file name (or directory) makes it
+  const byDirectory = new Set<Source>(); // the indexes among them, named after their directory
   const add = (m: Map<string, Source[]>, id: string, s: Source) => m.set(id, [...(m.get(id) ?? []), s]);
   // Docusaurus routes a page by its directories and its id, else its file name: a new id
-  // moves it, unless a slug pins it where it is.
-  const keep = (s: Source, baseId: string) => ` and, on a Docusaurus site, \`slug: /${[...s.dirs.map(unprefixed), baseId].join("/")}\` to keep its URL`;
+  // moves it, unless a slug pins it where it is. MkDocs routes by the file's path alone.
+  const keep = (s: Source, baseId: string) => (mkdocs ? "" : ` and, on a Docusaurus site, \`slug: /${[...s.dirs.map(unprefixed), baseId].join("/")}\` to keep its URL`);
+  const dirId = (s: Source) => (s.dirs.length ? s.dirs.map(unprefixed).join("-").toLowerCase().replace(/[^a-z0-9-]+/g, "-") : "index");
   for (const s of sources) {
     if (!s.data) continue;
     if (s.problem) {
@@ -371,11 +371,16 @@ function assignIds(sources: Source[]): Map<Source, { id: string } | { problem: s
     if (s.data.id !== undefined) {
       if (typeof s.data.id === "string" && ID_RE.test(s.data.id)) add(holders, s.data.id, s);
       else out.set(s, { problem: `its id \`${String(s.data.id)}\` isn't a Docsworth id (lowercase letters, digits and dashes): set one by hand${keep(s, String(s.data.id))}` });
-    } else if (s.index) {
-      const route = s.dirs.map(unprefixed);
-      const say = route.length ? route.join("-").toLowerCase().replace(/[^a-z0-9-]+/g, "-") : "index";
+    } else if (mkdocs && ["index", "readme"].includes(s.stem.toLowerCase())) {
+      // MkDocs serves it at its directory, whatever its id: the directory names it.
+      const id = dirId(s);
+      if (ID_RE.test(id)) {
+        add(wanting, id, s);
+        byDirectory.add(s);
+      } else out.set(s, { problem: `its directory doesn't make an id (\`${id}\`: lowercase letters, digits and dashes only): set an \`id\` by hand` });
+    } else if (s.index && !mkdocs) {
       out.set(s, {
-        problem: `a category index: Docusaurus routes it by its directory, so it takes no id from its file name. Set an \`id\` by hand (say \`${say}\`) and, on a Docusaurus site, \`slug: /${route.join("/")}\` to keep its URL`,
+        problem: `a category index: Docusaurus routes it by its directory, so it takes no id from its file name. Set an \`id\` by hand (say \`${dirId(s)}\`) and, on a Docusaurus site, \`slug: /${s.dirs.map(unprefixed).join("/")}\` to keep its URL`,
       });
     } else {
       const id = unprefixed(s.stem);
@@ -389,7 +394,8 @@ function assignIds(sources: Source[]): Map<Source, { id: string } | { problem: s
   }
   for (const [id, pages] of wanting) {
     const all = [...(holders.get(id) ?? []), ...pages];
-    for (const s of pages) out.set(s, all.length === 1 ? { id } : { problem: `its file name makes the id \`${id}\`, which ${others(all, s)} has or would get too: set an \`id\` by hand${keep(s, id)}` });
+    for (const s of pages)
+      out.set(s, all.length === 1 ? { id } : { problem: `its ${byDirectory.has(s) ? "directory" : "file name"} makes the id \`${id}\`, which ${others(all, s)} has or would get too: set an \`id\` by hand${keep(s, id)}` });
   }
   return out;
 }
@@ -425,7 +431,7 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
   for (const abs of found.symlinks) result.left.push({ path: rel(abs), reason: symlinkReason("adopt") });
 
   const sources = found.files.sort().map((abs) => read(abs, repo, knowledge));
-  const ids = assignIds(sources);
+  const ids = assignIds(sources, siteBuilding(repo, knowledge)?.kind === "mkdocs");
   const knowledgeRel = rel(knowledge);
   const dates = dating ? new Map<string, string>() : lastCommitDates(repo, knowledgeRel);
   const today = formatDate(utcToday(opts.now));
@@ -476,7 +482,7 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
     const merged = { ...s.data, ...Object.fromEntries(missing.map((f) => [f, values[f]])) };
     const valid = validateFrontmatter(merged);
     if (!valid.ok) return { problem: `its own frontmatter isn't valid (${valid.issues.map((i) => i.message).join("; ")}); fix it, then rerun adopt` };
-    const lines = missing.map((f) => `${f}: ${scalar(values[f], f === "title" || f === "id")}${eol(s.text)}`).join("");
+    const lines = missing.map((f) => `${f}: ${yamlScalar(values[f], f === "title" || f === "id")}${eol(s.text)}`).join("");
     return { lines, merged, ownerProblem: "problem" in owner ? owner.problem : undefined };
   };
 

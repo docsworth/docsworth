@@ -49,7 +49,11 @@ export function runClaude(cwd: string, prompt: string, opts: { allowedTools: str
   return new Promise((done) => {
     const child = spawn("claude", args, {
       cwd,
-      env: { ...process.env, DOCSWORTH_BIN: resolve("dist/cli.js"), PATH: `${docsworthOnPath()}:${process.env.PATH}`, ...opts.env },
+      // The repo is pinned to `cwd`: an operator's own DOCSWORTH_KNOWLEDGE_DIR, from their
+      // environment or their user settings' `env`, would otherwise send the run to their repo.
+      // An inherited value beats a settings one, so passing it here wins over both. Resolved,
+      // because the launcher reads a relative one from inside `cwd`.
+      env: { ...process.env, DOCSWORTH_BIN: resolve("dist/cli.js"), DOCSWORTH_KNOWLEDGE_DIR: resolve(cwd), PATH: `${docsworthOnPath()}:${process.env.PATH}`, ...opts.env },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let buf = "";
