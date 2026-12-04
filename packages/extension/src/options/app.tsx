@@ -1,19 +1,32 @@
 import { type Capabilities, DocsworthClient, DocsworthError, ErrorNotice } from "@docsworth/ui";
 import type { TargetedEvent } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { ConnectBox, useConnector, useRetry } from "../connect-box.js";
+import { type ConnectView, type Connector, MESSAGES } from "../connect.js";
+import { type ProofResult, provingToken, unrecognised } from "../prove.js";
 import { DEFAULT_SERVER, parsePairing, serverOrigin } from "../settings.js";
 
-// Connecting the extension to `docsworth serve`: paste the link it printed (or its token).
-// The token is kept until Chrome quits, in storage the page's content scripts can't read,
-// and is never shown again here. The connection test opens a session and closes it.
+// Connecting the extension to Docsworth on this computer. Connect asks serve to show its
+// dialog; the person types the code shown here into it. Advanced keeps the old way, for a
+// server with no dialog (off macOS, or with no display): paste the link `docsworth serve`
+// printed. Either way the token is kept where pages and their scripts can't read it, and
+// it's sent only to a server that proves it holds it.
 
 export type OptionsEnv = {
   extensionId: string;
   server: string;
-  connected: boolean;
+  /** Proves the kept token against the server: whether this page opens connected. */
+  check: () => Promise<ProofResult | "none">;
   save: (server: string, token: string | null) => Promise<void>;
+  connector: (onView: (v: ConnectView) => void) => Connector;
+  /** For tests: the fetch the pasted link is checked with. */
+  fetch?: typeof fetch;
   /** For tests: the client the connection test uses. */
-  client?: (server: string, token: string) => DocsworthClient;
+  client?: (server: string, token: () => Promise<string>) => DocsworthClient;
+  /** For tests: how often a kept token that didn't prove is tried again. */
+  retryMs?: number;
+  /** Calls back when a token was saved, here or in the panel; returns an unsubscribe. */
+  onPaired?: (cb: () => void) => () => void;
 };
 
 /** What a failed connection test means, in the words a person needs. */
@@ -27,24 +40,41 @@ export function explain(error: unknown, server: string, extensionId: string): st
 }
 
 export function Options({ env }: { env: OptionsEnv }) {
+  const [kept, setKept] = useState<ProofResult | "none" | "checking">("checking");
+  const [advanced, setAdvanced] = useState(false);
+  // The address the kept token is for: what the page proves against and says, never the
+  // form's unsaved field.
+  const saved = serverOrigin(env.server) ?? DEFAULT_SERVER;
+  const recheck = () => void env.check().then(setKept, () => setKept("unreachable"));
+  useEffect(() => {
+    recheck();
+    return env.onPaired?.(recheck); // a token saved in the panel, too
+  }, []);
+  const pairing = useConnector(env.connector, () => setKept("ok"));
+  // Not running, or not recognised: prove the kept token again on a schedule.
+  useRetry(kept === "unreachable" || kept === "unrecognised", env.check, setKept, (r) => r === "ok" || r === "none", env.retryMs);
+  useEffect(() => {
+    if (pairing.view.kind === "error" && pairing.view.advanced) setAdvanced(true);
+  }, [pairing.view]);
+
   const [server, setServer] = useState(env.server || DEFAULT_SERVER);
   const [pasted, setPasted] = useState("");
-  const [connected, setConnected] = useState(env.connected);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ ok: true; caps: Capabilities } | { ok: false; message: string } | null>(null);
-  const command = `docsworth serve --allow-extension ${env.extensionId}`;
 
   const submit = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const pairing = parsePairing(pasted);
-    const origin = serverOrigin(pairing?.server ?? server);
-    if (!pairing || !origin) {
-      setResult({ ok: false, message: !pairing ? "Paste the link docsworth serve printed, or its token (43 characters)." : "The server must be http://127.0.0.1:<port> or http://localhost:<port>." });
+    const parsed = parsePairing(pasted);
+    const origin = serverOrigin(parsed?.server ?? server);
+    if (!parsed || !origin) {
+      setResult({ ok: false, message: !parsed ? "Paste the link docsworth serve printed, or its token (43 characters)." : "Docsworth runs at http://127.0.0.1:<port>; that address isn't one." });
       return;
     }
     setBusy(true);
     setResult(null);
-    const client = env.client?.(origin, pairing.token) ?? new DocsworthClient({ url: origin, token: pairing.token, name: "docsworth-extension" });
+    // The pasted token is sent only once the server proves it holds the same one.
+    const token = provingToken(origin, async () => parsed.token, env.fetch ?? fetch.bind(globalThis));
+    const client = env.client?.(origin, token) ?? new DocsworthClient({ url: origin, token, name: "docsworth-extension", fetch: env.fetch });
     try {
       let caps: Capabilities | null = null;
       let failure: unknown = null;
@@ -58,10 +88,10 @@ export function Options({ env }: { env: OptionsEnv }) {
         setResult({ ok: false, message: explain(failure, origin, env.extensionId) });
         return;
       }
-      await env.save(origin, pairing.token);
+      await env.save(origin, parsed.token);
       setServer(origin);
       setPasted(""); // the token isn't kept in the form
-      setConnected(true);
+      setKept("ok");
       setResult({ ok: true, caps });
     } catch (err) {
       setResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
@@ -70,51 +100,66 @@ export function Options({ env }: { env: OptionsEnv }) {
     }
   };
 
-  const forget = async () => {
-    await env.save(server, null);
-    setConnected(false);
-    setResult(null);
+  const disconnect = async () => {
+    await pairing.cancel(); // serve's dialog closes before the pairing records go
+    try {
+      await env.save(saved, null);
+      setKept("none");
+      setResult(null);
+    } catch (err) {
+      setResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   return (
     <main class="dw-main">
       <h1>Connect Docsworth</h1>
-      <p class="dw-sub">The extension talks only to docsworth serve on this machine, as you.</p>
-      <ol>
-        <li>
-          Start the server so it answers this extension: <code>{command}</code>
-        </li>
-        <li>Paste the link it printed (or the token from <code>docsworth serve --print-token</code>) and connect.</li>
-      </ol>
-      <form class="dw-form" onSubmit={submit}>
-        <label>
-          <span>Server</span>
-          <input value={server} onInput={(e) => setServer(e.currentTarget.value)} placeholder={DEFAULT_SERVER} />
-        </label>
-        <label>
-          <span>Link or token</span>
-          <input type="password" autocomplete="off" value={pasted} onInput={(e) => setPasted(e.currentTarget.value)} placeholder="http://127.0.0.1:4747/#t=…" />
-        </label>
-        <div>
-          <button type="submit" disabled={busy || !pasted.trim()}>
-            {busy ? "Connecting…" : "Connect"}
-          </button>{" "}
-          {connected && (
-            <button type="button" class="secondary" onClick={forget}>
-              Forget the token
-            </button>
-          )}
-        </div>
-      </form>
-      {result?.ok && (
-        <div class="dw-note" role="status">
-          Connected to {result.caps.repo ?? `${result.caps.org} (local)`}, {result.caps.mode === "github" ? `as @${result.caps.login}` : "in local mode"}.
-        </div>
+      <p class="dw-sub">The extension talks only to Docsworth on this computer.</p>
+      {kept === "ok" && <p role="status">Connected.</p>}
+      {kept === "unrecognised" && (
+        <p class="dw-error" role="alert">
+          {unrecognised(saved).message}
+        </p>
       )}
-      {result && !result.ok && <ErrorNotice error={result.message} />}
-      <p class="dw-muted">
-        {connected ? "Connected. " : ""}Chrome forgets the token when it quits; paste it again then. It's kept where pages and their scripts can't read it.
-      </p>
+      {kept === "unreachable" && (
+        <p class="dw-error" role="alert">
+          {MESSAGES.notRunning}
+        </p>
+      )}
+      {kept !== "ok" && kept !== "checking" && <ConnectBox {...pairing} />}
+      <details class="dw-advanced" open={advanced} onToggle={(e) => setAdvanced((e.currentTarget as HTMLDetailsElement).open)}>
+        <summary>Advanced</summary>
+        <p class="dw-muted">
+          Without the dialog: start the server, then paste the link it printed, or the token from <code>docsworth serve --print-token</code>. A development build of the extension with
+          another id also needs <code>docsworth serve --allow-extension {env.extensionId}</code>.
+        </p>
+        <form class="dw-form" onSubmit={submit}>
+          <label>
+            <span>Server</span>
+            <input value={server} onInput={(e) => setServer(e.currentTarget.value)} placeholder={DEFAULT_SERVER} />
+          </label>
+          <label>
+            <span>Link or token</span>
+            <input type="password" autocomplete="off" value={pasted} onInput={(e) => setPasted(e.currentTarget.value)} placeholder="http://127.0.0.1:4747/#t=…" />
+          </label>
+          <div>
+            <button type="submit" disabled={busy || !pasted.trim()}>
+              {busy ? "Connecting…" : "Connect with this link"}
+            </button>{" "}
+            {kept !== "none" && (
+              <button type="button" class="secondary" onClick={disconnect}>
+                Disconnect
+              </button>
+            )}
+          </div>
+        </form>
+        {result?.ok && (
+          <div class="dw-note" role="status">
+            Connected to {result.caps.repo ?? `${result.caps.org} (local)`}, {result.caps.mode === "github" ? `as @${result.caps.login}` : "in local mode"}.
+          </div>
+        )}
+        {result && !result.ok && <ErrorNotice error={result.message} />}
+      </details>
     </main>
   );
 }

@@ -3,13 +3,19 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve, sep } from "node:path";
 import { type AccessRules, checkOrigin, checkToken, corsHeaders, type Verdict } from "./auth.js";
+import { ConnectCodes, handleConnect } from "./connect.js";
+import type { Ask } from "./dialog.js";
+import { handlePair, isPairPath, recordStep } from "./pair-routes.js";
+import { Pairings } from "./pairing.js";
 import { SessionTable, type SessionOptions } from "./sessions.js";
 
 // `docsworth serve`: the knowledge repo over MCP (Streamable HTTP) at /mcp, for the web app
 // and the browser extension, plus the web app's static files at /. Bound to 127.0.0.1
 // only. Every response carries the security headers; /mcp also needs the bearer token.
 // The static files hold no data: everything the app shows comes through /mcp, under the
-// same ACL, gate, policy, taint check and audit log as an agent's stdio session.
+// same ACL, gate, policy, taint check and audit log as an agent's stdio session. Two kinds of
+// route need no token: pairing's, for the extension, and /connect, which trades the
+// single-use code in the link serve opens for the token, for this server's own pages only.
 
 export const DEFAULT_PORT = 4747;
 
@@ -38,6 +44,10 @@ export interface ServeOptions extends SessionOptions {
   extensions: ReadonlySet<string>;
   /** The built web app (dist/web), or null to serve /mcp only. */
   webRoot: string | null;
+  /** Pairing the browser extension: the dialog (absent where there's none) and the repo's name for it. */
+  pairing?: { ask?: Ask; label: string };
+  /** For tests: how long a pairing route, or /connect, waits for its body. */
+  pairBodyTimeoutMs?: number;
 }
 
 export interface Serving {
@@ -46,6 +56,8 @@ export interface Serving {
   port: number;
   /** The URL to open, with the token in the fragment (never sent to the server). */
   url: string;
+  /** A link for serve to open itself: a new single-use code in the fragment, which the app trades at /connect. */
+  connectLink(): string;
   close(): Promise<void>;
 }
 
@@ -107,11 +119,39 @@ function serveStatic(webRoot: string | null, req: IncomingMessage, res: ServerRe
 export async function startServer(opts: ServeOptions): Promise<Serving> {
   const sessions = new SessionTable(opts);
   let rules: AccessRules = { port: opts.port, token: opts.token, extensions: opts.extensions };
+  const pairings = new Pairings({
+    token: opts.token,
+    label: opts.pairing?.label ?? "docsworth",
+    port: () => rules.port,
+    ask: opts.pairing?.ask,
+    onStep: (step, origin) =>
+      void recordStep(opts, step, origin).catch((err: unknown) => opts.log?.(`couldn't record the pairing step ${step}: ${(err as Error).message}`)),
+  });
+
+  const codes = new ConnectCodes();
 
   const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (pathname === "/connect") {
+      const ctx = { codes, token: opts.token, rules: () => rules, securityHeaders: SECURITY_HEADERS, log: opts.log, bodyTimeoutMs: opts.pairBodyTimeoutMs };
+      handleConnect(req, res, ctx).catch((err: unknown) => {
+        opts.log?.(`connect request failed: ${(err as Error).message}`);
+        if (!res.headersSent) res.writeHead(500, { ...SECURITY_HEADERS, "cache-control": "no-store", "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "internal", message: "internal error" } }));
+      });
+      return;
+    }
+    if (isPairPath(pathname)) {
+      const ctx = { pairings, token: opts.token, port: () => rules.port, rules: () => rules, audit: opts.audit, who: opts.who, securityHeaders: SECURITY_HEADERS, log: opts.log, bodyTimeoutMs: opts.pairBodyTimeoutMs };
+      handlePair(req, res, pathname, ctx).catch((err: unknown) => {
+        opts.log?.(`pairing request failed: ${(err as Error).message}`);
+        if (!res.headersSent) res.writeHead(500, { ...SECURITY_HEADERS, "cache-control": "no-store", "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "internal", message: "internal error" } }));
+      });
+      return;
+    }
     const origin = checkOrigin(req, rules);
     if (!origin.ok) return refuse(res, origin);
-    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
     if (pathname !== "/mcp") return serveStatic(opts.webRoot, req, res, pathname);
 
     const cors = origin.cors ? corsHeaders(origin.cors) : {};
@@ -143,7 +183,9 @@ export async function startServer(opts: ServeOptions): Promise<Serving> {
     sessions,
     port,
     url: `http://127.0.0.1:${port}/#t=${opts.token}`,
+    connectLink: () => `http://127.0.0.1:${port}/#c=${codes.issue()}`,
     async close() {
+      pairings.close(); // closes any dialog still open
       await sessions.close();
       // Stop listening, then drop what is still open (a tab's event stream, a call still
       // arriving): close() alone waits for every connection to finish, so Ctrl-C would hang.

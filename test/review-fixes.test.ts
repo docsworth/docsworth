@@ -1,12 +1,13 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { redactLinks } from "../src/core/acl.js";
 import { patternToRegex, parseCodeowners, resolveTeamOwner } from "../src/core/codeowners.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { extractLinks } from "../src/core/repo.js";
-import { KnowledgeService, WATCH_SETTLE_MS } from "../src/core/service.js";
-import { INDEX, makeRepo, NOW, page, fixedIdentity } from "./helpers.js";
+import { Worker } from "node:worker_threads";
+import { KnowledgeService, RepoLoader, WATCH_SWEEP_MS } from "../src/core/service.js";
+import { INDEX, makeRepo, NOW, page, fixedIdentity, untilReported, WATCH_EVENT_MS, WATCH_START_MS } from "./helpers.js";
 
 // Regression tests for findings from the cross-model review of the core diff.
 
@@ -85,7 +86,7 @@ describe("the server notices CODEOWNERS and config changes", () => {
 });
 
 describe("the watcher follows a moved knowledge root", () => {
-  it("picks up a page added under the new root after config changes", async () => {
+  it("picks up a page added under the new root after config changes", { timeout: WATCH_START_MS + WATCH_EVENT_MS + 15_000 }, async () => {
     const repo = makeRepo({ ...INDEX, "docs-kb/index.md": page({ id: "index2", title: "New root" }) });
     cleanups.push(repo.cleanup);
     const s = new KnowledgeService(repo.root, fixedIdentity(LOCAL_IDENTITY), () => NOW);
@@ -94,59 +95,85 @@ describe("the watcher follows a moved knowledge root", () => {
       const cfg = join(repo.root, ".knowledge/config.yaml");
       writeFileSync(cfg, readFileSync(cfg, "utf8").replace("knowledge_root: knowledge", "knowledge_root: docs-kb"));
       const later = new Date(Date.now() + 5000);
-      (await import("node:fs")).utimesSync(cfg, later, later);
+      utimesSync(cfg, later, later);
       expect((await s.read({ id: "index2" })).title).toBe("New root"); // config reload
-      // Deterministic: the watcher now follows the new root. (The behavioural check below
-      // alone is not a reliable guard on macOS, where FSEvents can coalesce sibling events.)
+      // Deterministic: the watcher now follows the new root.
       expect((s as unknown as { watchedDir: string }).watchedDir).toBe(join(repo.root, "docs-kb"));
-      // Let the restarted watcher's settle reload fire and be consumed, so that from here on only
-      // the watcher itself can notice the new page.
-      await new Promise((r) => setTimeout(r, WATCH_SETTLE_MS + 300));
-      await s.read({ id: "index2" });
+      // And the restarted watcher reports a change under it.
+      await untilReported(join(repo.root, "docs-kb"), () => (s as unknown as { live: boolean }).live);
       writeFileSync(join(repo.root, "docs-kb/added.md"), page({ id: "added", title: "Added later" }));
-      let found = "";
-      for (let i = 0; i < 40 && !found; i++) {
-        await new Promise((r) => setTimeout(r, 50));
-        found = await s.read({ id: "added" }).then((p) => p.title, () => "");
-      }
-      expect(found).toBe("Added later"); // only the re-created watcher can mark this dirty
+      await expect.poll(() => s.read({ id: "added" }).then((p) => p.title, () => ""), { timeout: WATCH_EVENT_MS }).toBe("Added later");
     } finally {
       s.close();
     }
   });
 
-  // macOS drops events for writes made while a watch stream is still starting: 3 of 20 such
-  // writes were never reported. Fake timers, and a test that never yields to the event loop,
-  // keep any real event out of it, so only the settle reload can surface the page.
-  it("finds a page written while the watcher was starting, once the watcher settles", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  it("reports a change under the knowledge root, and marks the load stale", { timeout: WATCH_START_MS + 15_000 }, async () => {
     const repo = makeRepo(INDEX);
     cleanups.push(repo.cleanup);
-    const s = new KnowledgeService(repo.root, fixedIdentity(LOCAL_IDENTITY), () => NOW);
+    const loader = new RepoLoader(repo.root);
     try {
-      s.watch();
-      writeFileSync(join(repo.root, "knowledge/racing.md"), page({ id: "racing", title: "Written at start" }));
-      vi.advanceTimersByTime(WATCH_SETTLE_MS - 1);
-      expect((s as unknown as { dirty: boolean }).dirty).toBe(false);
+      loader.watch();
+      await untilReported(join(repo.root, "knowledge"), () => loader.live);
+      expect(loader.pending).toBe(true);
+    } finally {
+      loader.close();
+    }
+  });
+
+  // A stopped worker's report may still be on its way when the next one starts: it says nothing
+  // about the new stream, which may not be running yet.
+  it("takes no report from a watcher it has stopped", () => {
+    const repo = makeRepo({ ...INDEX, "docs-kb/index.md": page({ id: "index2", title: "New root" }) });
+    cleanups.push(repo.cleanup);
+    const loader = new RepoLoader(repo.root);
+    try {
+      loader.watch();
+      const old = (loader as unknown as { watcher: Worker }).watcher;
+      const cfg = join(repo.root, ".knowledge/config.yaml");
+      writeFileSync(cfg, readFileSync(cfg, "utf8").replace("knowledge_root: knowledge", "knowledge_root: docs-kb"));
+      const later = new Date(Date.now() + 5000);
+      utimesSync(cfg, later, later);
+      loader.current();
+      const now = (loader as unknown as { watcher: Worker }).watcher;
+      expect(now).toBeInstanceOf(Worker);
+      expect(now).not.toBe(old);
+      old.emit("message", null);
+      expect(loader.live).toBe(false);
+      expect(loader.pending).toBe(false);
+      now.emit("message", null);
+      expect(loader.live).toBe(true);
+      expect(loader.pending).toBe(true);
+    } finally {
+      loader.close();
+    }
+  });
+
+  // Its worker gone (it failed, or ended), the loader watches nothing, and a call WATCH_SWEEP_MS
+  // later starts another. A watch that fails each time (Linux's inotify limit, say) starts no worker
+  // on every call, and loads nothing again where no page changed (Codex, on this change).
+  it("starts another watcher WATCH_SWEEP_MS after its worker ends, loading only what changed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const repo = makeRepo(INDEX);
+    cleanups.push(repo.cleanup);
+    const loader = new RepoLoader(repo.root);
+    const watcher = () => (loader as unknown as { watcher: Worker | null }).watcher;
+    try {
+      loader.watch();
+      const loads = loader.loads;
+      const first = watcher()!;
+      await first.terminate();
+      await new Promise((r) => setImmediate(r)); // its exit event
+      vi.advanceTimersByTime(WATCH_SWEEP_MS - 1);
+      loader.current();
+      expect(watcher(), "1 ms early").toBeNull();
       vi.advanceTimersByTime(1);
-      expect((await s.read({ id: "racing" })).title).toBe("Written at start");
+      loader.current();
+      expect(watcher()).toBeInstanceOf(Worker);
+      expect(watcher()).not.toBe(first);
+      expect(loader.loads).toBe(loads);
     } finally {
-      s.close();
-      vi.useRealTimers();
-    }
-  });
-
-  it("cancels the settle reload when the watcher closes", () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const repo = makeRepo(INDEX);
-    cleanups.push(repo.cleanup);
-    const s = new KnowledgeService(repo.root, fixedIdentity(LOCAL_IDENTITY), () => NOW);
-    try {
-      s.watch();
-      s.close();
-      vi.advanceTimersByTime(WATCH_SETTLE_MS);
-      expect((s as unknown as { dirty: boolean }).dirty).toBe(false);
-    } finally {
+      loader.close();
       vi.useRealTimers();
     }
   });

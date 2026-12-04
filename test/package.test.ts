@@ -111,6 +111,59 @@ describe("the packed CLI, installed from its tarball", () => {
     }
   }, 60_000);
 
+  it("carries the license notices of every package the web app bundles", () => {
+    // What Rolldown's module list for this build holds (2026-11-28), lazy chunks included:
+    // CodeMirror, Lezer and jsdiff load only with the editor. A package that joins the bundle or
+    // leaves it changes this list, and so does one the build lists that it doesn't bundle.
+    const bundled: Record<string, string> = {
+      "@codemirror/commands": "MIT",
+      "@codemirror/lang-markdown": "MIT",
+      "@codemirror/language": "MIT",
+      "@codemirror/state": "MIT",
+      "@codemirror/view": "MIT",
+      "@lezer/common": "MIT",
+      "@lezer/highlight": "MIT",
+      "@lezer/markdown": "MIT",
+      "@marijn/find-cluster-break": "MIT",
+      commonmark: "BSD-2-Clause",
+      "d3-dispatch": "ISC",
+      "d3-force": "ISC",
+      "d3-quadtree": "ISC",
+      "d3-timer": "ISC",
+      diff: "BSD-3-Clause",
+      entities: "BSD-2-Clause",
+      // The page view's heading ids.
+      "github-slugger": "ISC",
+      mdurl: "MIT",
+      preact: "MIT",
+      "style-mod": "MIT",
+      "w3c-keyname": "MIT",
+    };
+    const path = "dist/web/THIRD-PARTY-NOTICES.txt";
+    expect(files).toContain(path);
+    expect(files.filter((f) => f.startsWith("dist/web/.vite/"))).toEqual([]); // the build's license data, once used
+    const notices = readFileSync(join(project, "node_modules", PACKAGE_NAME, path), "utf8");
+    const listed = [...notices.matchAll(/^={80}\n(\S+) (\S+) \((.+)\)\n={80}$/gm)].map(([, name, version, license]) => `${name} ${version} ${license}`);
+    const version = (name: string) => (JSON.parse(readFileSync(join("node_modules", name, "package.json"), "utf8")) as { version: string }).version;
+    // And code copied in, which no package brings: the page view's admonitions and heading ids,
+    // from Docusaurus, and the admonitions' icons, GitHub's Octicons.
+    const copied = ["docusaurus 3.10.2 MIT", "@primer/octicons 9.6.0 MIT"];
+    expect(listed.sort()).toEqual([...Object.entries(bundled).map(([name, license]) => `${name} ${version(name)} ${license}`), ...copied].sort());
+    expect(notices).toContain("Copyright (c) Facebook, Inc. and its affiliates.");
+    expect(notices).toContain("Copyright (c) 2020 GitHub Inc.");
+    // Each license as its package ships it, and a line known to be in one: the positive control
+    // that the texts are there at all.
+    for (const name of Object.keys(bundled)) {
+      const own = readdirSync(join("node_modules", name));
+      const file = own.find((f) => /^(licen[cs]e|copying)/i.test(f));
+      expect(file, name).toBeTruthy();
+      // Vite reads only the license file. A NOTICE file (Apache-2.0's §4(d)) would have to ship too.
+      expect(own.filter((f) => /^notice/i.test(f)), name).toEqual([]);
+      expect(notices, name).toContain(readFileSync(join("node_modules", name, file!), "utf8").trim());
+    }
+    expect(notices).toContain("Copyright (c) 2015-present Jason Miller");
+  });
+
   /** `serve` on the test repo: what `ui_capabilities` tells the web app about pro, and serve's stderr. */
   async function servedPro(): Promise<{ pro: string[]; panels: string[]; stderr: string }> {
     const { spawn } = await import("node:child_process");

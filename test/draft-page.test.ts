@@ -60,6 +60,7 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
     expect(isPage(page) && page).toMatchObject({ id: r.id, title: DRAFT.title, type: "runbook", status: "draft", owner_team: "platform", last_verified: "2026-11-02", review_every: "90d", acl: "internal" });
     expect(gh.pulls[0]).toMatchObject({ head: r.branch, base: "main", title: "Draft: Drain a Kafka partition", draft: true });
     expect(gh.pulls[0]?.body).toMatch(/From the INC-412 thread[\s\S]*on behalf of @alice/);
+    expect(gh.pulls[0]?.body).toContain("\n**Reason given:**\n\nFrom the INC-412 thread.\n");
   });
 
   it("gives two drafts with the same title different, unguessable names", async () => {
@@ -183,8 +184,10 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
       [{ dir: "runbooks/./x" }, "`dir` must be a relative path under knowledge/ without . or .. segments"],
       [{ title: "two\nlines" }, "`title` must be one line of 1 to 200 characters"],
       [{ title: "x".repeat(201) }, "`title` must be one line of 1 to 200 characters"],
+      // NEL breaks a line for YAML 1.1 readers (frontmatter form, correction 7).
+      [{ title: "Deploy\u0085prod" }, "`title` must be one line of 1 to 200 characters"],
       [{ description: "d".repeat(281) }, "`description` must be one line of 1 to 280 characters"],
-      [{ description: "a b" }, "`description` must be one line of 1 to 280 characters"],
+      [{ description: "a\u2028b" }, "`description` must be one line of 1 to 280 characters"],
       [{ source_url: "javascript:alert(1)" }, "`source_url` must be an http or https URL"],
       [{ source_url: "ftp://files.example/x" }, "`source_url` must be an http or https URL"],
       [{ body: "   " }, "`body` is empty"],

@@ -29,7 +29,10 @@ date. This plugin gives Claude Code the Docsworth MCP server and four skills.
    [quickstart](https://github.com/docsworth/docsworth#5-minute-quickstart) takes five
    minutes.
 2. **Where it is.** Set `DOCSWORTH_KNOWLEDGE_DIR` to its local clone. Without it, the server
-   reads the project Claude Code is running in.
+   reads the project Claude Code is running in. With a knowledge repo per project, install
+   the plugin at local scope in each and set the variable in that project's
+   `.claude/settings.local.json`
+   ([how](https://github.com/docsworth/docsworth#a-knowledge-repo-per-project)).
 3. **Optional: your own CLI.** Set `DOCSWORTH_BIN` to the absolute path of an installed
    `docsworth`, and the plugin runs that instead of the published package. That's how you use
    Docsworth pro, a separately licensed package this plugin doesn't include.
@@ -61,7 +64,9 @@ date. This plugin gives Claude Code the Docsworth MCP server and four skills.
   2. `GH_TOKEN`;
   3. `gh auth token`.
 - It sends the token only to GitHub's API: `api.github.com`, or the GitHub Enterprise Server
-  host in `github.api_url` or `DOCSWORTH_GITHUB_API_URL`. It uses GitHub for four things:
+  API in `DOCSWORTH_GITHUB_API_URL`. A config's `github.api_url` can't choose it, since the
+  config may come from a branch you're reviewing: if it names another API, the server
+  refuses to start and says to set the variable. It uses GitHub for four things:
   - to learn who you are and which teams you're in, so you see only pages your teams may
     read;
   - to read pages;

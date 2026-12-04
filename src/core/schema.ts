@@ -15,6 +15,8 @@ export const REQUIRED_FIELDS = [
   "review_every",
 ] as const;
 export const OPTIONAL_FIELDS = ["supersedes", "applies_to", "acl", "description"] as const;
+/** The fields `propose_edit`'s `frontmatter` sets: the page's own, none that names another page or decides who sees it. */
+export const EDITABLE_FIELDS = ["title", "type", "status", "review_every", "description"] as const;
 
 /** Default ACL: anyone with read access to the knowledge repo. */
 export const ACL_INTERNAL = "internal";

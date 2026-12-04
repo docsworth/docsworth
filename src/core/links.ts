@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { join, posix, sep } from "node:path";
-import { type Node, Parser } from "commonmark";
+import type { Node } from "commonmark";
+import { Parser } from "./commonmark.js";
 import { applyEdits } from "./edits.js";
 import { resolveLink } from "./repo.js";
 

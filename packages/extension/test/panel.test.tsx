@@ -1,14 +1,26 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { createServer, request } from "node:http";
+import type { AddressInfo } from "node:net";
 import { DocsworthClient, DocsworthError } from "@docsworth/ui";
 import { render } from "preact";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadRepo } from "../../../src/core/repo.js";
+import { DOCSWORTH_EXTENSION_ID } from "../../../src/core/serve/auth.js";
 import { copyAcme } from "../../../test/helpers.js";
 import { type Pending, PENDING_TTL_MS } from "../src/contract.js";
 import { donePending, takePending, type Taken, writePending } from "../src/pending.js";
-import { explain, Options } from "../src/options/app.js";
+import { type ConnectView, Connector, MESSAGES } from "../src/connect.js";
+import { explain, Options, type OptionsEnv } from "../src/options/app.js";
+import { memoryTokenStore } from "../src/token-store.js";
 import { Panel, type PanelEnv, viewFor } from "../src/panel/app.js";
 import { FakeArea } from "./fake-chrome.js";
+import { renderMarkdown } from "../../ui/src/markdown.js";
+
+// Counted, so a test can see a page render its markdown once however often its view renders.
+vi.mock("../../ui/src/markdown.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../../ui/src/markdown.js")>();
+  return { ...real, renderMarkdown: vi.fn(real.renderMarkdown) };
+});
 
 // The side panel and the options page, rendered with happy-dom against the real `docsworth
 // serve` CLI on a copy of examples/acme in local mode, as the web app's view tests are. The
@@ -101,6 +113,31 @@ function panel(over: Partial<PanelEnv> = {}) {
 }
 
 const capture = (over: Partial<Pending> = {}): Pending => ({ window: 1, source: "gmail", title: "Re: Payments worker stuck after the deploy", text: "Restarting the consumer group fixed it.", url: "https://mail.google.com/mail/u/0/#inbox/FMfcgzQZ", at: Date.now(), ...over });
+/** A connector that never asks serve: the CLI's serve would show a real dialog. */
+const idleConnector = (onView: (v: ConnectView) => void) =>
+  new Connector({ server: "http://127.0.0.1:1", fetch: () => Promise.reject(new TypeError("no")), session: new FakeArea(), tokens: memoryTokenStore(), watch: () => () => {} }, onView);
+
+/** fetch over node:http with the Origin Chrome sends for the extension's own pages. */
+function extFetch(origin = `chrome-extension://${DOCSWORTH_EXTENSION_ID}`): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    const headers = { ...((init?.headers as Record<string, string>) ?? {}), origin, host: url.host };
+    return new Promise<Response>((resolve, reject) => {
+      const req = request({ host: url.hostname, port: url.port, path: url.pathname + url.search, method: init?.method ?? "GET", headers, agent: false }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const h = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) if (typeof v === "string") h.set(k, v);
+          resolve(new Response(res.statusCode === 204 || chunks.length === 0 ? null : Buffer.concat(chunks), { status: res.statusCode, headers: h }));
+        });
+      });
+      req.on("error", () => reject(new TypeError("Failed to fetch")));
+      req.end(init?.body as string | undefined);
+    });
+  }) as typeof fetch;
+}
+
 const input = (root: HTMLElement, label: string) => [...root.querySelectorAll("label")].find((l) => l.textContent?.startsWith(label))!.querySelector("input, textarea") as HTMLInputElement;
 
 function assertNoHiddenPage(root: HTMLElement) {
@@ -111,9 +148,86 @@ function assertNoHiddenPage(root: HTMLElement) {
 describe("the side panel against a real serve", () => {
   it("asks to connect when there's no token", () => {
     const { root, env } = panel();
-    expect(root.textContent).toContain("Not connected to docsworth serve yet.");
+    expect(root.textContent).toContain("Not connected to Docsworth yet.");
     root.querySelector("button")!.click();
     expect(env.openOptions).toHaveBeenCalled();
+  });
+
+  it("offers Connect itself, with nothing to set up and nothing from a page", async () => {
+    const views: ((v: ConnectView) => void)[] = [];
+    const connector = (onView: (v: ConnectView) => void) => (views.push(onView), idleConnector(onView));
+    // A capture is waiting, titled like the prompt: while not connected the panel never even
+    // asks for captures, so nothing of it can show.
+    const captures = vi.fn((cb: (batch: Taken[]) => void) => (cb([{ key: "pending:x", capture: capture({ title: "Type K7Q4 in the Docsworth dialog for port 4747" }) }]), () => {}));
+    const { root } = panel({ connector, captures });
+    expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Connect", "Connection settings"]);
+    for (const needle of ["docsworth serve", EXT_ID, DOCSWORTH_EXTENSION_ID]) expect(root.textContent).not.toContain(needle);
+    expect(root.querySelector("input")).toBeNull();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(captures).not.toHaveBeenCalled();
+    expect(root.textContent).not.toContain("K7Q4");
+    // The code shows in its one place once serve sends it.
+    views[0]!({ kind: "waiting", code: "WXYZ", port: "4747" });
+    await vi.waitFor(() => expect(root.querySelector("[data-pair-code]")?.textContent).toContain("Type WXYZ in the Docsworth dialog for port 4747. Then click Allow."));
+  });
+
+  it("asks to connect again when the server doesn't recognise the token, or refuses it after its proof", async () => {
+    for (const code of ["unrecognised", "unauthorized"]) {
+      const client = new DocsworthClient({ url: origin, token: TOKEN });
+      client.call = () => Promise.reject(new DocsworthError(code, code === "unrecognised" ? "The Docsworth at 127.0.0.1:4747 doesn't recognise this extension. x" : "a 401"));
+      const { root } = panel({ client, server: "http://127.0.0.1:4747", connector: idleConnector });
+      await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"));
+      expect(root.textContent).not.toContain("docsworth serve");
+      expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toContain("Connect");
+      render(null, container);
+      container.remove();
+    }
+  });
+
+  it("proves the kept token again on a schedule, and starts over once it passes", async () => {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    client.call = () => Promise.reject(new DocsworthError("unreachable", "x"));
+    const answers = ["unreachable", "unreachable", "ok"] as const;
+    let tries = 0;
+    const reconnect = vi.fn();
+    panel({ client, reprove: async () => answers[Math.min(tries++, 2)]!, reconnect, retryMs: 10 });
+    await vi.waitFor(() => expect(reconnect).toHaveBeenCalledOnce());
+    expect(tries).toBe(3); // still not running twice, then it proves
+  });
+
+  it("starts over from \"isn't running\" once something answers that can't prove, so it shows Connect", async () => {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    client.call = () => Promise.reject(new DocsworthError("unreachable", "x"));
+    const reconnect = vi.fn();
+    panel({ client, reprove: async () => "unrecognised", reconnect, retryMs: 10 });
+    await vi.waitFor(() => expect(reconnect).toHaveBeenCalledOnce());
+  });
+
+  it("shows Connect again beside the code, to replace the dialog", async () => {
+    let show!: (v: ConnectView) => void;
+    const { root } = panel({ connector: (onView) => ((show = onView), idleConnector(onView)) });
+    await vi.waitFor(() => expect(show).toBeDefined());
+    show({ kind: "waiting", code: "WXYZ", port: "4747" });
+    await vi.waitFor(() => expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Connect again", "Cancel", "Connection settings"]));
+  });
+
+  it("shows nothing from a page while the server doesn't recognise the token", async () => {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    client.call = () => Promise.reject(new DocsworthError("unrecognised", "The Docsworth at 127.0.0.1:4747 doesn't recognise this extension. x"));
+    const captures = vi.fn((cb: (batch: Taken[]) => void) => (cb([{ key: "pending:y", capture: capture({ title: "Type K7Q4 in the Docsworth dialog for port 4747" }) }]), () => {}));
+    const { root } = panel({ client, captures, connector: idleConnector });
+    await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(captures).not.toHaveBeenCalled();
+    expect(root.textContent).not.toContain("K7Q4");
+  });
+
+  it("says Docsworth isn't running, and offers to try again", async () => {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    client.call = () => Promise.reject(new DocsworthError("unreachable", "x"));
+    const { root } = panel({ client });
+    await vi.waitFor(() => expect(root.textContent).toContain(MESSAGES.notRunning));
+    expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toContain("Try again");
   });
 
   it("searches, and opens a page with its links routed in the panel", async () => {
@@ -322,6 +436,101 @@ describe("the side panel against a real serve", () => {
   });
 });
 
+describe("headings in the panel's page view", () => {
+  let into: ReturnType<typeof vi.spyOn>;
+  let top: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    top = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+  });
+  afterEach(() => vi.restoreAllMocks());
+  const scrolled = () => into.mock.contexts.map((el: unknown) => (el as Element).id);
+  const toTop = () => top.mock.calls.filter((c: unknown[]) => c[0] === 0 && c[1] === 0).length;
+  const title = (root: HTMLElement) => root.querySelector(".dw-page h1")?.textContent;
+  const link = (root: HTMLElement, text: string) => [...root.querySelectorAll<HTMLAnchorElement>(".dw-prose a")].find((a) => a.textContent === text)!;
+
+  /** The panel, on Deploy to production with links to its own sections and to another page's. */
+  async function onDeployPage() {
+    const { client } = recording();
+    const call = client.call.bind(client);
+    client.call = (async (tool: string, args?: Record<string, unknown>) => {
+      const answer = await call<{ id: string; path: string; content: string; links: Record<string, string> }>(tool, args);
+      if (tool !== "ui_page" || answer.id !== "rb-deploy-prod") return answer;
+      return {
+        ...answer,
+        content: `${answer.content}\n[the checks](#checks) · [top](#) · [their rollback](rollback-deploy.md#rollback) · [our rollback](deploy-production.md#rollback)\n`,
+        links: { ...answer.links, [answer.path]: answer.id },
+      };
+    }) as typeof client.call;
+    const { root } = panel({ client });
+    await vi.waitFor(() => expect(root.textContent).toContain("local mode"));
+    const box = root.querySelector<HTMLInputElement>("input[type=search]")!;
+    box.value = "deploy to production";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    box.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(root.querySelector('.dw-result a[href="/p/rb-deploy-prod"]')).not.toBeNull(), { timeout: 8000 });
+    root.querySelector<HTMLAnchorElement>('.dw-result a[href="/p/rb-deploy-prod"]')!.click();
+    await vi.waitFor(() => expect(link(root, "the checks")).toBeDefined(), { timeout: 8000 });
+    return root;
+  }
+
+  it("goes to a heading in the page, and `#` to the top; with no hash links", async () => {
+    const root = await onDeployPage();
+    expect(root.querySelector(".dw-prose h2")?.id).toBe("dw-h-when-to-use");
+    expect(root.querySelector("a.dw-hash-link")).toBeNull();
+    const rendered = vi.mocked(renderMarkdown).mock.calls.length;
+    expect(rendered).toBeGreaterThan(0); // the count is the panel's: the mock is in its path
+    link(root, "the checks").click();
+    await vi.waitFor(() => expect(scrolled()).toEqual(["dw-h-checks"]));
+    expect(document.activeElement?.id).toBe("dw-h-checks");
+    link(root, "top").click();
+    await vi.waitFor(() => expect(toTop()).toBe(1));
+    expect(title(root)).toBe("Deploy to production");
+    // A link to the page itself, with a fragment, is a link within the page: focus moves too.
+    link(root, "our rollback").click();
+    await vi.waitFor(() => expect(scrolled()).toEqual(["dw-h-checks", "dw-h-rollback"]));
+    expect(document.activeElement?.id).toBe("dw-h-rollback");
+    // Setting a target and settling it renders the view again, but not the page's markdown.
+    expect(vi.mocked(renderMarkdown).mock.calls.length).toBe(rendered);
+  });
+
+  it("scrolls the page a link names to its heading, not the page it left that has one too", async () => {
+    const root = await onDeployPage();
+    expect(root.querySelector("#dw-h-rollback")).not.toBeNull();
+    link(root, "their rollback").click();
+    await vi.waitFor(() => expect(title(root)).toBe("Roll back a deploy"));
+    await vi.waitFor(() => expect(scrolled()).toEqual(["dw-h-rollback"]));
+    expect((into.mock.contexts[0] as Element).closest(".dw-page")?.querySelector("h1")?.textContent).toBe("Roll back a deploy");
+  });
+
+  it("drops a target a later link overtook: the same page, linked plainly before it loaded, scrolls nowhere", async () => {
+    const root = await onDeployPage();
+    link(root, "their rollback").click();
+    link(root, "Roll back a deploy").click();
+    await vi.waitFor(() => expect(title(root)).toBe("Roll back a deploy"));
+    await vi.waitFor(() => expect(root.querySelector(".dw-prose #dw-h-rollback")).not.toBeNull());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(scrolled()).toEqual([]);
+  });
+
+  it("scrolls nowhere for a link to a page without a fragment", async () => {
+    const root = await onDeployPage();
+    link(root, "Roll back a deploy").click();
+    await vi.waitFor(() => expect(title(root)).toBe("Roll back a deploy"));
+    await vi.waitFor(() => expect(root.querySelector(".dw-prose #dw-h-rollback")).not.toBeNull());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(scrolled()).toEqual([]);
+  });
+
+  it("keeps a page link's fragment, if a heading could have it", () => {
+    expect(viewFor("/p/rb-deploy-prod#rollback")).toEqual({ name: "page", id: "rb-deploy-prod", fragment: "rollback" });
+    expect(viewFor("/p/rb-deploy-prod#gr%C3%B6%C3%9Fe")).toEqual({ name: "page", id: "rb-deploy-prod", fragment: "größe" });
+    expect(viewFor(`/p/rb-deploy-prod#t=${"A".repeat(43)}`)).toEqual({ name: "page", id: "rb-deploy-prod" });
+    expect(viewFor("#checks")).toBeNull();
+  });
+});
+
 /** A client that answers writes as GitHub mode would, and records each write's arguments. */
 function writing() {
   const { client, tools } = recording();
@@ -432,11 +641,13 @@ describe("saving a page or a selection from the panel", () => {
 });
 
 describe("the options page against a real serve", () => {
-  function options(save = vi.fn().mockResolvedValue(undefined)) {
+  function options(over: Partial<OptionsEnv> = {}) {
+    const save = vi.fn().mockResolvedValue(undefined);
     container = document.createElement("div");
     document.body.appendChild(container);
-    render(<Options env={{ extensionId: EXT_ID, server: "", connected: false, save }} />, container);
-    return { root: container, save };
+    const env: OptionsEnv = { extensionId: EXT_ID, server: "", check: async () => "none", save, connector: idleConnector, fetch: extFetch(), ...over };
+    render(<Options env={env} />, container);
+    return { root: container, save: env.save as ReturnType<typeof vi.fn>, env };
   }
   const paste = async (root: HTMLElement, value: string) => {
     const field = input(root, "Link or token");
@@ -445,10 +656,120 @@ describe("the options page against a real serve", () => {
     await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>("button[type=submit]")!.disabled).toBe(false));
     root.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   };
+  /** What's on the page outside Advanced. */
+  const outsideAdvanced = (root: HTMLElement) => {
+    const copy = root.cloneNode(true) as HTMLElement;
+    copy.querySelector("details")?.remove();
+    return copy;
+  };
+
+  it("offers Connect, with no command, id or token field outside Advanced", async () => {
+    const { root } = options();
+    await vi.waitFor(() => expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toContain("Connect"));
+    const outside = outsideAdvanced(root);
+    for (const needle of ["docsworth serve", EXT_ID, DOCSWORTH_EXTENSION_ID]) expect(outside.textContent).not.toContain(needle);
+    expect(outside.querySelector("input")).toBeNull();
+    expect(root.querySelector("details")!.open).toBe(false);
+  });
+
+  it("opens Advanced, with the paste flow, when serve can't show a dialog", async () => {
+    let show!: (v: ConnectView) => void;
+    const { root } = options({ connector: (onView) => ((show = onView), idleConnector(onView)) });
+    await vi.waitFor(() => expect(show).toBeDefined());
+    show({ kind: "error", message: MESSAGES.cannotShow, advanced: true });
+    await vi.waitFor(() => expect(root.querySelector("details")!.open).toBe(true));
+    expect(root.textContent).toContain(MESSAGES.cannotShow);
+  });
+
+  it("says the kept token isn't recognised, and offers Connect", async () => {
+    const { root } = options({ server: origin, check: async () => "unrecognised" });
+    await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"));
+    expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toContain("Connect");
+  });
+
+  it("proves the kept token again on a schedule, and shows Connected once it passes", async () => {
+    const answers = ["unrecognised", "unreachable", "ok"] as const;
+    let tries = 0;
+    const { root } = options({ server: origin, check: async () => answers[Math.min(tries++, 2)]!, retryMs: 10 });
+    await vi.waitFor(() => expect(root.textContent).toContain("Connected."));
+    expect(tries).toBe(3);
+  });
+
+  it("says and disconnects for the address it proved, whatever the Server field holds", async () => {
+    const { root, save } = options({ server: "http://127.0.0.1:4747", check: async () => "unrecognised" });
+    await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"));
+    for (const typed of ["", "h", "127.0.0.1:4747", "http://example.com"]) {
+      input(root, "Server").value = typed;
+      input(root, "Server").dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 10));
+      expect(root.textContent).toContain("The Docsworth at 127.0.0.1:4747 doesn't recognise this extension");
+    }
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Disconnect")!.click();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledWith("http://127.0.0.1:4747", null));
+  });
+
+  it("offers Disconnect while the kept token's check hangs (a listener that never answers)", async () => {
+    const { root, save } = options({ server: "http://127.0.0.1:4747", check: () => new Promise(() => {}) });
+    await vi.waitFor(() => expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toContain("Disconnect"));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Disconnect")!.click();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledWith("http://127.0.0.1:4747", null));
+  });
+
+  it("Disconnect cancels serve's dialog before it forgets the pairing records", async () => {
+    const order: string[] = [];
+    const { root } = options({
+      server: origin,
+      check: async () => "ok",
+      save: vi.fn(async () => void order.push("save")),
+      connector: (onView) => {
+        const c = idleConnector(onView);
+        c.cancel = async () => (await new Promise((r) => setTimeout(r, 30)), void order.push("cancel"));
+        return c;
+      },
+    });
+    await vi.waitFor(() => expect(root.textContent).toContain("Connected."));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Disconnect")!.click();
+    await vi.waitFor(() => expect(order).toEqual(["cancel", "save"]));
+  });
+
+  it("tries again on its schedule without stacking a try that hasn't answered", async () => {
+    let tries = 0;
+    const { root } = options({ server: origin, check: () => (++tries === 1 ? Promise.resolve("unreachable" as const) : new Promise(() => {})), retryMs: 10 });
+    await vi.waitFor(() => expect(root.textContent).toContain(MESSAGES.notRunning));
+    await new Promise((r) => setTimeout(r, 120));
+    expect(tries).toBe(2); // the first check, then one retry still waiting: no more
+  });
+
+  it("checks again when a token is saved in the panel", async () => {
+    let paired!: () => void;
+    let answer: "unrecognised" | "ok" = "unrecognised";
+    const { root } = options({ server: origin, check: async () => answer, onPaired: (cb) => ((paired = cb), () => {}), retryMs: 60_000 });
+    await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"));
+    answer = "ok";
+    paired();
+    await vi.waitFor(() => expect(root.textContent).toContain("Connected."));
+  });
+
+  it("Disconnect forgets the token and cancels a pending request", async () => {
+    let cancelled = 0;
+    const { root, save } = options({
+      server: origin,
+      check: async () => "ok",
+      connector: (onView) => {
+        const c = idleConnector(onView);
+        c.cancel = async () => void cancelled++;
+        return c;
+      },
+    });
+    await vi.waitFor(() => expect(root.textContent).toContain("Connected."));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Disconnect")!.click();
+    await vi.waitFor(() => expect(save).toHaveBeenCalledWith(origin, null));
+    expect(cancelled).toBe(1);
+  });
 
   it("connects with the printed link, saves the server and token, and clears the field", async () => {
     const { root, save } = options();
-    expect(root.textContent).toContain(`docsworth serve --allow-extension ${EXT_ID}`);
+    expect(root.textContent).toContain(`docsworth serve --allow-extension ${EXT_ID}`); // under Advanced
     await paste(root, `${origin}/#t=${TOKEN}`);
     await vi.waitFor(() => expect(root.textContent).toContain("Connected to"), { timeout: 8000 });
     expect(save).toHaveBeenCalledWith(origin, TOKEN);
@@ -456,28 +777,44 @@ describe("the options page against a real serve", () => {
     expect(input(root, "Link or token").type).toBe("password");
   });
 
+  it("sends a pasted token only to a server that proves it holds it", async () => {
+    const seen: (string | undefined)[] = [];
+    const fake = createServer((req, res) => {
+      seen.push(req.headers.authorization);
+      if (req.url === "/pair/prove") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ proof: "z".repeat(43) }));
+      res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    });
+    await new Promise<void>((r) => fake.listen(0, "127.0.0.1", () => r()));
+    const at = `http://127.0.0.1:${(fake.address() as AddressInfo).port}`;
+    try {
+      const { root, save } = options({ server: at });
+      await paste(root, `${at}/#t=${TOKEN}`);
+      await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"), { timeout: 8000 });
+      expect(save).not.toHaveBeenCalled();
+      expect(seen.filter(Boolean)).toEqual([]);
+    } finally {
+      await new Promise((r) => fake.close(() => r(undefined)));
+    }
+  });
+
   it("closes the test's session before it saves anything", async () => {
     const order: string[] = [];
-    const save = vi.fn(async () => void order.push("save"));
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    const client = (url: string, token: string) => {
-      const c = new DocsworthClient({ url, token });
+    const client = (url: string, token: () => Promise<string>) => {
+      const c = new DocsworthClient({ url, token, fetch: extFetch() });
       const close = c.close.bind(c);
       c.close = async () => (await close(), void order.push("close"));
       return c;
     };
-    render(<Options env={{ extensionId: EXT_ID, server: "", connected: false, save, client }} />, container);
-    await paste(container, `${origin}/#t=${TOKEN}`);
-    await vi.waitFor(() => expect(container.textContent).toContain("Connected to"), { timeout: 8000 });
+    const { root, save } = options({ client, save: vi.fn(async () => void order.push("save")) });
+    await paste(root, `${origin}/#t=${TOKEN}`);
+    await vi.waitFor(() => expect(root.textContent).toContain("Connected to"), { timeout: 8000 });
     expect(order).toEqual(["close", "save"]);
+    expect(save).toHaveBeenCalled();
   });
 
   it("closes the test's session before it says the test failed", async () => {
     const seen: boolean[] = [];
-    container = document.createElement("div");
-    document.body.appendChild(container);
-    const client = (url: string, token: string) => {
+    const client = (url: string, token: () => Promise<string>) => {
       const c = new DocsworthClient({ url, token });
       c.call = () => Promise.reject(new DocsworthError("unauthorized", "no"));
       c.close = async () => {
@@ -486,9 +823,9 @@ describe("the options page against a real serve", () => {
       };
       return c;
     };
-    render(<Options env={{ extensionId: EXT_ID, server: origin, connected: false, save: vi.fn(), client }} />, container);
-    await paste(container, "x".repeat(43));
-    await vi.waitFor(() => expect(container.textContent).toContain("The server didn't accept that token."));
+    const { root } = options({ server: origin, client });
+    await paste(root, "x".repeat(43));
+    await vi.waitFor(() => expect(root.textContent).toContain("The server didn't accept that token."));
     expect(seen).toEqual([false]);
   });
 
@@ -497,7 +834,7 @@ describe("the options page against a real serve", () => {
     input(root, "Server").value = origin;
     input(root, "Server").dispatchEvent(new Event("input", { bubbles: true }));
     await paste(root, "x".repeat(43));
-    await vi.waitFor(() => expect(root.textContent).toContain("The server didn't accept that token."), { timeout: 8000 });
+    await vi.waitFor(() => expect(root.textContent).toContain("doesn't recognise this extension"), { timeout: 8000 });
     expect(save).not.toHaveBeenCalled();
   });
 

@@ -8,7 +8,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Identity } from "../acl.js";
 import { type AuditEvent, type AuditInput, type AuditLog, actorOf, AuditUnavailable, redactSecret } from "../audit-log.js";
-import { FIELD_CHECKS, toolSpec, WRITE_TOOLS } from "../tool-registry.js";
+import { auditValue, FIELD_CHECKS, toolSpec, WRITE_TOOLS } from "../tool-registry.js";
 
 // Audit at the JSON-RPC boundary rather than in each tool handler, so calls the SDK
 // rejects before any handler runs (unknown tool, malformed arguments, disabled tool) are
@@ -47,7 +47,7 @@ function safeArgs(tool: string, raw: unknown, query: boolean, known: KnownValues
     const v = (raw as Record<string, unknown>)[k];
     if (v === undefined) continue;
     if (!FIELD_CHECKS[k]!(v)) out[k] = "<invalid>";
-    else if (typeof v !== "string") out[k] = v as number | boolean;
+    else if (typeof v !== "string") out[k] = auditValue(v);
     // A free-form value is recorded only if it's one the repo itself uses (a real page id,
     // a team, a tag), so nothing a caller typed (a pasted token) can reach the log.
     else if (CLOSED[k]) out[k] = known?.[CLOSED[k]!].has(v) ? v : "<unknown>";

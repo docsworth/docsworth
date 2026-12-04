@@ -1,6 +1,9 @@
+import type { ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import { stringify } from "yaml";
 import type { Identity } from "../src/core/acl.js";
 import { loadRepo, type Repo } from "../src/core/repo.js";
@@ -8,6 +11,35 @@ import { loadRepo, type Repo } from "../src/core/repo.js";
 /** Pinned clock for every SLA-dependent test (AGENTS.md: tests never use real time). */
 export const NOW = new Date("2026-11-02T12:00:00Z");
 export const ACME = "examples/acme";
+/**
+ * How long a test waits for an edit to reach a call of a watching loader: its watcher's report, or
+ * else the stat sweep's, WATCH_SWEEP_MS after the last. The claim is that it arrives, not how
+ * soon: macOS delivered a report 14.7 s late on a machine busy with file events (FSEvents at a
+ * full core, 2026-11-29), or never.
+ */
+export const WATCH_EVENT_MS = 30_000;
+
+/**
+ * How long a test waits for a new watcher's first report. Nothing says when its stream starts,
+ * and a write before then is never reported: with fseventsd busy, new streams reported their
+ * first write 1.3 to 89 s after watch(), at loads of 6 to 20 (2026-12-02). A dead watcher never
+ * reports.
+ */
+export const WATCH_START_MS = 120_000;
+
+/**
+ * Rewrite a file the loader doesn't read, under `dir`, until the watcher there has reported a
+ * change (`live`), up to WATCH_START_MS: a write before its stream runs isn't reported, and on a
+ * machine busy with file events some after it aren't either.
+ */
+export async function untilReported(dir: string, live: () => boolean): Promise<void> {
+  const end = Date.now() + WATCH_START_MS;
+  while (!live()) {
+    if (Date.now() > end) throw new Error(`the watcher on ${dir} reported none of ${WATCH_START_MS} ms of writes`);
+    writeFileSync(join(dir, ".watch-probe"), String(Date.now()));
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
 
 export const BASE_FM = {
   title: "A page",
@@ -65,4 +97,93 @@ export function acmeOnGitHub(repo = "acme/knowledge"): { root: string; cleanup: 
 /** An identity source that always answers with the same identity (no GitHub). */
 export function fixedIdentity(identity: Identity) {
   return { get: async () => identity, fresh: async () => identity, github: null };
+}
+
+/**
+ * Milliseconds on this thread's own CPU clock where Node has one (22.19+), else the wall clock
+ * (CI's Node 22.12). Another process's load moves the wall clock and not this one: on a shared
+ * machine, timed one after the other, the 1 MB references case read 1.4× to 4.6× prose by the
+ * wall clock (6.6× once, failing at 4.5×) and 2.7× to 3.2× by this one, under every load tried;
+ * and at a load of 120, the 64 KB mirror cases that floor at 150 ms and 250 ms took 98 to 274 ms
+ * by the wall clock, 21 to 69 ms by this one.
+ */
+export const threadMs: () => number =
+  typeof process.threadCpuUsage === "function"
+    ? () => {
+        const { user, system } = process.threadCpuUsage();
+        return (user + system) / 1000;
+      }
+    : () => performance.now();
+
+/**
+ * The best of up to three runs of `run` on each of `texts`, by `clock`, the texts taken in turns
+ * (each once, then each again): an input-size check holds a hostile text's time against prose
+ * of the same size, and taken one text after another, a stretch of load could fall on every run
+ * of one and none of the other. Every text runs in each round, so they stay in turns; the rounds
+ * stop once every text has had a run under 50 ms.
+ */
+export function bestInTurns<T extends string[]>(run: (text: string) => unknown, texts: [...T], clock = threadMs): { [K in keyof T]: number } {
+  const ms = texts.map(() => Infinity);
+  for (let i = 0; i < 3 && ms.some((m) => m >= 50); i++) {
+    texts.forEach((text, k) => {
+      const t0 = clock();
+      run(text);
+      ms[k] = Math.min(ms[k]!, clock() - t0);
+    });
+  }
+  return ms as { [K in keyof T]: number };
+}
+
+/**
+ * Polls `ok` until it holds or `ms` pass, and says which, so a test fails on its assertion
+ * rather than its timeout. The default is long: a loaded machine is slow to start node and to
+ * close an fs watcher (seconds, with fseventsd busy), and the wait costs nothing on a pass.
+ */
+export async function until(ok: () => boolean, ms = 60_000): Promise<boolean> {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (ok()) return true;
+  return ok();
+}
+
+/** How a child process ended, or "still running" after `ms`, rather than a test timeout. */
+export function exitOf(child: ChildProcess, ms = 60_000): Promise<{ code: number | null; signal: NodeJS.Signals | null } | "still running"> {
+  return new Promise((done) => {
+    if (child.exitCode !== null || child.signalCode !== null) return done({ code: child.exitCode, signal: child.signalCode });
+    const timer = setTimeout(() => done("still running"), ms);
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      done({ code, signal });
+    });
+  });
+}
+
+/** A child process stand-in: what was spawned, and what it was sent. */
+export function fakeSpawn() {
+  const calls: { command: string; args: readonly string[]; stdin: string; child: FakeChild }[] = [];
+  const spawn = ((command: string, args: readonly string[]) => {
+    const child = new FakeChild();
+    const call = { command, args, stdin: "", child };
+    child.stdin.on("data", (d: Buffer) => (call.stdin += d.toString()));
+    calls.push(call);
+    return child;
+  }) as unknown as typeof import("node:child_process").spawn;
+  return { spawn, calls };
+}
+
+export class FakeChild extends EventEmitter {
+  stdin = new PassThrough();
+  stdout = new PassThrough();
+  stderr = new PassThrough();
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  killed: string[] = [];
+  kill(signal: NodeJS.Signals) {
+    this.killed.push(signal);
+    return true;
+  }
+  finish(code: number | null, out = "", err = "") {
+    this.stdout.end(out);
+    this.stderr.end(err);
+    this.exitCode = code;
+    setImmediate(() => this.emit("close", code, code === null ? "SIGTERM" : null));
+  }
 }

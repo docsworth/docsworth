@@ -46,6 +46,9 @@ describe("propose_edit: R13 PR-only writes", () => {
     expect(gh.file(DEPLOY, r.branch)).toContain("for at least 45 minutes");
     expect(gh.pulls[0]).toMatchObject({ head: r.branch, base: "main", title: "Proposed edit: Deploy to production" });
     expect(gh.pulls[0]?.body).toMatch(/Staging soak time[\s\S]*on behalf of @alice/);
+    // Neutral, as in draft_page: a person in the web app may have written the reason, and
+    // the server can't tell who did.
+    expect(gh.pulls[0]?.body).toContain("\n**Reason given:**\n\nStaging soak time was raised to 45 minutes in October.\n");
   });
 
   it("puts to exactly the branch it created", async () => {

@@ -1,6 +1,6 @@
 import type { AuditEvent } from "./audit-log.js";
 import { POLICY_TOOLS } from "./config.js";
-import { PAGE_TYPES } from "./schema.js";
+import { EDITABLE_FIELDS, PAGE_TYPES } from "./schema.js";
 
 // Every MCP tool, once. The server registers from it, the policy and audit log read it:
 // which tools write, which `policy.tools` entry each answers to, what the audit log may
@@ -50,7 +50,18 @@ export const FIELD_CHECKS: Readonly<Record<string, (v: unknown) => boolean>> = {
   list_limit: (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1000,
   snippets: (v) => v === "markdown" || v === "text",
   pr_number: (v) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 1e9,
+  // propose_edit's: an object of the five fields, recorded as their names (auditValue).
+  frontmatter: (v) =>
+    Boolean(v) && typeof v === "object" && !Array.isArray(v) && Object.keys(v as object).length > 0 && Object.keys(v as object).every((k) => (EDITABLE_FIELDS as readonly string[]).includes(k)),
 };
+
+/**
+ * What the audit log records of an argument that passed its check: a value as it is, but an
+ * object by its keys alone. `frontmatter`'s values are page text a caller typed.
+ */
+export function auditValue(v: unknown): string | number | boolean {
+  return v && typeof v === "object" ? Object.keys(v).sort().join(",") : (v as string | number | boolean);
+}
 
 const ids = (xs: unknown) => (Array.isArray(xs) ? xs.map((x: Structured) => String(x?.id)) : []);
 const prUrl = (sc: Structured): Returned => (typeof sc.pr_url === "string" ? { pr_url: sc.pr_url } : {});
@@ -83,7 +94,7 @@ export const TOOLS: readonly ToolSpec[] = [
     returned: (sc) => ({ returned: [...(sc.index ? [String(sc.index.id)] : []), ...ids(sc.pages)] }),
   },
   { name: "stale", surface: "all", write: false, policy: "stale", auditFields: ["owner_team"], returned: (sc) => ({ returned: ids(sc.pages) }) },
-  { name: "propose_edit", surface: "all", write: true, policy: "propose_edit", auditFields: ["id", "draft", "polish"], returned: prUrl },
+  { name: "propose_edit", surface: "all", write: true, policy: "propose_edit", auditFields: ["id", "draft", "polish", "frontmatter"], returned: prUrl },
   { name: "verify", surface: "all", write: true, policy: "verify", auditFields: ["id"], returned: prUrl },
   // The new page's id is the server's (random), so the intent can't name it: it is
   // recorded from the successful response only.

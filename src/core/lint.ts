@@ -2,11 +2,13 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
 import { matchRule } from "./codeowners.js";
-import { CONFIG_PATH } from "./config.js";
+import { type Config, CONFIG_PATH } from "./config.js";
 import { pageStatus } from "./gate.js";
+import { type GitHubClient, GitHubError } from "./github.js";
 import { EXTERNAL, linkFault, linkPath, pageLinks, shownPath, siteRoute } from "./links.js";
 import { printable } from "./printable.js";
 import type { Repo } from "./repo.js";
+import { tokenApi, urlForError } from "./url.js";
 
 export type Severity = "error" | "warning";
 export interface Diagnostic {
@@ -160,4 +162,95 @@ export function formatDiagnostics(result: LintResult): string {
   const lines = result.diagnostics.map((d) => `${printable(d.path)}: ${d.severity} [${d.rule}] ${printable(d.message)}`);
   lines.push(`${result.pages} pages, ${result.errors} errors, ${result.warnings} warnings`);
   return lines.join("\n");
+}
+
+/** `result` with `extra` added, and counted. */
+export function withDiagnostics(result: LintResult, extra: Diagnostic[]): LintResult {
+  const errors = result.errors + extra.filter((d) => d.severity === "error").length;
+  return { ...result, diagnostics: [...result.diagnostics, ...extra], errors, warnings: result.diagnostics.length + extra.length - errors };
+}
+
+/**
+ * The API lint may send a token to, to ask about teams: DOCSWORTH_GITHUB_API_URL, else
+ * github.com's. Not another one only the config's github.api_url names: lint runs on branches
+ * under review, and a branch's config mustn't choose where the reviewer's token goes.
+ */
+export function teamsApi(config: Config, env: NodeJS.ProcessEnv = process.env): { url: string } | { why: string } {
+  const url = tokenApi(config.github.api_url, env);
+  if (url) return { url };
+  return { why: `the config's github.api_url, ${urlForError(config.github.api_url!)}, isn't github.com's API, and lint sends a token only there or to DOCSWORTH_GITHUB_API_URL: set DOCSWORTH_GITHUB_API_URL to the config's github.api_url to check the teams there` };
+}
+
+/**
+ * GitHub mode only: the CODEOWNERS teams GitHub would ignore. It assigns a code owner only
+ * from a team that exists, is visible, and can write to the repo; otherwise no one's review
+ * is asked for on that team's pages, and nothing says so (dogfood finding 11). One list of
+ * the org's teams, from a member's token, settles which exist; then each team's permission.
+ * What GitHub confirms is an error. What it can't be asked is one warning, never a failure:
+ * no token, a token without read:org, a non-member's, an API only the config names (`noClient`
+ * says which, when there's no client for a reason other than no token), or no answer.
+ */
+export async function lintTeams(repo: Repo, github: GitHubClient | null, noClient?: string): Promise<Diagnostic[]> {
+  const slug = repo.config.github.repo;
+  const org = repo.config.github.org;
+  const path = repo.codeowners.path ?? "CODEOWNERS";
+  // The teams of the org on the rules that own a page (the last match, as GitHub applies them),
+  // and the config and CODEOWNERS themselves: a code repo's other teams are someone else's.
+  const owned = [...repo.pages.map((p) => p.path), ...repo.invalid.map((p) => p.path), CONFIG_PATH, path];
+  const rules = [...new Set(owned.map((p) => matchRule(repo.codeowners, p)).filter((r) => r !== null))].sort((a, b) => a.line - b.line);
+  const firstLine = new Map<string, number>(); // team → the first such CODEOWNERS line naming it
+  for (const rule of rules)
+    for (const o of rule.owners) if (o.kind === "team" && o.org === org && !firstLine.has(o.team!)) firstLine.set(o.team!, rule.line);
+  if (!slug || firstLine.size === 0) return [];
+
+  const unchecked = (why: string): Diagnostic[] => [{ severity: "warning", path, rule: "teams-unchecked", message: `couldn't ask GitHub about the CODEOWNERS teams (${why}); \`lint --offline\` skips this` }];
+  if (!github) return unchecked(noClient ?? "no GitHub token: set GITHUB_TOKEN or GH_TOKEN, or run `gh auth login`");
+  const said = (err: unknown) => (err instanceof GitHubError && err.status ? `GitHub said ${err.status}` : (err as Error).message);
+
+  let teams: { slug: string; privacy?: string }[];
+  try {
+    teams = await github.paginate(`/orgs/${encodeURIComponent(org)}/teams`);
+  } catch (err) {
+    if (!(err instanceof GitHubError) || (err.status !== 403 && err.status !== 404) || err.rateLimited) return unchecked(err instanceof GitHubError ? err.message : said(err));
+    // A user account has no teams, and GitHub has no org of that name: which, if either?
+    let kind: unknown;
+    try {
+      kind = (await github.request<{ type?: unknown }>("GET", `/users/${encodeURIComponent(org)}`)).data?.type;
+    } catch (inner) {
+      if (inner instanceof GitHubError && inner.status === 404)
+        return [{ severity: "error", path: CONFIG_PATH, rule: "github-org", message: `GitHub has no account named ${org}, so GitHub assigns no CODEOWNERS team of it; use local mode (no github.repo), or a repo an organization owns` }];
+      return unchecked(said(inner));
+    }
+    if (kind === "User")
+      return [{ severity: "error", path: CONFIG_PATH, rule: "github-org", message: `github.org ${org} is a GitHub user account, which has no teams, so GitHub assigns no CODEOWNERS team of it; use local mode (no github.repo), or a repo an organization owns` }];
+    return unchecked(`GitHub said ${err.status} listing ${org}'s teams: ${err.message.replace(/^GitHub GET \S+ → \d+: /, "")}; a token of a member of ${org} with read:org can`);
+  }
+  // An org with no teams is rarer than a token that sees none of them.
+  if (teams.length === 0) return unchecked(`GitHub listed no teams in ${org}: a token that can't see them, or an org with none`);
+  // A team's 404 below means "no access" only if this token can see the repo.
+  try {
+    await github.getRepo(slug);
+  } catch (err) {
+    return unchecked(`no access to ${slug} with this token: ${said(err)}`);
+  }
+
+  const shown = new Map(teams.map((t) => [t.slug.toLowerCase(), t]));
+  const out: Diagnostic[] = [];
+  const err = (rule: string, line: number, message: string) => out.push({ severity: "error", path, rule, message: `line ${line}: ${message}` });
+  for (const [team, line] of firstLine) {
+    const t = shown.get(team);
+    if (!t) err("team-missing", line, `@${org}/${team} isn't a team in ${org} that GitHub shows (no such team, or a secret one), so GitHub assigns no code owner from it; create it, fix the name, or make it visible`);
+    else if (t.privacy === "secret") err("team-secret", line, `@${org}/${team} is a secret team, and GitHub assigns code owners only from visible ones; make it visible`);
+    else {
+      let push: boolean | null;
+      try {
+        push = await github.teamCanPush(org, team, slug);
+      } catch (e) {
+        return [...out, ...unchecked(`${said(e)} on @${org}/${team}'s access to ${slug}`)];
+      }
+      if (push === false) err("team-no-write", line, `@${org}/${team} can read ${slug} but not write to it, so GitHub assigns no code owner from it; give it write access`);
+      if (push === null) err("team-no-write", line, `@${org}/${team} has no access to ${slug}, so GitHub assigns no code owner from it; give it write access`);
+    }
+  }
+  return out;
 }

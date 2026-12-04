@@ -7,10 +7,10 @@ name: knowledge
 
 on:
   pull_request:
-    paths: ["knowledge/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"]
+    paths: ["__KNOWLEDGE_ROOT__/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"]
   push:
     branches: [main]
-    paths: ["knowledge/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"]
+    paths: ["__KNOWLEDGE_ROOT__/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"]
 
 permissions:
   contents: read

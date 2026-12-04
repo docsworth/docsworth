@@ -8,6 +8,7 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: false,
     sourcemap: false,
+    license: { fileName: ".vite/license-gmail.json" },
     lib: { entry: "src/content/gmail.ts", formats: ["iife"], name: "docsworthGmail", fileName: () => "gmail.js" },
   },
 });

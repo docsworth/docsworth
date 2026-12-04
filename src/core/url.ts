@@ -18,6 +18,32 @@ export function insecureUrl(raw: string): string | null {
   return "must use https:// (plain http is allowed only on loopback), since the token is sent to it";
 }
 
+/** github.com's REST API. */
+export const GITHUB_API = "https://api.github.com";
+
+/**
+ * Whether `raw` names github.com's REST API. Only a yes or no: a token then goes to
+ * GITHUB_API itself, never to `raw`.
+ */
+export function isGithubApi(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.host === "api.github.com";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The GitHub API a token may go to: DOCSWORTH_GITHUB_API_URL, else github.com's. Null when the
+ * config's github.api_url names another: the config is read from the working tree, a branch
+ * under review included, and a branch's config mustn't choose where the user's token goes.
+ */
+export function tokenApi(configured: string | undefined, env: NodeJS.ProcessEnv = process.env): string | null {
+  if (env.DOCSWORTH_GITHUB_API_URL) return env.DOCSWORTH_GITHUB_API_URL;
+  return configured && !isGithubApi(configured) ? null : GITHUB_API;
+}
+
 /** A URL for an error message: scheme and host only, never a path, user or password. */
 export function urlForError(raw: string): string {
   try {

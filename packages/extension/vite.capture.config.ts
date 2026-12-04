@@ -9,6 +9,7 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: false,
     sourcemap: false,
+    license: { fileName: ".vite/license-capture.json" },
     lib: { entry: "src/extract/main.ts", formats: ["iife"], name: "docsworthCaptureScript", fileName: () => "capture.js" },
   },
 });

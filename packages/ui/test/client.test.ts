@@ -273,3 +273,29 @@ describe("DocsworthClient", () => {
   });
 });
 
+describe("a token resolver", () => {
+  it("is asked for the token before every request, the close's DELETE included", async () => {
+    const s = fakeServer({ "tools/call": (b) => toolResult(b.id, { structuredContent: { ok: true } }) });
+    let asked = 0;
+    const c = new DocsworthClient({ url: "http://127.0.0.1:4747", token: async () => `tok${++asked}`, fetch: s.fetchImpl });
+    await c.call("ui_overview");
+    await c.call("ui_graph");
+    await c.close();
+    // initialize, notifications/initialized, two calls, and the DELETE: five requests, five asks.
+    expect(s.seen.map((x) => x.method)).toEqual(["initialize", "notifications/initialized", "tools/call", "tools/call", "DELETE"]);
+    expect(s.seen.map((x) => x.headers.authorization)).toEqual(["Bearer tok1", "Bearer tok2", "Bearer tok3", "Bearer tok4", "Bearer tok5"]);
+  });
+
+  it("sends nothing when it throws, and its error reaches the caller as itself", async () => {
+    const s = fakeServer({ "tools/call": (b) => toolResult(b.id, { structuredContent: { ok: true } }) });
+    const c = new DocsworthClient({
+      url: "http://127.0.0.1:4747",
+      token: async () => {
+        throw new DocsworthError("unrecognised", "the server didn't prove it holds this token");
+      },
+      fetch: s.fetchImpl,
+    });
+    await expect(c.call("ui_overview")).rejects.toMatchObject({ code: "unrecognised" });
+    expect(s.seen).toEqual([]);
+  });
+});

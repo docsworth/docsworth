@@ -1,15 +1,20 @@
 // @vitest-environment node
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { copyAcme } from "../../../test/helpers.js";
+import { LOCAL_IDENTITY } from "../../../src/core/identity.js";
+import { DOCSWORTH_EXTENSION_ID } from "../../../src/core/serve/auth.js";
+import type { Ask, DialogResult } from "../../../src/core/serve/dialog.js";
+import { type Serving, startServer } from "../../../src/core/serve/server.js";
+import { copyAcme, fixedIdentity, NOW } from "../../../test/helpers.js";
 import { PENDING_TTL_MS } from "../src/contract.js";
 import { Chrome, findChrome, until } from "./cdp.js";
 
 // R15 and the handoff, in a real Chrome: the built extension, a fresh profile, and the real
-// `docsworth serve` allowing the extension's origin. A Gmail-shaped fixture is served at
+// `docsworth serve` (in-process, with its dialog answered by this test, which reads the code
+// from the options page as a person would). The extension connects by its Connect button. A Gmail-shaped fixture is served at
 // https://mail.google.com by request interception, so this proves the extension's mechanics
 // against Gmail's origin, not that live Gmail still has the fixture's markup (README.md's
 // Gmail checklist is for that). A nonce made here reaches the panel only by the real path:
@@ -30,7 +35,14 @@ const ARTICLE = readFileSync(join(EXT, "test/fixtures/article.html"), "utf8").re
 
 describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
   let chrome: Chrome;
-  let serve: ChildProcess;
+  let serve: Serving;
+  const dialogs: ((r: DialogResult) => void)[] = [];
+  const ask: Ask = () => {
+    let answer!: (r: DialogResult) => void;
+    const done = new Promise<DialogResult>((r) => (answer = r));
+    dialogs.push(answer);
+    return { done, kill: () => undefined };
+  };
   let acme: ReturnType<typeof copyAcme>;
   let extId = "";
   let origin = "";
@@ -46,31 +58,38 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     chrome = Chrome.launch(CHROME!);
     // A cold Chrome on a CI runner took more than the default 20 s to answer this once.
     extId = (await chrome.send("Extensions.loadUnpacked", { path: join(EXT, "dist") }, undefined, 60_000)).id;
+    expect(extId).toBe(DOCSWORTH_EXTENSION_ID); // the manifest's key pins it
 
     acme = copyAcme();
-    serve = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "serve", acme.root, "--port", "0", "--allow-extension", extId], {
-      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", XDG_STATE_HOME: process.env.XDG_STATE_HOME ?? "", DOCSWORTH_NO_GH_CLI: "1" },
-      stdio: ["ignore", "ignore", "pipe"],
+    token = randomBytes(32).toString("base64url");
+    serve = await startServer({
+      root: acme.root,
+      identity: fixedIdentity(LOCAL_IDENTITY),
+      who: LOCAL_IDENTITY,
+      audit: null,
+      includeQueries: false,
+      now: () => NOW,
+      port: 0,
+      token,
+      extensions: new Set(), // the pinned id needs no --allow-extension
+      webRoot: null,
+      log: () => {},
+      pairing: { ask, label: "acme" },
     });
-    const url = await new Promise<URL>((done, fail) => {
-      let err = "";
-      serve.stderr!.on("data", (d: Buffer) => {
-        err += d;
-        const m = / at (http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{43})\n/.exec(err);
-        if (m) done(new URL(m[1]!));
-      });
-      serve.on("exit", (code) => fail(new Error(`serve exited ${code}: ${err}`)));
-    });
-    origin = url.origin;
-    token = url.hash.slice(3);
+    origin = `http://127.0.0.1:${serve.port}`;
 
-    // Connect the extension as its options page would: the address to local, the token to session.
-    const sw = await until("the extension's worker", async () => (await chrome.targets()).find((t) => t.type === "service_worker" && t.url === `chrome-extension://${extId}/background.js`));
-    worker = await chrome.attach(sw.targetId);
-    // A worker that has only just started can answer before its extension APIs are bound
-    // ("chrome is not defined", seen once in CI): wait for them.
-    await until("the worker's chrome.storage", async () => ((await chrome.eval<boolean>(worker, "typeof chrome !== 'undefined' && !!chrome.storage")) ? true : undefined));
-    await chrome.eval(worker, `chrome.storage.local.set({ server: ${JSON.stringify(origin)} }).then(() => chrome.storage.session.set({ token: ${JSON.stringify(token)} }))`);
+    worker = await attachWorker();
+    // The server's address, as Advanced would save it (it isn't a secret); then Connect.
+    await chrome.eval(worker, `chrome.storage.local.set({ server: ${JSON.stringify(origin)} })`);
+    const options = await openPage("options.html");
+    await until("the Connect button", async () => ((await chrome.eval<boolean>(options, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Connect')")) ? true : undefined));
+    await chrome.eval(options, "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Connect').click()");
+    const code = await until("the code", async () => (await chrome.eval<string | null>(options, "document.querySelector('[data-pair-code] strong')?.textContent ?? null")) ?? undefined);
+    expect(code).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/);
+    expect(dialogs).toHaveLength(1);
+    dialogs[0]!({ exitCode: 0, stdout: `Allow\nfalse\n${code}\n`, stderr: "" }); // the person types it and clicks Allow
+    await until("connected", async () => ((await chrome.eval<string>(options, "document.body.innerText")).includes("Connected.") ? true : undefined), 15_000);
+    await chrome.send("Target.closeTarget", { targetId: optionsTarget });
 
     // The Gmail-shaped page, served at Gmail's origin.
     const { targetId } = await chrome.send("Target.createTarget", { url: "about:blank" });
@@ -91,17 +110,59 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
 
   afterAll(async () => {
     await chrome?.close();
-    if (serve && serve.exitCode === null) {
-      await new Promise<void>((r) => {
-        serve.once("exit", () => r());
-        serve.kill("SIGTERM");
-      });
-    }
+    await serve?.close();
     acme?.cleanup();
   });
 
+  async function attachWorker() {
+    const sw = await until("the extension's worker", async () => (await chrome.targets()).find((t) => t.type === "service_worker" && t.url === `chrome-extension://${extId}/background.js`));
+    const w = await chrome.attach(sw.targetId);
+    // A worker that has only just started can answer before its extension APIs are bound
+    // ("chrome is not defined", seen once in CI): wait for them.
+    await until("the worker's chrome.storage", async () => ((await chrome.eval<boolean>(w, "typeof chrome !== 'undefined' && !!chrome.storage")) ? true : undefined));
+    return w;
+  }
+  let optionsTarget = "";
+  /** One of the extension's pages, in a tab. */
+  async function openPage(file: string) {
+    const { targetId } = await chrome.send("Target.createTarget", { url: `chrome-extension://${extId}/${file}` });
+    if (file === "options.html") optionsTarget = targetId;
+    const session = await chrome.attach(targetId);
+    await until(`${file} loaded`, async () => ((await chrome.eval<string>(session, "document.readyState").catch(() => "")) === "complete" ? true : undefined));
+    return session;
+  }
+
   const panelTargets = async () => (await chrome.targets()).filter((t) => t.url === `chrome-extension://${extId}/sidepanel.html`);
   const sessionKeys = async () => Object.keys(await chrome.eval<Record<string, unknown>>(worker, "chrome.storage.session.get(null)"));
+
+  it("ships the license notices of what its clean build bundles", () => {
+    // The dist Chrome loaded, built clean above. Rolldown's module lists for its three builds
+    // (2026-11-28): Preact and commonmark (with entities and mdurl) in the pages, Readability and
+    // Turndown in capture.js, nothing in gmail.js; github-slugger for the page view's heading ids
+    // (2026-12-01); and Docusaurus's admonitions, copied into the page view, with their icons,
+    // GitHub's Octicons. Readability ships only the Apache header, so
+    // the license itself follows it.
+    const dist = join(EXT, "dist");
+    const notices = readFileSync(join(dist, "THIRD-PARTY-NOTICES.txt"), "utf8");
+    const headings = [...notices.matchAll(/^={80}\n(.+)\n={80}$/gm)].map((m) => m[1]!.replace(/^(\S+) \S+ (\(.+\))$/, "$1 $2"));
+    expect(headings).toEqual([
+      "@mozilla/readability (Apache-2.0)",
+      "@primer/octicons (MIT)",
+      "commonmark (BSD-2-Clause)",
+      "docusaurus (MIT)",
+      "entities (BSD-2-Clause)",
+      "github-slugger (ISC)",
+      "mdurl (MIT)",
+      "preact (MIT)",
+      "turndown (MIT)",
+      "The Apache License 2.0, which @mozilla/readability names",
+    ]);
+    for (const line of ["Copyright (c) 2010 Arc90 Inc", "TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION", "Copyright (c) 2015-present Jason Miller", "Copyright (c) 2017 Dom Christie", "Copyright (c) Facebook, Inc. and its affiliates.", "Copyright (c) 2020 GitHub Inc."]) expect(notices).toContain(line);
+    expect(readdirSync(dist)).not.toContain(".vite"); // the builds' license data, once used
+    // Vite reads only each package's license file. A NOTICE file (Apache-2.0's §4(d)) would have
+    // to ship too. The tests run from the repository's root (setup.ts).
+    for (const name of ["@mozilla/readability", "commonmark", "entities", "github-slugger", "mdurl", "preact", "turndown"]) expect(readdirSync(join("node_modules", name)).filter((f) => /^notice/i.test(f)), name).toEqual([]);
+  });
 
   it("keeps the token out of the content script's reach, in its own world", async () => {
     // First, that this is the content script's world: it has the extension's id and sees the button.
@@ -110,6 +171,8 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     expect(await chrome.eval(page, "chrome.storage.session.get(null).then(() => 'read', (e) => e.message)", isolated)).toBe("Access to storage is not allowed from this context.");
     // It can read storage.local, so the token must never be there: only the address is.
     expect(await chrome.eval(page, "chrome.storage.local.get(null)", isolated)).toEqual({ server: origin });
+    // And the token isn't in storage.session either: it's in the extension's own IndexedDB.
+    expect(JSON.stringify(await chrome.eval(worker, "chrome.storage.session.get(null)"))).not.toContain(token);
     // And the page's own scripts have no extension API at all.
     expect(await chrome.eval(page, "typeof chrome === 'undefined' || typeof chrome.storage")).not.toBe("object");
   });
@@ -146,7 +209,8 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     const pending = keys.filter((k) => k.startsWith("pending:"));
     expect(pending).toHaveLength(1);
     expect(keys.filter((k) => k.startsWith("session:"))).toHaveLength(1);
-    expect(keys).toContain("token");
+    expect(keys).toContain("paired");
+    expect(keys).not.toContain("token");
     const alarms = await chrome.eval<{ name: string; scheduledTime: number }[]>(worker, "chrome.alarms.getAll()");
     expect(alarms.map((a) => a.name)).toEqual(pending);
     const at = await chrome.eval<number>(worker, `chrome.storage.session.get(${JSON.stringify(pending[0])}).then((r) => Object.values(r)[0].at)`);
@@ -319,7 +383,7 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     });
   });
 
-  it("removes a capture past its time when its alarm fires, and leaves the token", async () => {
+  it("removes a capture past its time when its alarm fires, and leaves the rest", async () => {
     // Only the alarm may remove it here: an open panel's pull prunes stale captures too, and
     // would on the write's change event, so the panel is closed first.
     for (const t of await panelTargets()) await chrome.send("Target.closeTarget", { targetId: t.targetId });
@@ -330,6 +394,31 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     await chrome.eval(worker, `chrome.storage.session.set({ "pending:stale": ${JSON.stringify(stale)} }).then(() => chrome.alarms.create("pending:stale", { when: Date.now() + 1500 }))`);
     expect(await sessionKeys()).toContain("pending:stale");
     await until("the alarm's prune", async () => ((await sessionKeys()).includes("pending:stale") ? undefined : true), 15_000);
-    expect(await sessionKeys()).toContain("token");
+    expect(await sessionKeys()).toContain("paired");
+  });
+
+  // What a Chrome restart does to the extension's storage: storage.session is emptied, and its
+  // IndexedDB stays. (chrome.runtime.reload() would show the same, but a CDP-loaded extension
+  // in headless Chrome doesn't bring its worker back.)
+  const restartLike = async () => {
+    for (const t of await panelTargets()) await chrome.send("Target.closeTarget", { targetId: t.targetId });
+    await chrome.eval(worker, "chrome.storage.session.clear()");
+    expect(await sessionKeys()).toEqual([]);
+  };
+
+  it("stays connected when storage.session is emptied, as by a Chrome restart: the token is in its IndexedDB", async () => {
+    await restartLike();
+    const panel = await openPage("sidepanel.html");
+    await until("the panel, connected", async () => ((await chrome.eval<string>(panel, "document.body.innerText").catch(() => "")).includes("local mode") ? true : undefined), 15_000);
+  });
+
+  it("forgets the token on Disconnect: after the same, it isn't connected", async () => {
+    const options = await openPage("options.html");
+    await until("Disconnect", async () => ((await chrome.eval<boolean>(options, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Disconnect')")) ? true : undefined), 15_000);
+    await chrome.eval(options, "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Disconnect').click()");
+    await until("disconnected", async () => ((await chrome.eval<boolean>(options, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Disconnect')")) ? undefined : true));
+    await restartLike();
+    const panel = await openPage("sidepanel.html");
+    await until("the panel, not connected", async () => ((await chrome.eval<string>(panel, "document.body.innerText").catch(() => "")).includes("Not connected to Docsworth yet.") ? true : undefined), 15_000);
   });
 });

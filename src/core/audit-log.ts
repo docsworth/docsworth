@@ -11,13 +11,14 @@ import { PACKAGE_VERSION } from "./version.js";
 // The audit log: one JSON line per event, attributed to a person. What it records, and
 // what it never records, is this contract (docs/enterprise/data-inventory.md lists the stores):
 //   - tool calls at the JSON-RPC boundary (see mcp/audit-transport.ts), write intents,
-//     server start/stop, mirror runs, purges and promotes
+//     server start/stop, mirror runs, purges and promotes, and each step of pairing the
+//     browser extension with serve
 //   - never tokens, page content, or a hidden page's id/title/path (except an id the
 //     caller typed), and never query text unless `include_queries` is set
 // Tamper resistance comes from shipping events to a SIEM (the pro HTTP sink); the local
 // file only makes deletions within a run visible as gaps in `seq`.
 
-export type AuditKind = "tool_call" | "tool_intent" | "server_start" | "server_stop" | "auth_failure" | "mirror_run" | "mirror_purge" | "promote";
+export type AuditKind = "tool_call" | "tool_intent" | "server_start" | "server_stop" | "auth_failure" | "mirror_run" | "mirror_purge" | "promote" | "pairing";
 
 export interface AuditActor {
   login: string | null;

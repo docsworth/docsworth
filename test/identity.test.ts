@@ -67,6 +67,61 @@ describe("identity modes", () => {
   });
 });
 
+describe("where the token goes: never to an API only the config names", () => {
+  // The config is read from the working tree, a pull request's branch included, and that
+  // branch's config could name any https host.
+  const withApi = (api: string) => ConfigSchema.parse({ github: { org: "acme", repo: "acme/knowledge", api_url: api } });
+  const refusal =
+    "the config's github.api_url, https://ghe.example.com, isn't github.com's API, and Docsworth sends your token only there or to DOCSWORTH_GITHUB_API_URL, so a checked-out branch can't choose where it goes: on GitHub Enterprise, set DOCSWORTH_GITHUB_API_URL to the config's github.api_url";
+
+  /** fromEnv, then the identity check `mcp` and `serve` run first, recording every request and the token it carried. */
+  async function start(cfg: ReturnType<typeof config>, env: Record<string, string>) {
+    const gh = fake();
+    const sent: { url: string; auth: string | null }[] = [];
+    const fetch = (url: string, init: RequestInit = {}) => {
+      sent.push({ url, auth: new Headers(init.headers).get("authorization") });
+      const u = new URL(url);
+      return gh.fetch(`http://fake${u.pathname.replace(/^\/api\/v3/, "")}${u.search}`, init);
+    };
+    try {
+      const who = await IdentityProvider.fromEnv(cfg, { DOCSWORTH_NO_GH_CLI: "1", ...env }, { fetch }).fresh();
+      return { who, sent, error: null };
+    } catch (error) {
+      return { who: null, sent, error: error as Error };
+    }
+  }
+
+  it("refuses a config whose github.api_url isn't github.com's, and sends nothing", async () => {
+    const r = await start(withApi("https://ghe.example.com/api/v3"), { GITHUB_TOKEN: "alice" });
+    expect(r.error).toBeInstanceOf(IdentityError);
+    expect(r.error?.message).toBe(refusal);
+    expect(r.sent).toEqual([]);
+  });
+
+  it("says so without a token too, rather than asking for a token first", async () => {
+    const r = await start(withApi("https://ghe.example.com/api/v3"), {});
+    expect(r.error).toBeInstanceOf(IdentityError);
+    expect(r.error?.message).toBe(refusal);
+  });
+
+  it("DOCSWORTH_GITHUB_API_URL decides, whatever the config names", async () => {
+    const r = await start(withApi("https://evil.example/api/v3"), { GITHUB_TOKEN: "alice", DOCSWORTH_GITHUB_API_URL: "https://ghe.example.com/api/v3" });
+    expect(r.error).toBeNull();
+    expect(r.who?.login).toBe("alice");
+    expect(r.sent.length).toBeGreaterThan(0);
+    expect(r.sent.filter((s) => !s.url.startsWith("https://ghe.example.com/api/v3/"))).toEqual([]);
+  });
+
+  it("github.com's API, spelled out or not named at all, gets the token", async () => {
+    for (const cfg of [withApi("https://api.github.com/"), config("acme/knowledge")]) {
+      const r = await start(cfg, { GITHUB_TOKEN: "alice" });
+      expect(r.who?.login).toBe("alice");
+      expect(r.sent.filter((s) => !s.url.startsWith("https://api.github.com/"))).toEqual([]);
+      expect(r.sent.every((s) => s.auth === "Bearer alice")).toBe(true);
+    }
+  });
+});
+
 describe("token resolution", () => {
   it("prefers GITHUB_TOKEN, then GH_TOKEN", () => {
     expect(resolveToken({ GITHUB_TOKEN: "a", GH_TOKEN: "b" })).toBe("a");

@@ -9,8 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { type AuditEvent, AuditLog, type AuditSink } from "../src/core/audit-log.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { SECURITY_HEADERS, type Serving, startServer } from "../src/core/serve/server.js";
-import { WATCH_SETTLE_MS } from "../src/core/service.js";
-import { copyAcme, fixedIdentity, NOW } from "./helpers.js";
+import { copyAcme, fixedIdentity, NOW, WATCH_EVENT_MS } from "./helpers.js";
 
 const TOKEN = "t".repeat(43);
 const EXT = "abcdefghijklmnopabcdefghijklmnop";
@@ -423,7 +422,7 @@ describe("docsworth serve: MCP sessions (R11)", () => {
     await c.close();
   });
 
-  it("marks every session's service dirty when a page changes, so the next call reads it", async () => {
+  it("marks every session's service dirty when a page changes, so the next call reads it", { timeout: WATCH_EVENT_MS + 15_000 }, async () => {
     const { s, root } = await serve();
     const { c } = await client(s.port);
     const before = await c.callTool({ name: "search", arguments: { query: "zebracorn" } });
@@ -431,7 +430,7 @@ describe("docsworth serve: MCP sessions (R11)", () => {
     const page = join(root, "knowledge/runbooks/deploy-production.md");
     const { readFileSync } = await import("node:fs");
     writeFileSync(page, `${readFileSync(page, "utf8")}\nThe zebracorn step.\n`);
-    await expect.poll(async () => ((await c.callTool({ name: "search", arguments: { query: "zebracorn" } })).structuredContent as { results: { id: string }[] }).results.map((r) => r.id), { timeout: 5000 }).toContain("rb-deploy-prod");
+    await expect.poll(async () => ((await c.callTool({ name: "search", arguments: { query: "zebracorn" } })).structuredContent as { results: { id: string }[] }).results.map((r) => r.id), { timeout: WATCH_EVENT_MS }).toContain("rb-deploy-prod");
     await c.close();
   });
 });
@@ -439,22 +438,33 @@ describe("docsworth serve: MCP sessions (R11)", () => {
 describe("docsworth serve: one load of the repo for every session", () => {
   const services = (s: Serving) => s.sessions.services() as unknown as { repo: object }[];
   const ids = async (c: Client, query: string) => ((await c.callTool({ name: "search", arguments: { query } })).structuredContent as { results: { id: string }[] }).results.map((r) => r.id);
+  // For a test that counts loads: the watcher reloads on its own, on any event and on a change
+  // its sweep finds, and on a slow machine that lands mid-test (3 loads for 2). Once
+  // it's stopped and any reload it already asked for is taken, only the test's own calls and
+  // invalidate() load. Returns the loads so far.
+  const unwatched = (s: Serving) => {
+    s.sessions.loader.close();
+    s.sessions.loader.current();
+    return s.sessions.loader.loads;
+  };
 
   it("gives every session's service the same loaded pages", async () => {
     const { s } = await serve();
+    const base = unwatched(s);
     const a = await client(s.port);
     const b = await client(s.port);
     await ids(a.c, "deploy");
     await ids(b.c, "deploy");
     const [x, y] = services(s);
     expect(x!.repo).toBe(y!.repo);
-    expect(s.sessions.loader.loads).toBe(1);
+    expect(s.sessions.loader.loads).toBe(base);
     await a.c.close();
     await b.c.close();
   });
 
   it("moves an idle session to a new load when one is built, so old loads aren't kept", async () => {
     const { s, root } = await serve();
+    const base = unwatched(s);
     const open = async () => (await raw(s.port, { method: "POST", path: "/mcp", headers: { ...MCP_HEADERS, authorization: `Bearer ${TOKEN}` }, body: INIT })).headers["mcp-session-id"] as string;
     const search = (sid: string) =>
       raw(s.port, {
@@ -473,7 +483,7 @@ describe("docsworth serve: one load of the repo for every session", () => {
     expect((await search(a)).status).toBe(200); // a builds the new load
     const [x, y] = services(s);
     expect(y!.repo).toBe(x!.repo); // b moved to it without a call of its own
-    expect(s.sessions.loader.loads).toBe(2);
+    expect(s.sessions.loader.loads).toBe(base + 1);
   });
 
   it("moves a session onto a new load built while its first answer was still going out", async () => {
@@ -539,7 +549,7 @@ describe("docsworth serve: one load of the repo for every session", () => {
     expect(y!.repo).toBe(x!.repo);
   });
 
-  it("keeps watching for the sessions left when one is reclaimed, deleted or fails to start", async () => {
+  it("keeps watching for the sessions left when one is reclaimed, deleted or fails to start", { timeout: WATCH_EVENT_MS + 15_000 }, async () => {
     const { s, root } = await serve({ maxSessions: 2 });
     // The SDK client holds an event stream open, so its session is never idle. The others
     // are opened as the web app opens them: requests only, idle between calls.
@@ -554,16 +564,14 @@ describe("docsworth serve: one load of the repo for every session", () => {
     const notInit = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
     expect((await raw(s.port, { method: "POST", path: "/mcp", headers: { ...MCP_HEADERS, authorization: `Bearer ${TOKEN}` }, body: notInit })).status).toBe(400);
     expect(s.sessions.size).toBe(1);
-    // Past the watcher's settle reload, so only the watcher itself can notice the edit.
-    await new Promise((r) => setTimeout(r, WATCH_SETTLE_MS + 300));
     await ids(kept.c, "deploy");
     const page = join(root, "knowledge/runbooks/deploy-production.md");
     writeFileSync(page, `${readFileSync(page, "utf8")}\nThe zebracorn step.\n`);
-    await expect.poll(() => ids(kept.c, "zebracorn"), { timeout: 5000 }).toContain("rb-deploy-prod");
+    await expect.poll(() => ids(kept.c, "zebracorn"), { timeout: WATCH_EVENT_MS }).toContain("rb-deploy-prod");
     await kept.c.close();
   });
 
-  it("follows a moved knowledge root, so an edit under the new one reaches an open session", async () => {
+  it("follows a moved knowledge root, so an edit under the new one reaches an open session", { timeout: WATCH_EVENT_MS + 15_000 }, async () => {
     const { s, root } = await serve();
     const { c } = await client(s.port);
     mkdirSync(join(root, "docs-kb"));
@@ -578,11 +586,10 @@ describe("docsworth serve: one load of the repo for every session", () => {
     utimesSync(co, later, later);
     await ids(c, "deploy"); // the config change is read on this call
     expect(s.sessions.loader.watchedDir).toBe(join(root, "docs-kb"));
-    await new Promise((r) => setTimeout(r, WATCH_SETTLE_MS + 300));
     await ids(c, "deploy");
     const page = join(root, "docs-kb/runbooks/deploy-production.md");
     writeFileSync(page, `${readFileSync(page, "utf8")}\nThe quokkafish step.\n`);
-    await expect.poll(() => ids(c, "quokkafish"), { timeout: 5000 }).toContain("rb-deploy-prod");
+    await expect.poll(() => ids(c, "quokkafish"), { timeout: WATCH_EVENT_MS }).toContain("rb-deploy-prod");
     await c.close();
   });
 });

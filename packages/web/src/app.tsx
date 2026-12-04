@@ -1,5 +1,4 @@
 import {
-  AppendForm,
   type Capabilities,
   CaptureForm,
   type DocsworthClient,
@@ -17,8 +16,11 @@ import {
   type MirrorReadResponse,
   type Overview,
   PageMeta,
+  PageDetails,
   PageView,
-  type ReadResponse,
+  PrDone,
+  Prose,
+  type UiReadResponse,
   ResultList,
   SearchBox,
   type SearchResponse,
@@ -26,24 +28,112 @@ import {
   TeamBars,
   Tiles,
   useCall,
+  VerifyAction,
   type WriteResult,
 } from "@docsworth/ui";
 import type { ComponentChildren } from "preact";
-import { useEffect, useState } from "preact/hooks";
-import { type Route, useRoute } from "./router.js";
+import { useEffect, useMemo, useState } from "preact/hooks";
+import { pastedToken } from "./auth.js";
+import { type Route, type Scroll, setLeaveGuard, useRoute } from "./router.js";
 
 // The web app. Every view asks the server only for what it shows (each answer taints this
 // tab with exactly the restricted pages it names, so drafting stays possible after reading
 // ordinary pages).
 
-export function NoToken({ refused = false }: { refused?: boolean }) {
+/** Why a tab has no working token: none yet, the server refused it, or the link serve opened couldn't be used. */
+export type NoTokenReason = "none" | "refused" | "expired";
+
+const HEADLINE: Record<NoTokenReason, string> = {
+  none: "Connect this tab to docsworth serve.",
+  refused: "This tab's token no longer works.",
+  expired: "The link docsworth serve opened has expired, or was already used.",
+};
+
+/** The port an origin names (80 when it names none). */
+const portOf = (origin: string) => new URL(origin).port || "80";
+
+/**
+ * The connect screen: what to do, and a field for the printed link, the line it's in, or the
+ * token. A paste connects this tab in place (`onToken`); it never navigates, so no token
+ * enters the browser's history. The field is plain text, unnamed and opted out of password
+ * managers, so no browser offers to save the token, and it's cleared once read.
+ */
+export function NoToken({ reason = "none", onToken, here = location }: { reason?: NoTokenReason; onToken?: (token: string) => void; here?: Pick<Location, "origin"> }) {
+  const [value, setValue] = useState("");
+  const [problem, setProblem] = useState<"unreadable" | { server: string } | null>(null);
+  const port = portOf(here.origin);
+  const submit = (e: Event) => {
+    e.preventDefault();
+    const pasted = pastedToken(value, here);
+    setValue("");
+    if (!pasted) return setProblem("unreadable");
+    if (pasted.kind === "elsewhere") return setProblem({ server: pasted.server });
+    setProblem(null);
+    onToken?.(pasted.token);
+  };
   return (
-    <main class="dw-main">
+    <main class="dw-main dw-connect">
       <h1>Docsworth</h1>
-      <p class="dw-sub">{refused ? "The server didn't accept this tab's token." : "This tab has no access token yet."}</p>
-      <p>
-        Open the URL <code>docsworth serve</code> printed: it carries the token. <code>docsworth serve --print-token</code> shows it again.
-      </p>
+      <p class="dw-sub">{HEADLINE[reason]}</p>
+      {reason === "refused" && (
+        <p>
+          The server was restarted with a new token (<code>--rotate-token</code>), or another repository's server is on this port now. Paste its current link below.
+        </p>
+      )}
+      <form class="dw-form" onSubmit={submit}>
+        <label>
+          <span>Link or token</span>
+          <input
+            type="text"
+            value={value}
+            onInput={(e) => setValue(e.currentTarget.value)}
+            autocomplete="off"
+            spellcheck={false}
+            autocapitalize="off"
+            data-1p-ignore=""
+            data-lpignore="true"
+            placeholder={`http://127.0.0.1:${port}/#t=…`}
+          />
+        </label>
+        <div>
+          <button type="submit" disabled={!value.trim()}>
+            Connect
+          </button>
+        </div>
+      </form>
+      {problem === "unreadable" && (
+        <p class="dw-note dw-error" role="alert">
+          That isn't a link <code>docsworth serve</code> printed, or a token from <code>--print-token</code>.
+        </p>
+      )}
+      {problem && problem !== "unreadable" && (
+        <p class="dw-note" role="alert">
+          That link is for the server on port {portOf(problem.server)}, not this one. Open <a href={`${problem.server}/`}>{problem.server}/</a> and paste it there.
+        </p>
+      )}
+      <h2>Where to find it</h2>
+      <ol>
+        <li>
+          In the terminal running <code>docsworth serve</code>, the line ending <code>at http://127.0.0.1:{port}/#t=…</code>. Copy the link, or the whole line.
+        </li>
+        <li>
+          Lost it? <code>docsworth serve &lt;dir&gt; --print-token</code> prints the token again, beside the running server.
+        </li>
+        <li>
+          Not running? <code>docsworth serve &lt;dir&gt;</code> starts it (stop it first to restart). On a Mac, started in a terminal, it opens the app in a new tab, already connected.
+        </li>
+      </ol>
+      <p class="dw-muted">The token is kept for this tab only, so a new tab asks again.</p>
+    </main>
+  );
+}
+
+/** While a tab trades the code in the link serve opened for its token. */
+export function Connecting() {
+  return (
+    <main class="dw-main dw-connect">
+      <h1>Docsworth</h1>
+      <p class="dw-sub">Connecting…</p>
     </main>
   );
 }
@@ -178,33 +268,115 @@ function SearchResults({ client, q, navigate }: { client: DocsworthClient; q: st
   return <Loaded call={call}>{(r) => <ResultList response={r} navigate={navigate} />}</Loaded>;
 }
 
-type UiPage = (ReadResponse | MirrorReadResponse) & { links: Record<string, string> };
+type UiPage = (UiReadResponse | MirrorReadResponse) & { links: Record<string, string> };
 
-function PageRoute({ client, caps, id, navigate }: { client: DocsworthClient; caps?: Capabilities; id: string; navigate: Navigate }) {
+const pageHref = (id: string) => `/p/${encodeURIComponent(id)}`;
+
+/** The PR an edit just opened, shown once on the page the app returns to. */
+let proposed: { id: string; result: WriteResult } | null = null;
+
+function PageRoute({ client, caps, id, navigate, scroll }: { client: DocsworthClient; caps?: Capabilities; id: string; navigate: Navigate; scroll: Scroll }) {
   const call = useCall(() => client.call<UiPage>("ui_page", { id }), id);
-  const [adding, setAdding] = useState(false);
-  useEffect(() => setAdding(false), [id]);
+  // Once per answer, so a target set and settled doesn't render the page's markdown again.
+  const pageIds = useMemo(() => new Map(Object.entries(call.data?.links ?? {})), [call.data]);
+  const [opened] = useState(() => {
+    const p = proposed?.id === id ? proposed.result : null;
+    proposed = null;
+    return p;
+  });
   return (
     <Loaded call={call}>
       {(page) => (
-        <>
-          <PageView page={page} pageIds={new Map(Object.entries(page.links))} navigate={navigate} />
+        <PageView page={page} pageIds={pageIds} navigate={navigate} hashLinks target={scroll.target} onTargetSettled={scroll.settled}>
+          {opened && <PrDone result={opened} what="Proposed" />}
           {/* A mirrored page is a copy of the old wiki: it can't be edited here. */}
-          {!isMirror(page) && <div style={{ marginTop: "28px" }}>
-            {adding ? (
-              <AppendForm
-                caps={caps ?? null}
-                pageTitle={page.title}
-                onSubmit={(append, reason) => client.call<WriteResult>("propose_edit", { id: page.id, append, reason })}
-              />
-            ) : (
-              <button type="button" class="secondary" onClick={() => setAdding(true)}>
-                Suggest an addition
-              </button>
-            )}
-          </div>}
-        </>
+          {!isMirror(page) && (
+            <>
+              <PageDetails page={page} repo={caps?.repo ?? null} />
+              <div class="dw-actions">
+                <Link href={`${pageHref(page.id)}/edit`} navigate={navigate} class="dw-button">
+                  Edit
+                </Link>
+                {/* Opens the edit screen with the status set: the person still gives a reason and opens the PR. */}
+                {page.status !== "deprecated" && (
+                  <Link href={`${pageHref(page.id)}/edit?retire`} navigate={navigate} class="dw-button secondary">
+                    Retire this page
+                  </Link>
+                )}
+                <VerifyAction caps={caps ?? null} page={page} onVerify={() => client.call<WriteResult>("verify", { id: page.id })} />
+              </div>
+            </>
+          )}
+        </PageView>
       )}
+    </Loaded>
+  );
+}
+
+// The edit screen and the editor are their own chunks, loaded the first time someone edits.
+type EditModule = typeof import("@docsworth/ui/edit");
+let editModule: Promise<EditModule> | null = null;
+const loadEditModule = () => (editModule ??= import("@docsworth/ui/edit"));
+
+export const LEAVE_WITH_CHANGES = "Leave without opening a PR? Your changes to this page will be lost.";
+export const LEAVE_WHILE_SAVING = "Your PR is still being opened. Leave anyway? It may still open (check the repository's pull requests on GitHub), but if it fails, these changes are lost.";
+
+function EditRoute({ client, caps, id, retire, navigate }: { client: DocsworthClient; caps?: Capabilities; id: string; retire: boolean; navigate: Navigate }) {
+  const [mod, setMod] = useState<EditModule | "failed" | null>(null);
+  useEffect(() => {
+    loadEditModule().then(setMod, () => {
+      editModule = null;
+      setMod("failed");
+    });
+  }, []);
+  const call = useCall(() => client.call<UiPage>("ui_page", { id }), `edit:${id}`);
+  // With unsaved changes, leaving the screen asks first: in the app, and for a reload or close.
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!dirty) return;
+    setLeaveGuard(() => confirm(saving ? LEAVE_WHILE_SAVING : LEAVE_WITH_CHANGES));
+    const onUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    addEventListener("beforeunload", onUnload);
+    return () => {
+      setLeaveGuard(null);
+      removeEventListener("beforeunload", onUnload);
+    };
+  }, [dirty, saving]);
+  if (mod === "failed")
+    return (
+      <div class="dw-note dw-error" role="alert">
+        The editor couldn't load. Reload the page.
+      </div>
+    );
+  return (
+    <Loaded call={call}>
+      {(page) =>
+        isMirror(page) ? (
+          <div class="dw-note">Mirrored pages are copies of the old wiki and can't be edited here.</div>
+        ) : !mod ? (
+          <p class="dw-muted">Loading the editor…</p>
+        ) : (
+          <mod.EditPage
+            page={page}
+            caps={caps ?? null}
+            navigate={navigate}
+            preset={retire ? { status: "deprecated" } : undefined}
+            onSubmit={(proposal, reason) => client.call<WriteResult>("propose_edit", { id: page.id, ...proposal, reason })}
+            onDirty={setDirty}
+            onSaving={setSaving}
+            onCancel={() => navigate(pageHref(page.id))}
+            onDone={(result) => {
+              setLeaveGuard(null);
+              proposed = { id: page.id, result };
+              navigate(pageHref(page.id));
+            }}
+          />
+        )
+      }
     </Loaded>
   );
 }
@@ -297,12 +469,41 @@ function GraphView({ client, team, navigate }: { client: DocsworthClient; team: 
   );
 }
 
-function CaptureView({ client, caps }: { client: DocsworthClient; caps?: Capabilities }) {
+const NO_PAGES: ReadonlyMap<string, string> = new Map();
+
+function CaptureView({ client, caps, navigate }: { client: DocsworthClient; caps?: Capabilities; navigate: Navigate }) {
+  // The body is a textarea until the editor's chunk arrives (and stays one if it can't), as in
+  // the edit screen: what's typed carries over.
+  const [mod, setMod] = useState<EditModule | null>(null);
+  useEffect(() => {
+    loadEditModule().then(setMod, () => {
+      editModule = null;
+    });
+  }, []);
   return (
     <>
       <h1>Capture a page</h1>
       <p class="dw-sub">Write it down while it's fresh. It opens as a draft PR for the owning team to review.</p>
-      <CaptureForm caps={caps ?? null} teams={caps?.teams ?? []} onSubmit={(input: DraftInput) => client.call<DraftResult>("draft_page", { ...input })} />
+      <CaptureForm
+        caps={caps ?? null}
+        teams={caps?.teams ?? []}
+        onSubmit={(input: DraftInput) => client.call<DraftResult>("draft_page", { ...input })}
+        bodyEditor={
+          mod
+            ? (body, setBody) => (
+                <div class="dw-edit">
+                  <section aria-label="Markdown">
+                    <mod.MarkdownEditor value={body} onChange={setBody} label="Body of the new page" />
+                  </section>
+                  {/* A new page has no path yet, so its relative links preview as text. */}
+                  <section aria-label="Preview" class="dw-edit-preview">
+                    <Prose markdown={body} pagePath="" pageIds={NO_PAGES} navigate={navigate} />
+                  </section>
+                </div>
+              )
+            : undefined
+        }
+      />
     </>
   );
 }
@@ -336,10 +537,10 @@ function SettingsView({ caps }: { caps?: Capabilities }) {
   );
 }
 
-function Shell({ client }: { client: DocsworthClient }) {
-  const [route, navigate] = useRoute();
+function Shell({ client, onToken }: { client: DocsworthClient; onToken?: (token: string) => void }) {
+  const [route, navigate, scroll] = useRoute();
   const caps = useCall(() => client.call<Capabilities>("ui_capabilities"), "caps");
-  if (caps.error instanceof DocsworthError && caps.error.code === "unauthorized") return <NoToken refused />;
+  if (caps.error instanceof DocsworthError && caps.error.code === "unauthorized") return <NoToken reason="refused" onToken={onToken} />;
   const c = caps.data;
   let view: ComponentChildren;
   switch (route.name) {
@@ -350,7 +551,10 @@ function Shell({ client }: { client: DocsworthClient }) {
       view = <SearchView client={client} q={route.q} navigate={navigate} />;
       break;
     case "page":
-      view = <PageRoute client={client} caps={c} id={route.id} navigate={navigate} />;
+      view = <PageRoute key={route.id} client={client} caps={c} id={route.id} navigate={navigate} scroll={scroll} />;
+      break;
+    case "edit":
+      view = <EditRoute key={`${route.id}${route.retire ? ":retire" : ""}`} client={client} caps={c} id={route.id} retire={route.retire} navigate={navigate} />;
       break;
     case "team":
       view = <TeamView client={client} team={route.team} navigate={navigate} />;
@@ -359,7 +563,7 @@ function Shell({ client }: { client: DocsworthClient }) {
       view = <GraphView client={client} team={route.team} navigate={navigate} />;
       break;
     case "capture":
-      view = <CaptureView client={client} caps={c} />;
+      view = <CaptureView client={client} caps={c} navigate={navigate} />;
       break;
     case "settings":
       view = <SettingsView caps={c} />;
@@ -378,6 +582,7 @@ function Shell({ client }: { client: DocsworthClient }) {
   );
 }
 
-export function App({ client }: { client: DocsworthClient | null }) {
-  return client ? <Shell client={client} /> : <NoToken />;
+/** `onToken` connects the tab with a pasted token (main.tsx's boot); `reason` says why there's no client. */
+export function App({ client, reason, onToken }: { client: DocsworthClient | null; reason?: NoTokenReason; onToken?: (token: string) => void }) {
+  return client ? <Shell client={client} onToken={onToken} /> : <NoToken reason={reason} onToken={onToken} />;
 }

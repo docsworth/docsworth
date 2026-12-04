@@ -5,7 +5,7 @@ import { GitHubError } from "../github.js";
 import { IdentityError } from "../identity.js";
 import type { Identity } from "../acl.js";
 import { toolRefusal } from "../policy.js";
-import { PAGE_TYPES } from "../schema.js";
+import { PAGE_TYPES, STATUSES } from "../schema.js";
 import { WRITE_TOOLS } from "../tool-registry.js";
 import { type KnowledgeService, ToolError } from "../service.js";
 import { PACKAGE_VERSION } from "../version.js";
@@ -156,7 +156,7 @@ export function createMcpServer(
     {
       title: "Propose an edit (opens a PR)",
       description:
-        "Propose a change to a page by opening a pull request against the knowledge repo for the owning team to review. Never writes to the default branch. Give one of: `edits` (exact old→new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). id, owner_team, acl and last_verified cannot be changed here. To retire a page, use `edits` to replace its `status:` line with `status: deprecated`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it.",
+        "Propose a change to a page by opening a pull request against the knowledge repo for the owning team to review. Never writes to the default branch. Give one of: `edits` (exact old→new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`; every other byte of the frontmatter is kept. id, owner_team, acl and last_verified cannot be changed here. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it.",
       inputSchema: {
         id: idArg,
         edits: z
@@ -166,6 +166,18 @@ export function createMcpServer(
         body: z.string().optional().describe("Full replacement body: the page as `read` returns it in `content`, edited. The frontmatter is kept as it is"),
         content: z.string().optional().describe("Full replacement file content, frontmatter included"),
         append: z.string().optional().describe("Markdown added at the end of the page as it is on the default branch; the rest of the page is left as it is"),
+        // Loose: a key outside the five reaches the service, which refuses it by name
+        // (`acl` among them), rather than being dropped or refused with zod's own words.
+        frontmatter: z
+          .looseObject({
+            title: z.string().optional(),
+            type: z.enum(PAGE_TYPES).optional(),
+            status: z.enum(STATUSES).optional(),
+            review_every: z.string().optional().describe("A period like 30d, 12w, 6m or 1y"),
+            description: z.string().nullable().optional().describe("One line; null removes it"),
+          })
+          .optional()
+          .describe("Fields to set in the page's frontmatter, as it is on the default branch. Only these five; the rest of the frontmatter is kept byte for byte"),
         reason: z.string().min(1).describe("Why this change is needed; goes in the PR description"),
         draft: z.boolean().optional().describe("Open as a draft PR"),
         polish: z

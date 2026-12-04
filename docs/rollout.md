@@ -48,7 +48,11 @@ Server-managed settings from the claude.ai admin console carry the same keys.
 ## 3. Give engineers a token with the right scopes
 
 The server uses each engineer's own GitHub identity: `GITHUB_TOKEN`, then `GH_TOKEN`,
-then `gh auth token`.
+then `gh auth token`. On GitHub Enterprise Server, also set `DOCSWORTH_GITHUB_API_URL` to
+the config's `github.api_url`, in the managed settings' `env` or each engineer's shell.
+Docsworth sends a token only there or to github.com's API: the config may come from a
+branch under review, so it can't choose where a token goes, and a config that names
+another API without the variable stops the server.
 
 - **Read-only use:** `repo` (or fine-grained *contents: read*) on the knowledge repo,
   plus `read:org` so team ACLs work.
@@ -56,15 +60,28 @@ then `gh auth token`.
 - **For `check_pr`:** *pull requests: read*, beside the *contents: read* above (`repo`
   covers both). Without the first, it says which permission is missing. Without the
   second, it reports every PR as not found.
+- **For `lint`'s team check:** `read:org`, on a token of a member of the org. In GitHub mode,
+  lint asks GitHub whether each CODEOWNERS team exists, is visible and can write to the
+  repo. Without such a token it warns once and passes, and `--offline` skips the check. On
+  GitHub Enterprise, set `DOCSWORTH_GITHUB_API_URL` as well: lint runs on branches under
+  review, so it sends no token to an API that only the config's `github.api_url` names.
 
 ## 4. Turn on the review loop
 
 - **Branch protection on the knowledge repo:** require pull requests and code-owner
   review on the default branch. That's what makes "a human from the owning team approves
   every change" true.
+  - **Not on GitHub's free plans for a private repo.** GitHub offers no branch protection
+    or rulesets there, so nothing can require the owning team's review, and a pull request
+    can merge without it. Docsworth's own checks still hold: lint, the citation gate, and
+    writes only through pull requests. For the review requirement, use GitHub Team or
+    Enterprise, or a public repo.
 - **CI:** add `templates/github/knowledge.yml` as `.github/workflows/knowledge.yml`
   (`docsworth init --ci`). It lints every PR and every push to the default branch. It runs the
   published CLI, so not pro's commands: recompiling skills (`docsworth compile`) is pro's.
+  The workflow gives lint no token, and its own token couldn't list the org's teams anyway,
+  so there lint warns that it couldn't check them. To check them in CI too, set
+  `GITHUB_TOKEN` on the lint step from a secret holding a member's token with `read:org`.
 - **Weekly digest (Docsworth pro):** schedule `docsworth digest --send`, with `SLACK_WEBHOOK_URL` and optional
   per-team webhooks, from CI or cron.
 

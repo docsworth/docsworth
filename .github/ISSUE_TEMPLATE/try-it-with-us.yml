@@ -1,0 +1,47 @@
+name: Try it with us
+description: Ask for a free 30-minute setup on your own docs, the design-partner program, or a pro trial.
+title: "Try it with us: "
+labels: ["try-it-with-us"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for asking. This issue is public, so share only what you're happy to have on
+        the open web. A line or two is enough: we'll reply here and set up a call.
+  - type: dropdown
+    id: ask
+    attributes:
+      label: What would you like?
+      options:
+        - A free 30-minute setup on our docs
+        - To be a design partner
+        - A 30-day pro trial
+        - Just a question
+    validations:
+      required: true
+  - type: textarea
+    id: team
+    attributes:
+      label: Your team
+      description: What it does, and roughly how many engineers. A company name is optional.
+    validations:
+      required: true
+  - type: dropdown
+    id: docs
+    attributes:
+      label: Where do your runbooks and docs live today?
+      multiple: true
+      options:
+        - Markdown in a git repo
+        - Confluence
+        - Notion
+        - Somewhere else
+  - type: input
+    id: agents
+    attributes:
+      label: Which coding agents do you use?
+      placeholder: Claude Code, Codex, Cursor…
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?

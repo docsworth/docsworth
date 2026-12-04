@@ -3,6 +3,7 @@ import type { Identity } from "./acl.js";
 import { UserError } from "./errors.js";
 import type { Config } from "./config.js";
 import { GitHubClient, GitHubError, parseSsoHeader } from "./github.js";
+import { tokenApi, urlForError } from "./url.js";
 
 export class IdentityError extends UserError {}
 
@@ -61,10 +62,15 @@ export class IdentityProvider {
     env: NodeJS.ProcessEnv = process.env,
     clientOpts: ConstructorParameters<typeof GitHubClient>[1] = {},
   ): IdentityProvider {
+    // Before the token: on GitHub Enterprise, this is the setting to fix first.
+    const baseUrl = tokenApi(config.github.api_url, env);
+    if (config.github.repo && !baseUrl)
+      throw new IdentityError(
+        `the config's github.api_url, ${urlForError(config.github.api_url!)}, isn't github.com's API, and Docsworth sends your token only there or to DOCSWORTH_GITHUB_API_URL, so a checked-out branch can't choose where it goes: on GitHub Enterprise, set DOCSWORTH_GITHUB_API_URL to the config's github.api_url`,
+      );
     const token = config.github.repo ? resolveToken(env) : null;
     if (token) refuseInstallationToken(token);
-    const baseUrl = env.DOCSWORTH_GITHUB_API_URL || config.github.api_url;
-    return new IdentityProvider(config, token ? new GitHubClient(token, { baseUrl, ...clientOpts }) : null);
+    return new IdentityProvider(config, token ? new GitHubClient(token, { baseUrl: baseUrl!, ...clientOpts }) : null);
   }
 
   /** Cached identity for reads. */

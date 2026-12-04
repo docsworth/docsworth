@@ -1,0 +1,7 @@
+{
+  "about": "HMAC-SHA256, keyed with the token, over docsworth-serve-proof:v1:127.0.0.1:<port>:<nonce>, base64url. Core and the extension check against it.",
+  "token": "proofvectortoken_0123456789xxxxxxxxxxxxxxxx",
+  "port": 4747,
+  "nonce": "nonce_vector_0123456789NNNNNNNNNNNNNNNNNNNN",
+  "proof": "fC-uG-3EDAgUD1RsYkdNop0Wx9p-1Y27koQUeNoofYQ"
+}

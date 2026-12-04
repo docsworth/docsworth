@@ -160,6 +160,25 @@ describe("audit at the JSON-RPC boundary", () => {
     expect(JSON.stringify(sink.events)).not.toMatch(/SECRET/);
   });
 
+  // propose_edit's `frontmatter`: which fields, never what they were set to (a title is page text).
+  it("records frontmatter as the names of its fields, never their values", async () => {
+    const { service } = localAcme();
+    const sink = new MemorySink();
+    const { call, audit } = await connect(service, [sink], async () => LOCAL_IDENTITY);
+    await call("propose_edit", { id: "rb-deploy-prod", frontmatter: { title: "SECRET-TITLE", status: "deprecated" }, reason: "r" });
+    await call("propose_edit", { id: "rb-deploy-prod", frontmatter: { acl: "SECRET-ACL" }, reason: "r" });
+    await call("propose_edit", { id: "rb-deploy-prod", frontmatter: { description: null }, reason: "r" });
+    await audit.flush();
+    // A write's intent and its outcome each record the arguments.
+    expect(sink.events.map((e) => [e.kind, e.args?.frontmatter])).toEqual(
+      ["status,title", "<invalid>", "description"].flatMap((f) => [
+        ["tool_intent", f],
+        ["tool_call", f],
+      ]),
+    );
+    expect(JSON.stringify(sink.events)).not.toMatch(/SECRET|deprecated/);
+  });
+
   // Codex merge gate, PR 1, round 14: client-chosen strings are validated too.
   it("records a malformed tool name or client name as <invalid>", async () => {
     const { service } = localAcme();
