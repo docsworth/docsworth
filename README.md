@@ -32,6 +32,14 @@ page. So the gap is visible rather than silently stale.
 
 Setting it up for a team? [We'll help, free](#using-it-with-a-team).
 
+**How stale are your docs?** In any git repository's docs folder, with no setup:
+
+```bash
+npx @docsworth/cli@latest freshness
+```
+
+It counts the pages no commit has changed in over a year, by folder, and the pages past a review date in their frontmatter. It only reads.
+
 ## 5-minute quickstart
 
 You need Node 22.12+, a GitHub repo for your knowledge, and Claude Code.
