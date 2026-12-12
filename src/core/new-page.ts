@@ -3,6 +3,7 @@ import { resolveTeamOwner } from "./codeowners.js";
 import { formatDate, utcToday } from "./duration.js";
 import { isPage, parsePage, type Repo } from "./repo.js";
 import { ACL_INTERNAL, type PageType } from "./schema.js";
+import { NEW_PAGE_DIR } from "./templates.js";
 
 // A new page, built so that it lints where it lands: a path under the knowledge root that
 // CODEOWNERS assigns to the owning team, frontmatter serialized by the YAML library (a
@@ -14,8 +15,7 @@ import { ACL_INTERNAL, type PageType } from "./schema.js";
 export type NewPageType = Exclude<PageType, "adr">;
 /** Id prefixes by type, as the example repo uses them. */
 export const NEW_PAGE_PREFIX: Readonly<Record<NewPageType, string>> = { runbook: "rb", service: "svc", guide: "guide", policy: "pol" };
-/** Where each type goes under the knowledge root, unless a directory is given. */
-export const NEW_PAGE_DIR: Readonly<Record<NewPageType, string>> = { runbook: "runbooks", service: "services", guide: "guides", policy: "policies" };
+export { NEW_PAGE_DIR };
 
 export function slugify(s: string): string {
   return s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";

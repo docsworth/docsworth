@@ -465,6 +465,57 @@ describe("link redaction: a link to a visible page stays as written", () => {
   });
 });
 
+// A page's attachments live in `<stem>.assets/` beside it, so a link into a hidden page's
+// `.assets/` names that page as much as a link to it does (the write path's review, 2026-12-11:
+// it showed the page's file name). It goes as such a link goes; an invalid page's fails closed.
+describe("link redaction: a link into a hidden page's attachments", () => {
+  const PNG = "\x89PNG\r\n\x1a\n";
+  const assets = makeRepo(
+    {
+      ...INDEX,
+      "knowledge/security/vault.md": page({ id: "sec-vault", owner_team: "security", acl: "security" }),
+      "knowledge/security/vault.assets/diagram.png": PNG,
+      "knowledge/security/vault.assets/sub/deep.png": PNG,
+      "knowledge/security/vault.assets/report.pdf": "%PDF-1.7\n",
+      "knowledge/runbooks/deploy.md": page({ id: "rb-deploy" }),
+      "knowledge/runbooks/deploy.assets/shot.png": PNG,
+      "knowledge/runbooks/loose.assets/orphan.png": PNG,
+      "knowledge/runbooks/broken.md": "---\nid: [\n---\n",
+      "knowledge/runbooks/broken.assets/x.png": PNG,
+    },
+    { config: `${DEFAULT_CONFIG}  repo: acme/knowledge\n` },
+  );
+  afterAll(assets.cleanup);
+  const FROM_HERE = "knowledge/runbooks/index.md";
+  it.each([
+    ["an image", "![d](../security/vault.assets/diagram.png)"],
+    ["a link to a PDF", "[report](../security/vault.assets/report.pdf)"],
+    ["a file in a directory below", "![d](../security/vault.assets/sub/deep.png)"],
+    ["a root-relative link", "![d](/knowledge/security/vault.assets/diagram.png)"],
+    ["another case, as a case-insensitive file system opens it", "![d](../security/VAULT.assets/diagram.png)"],
+    ["percent-encoded", "![d](../security/vault%2Eassets/diagram.png)"],
+    ["a reference definition", "![d][x]\n\n[x]: ../security/vault.assets/diagram.png"],
+    ["an HTML image", '<img src="../security/vault.assets/diagram.png">'],
+    ["a GitHub URL", "[d](https://github.com/acme/knowledge/blob/main/knowledge/security/vault.assets/diagram.png)"],
+    ["a page that didn't load", "![x](broken.assets/x.png)"],
+  ])("%s goes", (_name, text) => {
+    const out = redactLinks(`Before.\n\n${text}\n`, FROM_HERE, assets, LOCAL_IDENTITY);
+    expect(out).toContain(RESTRICTED);
+    expect(out.toLowerCase()).not.toMatch(/vault|broken\.assets/);
+  });
+  it.each([
+    ["a visible page's attachment", "![s](deploy.assets/shot.png)"],
+    ["an attachments directory with no page", "![o](loose.assets/orphan.png)"],
+  ])("%s stays as written", (_name, text) => {
+    expect(redactLinks(`${text}\n`, FROM_HERE, assets, LOCAL_IDENTITY)).toBe(`${text}\n`);
+  });
+  it("stays for someone on the hidden page's team", () => {
+    const security: Identity = { mode: "github", login: "s", teams: new Set(["security"]), repoAccess: true, canWrite: false };
+    const text = "![d](../security/vault.assets/diagram.png)\n";
+    expect(redactLinks(text, FROM_HERE, assets, security)).toBe(text);
+  });
+});
+
 // The owner's decision (2026-11-13): a route-shaped link that names no page or file fails
 // closed, as a `.md` path under the root that is no page does. A route a page's slug or id
 // gives it counts as that page: hidden wins a shared route, visible keeps its own.

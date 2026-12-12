@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join, relative, sep } from "node:path";
+import type { FakeSourceRepos } from "./fake-source-repos.js";
 
 export interface FakeUser {
   login: string;
@@ -32,6 +33,28 @@ export const FAKE_REPO_ID = 777;
 interface FileRec {
   content: string;
   sha: string;
+  /** The bytes when they aren't `content`'s UTF-8 (a binary attachment). */
+  bytes?: Buffer;
+  /** Git's mode: 100644 unless a test says otherwise (120000 a symbolic link, 160000 a submodule). */
+  mode?: string;
+}
+
+const bytesOf = (r: FileRec) => r.bytes ?? Buffer.from(r.content, "utf8");
+
+/** A commit: the whole tree as files, and its one parent (null for the first). */
+interface CommitRec {
+  files: Map<string, FileRec>;
+  parent: string | null;
+}
+
+/** A fault to inject into the next matching request (R16). */
+export interface Fault {
+  method: string;
+  path: RegExp;
+  /** `before`: answer without applying. `after`: apply, then lose the answer. `late`: lose the answer, apply after the next request. */
+  when: "before" | "after" | "late";
+  /** The status to answer, or 0 for no answer at all (a network error). */
+  status: number;
 }
 
 /** A file in a PR's diff, as GET …/pulls/:n/files lists it. */
@@ -64,13 +87,19 @@ export interface FakePull {
   changedFiles?: number;
   /** Set by rawPull: the files list says there's a next page, however long it is. */
   moreFiles?: boolean;
+  /** The head's sha when its branch went (merged or deleted). */
+  lastHead?: string;
   reviews: { user: { id: number; login: string } | null; state: string }[];
+  /** Who opened it: the token's user for a PR this flow opened; null for a deleted account. */
+  user?: string | null;
 }
 
 /** A rawPull file: its content (stored as a blob), or a bare sha (a gitlink, say). */
 export type RawPullFile = { filename: string; status: string; previous_filename?: string } & ({ content: string } | { sha: string });
 
-const sha = (s: string) => createHash("sha1").update(s).digest("hex");
+const sha = (s: string | Buffer) => createHash("sha1").update(s).digest("hex");
+/** A blob's id as git computes it, so a caller can tell the same bytes by their sha, as on GitHub. */
+const blobSha = (bytes: Buffer) => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 
 /**
  * An in-memory GitHub REST API covering exactly the endpoints Docsworth calls. It is
@@ -85,10 +114,31 @@ export class FakeGitHub {
   readonly pulls: FakePull[] = [];
   /** Every file content ever stored, by blob sha, as GET …/git/blobs/:sha serves them. */
   readonly blobs = new Map<string, string>();
+  /** Blob bytes that aren't their text's UTF-8 (binary), by sha. */
+  readonly blobBytes = new Map<string, Buffer>();
+  /** Every commit, by sha; each branch's head is in `heads`. */
+  readonly commits = new Map<string, CommitRec>();
+  readonly heads = new Map<string, string>();
+  /** Trees built by POST …/git/trees or read from a commit, by sha: the whole tree as files. */
+  private readonly trees = new Map<string, Map<string, FileRec>>();
+  /** Faults for the next matching requests, each used once. */
+  readonly faults: Fault[] = [];
+  /** Run after the request being handled has answered (a `late` fault's write). */
+  private deferred: (() => void)[] = [];
+  private commitCount = 0;
   /** When set, GET …/git/blobs/:sha answers this instead (a rate limit, a 5xx). */
   blobError: { status: number; json: unknown; headers?: Record<string, string> } | null = null;
+  /** PR number → how many more GET …/pulls/:n answer with the head before its branch's last move, as GitHub does for a moment. */
+  readonly pullLag = new Map<number, number>();
+  /**
+   * A name GitHub leaves out of any tree listing that holds it, saying that listing is truncated:
+   * a tree too big to list whole (its API's own limit), whose missing entries prove nothing.
+   */
+  hideFromTrees: string | null = null;
   /** When set, GET …/pulls/:n answers this instead. */
   pullError: { status: number; json: unknown; headers?: Record<string, string> } | null = null;
+  /** When set, GET …/pulls (the list) answers this instead. */
+  listError: { status: number; json: unknown; headers?: Record<string, string> } | null = null;
   readonly violations: string[] = [];
   readonly requests: { method: string; path: string; body?: unknown }[] = [];
   /** Ruleset rules returned for the default branch, or the error GitHub gives instead. */
@@ -104,6 +154,8 @@ export class FakeGitHub {
   permissionsHidden = false;
   /** Team → write access on the repo (default true); "hidden" answers 403. */
   readonly teamWrite = new Map<string, boolean | "hidden" | "notfound">();
+  /** Other repositories, which a page's `sources` name: requests for them go here. */
+  sources: FakeSourceRepos | null = null;
   private server: Server | null = null;
 
   constructor(
@@ -115,6 +167,55 @@ export class FakeGitHub {
     const main = new Map<string, FileRec>();
     if (seedDir) for (const [path, content] of walk(seedDir)) main.set(path, this.rec(content));
     this.branches.set(this.defaultBranch, main);
+    this.heads.set(this.defaultBranch, this.newCommit(main, null, "seed"));
+  }
+
+  /** A commit of `files` on `parent`; returns its sha. */
+  private newCommit(files: Map<string, FileRec>, parent: string | null, message: string): string {
+    const c = sha(`commit ${++this.commitCount}\n${parent ?? ""}\n${message}`);
+    this.commits.set(c, { files: new Map(files), parent });
+    return c;
+  }
+
+  /** Record a branch's files as a new commit on its head (a PUT, a push, a merge). */
+  private advance(branch: string, message: string): void {
+    this.heads.set(branch, this.newCommit(this.branches.get(branch)!, this.heads.get(branch) ?? null, message));
+  }
+
+  /**
+   * The files at commit `c`: a branch's own, live, when `c` is its head (a test may set a file on
+   * a branch directly), else the commit's.
+   */
+  private filesAt(c: string): Map<string, FileRec> | undefined {
+    for (const [branch, head] of this.heads) if (head === c) return this.branches.get(branch);
+    return this.commits.get(c)?.files;
+  }
+
+  /** Is `ancestor` `descendant` or one of its parents' line? */
+  private descends(descendant: string, ancestor: string): boolean {
+    for (let c: string | null = descendant; c; c = this.commits.get(c)?.parent ?? null) if (c === ancestor) return true;
+    return false;
+  }
+
+  /** The tree sha of `files`, registered so GET …/git/trees/:sha can answer it. */
+  private treeOf(files: Map<string, FileRec>): string {
+    const t = sha(`tree\n${[...files].sort(([a], [b]) => a.localeCompare(b)).map(([p, r]) => `${r.mode ?? "100644"} ${p} ${r.sha}`).join("\n")}`);
+    this.trees.set(t, new Map(files));
+    return t;
+  }
+
+  /** While a PR lags (pullLag), its head's parent: the commit before the branch's last move. */
+  private lagged(pr: FakePull): string | undefined {
+    const left = this.pullLag.get(pr.number);
+    if (!left) return undefined;
+    this.pullLag.set(pr.number, left - 1);
+    const head = this.heads.get(pr.head);
+    return head ? (this.commits.get(head)?.parent ?? undefined) : undefined;
+  }
+
+  /** The PR whose head is `branch`, open, opened by `login`. */
+  private ownOpenPull(branch: string, login: string): FakePull | undefined {
+    return this.pulls.find((p) => p.state === "open" && p.head === branch && p.user === login);
   }
 
   file(path: string, branch = this.defaultBranch): string | undefined {
@@ -122,18 +223,37 @@ export class FakeGitHub {
   }
 
   /** A file record, its content stored as a blob. */
-  private rec(content: string): FileRec {
-    const s = sha(content);
-    this.blobs.set(s, content);
-    return { content, sha: s };
+  private rec(content: string | Buffer, mode?: string): FileRec {
+    const bytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    const text = bytes.toString("utf8");
+    const s = blobSha(bytes);
+    this.blobs.set(s, text);
+    const binary = !Buffer.from(text, "utf8").equals(bytes);
+    if (binary) this.blobBytes.set(s, bytes);
+    return { content: text, sha: s, ...(binary ? { bytes } : {}), ...(mode ? { mode } : {}) };
   }
 
-  /** Set a file on a branch directly, as a person pushing would (not through Docsworth). */
-  push(branch: string, path: string, content: string | null): void {
+  /** A file's bytes on a branch. */
+  fileBytes(path: string, branch = this.defaultBranch): Buffer | undefined {
+    const r = this.branches.get(branch)?.get(path);
+    return r && bytesOf(r);
+  }
+
+  /** Set a file on a branch directly, as a person pushing would (not through Docsworth): a new commit on its head. */
+  push(branch: string, path: string, content: string | Buffer | null, mode?: string): void {
     const files = this.branches.get(branch);
     if (!files) throw new Error(`fake: no branch ${branch}`);
     if (content === null) files.delete(path);
-    else files.set(path, this.rec(content));
+    else files.set(path, this.rec(content, mode));
+    this.advance(branch, `push ${path}`);
+  }
+
+  /** Point a branch at one of its ancestors, as a person force-pushing would. */
+  rewind(branch: string, to: string): void {
+    const c = this.commits.get(to);
+    if (!c) throw new Error(`fake: no commit ${to}`);
+    this.branches.set(branch, new Map(c.files));
+    this.heads.set(branch, to);
   }
 
   /** Merge a PR: its diff lands on the default branch, and its branch is deleted. */
@@ -143,10 +263,16 @@ export class FakeGitHub {
     const main = this.branches.get(this.defaultBranch)!;
     for (const f of this.diff(pr)) {
       if (f.status === "removed") main.delete(f.filename);
-      else main.set(f.filename, head.get(f.filename)!);
+      else {
+        if (f.status === "renamed") main.delete(f.previous_filename!);
+        main.set(f.filename, head.get(f.filename)!);
+      }
     }
     pr.headFiles = head;
+    pr.lastHead = this.heads.get(pr.head) ?? pr.lastHead;
+    this.advance(this.defaultBranch, `merge #${n}`);
     this.branches.delete(pr.head);
+    this.heads.delete(pr.head);
     Object.assign(pr, { state: "closed", merged_at: at, closed_at: at });
   }
 
@@ -162,7 +288,7 @@ export class FakeGitHub {
    * A PR built by hand, as anyone with push (or a fork) could open one: its branch, diff,
    * head repo and `changed_files` are as given, not as Docsworth would make them.
    */
-  rawPull(args: { head: string; base?: string; files: RawPullFile[]; headRepoId?: number | null; changedFiles?: number; moreFiles?: boolean; draft?: boolean }): number {
+  rawPull(args: { head: string; base?: string; files: RawPullFile[]; headRepoId?: number | null; changedFiles?: number; moreFiles?: boolean; draft?: boolean; user?: string | null }): number {
     const number = this.pulls.length + 1;
     const files = args.files.map((f) => ({
       filename: f.filename,
@@ -186,6 +312,7 @@ export class FakeGitHub {
       changedFiles: args.changedFiles ?? files.length,
       moreFiles: args.moreFiles,
       reviews: [],
+      user: args.user === undefined ? "someone" : args.user,
     });
     return number;
   }
@@ -200,6 +327,14 @@ export class FakeGitHub {
     return this.branches.get(pr.head) ?? pr.headFiles ?? new Map();
   }
 
+  /**
+   * A PR's head commit: its branch's real head (or the last one, once the branch went); for a
+   * rawPull with no branch, one that moves when its diff does, as a push moves it.
+   */
+  private headSha(pr: FakePull): string {
+    return this.heads.get(pr.head) ?? pr.lastHead ?? sha(`head:${pr.number}:${JSON.stringify(this.diff(pr))}`);
+  }
+
   /** A PR's diff: as given (rawPull), or its head against the merge base. */
   private diff(pr: FakePull): FakePullFile[] {
     if (pr.files) return pr.files;
@@ -211,6 +346,13 @@ export class FakeGitHub {
       else if (before.sha !== rec.sha) out.push({ filename, status: "modified", sha: rec.sha });
     }
     for (const [filename, rec] of pr.baseFiles) if (!head.has(filename)) out.push({ filename, status: "removed", sha: rec.sha });
+    // GitHub shows a file removed and one added with the same content as one renamed.
+    for (const removed of out.filter((f) => f.status === "removed")) {
+      const added = out.find((f) => f.status === "added" && f.sha === removed.sha);
+      if (!added) continue;
+      Object.assign(added, { status: "renamed", previous_filename: removed.filename });
+      out.splice(out.indexOf(removed), 1);
+    }
     return out.sort((a, b) => a.filename.localeCompare(b.filename));
   }
 
@@ -220,10 +362,41 @@ export class FakeGitHub {
     const h = new Headers(init.headers);
     const auth = h.get("authorization") ?? "";
     const body = init.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
-    const { status, json, raw, headers } = this.handle((init.method ?? "GET").toUpperCase(), u.pathname, u.searchParams, auth.replace(/^Bearer /, ""), body, h.get("accept") ?? "");
-    if (raw !== undefined) return new Response(raw, { status, headers: { "content-type": "application/vnd.github.raw", ...headers } });
-    return new Response(json === undefined ? "" : JSON.stringify(json), { status, headers: { "content-type": "application/json", ...headers } });
+    const method = (init.method ?? "GET").toUpperCase();
+    const run = () => this.handle(method, u.pathname, u.searchParams, auth.replace(/^Bearer /, ""), body, h.get("accept") ?? "");
+    const settle = () => {
+      const later = this.deferred.splice(0);
+      for (const f of later) f();
+    };
+    const fault = this.faults.find((f) => f.method === method && f.path.test(u.pathname));
+    if (fault) {
+      this.faults.splice(this.faults.indexOf(fault), 1);
+      if (fault.when === "before") this.requests.push({ method, path: u.pathname, body });
+      if (fault.when === "after") run();
+      if (fault.when === "late") this.deferredAfterNext(run);
+      settle();
+      if (fault.status === 0) throw new TypeError("fetch failed");
+      return new Response(JSON.stringify({ message: "fake: injected fault" }), { status: fault.status, headers: { "content-type": "application/json" } });
+    }
+    const { status, json, raw, headers } = run();
+    settle();
+    // A copy as a plain Uint8Array: the DOM lib (packages/web typechecks this file) takes no Buffer.
+    if (raw !== undefined) return new Response(typeof raw === "string" ? raw : Uint8Array.from(raw), { status, headers: { "content-type": "application/vnd.github.raw", ...headers } });
+    // A 204 has no body at all: the Response constructor refuses even an empty one.
+    return new Response(json === undefined ? null : JSON.stringify(json), { status, headers: { "content-type": "application/json", ...headers } });
   };
+
+  /** Run `f` once the next request has been answered (a write that lands after a read of it). */
+  private deferredAfterNext(f: () => void): void {
+    let armed = false;
+    this.deferred.push(() => {
+      // The first settle is this request's own; the write lands after the next one.
+      if (!armed) {
+        armed = true;
+        this.deferred.push(f);
+      }
+    });
+  }
 
   private handle(
     method: string,
@@ -232,7 +405,7 @@ export class FakeGitHub {
     token: string,
     body?: Record<string, unknown>,
     accept = "",
-  ): { status: number; json?: unknown; raw?: string; headers?: Record<string, string> } {
+  ): { status: number; json?: unknown; raw?: string | Buffer; headers?: Record<string, string> } {
     this.requests.push({ method, path, body });
     const user = this.users[token];
     if (!user) return { status: 401, json: { message: "Bad credentials" } };
@@ -265,11 +438,13 @@ export class FakeGitHub {
         json: { message: "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization." },
         headers: { "x-github-sso": `required; url=https://github.com/orgs/${this.org}/sso?authorization_request=FAKE123` },
       };
+    const source = this.sources?.handle(method, path, q.size ? `?${q}` : "");
+    if (source) return source;
     if (!path.startsWith(repoPrefix) || user.access === false) return { status: 404, json: { message: "Not Found" } };
     const rest = decodeURIComponent(path.slice(repoPrefix.length));
 
     if (method === "GET" && rest === "")
-      return { status: 200, json: { full_name: this.repo, default_branch: this.defaultBranch, private: true, permissions: { pull: true, push: user.push }, owner: { login: this.org, id: FAKE_ORG_ID } } };
+      return { status: 200, json: { id: FAKE_REPO_ID, full_name: this.repo, html_url: `https://github.com/${this.repo}`, default_branch: this.defaultBranch, private: true, permissions: { pull: true, push: user.push }, owner: { login: this.org, id: FAKE_ORG_ID } } };
 
     const perm = /^\/collaborators\/([^/]+)\/permission$/.exec(rest);
     if (method === "GET" && perm) {
@@ -295,8 +470,10 @@ export class FakeGitHub {
       const content = this.blobs.get(blob[1]!);
       // GitHub refuses a sha that isn't a blob (a gitlink's commit, say).
       if (content === undefined) return { status: 404, json: { message: "Not Found" } };
-      if (accept.includes("raw")) return { status: 200, raw: content };
-      return { status: 200, json: { sha: blob[1], size: Buffer.byteLength(content), encoding: "base64", content: Buffer.from(content).toString("base64") } };
+      const bytes = this.blobBytes.get(blob[1]!) ?? Buffer.from(content, "utf8");
+      if (accept.includes("raw")) return { status: 200, raw: this.blobBytes.has(blob[1]!) ? bytes : content };
+      // As GitHub writes it: base64 in lines of 60, every one ended by a newline, the last too (JSON escapes it).
+      return { status: 200, json: { sha: blob[1], size: bytes.length, encoding: "base64", content: bytes.toString("base64").replace(/.{1,60}/g, "$&\n") } };
     }
 
     const pullRoute = /^\/pulls\/(\d+)(\/files|\/reviews)?$/.exec(rest);
@@ -327,7 +504,8 @@ export class FakeGitHub {
           updated_at: pr.closed_at ?? "2026-11-02T09:00:00Z",
           draft: Boolean(pr.draft),
           changed_files: pr.changedFiles ?? this.diff(pr).length,
-          head: { ref: pr.head, sha: sha(`head:${pr.number}`), repo: pr.headRepoId === null ? null : { id: pr.headRepoId } },
+          head: { ref: pr.head, sha: this.lagged(pr) ?? this.headSha(pr), repo: pr.headRepoId === null ? null : { id: pr.headRepoId } },
+          user: pr.user === null ? null : { login: pr.user ?? "someone" },
           base: { ref: pr.base, repo: { id: FAKE_REPO_ID } },
         },
       };
@@ -336,9 +514,11 @@ export class FakeGitHub {
     if (rest.startsWith("/contents/")) {
       const filePath = rest.slice("/contents/".length);
       if (method === "GET") {
-        const rec = this.branches.get(q.get("ref") ?? this.defaultBranch)?.get(filePath);
+        // A ref is a branch's name or a commit's sha, as on GitHub.
+        const ref = q.get("ref") ?? this.defaultBranch;
+        const rec = (this.branches.get(ref) ?? (/^[0-9a-f]{40}$/.test(ref) ? this.filesAt(ref) : undefined))?.get(filePath);
         if (!rec) return { status: 404, json: { message: "Not Found" } };
-        return { status: 200, json: { path: filePath, sha: rec.sha, encoding: "base64", content: Buffer.from(rec.content).toString("base64") } };
+        return { status: 200, json: { path: filePath, sha: rec.sha, encoding: "base64", content: bytesOf(rec).toString("base64") } };
       }
       if (method === "PUT") {
         if (!user.push) return { status: 403, json: { message: "Must have push access" } };
@@ -350,8 +530,8 @@ export class FakeGitHub {
         if (!files) return { status: 404, json: { message: "Branch not found" } };
         const current = files.get(filePath);
         if (current && current.sha !== body?.sha) return { status: 409, json: { message: "sha does not match" } };
-        const content = Buffer.from(String(body?.content), "base64").toString("utf8");
-        files.set(filePath, this.rec(content));
+        files.set(filePath, this.rec(Buffer.from(String(body?.content), "base64")));
+        this.advance(branch, String(body?.message ?? "put"));
         return { status: 200, json: { content: { path: filePath } } };
       }
     }
@@ -359,7 +539,66 @@ export class FakeGitHub {
     if (method === "GET" && rest.startsWith("/git/ref/heads/")) {
       const branch = rest.slice("/git/ref/heads/".length);
       if (!this.branches.has(branch)) return { status: 404, json: { message: "Not Found" } };
-      return { status: 200, json: { object: { sha: sha(branch) } } };
+      return { status: 200, json: { object: { sha: this.heads.get(branch) } } };
+    }
+    const commitGet = /^\/git\/commits\/([0-9a-f]{40})$/.exec(rest);
+    if (method === "GET" && commitGet) {
+      const c = this.commits.get(commitGet[1]!);
+      if (!c) return { status: 404, json: { message: "Not Found" } };
+      return { status: 200, json: { sha: commitGet[1], tree: { sha: this.treeOf(this.filesAt(commitGet[1]!)!) }, parents: c.parent ? [{ sha: c.parent }] : [] } };
+    }
+    const treeGet = /^\/git\/trees\/([0-9a-f]{40})$/.exec(rest);
+    if (method === "GET" && treeGet) {
+      const files = this.trees.get(treeGet[1]!);
+      if (!files) return { status: 404, json: { message: "Not Found" } };
+      const tree = this.treeEntries(files, q.has("recursive"));
+      const shown = this.hideFromTrees === null ? tree : tree.filter((e) => e.path.split("/").pop() !== this.hideFromTrees);
+      return { status: 200, json: { sha: treeGet[1], tree: shown, truncated: shown.length < tree.length } };
+    }
+    if (method === "POST" && rest === "/git/blobs") {
+      if (!user.push) return { status: 403, json: { message: "Must have push access" } };
+      if (body?.encoding !== "base64" || typeof body.content !== "string") return { status: 422, json: { message: "fake: blobs are sent as base64" } };
+      return { status: 201, json: { sha: this.rec(Buffer.from(body.content, "base64")).sha } };
+    }
+    if (method === "POST" && rest === "/git/trees") {
+      if (!user.push) return { status: 403, json: { message: "Must have push access" } };
+      const base = this.trees.get(String(body?.base_tree));
+      if (!base) return { status: 422, json: { message: "fake: base_tree is not a tree" } };
+      const files = new Map(base);
+      for (const e of (body?.tree ?? []) as { path: string; mode: string; type: string; sha?: string | null; content?: string }[]) {
+        if (typeof e.path !== "string" || e.path.startsWith("/") || e.path.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) return { status: 422, json: { message: "fake: bad tree path" } };
+        if ((e.mode !== "100644" && e.mode !== "100755") || e.type !== "blob") this.violations.push(`POST tree entry ${e.path} with mode ${e.mode} ${e.type}`);
+        if (e.sha === null) files.delete(e.path);
+        else if (typeof e.sha === "string") {
+          const text = this.blobs.get(e.sha);
+          if (text === undefined) return { status: 422, json: { message: "fake: no such blob" } };
+          files.set(e.path, this.rec(this.blobBytes.get(e.sha) ?? Buffer.from(text, "utf8"), e.mode === "100755" ? e.mode : undefined));
+        } else if (typeof e.content === "string") files.set(e.path, this.rec(e.content));
+      }
+      return { status: 201, json: { sha: this.treeOf(files) } };
+    }
+    if (method === "POST" && rest === "/git/commits") {
+      if (!user.push) return { status: 403, json: { message: "Must have push access" } };
+      const files = this.trees.get(String(body?.tree));
+      const parents = (body?.parents ?? []) as string[];
+      if (!files || parents.length !== 1 || !this.commits.has(parents[0]!)) return { status: 422, json: { message: "fake: a commit needs a known tree and one known parent" } };
+      return { status: 201, json: { sha: this.newCommit(files, parents[0]!, String(body?.message)) } };
+    }
+    if (method === "PATCH" && rest.startsWith("/git/refs/heads/")) {
+      if (!user.push) return { status: 403, json: { message: "Must have push access" } };
+      const branch = rest.slice("/git/refs/heads/".length);
+      if (branch === this.defaultBranch) this.violations.push("PATCH of the default branch");
+      if (body?.force !== false) this.violations.push(`PATCH ${branch} without force: false`);
+      // Docsworth moves a ref only to update the caller's own open PR (REVIEW.md's write rule).
+      if (!/^docsworth\/propose\//.test(branch) || !this.ownOpenPull(branch, user.login)) this.violations.push(`PATCH ${branch}, the head of no open Docsworth PR of ${user.login}`);
+      const head = this.heads.get(branch);
+      if (!head || !this.branches.has(branch)) return { status: 422, json: { message: "Reference does not exist" } };
+      const target = this.commits.get(String(body?.sha));
+      if (!target) return { status: 422, json: { message: "Object does not exist" } };
+      if (body?.force !== true && !this.descends(String(body?.sha), head)) return { status: 422, json: { message: "Update is not a fast forward" } };
+      this.branches.set(branch, new Map(target.files));
+      this.heads.set(branch, String(body?.sha));
+      return { status: 200, json: { ref: `refs/heads/${branch}`, object: { sha: body?.sha } } };
     }
     if (method === "POST" && rest === "/git/refs") {
       if (!user.push) return { status: 403, json: { message: "Must have push access" } };
@@ -367,15 +606,40 @@ export class FakeGitHub {
       const branch = ref.replace(/^refs\/heads\//, "");
       if (branch === this.defaultBranch) this.violations.push("POST refs re-creates the default branch");
       if (this.branches.has(branch)) return { status: 422, json: { message: "Reference already exists" } };
-      this.branches.set(branch, new Map(this.branches.get(this.defaultBranch)));
+      const at = this.filesAt(String(body?.sha));
+      if (!at) return { status: 422, json: { message: "Object does not exist" } };
+      this.branches.set(branch, new Map(at));
+      this.heads.set(branch, String(body?.sha));
       this.createdBranches.add(branch);
       return { status: 201, json: { ref } };
     }
     if (method === "DELETE" && rest.startsWith("/git/refs/heads/")) {
       const branch = rest.slice("/git/refs/heads/".length);
       if (branch === this.defaultBranch) this.violations.push("DELETE of the default branch");
+      for (const pr of this.pulls) if (pr.head === branch) pr.lastHead = this.heads.get(branch) ?? pr.lastHead;
       this.branches.delete(branch);
+      this.heads.delete(branch);
       return { status: 204 };
+    }
+    if (method === "GET" && rest === "/pulls" && !q.has("head")) {
+      // The open PRs, newest first, one page of them, as ui_page_prs lists them.
+      if (this.listError) return this.listError;
+      const per = Number(q.get("per_page") ?? 30);
+      const open = this.pulls.filter((p) => p.state === (q.get("state") ?? "open") && (!q.get("base") || p.base === q.get("base"))).reverse();
+      return {
+        status: 200,
+        json: open.slice(0, per).map((p) => ({
+          number: p.number,
+          html_url: `https://github.com/${this.repo}/pull/${p.number}`,
+          draft: Boolean(p.draft),
+          created_at: `2026-11-01T09:${String(p.number % 60).padStart(2, "0")}:00Z`,
+          user: p.user === null ? null : { login: p.user ?? "someone" },
+          head: { ref: p.head, sha: this.headSha(p), repo: p.headRepoId === null ? null : { id: p.headRepoId } },
+          // The base branch's tip, which moves with every push to it.
+          base: { ref: p.base, sha: sha(`base:${p.base}:${JSON.stringify([...(this.branches.get(p.base) ?? new Map())].map(([f, r]) => [f, r.sha]))}`), repo: { id: FAKE_REPO_ID } },
+        })),
+        headers: open.length > per ? { link: `<https://api.github.com${path}?per_page=${per}&page=2>; rel="next"` } : {},
+      };
     }
     if (method === "GET" && rest === "/pulls") {
       const head = (q.get("head") ?? "").split(":")[1];
@@ -399,10 +663,29 @@ export class FakeGitHub {
         baseFiles: new Map(this.branches.get(this.defaultBranch)),
         headRepoId: FAKE_REPO_ID,
         reviews: [],
+        user: user?.login ?? null,
       });
       return { status: 201, json: { number, html_url: `https://github.com/${this.repo}/pull/${number}`, head: { ref: head }, base: { ref: body?.base } } };
     }
     return { status: 404, json: { message: `fake: no route for ${method} ${path}` } };
+  }
+
+  /** A tree's entries as GitHub lists them: its files and directories, every level when `recursive`. */
+  private treeEntries(files: Map<string, FileRec>, recursive: boolean): { path: string; mode: string; type: string; sha: string }[] {
+    const out = new Map<string, { path: string; mode: string; type: string; sha: string }>();
+    for (const [path, rec] of files) {
+      const segs = path.split("/");
+      for (let i = 1; i < segs.length; i++) {
+        const dir = segs.slice(0, i).join("/");
+        if ((recursive || i === 1) && !out.has(dir)) {
+          const under = new Map([...files].filter(([p]) => p.startsWith(`${dir}/`)).map(([p, r]) => [p.slice(dir.length + 1), r] as const));
+          out.set(dir, { path: dir, mode: "040000", type: "tree", sha: this.treeOf(under) });
+        }
+      }
+      const mode = rec.mode ?? "100644";
+      if (recursive || segs.length === 1) out.set(path, { path, mode, type: mode === "160000" ? "commit" : "blob", sha: rec.sha });
+    }
+    return [...out.values()].sort((a, b) => a.path.localeCompare(b.path));
   }
 
   /** Serve over HTTP for tests that spawn a real `docsworth mcp` process. */

@@ -37,7 +37,18 @@ Record every answer. Anything wrong or out of date becomes an edit in step 3.
   `reason` that says it came from verification. Verify only once those changes are
   merged: `check_pr` with the edit's `pr_number` says whether it is. Verifying a page you know is wrong defeats the gate.
 - **If everything is still true:** call `verify` with the page id. It opens a PR that
-  sets `last_verified` to today. If it's refused because the user isn't on the owning
+  sets `last_verified` to today, and moves each of the page's `sources` to its
+  repository's current commit. A source that's gone or can't be read keeps its commit,
+  and the result says so: tell the owner to remove or replace it. Each moved pin's
+  `change.state` says how the file compares with the commit it was pinned at:
+  - `changed`: the file changed since the page was last checked against it. Give the owner
+    the `compare_url`, and say the verify PR shouldn't merge until the page matches.
+  - `unchanged`: nothing to add.
+  - `unchecked`: they couldn't be compared (the `reason` says why). Give the owner the
+    source's `repo`, `path`, `from` and `to`, and ask them to check the page against the
+    file by hand before the PR merges.
+
+  If it's refused because the user isn't on the owning
   team, say which team can verify it and stop.
 
 ## 4. Report

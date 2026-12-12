@@ -116,13 +116,20 @@ describe("the packed CLI, installed from its tarball", () => {
     // CodeMirror, Lezer and jsdiff load only with the editor. A package that joins the bundle or
     // leaves it changes this list, and so does one the build lists that it doesn't bundle.
     const bundled: Record<string, string> = {
+      // The editor's `[[` suggestions (2026-12-10).
+      "@codemirror/autocomplete": "MIT",
       "@codemirror/commands": "MIT",
       "@codemirror/lang-markdown": "MIT",
       "@codemirror/language": "MIT",
       "@codemirror/state": "MIT",
       "@codemirror/view": "MIT",
       "@lezer/common": "MIT",
+      // The page view's code blocks: JavaScript, CSS and HTML (2026-12-11).
+      "@lezer/css": "MIT",
       "@lezer/highlight": "MIT",
+      "@lezer/html": "MIT",
+      "@lezer/javascript": "MIT",
+      "@lezer/lr": "MIT",
       "@lezer/markdown": "MIT",
       "@marijn/find-cluster-break": "MIT",
       commonmark: "BSD-2-Clause",
@@ -280,6 +287,30 @@ describe("the packed CLI, installed from its tarball", () => {
 
   it("serves MCP", async () => {
     expect((await serve(kb)).tools).toContain("search");
+  });
+
+  // The plugin ships in the package. Its launcher and hook find this install's CLI through
+  // DOCSWORTH_BIN, the link npm made, and run it in their own process: no second node.
+  it("the plugin it carries: the launcher serves MCP in its own process, and the hook says what the repo holds", async () => {
+    const plugin = join(project, "node_modules", PACKAGE_NAME, "plugin");
+    const env = { ...ENV, DOCSWORTH_BIN: join(bin(), "docsworth"), DOCSWORTH_KNOWLEDGE_DIR: kb };
+    const transport = new StdioClientTransport({ command: process.execPath, args: [join(plugin, "scripts/docsworth-mcp.mjs")], env, stderr: "pipe" });
+    const client = new Client({ name: "docsworth-packed", version: "0" });
+    await client.connect(transport);
+    try {
+      expect((await client.listTools()).tools.map((t) => t.name)).toContain("search");
+      // The node the client started is the server: it has no child process. (pgrep exits 1
+      // when it finds none, and 0 with the child's pid when the launcher spawned one.)
+      expect(transport.pid).toEqual(expect.any(Number));
+      expect(spawnSync("pgrep", ["-P", String(transport.pid)], { encoding: "utf8" })).toMatchObject({ status: 1, stdout: "" });
+    } finally {
+      await client.close();
+    }
+    const hook = spawnSync(process.execPath, [join(plugin, "scripts/docsworth-session-start.mjs")], { env, input: JSON.stringify({ cwd: kb, source: "startup" }), encoding: "utf8" });
+    expect({ status: hook.status, stderr: hook.stderr }).toEqual({ status: 0, stderr: "" });
+    const out = JSON.parse(hook.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+    expect(out.hookSpecificOutput.hookEventName).toBe("SessionStart");
+    expect(out.hookSpecificOutput.additionalContext).toMatch(/^A team knowledge base is connected through the Docsworth plugin \(its `docsworth` MCP server\): \d+ canonical page/);
   });
 
   it("an optional audit_http sink (required absent or false) warns once and serves without it", async () => {

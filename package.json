@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/cli",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Git-native knowledge layer for coding agents: team-owned pages, review SLAs, a citation gate, and an MCP server agents read for free.",
   "mcpName": "io.github.docsworth/docsworth",
   "type": "module",
@@ -57,7 +57,8 @@
     "live:skills": "tsx scripts/live/skills.ts",
     "live:governance": "tsx scripts/live/governance.ts",
     "live:polish": "tsx scripts/live/polish.ts",
-    "live:serve": "tsx scripts/live/serve.ts"
+    "live:serve": "tsx scripts/live/serve.ts",
+    "live:write-path": "tsx scripts/live/write-path.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

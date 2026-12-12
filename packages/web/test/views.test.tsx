@@ -1,14 +1,17 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { type Capabilities, DocsworthClient, type MirrorReadResponse, type ReadResponse, resolveRelative, type WriteResult } from "@docsworth/ui";
+import { type Capabilities, DocsworthClient, DocsworthError, type MirrorReadResponse, type ReadResponse, resolveRelative, type WriteResult } from "@docsworth/ui";
+import { acceptCompletion, currentCompletions } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import { render, type VNode } from "preact";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadRepo } from "../../../src/core/repo.js";
+import { PAGE_TEMPLATES } from "../../../src/core/templates.js";
 import { copyAcme } from "../../../test/helpers.js";
-import { App, Connecting, LEAVE_WHILE_SAVING, LEAVE_WITH_CHANGES, NoToken } from "../src/app.js";
+import { App, Connecting, LEAVE_KEEPING_DRAFT, LEAVE_WHILE_SAVING_KEPT, LEAVE_WITH_CHANGES, NoToken } from "../src/app.js";
+import { fingerprint } from "@docsworth/ui/drafts";
 import { booter, memoryStorage, tabStorage } from "../src/boot.js";
 import { setLeaveGuard } from "../src/router.js";
-import { claimCode, pastedToken, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
+import { claimCode, keepToken, pastedToken, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
 import { renderMarkdown } from "../../ui/src/markdown.js";
 
 // Counted, so a test can see a page render its markdown once however often its view renders.
@@ -55,9 +58,13 @@ beforeAll(async () => {
 }, 30_000);
 
 let container: HTMLElement;
-afterEach(() => {
+afterEach(async () => {
   render(null, container);
   container.remove();
+  // Drafts the edit and capture screens kept in this tab: each test starts without one. A screen
+  // keeps its draft as it goes, in an effect cleanup Preact runs a frame later: clear after it.
+  await new Promise((r) => setTimeout(r, 50));
+  sessionStorage.clear();
 });
 
 const setURL = (path: string) => (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL(`${origin}${path}`);
@@ -312,6 +319,18 @@ describe("web app views against a real serve (R13)", () => {
     expect(root.querySelector(".dw-preview")?.textContent).toContain("- The queue backs up.");
   });
 
+  it("capture: a runbook starts from core's runbook template, and a guide from the guide's", async () => {
+    const root = await open("/capture", "Capture a page");
+    const view = await editorView(root);
+    expect(view.state.doc.toString()).toBe(PAGE_TEMPLATES.runbook);
+    await vi.waitFor(() => expect([...root.querySelectorAll(".dw-edit-preview h2")].map((h) => h.textContent)).toEqual(["When to use", "Steps", "Checks", "Rollback"]));
+    const type = root.querySelector<HTMLSelectElement>("select")!;
+    type.value = "guide";
+    type.dispatchEvent(new Event("change", { bubbles: true }));
+    await vi.waitFor(() => expect(view.state.doc.toString()).toBe(PAGE_TEMPLATES.guide));
+    await vi.waitFor(() => expect([...root.querySelectorAll(".dw-edit-preview h2")].map((h) => h.textContent)).toEqual(["Before you start", "Steps", "Next"]));
+  });
+
   it("capture: owners offered, and why drafting is off in local mode", async () => {
     const root = await open("/capture", "Capture a page");
     await vi.waitFor(() => expect(root.textContent).toContain("Drafting is off here: writes need github.repo"));
@@ -340,7 +359,7 @@ describe("web app views against a real serve (R13)", () => {
       const ended = await fetch(new URL("/mcp", origin), { method: "DELETE", headers: { authorization: `Bearer ${TOKEN}`, "mcp-session-id": session } });
       expect(ended.ok).toBe(true);
       expect(reload).not.toHaveBeenCalled();
-      [...container.querySelectorAll<HTMLAnchorElement>(".dw-nav a")].find((a) => a.textContent === "Graph")!.click();
+      [...container.querySelectorAll<HTMLAnchorElement>(".dw-nav a")].find((a) => a.textContent === "All pages")!.click();
       await vi.waitFor(() => expect(container.textContent).toContain("This tab's session with docsworth serve ended"), { timeout: 8000 });
       expect(reload).toHaveBeenCalled();
     } finally {
@@ -490,9 +509,13 @@ describe("the edit screen against a real serve", () => {
   async function editing(client?: DocsworthClient) {
     const root = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
     const view = await editorView(root);
+    // The leave guard is set an effect or two after the change; its beforeunload listener says when.
+    const listen = vi.spyOn(window, "addEventListener");
     const at = view.state.doc.toString().indexOf("under 400 ms");
     view.dispatch({ changes: { from: at, to: at + "under 400 ms".length, insert: "under 350 ms" } });
     await vi.waitFor(() => expect(root.querySelector(".dw-edit-preview")?.textContent).toContain("under 350 ms"));
+    await vi.waitFor(() => expect(listen.mock.calls.some(([type]) => type === "beforeunload")).toBe(true));
+    listen.mockRestore();
     return { root, view };
   }
 
@@ -523,7 +546,7 @@ describe("the edit screen against a real serve", () => {
   it("asks before an in-app link leaves unsaved changes, and stays when told to", async () => {
     const { root } = await editing();
     clickNav(root, "Overview");
-    expect(confirm).toHaveBeenCalledWith(LEAVE_WITH_CHANGES);
+    expect(confirm).toHaveBeenCalledWith(LEAVE_KEEPING_DRAFT);
     expect(location.pathname).toBe("/p/svc-payments/edit");
     expect(root.textContent).toContain("Edit “Payments API”");
     confirm.mockReturnValue(true);
@@ -537,7 +560,7 @@ describe("the edit screen against a real serve", () => {
     // Back: the browser has already moved the address when it says so.
     setURL("/p/svc-payments");
     dispatchEvent(new PopStateEvent("popstate"));
-    expect(confirm).toHaveBeenCalledWith(LEAVE_WITH_CHANGES);
+    expect(confirm).toHaveBeenCalledWith(LEAVE_KEEPING_DRAFT);
     expect(location.pathname).toBe("/p/svc-payments/edit");
     expect(root.textContent).toContain("Edit “Payments API”");
     confirm.mockReturnValue(true);
@@ -612,7 +635,8 @@ describe("the edit screen against a real serve", () => {
     await vi.waitFor(() => expect(button(root, "Opening the PR…")).toBeDefined());
     confirm.mockReturnValue(true);
     clickNav(root, "Overview");
-    expect(confirm).toHaveBeenCalledWith(LEAVE_WHILE_SAVING);
+    // The draft was kept before sending: if the PR fails, the changes come back with Edit.
+    expect(confirm).toHaveBeenCalledWith(LEAVE_WHILE_SAVING_KEPT);
     await vi.waitFor(() => expect(root.textContent).toContain("Knowledge overview"));
     finish(pr);
     await new Promise((r) => setTimeout(r, 100));
@@ -620,8 +644,8 @@ describe("the edit screen against a real serve", () => {
     expect(root.textContent).not.toContain("Proposed: PR #8");
     // No guard was left behind.
     confirm.mockClear();
-    clickNav(root, "Graph");
-    await vi.waitFor(() => expect(location.pathname).toBe("/graph"));
+    clickNav(root, "All pages");
+    await vi.waitFor(() => expect(location.pathname).toBe("/pages"));
     expect(confirm).not.toHaveBeenCalled();
   });
 
@@ -679,6 +703,274 @@ describe("the edit screen against a real serve", () => {
     button(root, "Open a PR").click();
     await vi.waitFor(() => expect(location.pathname).toBe("/p/svc-payments"));
     expect(sent).toEqual([{ id: "svc-payments", frontmatter: { status: "deprecated" }, reason: "Payments moved to the new API." }]);
+  });
+
+  const DRAFT = "docsworth-draft:edit:svc-payments";
+  const drafts = () => Object.keys(sessionStorage).filter((k) => k.startsWith("docsworth-draft:"));
+  const writes = () => clientWith({
+    ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+    propose_edit: () => ({ pr_url: "https://github.com/acme/knowledge/pull/8", pr_number: 8, branch: "docsworth/propose/svc-payments-y" }),
+  });
+  const giveReason = async (root: HTMLElement, text: string) => {
+    const reason = root.querySelector<HTMLInputElement>("input[name=reason]")!;
+    reason.value = text;
+    reason.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  };
+
+  it("keeps a change for this tab: after a reload it's offered back, and restored into the editor, preview and reason", async () => {
+    // A reload: a new client with the session the tab kept, as the app boots one.
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    const { root } = await editing(client);
+    await giveReason(root, "The SLO is now 350 ms.");
+    await vi.waitFor(() => expect(drafts()).toEqual([DRAFT]), { timeout: 3000 });
+    expect(JSON.parse(sessionStorage.getItem(DRAFT)!)).toMatchObject({ text: expect.stringContaining("under 350 ms"), reason: "The SLO is now 350 ms.", acl: "internal" });
+    // A reload: the app starts again, in the same tab.
+    render(null, container);
+    container.remove();
+    const reloaded = new DocsworthClient({ url: origin, token: TOKEN, session: client.sessionId });
+    const again = await open("/p/svc-payments/edit", "Edit “Payments API”", reloaded);
+    const view = await editorView(again);
+    expect(reloaded.sessionId).toBe(client.sessionId);
+    expect(view.state.doc.toString()).not.toContain("under 350 ms");
+    await vi.waitFor(() => expect(again.textContent).toContain("You changed this page in this tab at"));
+    button(again, "Restore those changes").click();
+    await vi.waitFor(() => expect(view.state.doc.toString()).toContain("under 350 ms"));
+    await vi.waitFor(() => expect(again.querySelector(".dw-edit-preview")?.textContent).toContain("under 350 ms"));
+    expect(again.querySelector<HTMLInputElement>("input[name=reason]")!.value).toBe("The SLO is now 350 ms.");
+    expect(again.textContent).not.toContain("You changed this page in this tab at");
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("only offers to discard a draft kept in another session (the last one ended), and shows none of it", async () => {
+    const { root } = await editing();
+    await vi.waitFor(() => expect(drafts()).toEqual([DRAFT]), { timeout: 3000 });
+    render(null, container);
+    container.remove();
+    await new Promise((r) => setTimeout(r, 50));
+    // A new client: a new session, as after the old one expired or the server restarted.
+    const again = await open("/p/svc-payments/edit", "Edit “Payments API”");
+    await editorView(again);
+    await vi.waitFor(() => expect(again.textContent).toContain("but this tab's session with the server has ended since, so those changes can't be restored here"));
+    expect(again.textContent).not.toContain("Restore");
+    expect(again.innerHTML).not.toContain("under 350 ms");
+  });
+
+  it("drops the draft once the PR opens, even with a change typed just before", async () => {
+    const { root, view } = await editing(writes());
+    await giveReason(root, "The SLO is now 350 ms.");
+    await vi.waitFor(() => expect(button(root, "Open a PR").disabled).toBe(false));
+    // A keystroke, then the button, before the draft's pause is over.
+    view.dispatch({ changes: { from: 0, insert: " " } });
+    button(root, "Open a PR").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Proposed: PR #8"));
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(drafts()).toEqual([]);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("drops the draft when the PR opens after the person has left", async () => {
+    let finish!: (r: WriteResult) => void;
+    const client = clientWith({
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      propose_edit: () => new Promise<WriteResult>((r) => (finish = r)),
+    });
+    const { root } = await editing(client);
+    await giveReason(root, "The SLO is now 350 ms.");
+    await vi.waitFor(() => expect(button(root, "Open a PR").disabled).toBe(false));
+    button(root, "Open a PR").click();
+    await vi.waitFor(() => expect(button(root, "Opening the PR…")).toBeDefined());
+    // Sent, so kept until it's known to have opened.
+    expect(drafts()).toEqual([DRAFT]);
+    confirm.mockReturnValue(true);
+    clickNav(root, "Overview");
+    await vi.waitFor(() => expect(root.textContent).toContain("Knowledge overview"));
+    expect(drafts()).toEqual([DRAFT]);
+    finish({ pr_url: "https://github.com/acme/knowledge/pull/8", pr_number: 8, branch: "b" });
+    await new Promise((r) => setTimeout(r, 500));
+    expect(drafts()).toEqual([]);
+  });
+
+  it("drops the draft on Cancel, even with a change typed just before; keeps it when the person stays", async () => {
+    const { root, view } = await editing();
+    await vi.waitFor(() => expect(drafts()).toEqual([DRAFT]), { timeout: 3000 });
+    // Told to stay: the change and its draft stay.
+    button(root, "Cancel").click();
+    expect(location.pathname).toBe("/p/svc-payments/edit");
+    view.dispatch({ changes: { from: 0, insert: " " } });
+    await new Promise((r) => setTimeout(r, 600));
+    expect(drafts()).toEqual([DRAFT]);
+    // Told to leave, a keystroke after the last write: gone.
+    view.dispatch({ changes: { from: 0, insert: " " } });
+    confirm.mockReturnValue(true);
+    button(root, "Cancel").click();
+    await vi.waitFor(() => expect(location.pathname).toBe("/p/svc-payments"));
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(drafts()).toEqual([]);
+  });
+
+  it("only offers to discard a draft made from other text, and shows none of it", async () => {
+    // With no session named, as a draft kept before drafts named theirs: discard only too.
+    sessionStorage.setItem(DRAFT, JSON.stringify({ v: 1, saved: new Date().toISOString(), base: "older text", acl: "internal", text: "SECRET DRAFT TEXT", fields: {}, reason: "SECRET REASON" }));
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”");
+    await editorView(root);
+    await vi.waitFor(() => expect(root.textContent).toContain("but the page has changed since, so those changes can't be restored here; changing anything here discards them."));
+    expect(root.textContent).not.toContain("Restore");
+    expect(root.innerHTML).not.toContain("SECRET");
+    button(root, "Discard them").click();
+    await vi.waitFor(() => expect(drafts()).toEqual([]));
+  });
+
+  it("a change made instead of answering the offer declines it, and is the one kept", async () => {
+    // A draft that fits (made from the page as it is) and one that doesn't: either way, typing
+    // instead of choosing keeps what's typed now, not the old draft.
+    for (const fits of [true, false]) {
+      // One client: the same session, so a draft that fits is offered to restore.
+      const client = new DocsworthClient({ url: origin, token: TOKEN });
+      const first = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
+      const content = (await editorView(first)).state.doc.toString();
+      render(null, container);
+      container.remove();
+      await new Promise((r) => setTimeout(r, 50));
+      sessionStorage.setItem(
+        DRAFT,
+        JSON.stringify({ v: 1, saved: new Date().toISOString(), base: fits ? fingerprint(content) : "0:0", acl: "internal", session: client.sessionId, text: `${content}\nOLD DRAFT\n`, fields: {}, reason: "old" }),
+      );
+      const root = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
+      const view = await editorView(root);
+      await vi.waitFor(() => expect(root.querySelector(".dw-draft")).not.toBeNull());
+      expect(Boolean(button(root, "Restore those changes"))).toBe(fits);
+      const at = view.state.doc.toString().indexOf("under 400 ms");
+      view.dispatch({ changes: { from: at, to: at + "under 400 ms".length, insert: "under 350 ms" } });
+      await vi.waitFor(() => expect(root.querySelector(".dw-draft")).toBeNull());
+      await vi.waitFor(() => expect(JSON.parse(sessionStorage.getItem(DRAFT) ?? "{}").text).toContain("under 350 ms"), { timeout: 3000 });
+      expect(sessionStorage.getItem(DRAFT)).not.toContain("OLD DRAFT");
+      expect(JSON.parse(sessionStorage.getItem(DRAFT)!).base).toBe(fingerprint(content));
+      render(null, container);
+      container.remove();
+      sessionStorage.clear();
+      container = document.createElement("div");
+      document.body.appendChild(container);
+    }
+  });
+
+  it("where the browser keeps nothing for the tab, says leaving loses the changes", async () => {
+    const blocked = () => {
+      throw new Error("blocked");
+    };
+    vi.stubGlobal("sessionStorage", { getItem: blocked, setItem: blocked, removeItem: blocked, key: blocked, clear: blocked, length: 0 });
+    const { root } = await editing();
+    clickNav(root, "Overview");
+    expect(confirm).toHaveBeenCalledWith(LEAVE_WITH_CHANGES);
+  });
+
+  it("when the session has ended, says to copy the changes before reloading", async () => {
+    const client = clientWith({
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      propose_edit: () => {
+        throw new DocsworthError("session_expired", "This tab's session with docsworth serve ended.");
+      },
+    });
+    const { root } = await editing(client);
+    await giveReason(root, "The SLO is now 350 ms.");
+    await vi.waitFor(() => expect(button(root, "Open a PR").disabled).toBe(false));
+    button(root, "Open a PR").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("so a reload starts a new one, where these changes can't be restored. Copy them first"));
+  });
+
+  it("says when pages can't be suggested, and why", async () => {
+    const client = clientWith({
+      ui_link_targets: () => {
+        throw new Error("policy disables `list` for everyone");
+      },
+    });
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
+    const view = await editorView(root);
+    vi.spyOn(view, "focus").mockImplementation(() => {});
+    root.querySelector<HTMLButtonElement>('[aria-label="Link to a page"]')!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Pages can't be suggested here: policy disables `list` for everyone"));
+  });
+
+  it("capture: keeps what's written for this tab, offers it back, and Cancel drops it", async () => {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    const root = await open("/capture", "Capture a page", client);
+    await vi.waitFor(() => expect(client.sessionId).not.toBeNull());
+    await editorView(root);
+    const title = [...root.querySelectorAll("label")].find((l) => l.textContent?.startsWith("Title"))!.querySelector("input")!;
+    title.value = "Drain a Kafka partition";
+    title.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(drafts()).toEqual(["docsworth-draft:capture"]), { timeout: 3000 });
+    render(null, container);
+    container.remove();
+    const again = await open("/capture", "Capture a page", new DocsworthClient({ url: origin, token: TOKEN, session: client.sessionId }));
+    await vi.waitFor(() => expect(again.textContent).toContain("You were writing a page here at"));
+    button(again, "Restore it").click();
+    const titleAgain = () => [...again.querySelectorAll("label")].find((l) => l.textContent?.startsWith("Title"))!.querySelector("input")!;
+    await vi.waitFor(() => expect(titleAgain().value).toBe("Drain a Kafka partition"));
+    titleAgain().value = "Drain a Kafka partition now";
+    titleAgain().dispatchEvent(new Event("input", { bubbles: true }));
+    button(again, "Cancel").click();
+    await vi.waitFor(() => expect(location.pathname).toBe("/"));
+    await new Promise((r) => setTimeout(r, 1000));
+    expect(drafts()).toEqual([]);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it("says nothing of open PRs where there's no GitHub (local mode)", async () => {
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”");
+    await editorView(root);
+    await vi.waitFor(() => expect(root.textContent).toContain("Saving is off here"));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(root.querySelector(".dw-pending")).toBeNull();
+    expect(root.textContent).not.toContain("open pull request");
+  });
+
+  it("names the open PRs that already change the page, each linked, as text", async () => {
+    const client = clientWith({
+      ui_page_prs: () => ({
+        id: "svc-payments",
+        checked: true,
+        prs: [
+          { number: 12, url: "https://github.com/acme/knowledge/pull/12", kind: "propose", author: "alice", opened: "2026-11-01T09:01:00Z", draft: false },
+          { number: 14, url: null, kind: "verify", author: "<b>sam</b>", opened: "2026-11-02T10:00:00Z", draft: true },
+        ],
+        truncated: true,
+      }),
+    });
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
+    await vi.waitFor(() => expect(root.querySelector(".dw-pending")).not.toBeNull());
+    const note = root.querySelector(".dw-pending")!;
+    expect(note.textContent).toBe(
+      "2 open pull requests already change this page: PR #12 (a change, opened by @alice on 2026-11-01); PR #14 (a verification, opened by @<b>sam</b> on 2026-11-02, a draft). A change here to the same lines may conflict with them; you can look first. Only the newest open pull requests were checked.",
+    );
+    const links = [...note.querySelectorAll("a")];
+    expect(links.map((a) => [a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("rel")])).toEqual([["https://github.com/acme/knowledge/pull/12", "_blank", "noopener noreferrer"]]);
+    expect(note.querySelector("b")).toBeNull();
+  });
+
+  it("says when it couldn't check for open PRs, for a reason other than no GitHub", async () => {
+    const client = clientWith({
+      ui_page_prs: () => {
+        throw new Error("the network went away");
+      },
+    });
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
+    await vi.waitFor(() => expect(root.textContent).toContain("Couldn't check for open pull requests on this page: the network went away"));
+  });
+
+  it("opens at a section: /p/<id>/edit#<heading id> puts the cursor on that heading's line", async () => {
+    const root = await open("/p/rb-deploy-prod/edit#rollback", "Edit “Deploy to production”");
+    const view = await editorView(root);
+    const head = view.state.selection.main.head;
+    expect(view.state.doc.lineAt(head).text).toBe("## Rollback");
+    expect(head).toBe(view.state.doc.lineAt(head).from);
+    // The preview has the same heading, by the id the page view gives it.
+    await vi.waitFor(() => expect(root.querySelector(".dw-edit-preview #dw-h-rollback")?.textContent).toBe("Rollback"));
+    // A heading the page doesn't have opens at the top, as no heading does.
+    render(null, container);
+    container.remove();
+    const top = await editorView(await open("/p/rb-deploy-prod/edit#no-such-heading", "Edit “Deploy to production”"));
+    expect(top.state.selection.main.head).toBe(0);
   });
 
   it("won't edit a mirrored page", async () => {
@@ -907,6 +1199,27 @@ describe("headings: ids, links to them, and where the page scrolls", () => {
   });
 });
 
+describe("drafts and the token", () => {
+  beforeEach(() => {
+    container = document.createElement("div"); // for afterEach
+    document.body.appendChild(container);
+  });
+
+  it("a new token drops the drafts this tab kept, and nothing else of its; the same token keeps them", () => {
+    for (const storage of [memoryStorage(), sessionStorage]) {
+      storage.setItem("docsworth-token", "a".repeat(43));
+      storage.setItem("docsworth-draft:edit:rb-x", "{}");
+      storage.setItem("docsworth-draft:capture", "{}");
+      storage.setItem("other", "kept");
+      keepToken(storage, "a".repeat(43));
+      expect(storage.getItem("docsworth-draft:capture")).toBe("{}");
+      keepToken(storage, "b".repeat(43));
+      expect([storage.getItem("docsworth-draft:edit:rb-x"), storage.getItem("docsworth-draft:capture"), storage.getItem("other"), storage.getItem("docsworth-token")]).toEqual([null, null, "kept", "b".repeat(43)]);
+      storage.clear();
+    }
+  });
+});
+
 describe("token handoff", () => {
   const ORIGIN = "http://127.0.0.1:4747";
   const memoryStorage = () => {
@@ -1104,5 +1417,53 @@ describe("booting a tab", () => {
     expect(unreadable.getItem("docsworth-token")).toBe(KEPT);
     const real = memoryStorage();
     expect(tabStorage(() => real)).toBe(real);
+  });
+});
+
+describe("links to pages in the editor against a real serve", () => {
+  /** Opens `[[` from the toolbar and waits for the suggestions; focus is only recorded (happy-dom reports a focused editor's selection mid-update). */
+  async function suggest(root: HTMLElement, view: EditorView) {
+    vi.spyOn(view, "focus").mockImplementation(() => {});
+    root.querySelector<HTMLButtonElement>('[aria-label="Link to a page"]')!.click();
+    await vi.waitFor(() => expect(currentCompletions(view.state).length).toBeGreaterThan(5), { timeout: 8000 });
+    const shadow = root.querySelector(".dw-editor-host")!.shadowRoot!;
+    await vi.waitFor(() => expect(shadow.querySelector(".cm-tooltip-autocomplete")).not.toBeNull());
+    return shadow;
+  }
+
+  /** Types `text` after the `[[`, waits for the one suggestion left, and takes it. */
+  async function choose(view: EditorView, text: string, label: string) {
+    const at = view.state.selection.main.head;
+    view.dispatch({ changes: { from: at, insert: text }, selection: { anchor: at + text.length }, userEvent: "input.type" });
+    // The best match first, which Enter takes.
+    await vi.waitFor(() => expect(currentCompletions(view.state)[0]?.label).toBe(label));
+    await new Promise((r) => setTimeout(r, 100)); // CodeMirror's interactionDelay
+    expect(acceptCompletion(view)).toBe(true);
+  }
+
+  it("edit: suggests visible pages by title, names no hidden one, and the preview routes the link it writes", async () => {
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”");
+    const view = await editorView(root);
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    const shadow = await suggest(root, view);
+    const labels = currentCompletions(view.state).map((c) => c.label);
+    for (const p of hidden) expect(labels).not.toContain(p.title);
+    assertNoHiddenPage(shadow as unknown as HTMLElement);
+    await choose(view, "Roll back a dep", "Roll back a deploy");
+    expect(view.state.doc.toString()).toMatch(/\[Roll back a deploy\]\(\.\.\/\.\.\/runbooks\/rollback-deploy\.md\)$/);
+    await vi.waitFor(() => expect([...root.querySelectorAll(".dw-edit-preview a")].map((a) => a.getAttribute("href"))).toContain("/p/rb-rollback-deploy"));
+    assertNoHiddenPage(root);
+  });
+
+  it("capture: suggests internal pages, writes a link relative to where the page will land, and previews it", async () => {
+    const root = await open("/capture", "Capture a page");
+    const view = await editorView(root);
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    const shadow = await suggest(root, view);
+    assertNoHiddenPage(shadow as unknown as HTMLElement);
+    await choose(view, "Payments A", "Payments API");
+    // A runbook lands in knowledge/runbooks/.
+    expect(view.state.doc.toString()).toContain("[Payments API](../services/payments/index.md)");
+    await vi.waitFor(() => expect([...root.querySelectorAll(".dw-edit-preview a")].map((a) => a.getAttribute("href"))).toContain("/p/svc-payments"));
   });
 });

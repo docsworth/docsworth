@@ -14,14 +14,23 @@
   --dw-warn: #b7791f;
   --dw-bad: #b4442c;
   --dw-code: #f2f1ed;
+  /* Code blocks' tokens, each at least 4.5:1 on --dw-code. */
+  --dw-tok-keyword: #a3306f;
+  --dw-tok-string: #2f6b3a;
+  --dw-tok-constant: #1f5fa6;
+  --dw-tok-comment: #6b6b66;
+  --dw-tok-definition: #7a45b0;
+  --dw-tok-type: #955a00;
+  --dw-tok-property: #17676f;
   --dw-radius: 8px;
   --dw-font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
   --dw-mono: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
   color-scheme: light;
 }
 
+/* Dark: the system's, unless the reader chose light (`data-theme` on <html>, theme.ts); or chosen. */
 @media (prefers-color-scheme: dark) {
-  :root,
+  :root:not([data-theme="light"]),
   :host {
     --dw-bg: #161615;
     --dw-surface: #1d1d1c;
@@ -34,8 +43,36 @@
     --dw-warn: #d9a441;
     --dw-bad: #e0735a;
     --dw-code: #242422;
+    --dw-tok-keyword: #e589c0;
+    --dw-tok-string: #8fcf9a;
+    --dw-tok-constant: #7aa7e8;
+    --dw-tok-comment: #9a9993;
+    --dw-tok-definition: #c4a7f0;
+    --dw-tok-type: #e0b25e;
+    --dw-tok-property: #72c4cb;
     color-scheme: dark;
   }
+}
+:root[data-theme="dark"] {
+  --dw-bg: #161615;
+  --dw-surface: #1d1d1c;
+  --dw-fg: #ecebe6;
+  --dw-muted: #9a9993;
+  --dw-line: #2c2c2a;
+  --dw-track: #2a2a28;
+  --dw-accent: #7aa7e8;
+  --dw-good: #58b07c;
+  --dw-warn: #d9a441;
+  --dw-bad: #e0735a;
+  --dw-code: #242422;
+  --dw-tok-keyword: #e589c0;
+  --dw-tok-string: #8fcf9a;
+  --dw-tok-constant: #7aa7e8;
+  --dw-tok-comment: #9a9993;
+  --dw-tok-definition: #c4a7f0;
+  --dw-tok-type: #e0b25e;
+  --dw-tok-property: #72c4cb;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -101,6 +138,12 @@
 .dw-prose table { border-collapse: collapse; font-size: 14px; line-height: 1.45; }
 .dw-prose th, .dw-prose td { border: 1px solid var(--dw-line); padding: 6px 10px; text-align: left; vertical-align: top; }
 .dw-prose th { background: var(--dw-surface); font-weight: 600; }
+/* A page's own images, drawn from ui_attachment's bytes; one that can't be drawn shows its alt text in a box. */
+.dw-prose img.dw-attachment { max-width: 100%; height: auto; border-radius: var(--dw-radius); }
+.dw-prose img.dw-attachment-missing { display: inline-block; min-width: 2em; padding: 4px 8px; border: 1px dashed var(--dw-line); color: var(--dw-muted); font-size: 14px; }
+/* A file the page attaches: saved, not opened. */
+.dw-prose a.dw-attachment-link::after { content: " \2193"; }
+.dw-prose a.dw-attachment-link.dw-attachment-missing { color: var(--dw-muted); text-decoration: line-through; }
 .dw-prose .dw-align-center { text-align: center; }
 .dw-prose .dw-align-right { text-align: right; }
 .dw-prose h1 { font-size: 22px; margin-top: 24px; }
@@ -190,6 +233,7 @@
 .dw-graph circle { stroke: var(--dw-surface); stroke-width: 1.5; cursor: pointer; }
 .dw-graph circle.dim { opacity: 0.35; }
 .dw-graph text { font-size: 11px; fill: var(--dw-muted); pointer-events: none; }
+.dw-graph text.dw-graph-centre { font-size: 13px; font-weight: 650; fill: var(--dw-fg); }
 .dw-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--dw-muted); margin: 10px 0; }
 .dw-teams { display: flex; gap: 12px; flex-wrap: wrap; font-size: 14px; margin: -8px 0 16px; }
 .dw-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
@@ -206,7 +250,7 @@
 .dw-fields { border: 1px solid var(--dw-line); border-radius: var(--dw-radius); padding: 10px 16px 12px; margin: 8px 0 16px; display: grid; gap: 10px; }
 .dw-fields legend { font-weight: 650; padding: 0 6px; }
 .dw-fields label, .dw-fields .dw-field { display: grid; gap: 6px; font-size: 14px; font-weight: 550; align-content: start; }
-.dw-fields .dw-row { display: grid; grid-template-columns: minmax(240px, 2fr) repeat(3, minmax(150px, 1fr)); gap: 12px; }
+.dw-fields .dw-row { display: grid; grid-template-columns: minmax(200px, 2fr) repeat(3, minmax(130px, 1fr)); gap: 12px; }
 .dw-fields .dw-period { display: flex; gap: 6px; }
 .dw-fields .dw-period input { width: 6em; }
 .dw-fields .dw-muted { font-weight: 400; font-size: 13px; }
@@ -219,3 +263,165 @@
 .dw-details dt { font-weight: 550; }
 .dw-details dd { margin: 0; }
 .dw-actions .dw-note { flex-basis: 100%; margin: 4px 0 0; }
+/* The editor (wiki editor): its formatting toolbar, and the notes above it. */
+.dw-toolbar { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 6px; }
+.dw .dw-toolbar button { padding: 3px 9px; font-size: 13px; font-weight: 550; background: var(--dw-surface); color: var(--dw-fg); border: 1px solid var(--dw-line); }
+.dw .dw-toolbar button:hover:not(:disabled) { border-color: var(--dw-accent); }
+.dw .dw-toolbar .dw-tool-bold { font-weight: 800; }
+.dw .dw-toolbar .dw-tool-italic { font-style: italic; font-family: Georgia, serif; }
+.dw-hint { margin: 6px 0 0; font-size: 13px; color: var(--dw-muted); }
+
+/* Search: the live search page, matched words, and quick open (Cmd-K / Ctrl-K). */
+.dw mark { background: color-mix(in srgb, var(--dw-warn) 28%, transparent); color: inherit; border-radius: 2px; padding: 0 1px; }
+.dw-search-live { flex-direction: column; align-items: stretch; }
+.dw-filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; font-size: 14px; color: var(--dw-muted); }
+.dw-filters label { display: inline-flex; gap: 6px; align-items: center; }
+.dw-result .dw-section { font-size: 13px; margin-top: 4px; color: var(--dw-muted); }
+.dw button.dw-more { margin-top: 12px; }
+.dw button.dw-qo-open { display: inline-flex; gap: 8px; align-items: center; padding: 5px 10px; font-weight: 400; color: var(--dw-muted); }
+.dw-qo-open kbd, .dw-qo kbd { font: var(--dw-mono); font-size: 12px; border: 1px solid var(--dw-line); border-radius: 4px; padding: 0 5px; background: var(--dw-code); }
+.dw-qo-backdrop { position: fixed; inset: 0; z-index: 20; background: color-mix(in srgb, var(--dw-bg) 60%, transparent); display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }
+.dw-qo { width: min(640px, calc(100vw - 32px)); background: var(--dw-surface); border: 1px solid var(--dw-line); border-radius: var(--dw-radius); box-shadow: 0 12px 40px rgb(0 0 0 / 0.25); overflow: hidden; }
+.dw-qo input { width: 100%; box-sizing: border-box; border: 0; border-bottom: 1px solid var(--dw-line); border-radius: 0; padding: 14px 16px; font-size: 16px; background: transparent; outline: none; }
+.dw-qo ul { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow-y: auto; }
+.dw-qo li { display: flex; justify-content: space-between; gap: 12px; padding: 7px 10px; border-radius: 6px; cursor: pointer; }
+.dw-qo li[aria-selected="true"] { background: var(--dw-track); }
+.dw-qo-id { color: var(--dw-muted); font: var(--dw-mono); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dw-qo li.dw-qo-search { color: var(--dw-accent); justify-content: flex-start; gap: 4px; }
+.dw-qo-note { margin: 0; padding: 6px 16px 10px; font-size: 12px; }
+.dw-filters select, .dw-filters input[type="checkbox"] { width: auto; }
+
+/* The wiki shell: header, then the page tree beside the main column; on a page, the rail
+   beside the text. The text is about 72 characters wide; tables and the index keep the column. */
+/* Scoped to the web app (.dw-app): the extension's panel shares these classes, not this layout. */
+.dw-app { min-height: 100vh; }
+.dw-app > .dw-header { position: sticky; top: 0; z-index: 30; }
+.dw-menu { width: 34px; height: 30px; padding: 0 !important; display: inline-grid; place-items: center; }
+.dw-menu::before { content: ""; width: 16px; height: 12px; background: linear-gradient(currentColor 0 0) top / 100% 2px no-repeat, linear-gradient(currentColor 0 0) center / 100% 2px no-repeat, linear-gradient(currentColor 0 0) bottom / 100% 2px no-repeat; }
+.dw-theme { font-size: 12px !important; padding: 4px 9px !important; }
+.dw-body { display: grid; grid-template-columns: minmax(0, 1fr); }
+.dw-body.dw-tree-open { grid-template-columns: 264px minmax(0, 1fr); }
+.dw-body > .dw-main { max-width: 1240px; width: 100%; margin: 0 auto; padding: 24px 32px 64px; }
+.dw-sidebar { position: sticky; top: 55px; align-self: start; height: calc(100vh - 55px); overflow: auto; border-right: 1px solid var(--dw-line); background: var(--dw-surface); padding: 14px 10px 32px 14px; font-size: 14px; }
+.dw-sidebar[hidden] { display: none; }
+.dw-tree-all { display: block; font-weight: 600; margin: 0 0 8px 4px; }
+.dw-tree { list-style: none; margin: 0; padding: 0; }
+.dw-tree .dw-tree { padding-left: 12px; border-left: 1px solid var(--dw-line); margin-left: 9px; }
+.dw-tree li { margin: 0; }
+.dw-tree a, .dw-tree-folder, .dw-tree-more { display: block; width: 100%; text-align: left; padding: 3px 6px; border-radius: 5px; color: var(--dw-fg); line-height: 1.35; }
+.dw .dw-tree a { color: var(--dw-fg); }
+.dw .dw-tree a:hover { background: var(--dw-track); text-decoration: none; }
+.dw .dw-tree a[aria-current="page"] { background: color-mix(in srgb, var(--dw-accent) 16%, transparent); color: var(--dw-accent); font-weight: 600; }
+.dw .dw-tree-folder, .dw .dw-tree-more { background: none; border: 0; font-weight: 600; font-size: 13px; cursor: pointer; color: var(--dw-muted); }
+.dw .dw-tree-folder::before { content: "\25B8"; display: inline-block; width: 1em; transition: transform 0.15s; }
+.dw .dw-tree-folder[aria-expanded="true"]::before { transform: rotate(90deg); }
+.dw .dw-tree-more { font-weight: 400; color: var(--dw-accent); }
+.dw-tree-note { margin: 4px 6px; font-size: 13px; }
+
+.dw-crumbs ol { list-style: none; display: flex; flex-wrap: wrap; gap: 4px; padding: 0; margin: 0 0 10px; font-size: 13px; color: var(--dw-muted); }
+.dw-crumbs li + li::before { content: "/"; margin-right: 4px; color: var(--dw-line); }
+.dw-crumbs [aria-current] { color: var(--dw-fg); }
+
+.dw-main-page .dw-page { max-width: none; }
+.dw-page-layout { display: grid; grid-template-columns: minmax(0, 1fr) 248px; gap: 40px; align-items: start; }
+.dw-reading { min-width: 0; }
+.dw-reading .dw-prose { max-width: 72ch; }
+.dw-rail { position: sticky; top: 72px; max-height: calc(100vh - 88px); overflow: auto; font-size: 13px; padding-bottom: 24px; }
+.dw-rail-section { padding: 0 0 14px; margin: 0 0 14px; border-bottom: 1px solid var(--dw-line); }
+.dw-rail-section:last-child { border-bottom: 0; }
+.dw .dw-rail h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dw-muted); margin: 0 0 8px; font-weight: 650; }
+.dw-rail p { margin: 0 0 6px; }
+.dw-toc { list-style: none; padding: 0; margin: 0; border-left: 2px solid var(--dw-line); }
+.dw-toc li { margin: 0; }
+.dw .dw-toc a { display: block; padding: 2px 0 2px 10px; margin-left: -2px; border-left: 2px solid transparent; color: var(--dw-muted); line-height: 1.4; }
+.dw .dw-toc .dw-toc-3 a { padding-left: 22px; }
+.dw .dw-toc .dw-active a { color: var(--dw-accent); border-left-color: var(--dw-accent); }
+.dw-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; }
+.dw-facts dt { color: var(--dw-muted); }
+.dw-facts dd { margin: 0; overflow-wrap: anywhere; }
+.dw-facts code { margin-right: 4px; font-size: 12px; }
+.dw-rail-list { list-style: none; padding: 0; margin: 0 0 6px; display: grid; gap: 6px; }
+.dw-rail-list code { font-size: 12px; overflow-wrap: anywhere; }
+.dw .dw-small { font-size: 12px; padding: 3px 9px; font-weight: 500; }
+.dw .dw-linklike { background: none; border: 0; padding: 0; color: var(--dw-accent); font: inherit; font-weight: 400; text-align: left; cursor: pointer; }
+.dw .dw-linklike[aria-pressed="true"] { color: var(--dw-fg); font-weight: 600; }
+.dw .dw-linklike code { font-size: 11px; }
+
+/* A history entry's change, above the page. */
+.dw-change { border: 1px solid var(--dw-line); border-radius: var(--dw-radius); background: var(--dw-surface); padding: 12px 16px; margin: 0 0 20px; }
+.dw-change header { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; }
+.dw .dw-change h2 { margin: 0; font-size: 15px; }
+.dw-change header button { margin-left: auto; }
+.dw-change-fields { display: grid; gap: 4px; margin: 10px 0; font-size: 13px; }
+.dw-change-fields div { display: flex; gap: 8px; }
+.dw-change-fields dt { color: var(--dw-muted); min-width: 7em; }
+.dw-change-fields dd { margin: 0; }
+.dw-change del { color: var(--dw-bad); }
+.dw-change ins { color: var(--dw-good); text-decoration: none; }
+.dw-diff { font: var(--dw-mono); background: var(--dw-code); border-radius: var(--dw-radius); padding: 10px 0; overflow-x: auto; max-height: 60vh; margin: 10px 0 0; }
+.dw-diff span { display: block; padding: 0 14px; white-space: pre; }
+.dw-diff .dw-add { background: color-mix(in srgb, var(--dw-good) 16%, transparent); }
+.dw-diff .dw-del { background: color-mix(in srgb, var(--dw-bad) 16%, transparent); }
+.dw-diff .dw-fold { color: var(--dw-muted); font-style: italic; }
+.dw-change-box { scroll-margin-top: 72px; }
+
+/* Code blocks: a copy button, drawn by CSS so the code's text is only the code. */
+.dw-prose pre { position: relative; }
+.dw .dw-prose .dw-copy { position: absolute; top: 6px; right: 6px; font: 12px/1 system-ui, sans-serif; padding: 4px 8px; background: var(--dw-surface); color: var(--dw-muted); border: 1px solid var(--dw-line); border-radius: 5px; opacity: 0; transition: opacity 0.15s; }
+.dw .dw-prose .dw-copy::before { content: "Copy"; }
+.dw .dw-prose .dw-copy[data-copied]::before { content: "Copied"; }
+.dw-prose pre:hover > .dw-copy, .dw-prose .dw-copy:focus { opacity: 1; }
+
+/* Code blocks' tokens: Lezer's `tok-*` classes, which highlight.ts puts on the page view's code. */
+.dw-prose pre .tok-keyword { color: var(--dw-tok-keyword); }
+.dw-prose pre :is(.tok-string, .tok-string2) { color: var(--dw-tok-string); }
+.dw-prose pre :is(.tok-number, .tok-bool, .tok-atom, .tok-literal) { color: var(--dw-tok-constant); }
+.dw-prose pre .tok-comment { color: var(--dw-tok-comment); font-style: italic; }
+.dw-prose pre .tok-definition { color: var(--dw-tok-definition); }
+.dw-prose pre :is(.tok-typeName, .tok-className, .tok-namespace) { color: var(--dw-tok-type); }
+.dw-prose pre .tok-propertyName { color: var(--dw-tok-property); }
+.dw-prose pre .tok-meta { color: var(--dw-muted); }
+/* "Edit section", beside a heading's # on hover. */
+.dw-prose .dw-section-edit { opacity: 0; margin-left: 0.6rem; font-size: 12px; font-weight: 500; color: var(--dw-muted); text-decoration: none; vertical-align: middle; transition: opacity 0.2s; }
+.dw-prose .dw-section-edit::before { content: "Edit"; }
+.dw-prose .dw-section-edit:focus, .dw-prose :hover > .dw-section-edit { opacity: 1; }
+
+/* The index of pages. */
+/* Search's filters share .dw-filters; the index's labels sit above their selects. */
+.dw-index-filters { gap: 12px; margin: 0 0 16px; align-items: start; }
+.dw-index-filters label { display: grid; gap: 4px; font-size: 12px; color: var(--dw-muted); font-weight: 550; }
+.dw .dw-index-filters select { width: auto; min-width: 150px; padding: 6px 8px; }
+.dw-index td { font-size: 14px; }
+.dw-index-state { white-space: nowrap; }
+.dw-recent { padding-left: 20px; }
+.dw-recent li { margin: 3px 0; }
+
+@media (max-width: 1199px) {
+  .dw-page-layout { grid-template-columns: minmax(0, 1fr); }
+  .dw-rail { position: static; max-height: none; border-top: 1px solid var(--dw-line); padding-top: 16px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 28px; }
+  .dw-rail-section { border-bottom: 0; }
+}
+@media (max-width: 899px) {
+  .dw-body.dw-tree-open { grid-template-columns: minmax(0, 1fr); }
+  .dw-sidebar { position: fixed; z-index: 25; top: 55px; left: 0; bottom: 0; width: min(300px, 86vw); height: auto; box-shadow: 0 8px 30px rgb(0 0 0 / 20%); }
+  .dw-body > .dw-main { padding: 20px 16px 48px; }
+  /* One line of header, so the tree's overlay starts below it. */
+  .dw-app > .dw-header { flex-wrap: nowrap; gap: 10px; padding: 12px 14px; }
+  .dw-app .dw-nav { flex-wrap: nowrap; overflow-x: auto; min-width: 0; }
+  .dw-app .dw-nav a { white-space: nowrap; padding: 6px 8px; }
+  .dw-app .dw-who > span:first-child, .dw-app .dw-who > .dw-badge { display: none; }
+  /* Quick open and the theme stay one line each; the nav scrolls instead. */
+  .dw-app .dw-qo-open, .dw-app .dw-theme { white-space: nowrap; flex-shrink: 0; }
+  .dw-app .dw-qo-open kbd { display: none; }
+}
+
+@media print {
+  .dw-app > .dw-header, .dw-sidebar, .dw-rail, .dw-actions, .dw-crumbs, .dw-change, .dw-prose .dw-copy, .dw-prose .dw-hash-link, .dw-prose .dw-section-edit { display: none !important; }
+  .dw-body, .dw-body.dw-tree-open, .dw-page-layout { display: block; }
+  .dw-body > .dw-main { padding: 0; max-width: none; }
+  .dw-reading .dw-prose { max-width: none; }
+  .dw, .dw-prose pre, .dw-prose th { background: #fff !important; color: #000 !important; }
+  .dw-prose pre { white-space: pre-wrap; border: 1px solid #bbb; }
+  .dw-prose pre [class^="tok-"] { color: inherit !important; }
+  .dw-prose a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 0.85em; color: #444; }
+}

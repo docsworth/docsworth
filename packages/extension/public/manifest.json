@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Docsworth",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApW6XMprPdmA3yRnb/9gJFiOoNzf3v61YXw4DWJV6+W0BNwbcvslYwa3jgpcRpRhO1xcQ+isZqPu27KWKvwaQ9L+XQhV7HV4GwtxJqYWEDoj3i6MBqjqDJI+KduRlPiXWP1CUnZvJXnACtz7azI4UzKZgjsWWwRpetufiiTL92+aKX6/IBVSoINNIbDHYq5yoUir3dM8okltW2q+XjjIECKfqcP1qZgQ9uskleHuJeE+iNHkifsuo9SINO4jT4m2S+KM2EkezuJTxhS6v8TJQGAFFf3FHvX/AvOwNAAFWkIoEjtV1xWAsfJB5BNJ6d9vR8Gh2n1Lgi+W+q0ZwEgiJ5wIDAQAB",
   "description": "Search and read your team's Docsworth pages, and save a page or a selection to them as a draft PR, through docsworth serve on this machine.",
   "minimum_chrome_version": "130",

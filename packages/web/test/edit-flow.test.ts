@@ -1,8 +1,10 @@
-import { detailsOf, EditRefused, fieldChanges, PLACEHOLDER_CHANGED, proposeChange, proposePage } from "@docsworth/ui/edit";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { applyFormat, detailsOf, EditRefused, fieldChanges, type FormatOp, linkMarkdown, newPagePath, PLACEHOLDER_CHANGED, proposeChange, proposePage, relativeLink } from "@docsworth/ui/edit";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../../../src/core/config.js";
+import { lintRepo } from "../../../src/core/lint.js";
+import { loadRepo } from "../../../src/core/repo.js";
 import { GitHubClient } from "../../../src/core/github.js";
 import { IdentityProvider } from "../../../src/core/identity.js";
 import { KnowledgeService } from "../../../src/core/service.js";
@@ -73,6 +75,35 @@ const FIXTURES: Record<string, string> = {
     "",
     "Last line.",
     "",
+  ].join("\n"),
+  // The toolbar's targets: repeated lines, blank lines, a box, a table, and no final newline.
+  "knowledge/runbooks/format-target.md": [
+    "---",
+    "title: Format target",
+    "id: rb-format-target",
+    "type: runbook",
+    "status: canonical",
+    "owner_team: platform",
+    "last_verified: 2026-10-20",
+    "review_every: 90d",
+    "---",
+    "# Format target",
+    "",
+    "Step.",
+    "",
+    "Step.",
+    "",
+    ":::note",
+    "",
+    "Step.",
+    "",
+    ":::",
+    "",
+    "| A | B |",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "",
+    "last line, no newline",
   ].join("\n"),
   // A body line equal to a frontmatter line.
   "knowledge/runbooks/review-config.md": [
@@ -303,5 +334,105 @@ describe("the web editor's details through the real write path", () => {
     const pr = await proposePage(page.content, page.content, fieldChanges(loaded, { ...loaded, status: "deprecated" }), (p) => svc.proposeEdit({ id: "rb-deploy-prod", ...p, reason: "r" }));
     expect(gh.file(DEPLOY, pr.branch)).toBe(upstream.replace("status: canonical", "status: deprecated"));
     expect(gh.pulls[0]?.title).toBe("Retire: Deploy to production");
+  });
+});
+
+describe("the toolbar's formatting through the real write path", () => {
+  const OPS: FormatOp[] = ["bold", "italic", "code", "heading", "list", "checklist", "link", "table", "admonition"];
+  const PATH = "knowledge/runbooks/format-target.md";
+
+  /** Where to format, in the page as ui_page shows it: a selection by text and occurrence, or a cursor. */
+  function places(content: string): { name: string; from: number; to: number }[] {
+    const nth = (text: string, n: number) => {
+      let at = -1;
+      for (let i = 0; i <= n; i++) at = content.indexOf(text, at + 1);
+      expect(at).toBeGreaterThanOrEqual(0);
+      return at;
+    };
+    const step2 = nth("Step.", 1);
+    const boxed = nth("Step.", 2);
+    const row = nth("| 1 | 2 |", 0);
+    const last = nth("last line", 0);
+    const blank = nth("\n\nStep.", 0) + 1;
+    return [
+      { name: "the page's start", from: 0, to: 0 },
+      { name: "a line that repeats", from: step2, to: step2 + 4 },
+      { name: "a line in a box", from: boxed, to: boxed + 5 },
+      { name: "a blank line", from: blank, to: blank },
+      { name: "a table row", from: row, to: row + 9 },
+      { name: "the last line, with no newline", from: last, to: content.length },
+      { name: "the very end", from: content.length, to: content.length },
+    ];
+  }
+
+  it("each format, anywhere, reaches the PR exactly as the editor shows it", async () => {
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-format-target" });
+    const main = gh.file(PATH)!;
+    const frontmatter = main.slice(0, main.length - page.content.length);
+    expect(frontmatter + page.content).toBe(main);
+    const failures: string[] = [];
+    let sent = 0;
+    for (const op of OPS)
+      for (const place of places(page.content)) {
+        const edited = applyFormat(op, page.content, place).text;
+        // A heading on the title line is left alone (format.test.ts).
+        if (edited === page.content) continue;
+        sent++;
+        try {
+          const pr = await proposeChange(page.content, edited, (change) => svc.proposeEdit({ id: "rb-format-target", ...change, reason: `${op} at ${place.name}` }));
+          if (gh.file(PATH, pr.branch) !== frontmatter + edited) failures.push(`${op} at ${place.name}: the PR's file differs`);
+        } catch (err) {
+          failures.push(`${op} at ${place.name}: ${(err as Error).message}`);
+        }
+      }
+    expect(failures).toEqual([]);
+    expect(sent).toBe(OPS.length * 7 - 1);
+    expect(gh.file(PATH)).toBe(main);
+  }, 30_000);
+});
+
+describe("links to pages through the real write path", () => {
+  /** The page as it would be on main once its PR merges: written into the checkout, then read again. */
+  function merged(path: string, branch: string) {
+    const file = gh.file(path, branch)!;
+    mkdirSync(dirname(join(acme.root, path)), { recursive: true });
+    writeFileSync(join(acme.root, path), file);
+    return loadRepo(acme.root);
+  }
+
+  it("a link `[[` writes in an edit resolves for lint and for ui_page, and only the link is added", async () => {
+    const svc = alice();
+    const page = await repoPage(svc, "rb-restart-workers");
+    const { pages } = await svc.uiLinkTargets({ id: "rb-restart-workers" });
+    const target = pages.find((p) => p.id === "rb-deploy-prod")!;
+    const link = linkMarkdown(target.title, relativeLink(page.path, target.path)!, target.path);
+    expect(link).toBe("[Deploy to production](./deploy-production.md)");
+    const edited = page.content.replace("Then check the queue drains.", `Then check the queue drains, as in ${link}.`);
+    const pr = await proposeChange(page.content, edited, (change) => svc.proposeEdit({ id: page.id, ...change, reason: "r" }));
+    const repo = merged(page.path, pr.branch);
+    expect(lintRepo(repo, NOW).diagnostics.filter((d) => d.path === page.path)).toEqual([]);
+    expect((await alice().uiPage({ id: page.id })).links).toEqual({ [target.path]: "rb-deploy-prod" });
+  });
+
+  // Where each type lands, and who owns it there (acme's CODEOWNERS).
+  const OWNERS = { runbook: "platform", service: "payments", guide: "devex", policy: "devex" } as const;
+
+  it("a link Capture writes, relative to where draft_page puts the page, resolves there: each type, with and without a directory", async () => {
+    gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform", "payments", "devex"], push: true } }, acme.root);
+    for (const type of ["runbook", "service", "guide", "policy"] as const)
+      for (const dir of [undefined, "onboarding"]) {
+        const from = newPagePath("knowledge", type, dir);
+        const body = `See ${linkMarkdown("Deploy to production", relativeLink(from, DEPLOY)!, DEPLOY)}.\n`;
+        const d = await alice().draftPage({ type, title: `Linked ${type} ${dir ?? "default"}`, owner_team: dir ? "devex" : OWNERS[type], ...(dir ? { dir } : {}), body, reason: "r" });
+        const where = `${type} in ${dir ?? "its directory"} (${d.path})`;
+        // As deep as newPagePath said, in the same directory (a service's own folder is named for it).
+        expect(d.path.split("/").length, where).toBe(from.split("/").length);
+        const parent = type === "service" && !dir ? (p: string) => dirname(dirname(p)) : dirname;
+        expect(parent(d.path), where).toBe(parent(from));
+        const repo = merged(d.path, d.branch);
+        expect(lintRepo(repo, NOW).diagnostics.filter((x) => x.path === d.path), where).toEqual([]);
+        expect((await alice().uiPage({ id: d.id })).links, where).toEqual({ [DEPLOY]: "rb-deploy-prod" });
+      }
   });
 });

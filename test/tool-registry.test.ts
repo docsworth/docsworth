@@ -31,6 +31,31 @@ describe("tool registry", () => {
     for (const t of TOOLS) for (const f of t.auditFields) expect(FIELD_CHECKS[f], `${t.name}.${f}`).toBeTypeOf("function");
   });
 
+  it("checks the web app's view arguments before the audit log records them", () => {
+    const ok = (f: string, v: unknown) => FIELD_CHECKS[f]!(v);
+    expect([ok("around", "rb-deploy-prod"), ok("around", "Not An Id"), ok("around", 7)]).toEqual([true, false, false]);
+    expect([ok("with_acl", "security"), ok("with_acl", "internal"), ok("with_acl", "../x"), ok("with_acl", true)]).toEqual([true, true, false, false]);
+    expect([ok("all", true), ok("all", "yes"), ok("recent_all", false), ok("recent_all", 1)]).toEqual([true, false, true, false]);
+    expect([ok("commit", "a".repeat(40)), ok("commit", "b".repeat(64)), ok("commit", "a".repeat(41)), ok("commit", "A".repeat(40)), ok("commit", "abc1234")]).toEqual([true, true, false, false, false]);
+    expect(["canonical", "draft", "deprecated", "overdue", "due_soon", "stale", 3].map((v) => ok("status", v))).toEqual([true, true, true, true, true, false, false]);
+    expect(["title", "changed", "due", "owner", null].map((v) => ok("sort", v))).toEqual([true, true, true, false, false]);
+  });
+
+  it("records the pages each view returned, and only those", () => {
+    const returned = (name: string, sc: Record<string, unknown>) => toolSpec(name)!.returned(sc);
+    expect(returned("ui_tree", { index: { id: "index" }, pages: [{ id: "a" }], dirs: ["runbooks"] })).toEqual({ returned: ["index", "a"] });
+    expect(returned("ui_pages", { pages: [{ id: "a" }, { id: "b" }], teams: [{ team: "x" }] })).toEqual({ returned: ["a", "b"] });
+    expect(returned("ui_backlinks", { pages: [{ id: "a" }] })).toEqual({ returned: ["a"] });
+    expect(returned("ui_overview", { due_soon: [{ id: "a" }], stale: [{ id: "b" }], recent: [{ id: "c" }] })).toEqual({ returned: ["a", "b", "c"] });
+    for (const name of ["ui_history", "ui_gone", "ui_sources"]) expect(returned(name, { checked: true })).toEqual({});
+    // A change's sides name the pages their supersedes lists.
+    expect(returned("ui_history", { before: { fields: { supersedes: ["a"] } }, after: { fields: { supersedes: ["a", "b"] } } })).toEqual({ returned: ["a", "b"] });
+    expect(returned("ui_history", { before: { withheld: true }, after: { absent: true } })).toEqual({});
+    for (const name of ["ui_tree", "ui_pages", "ui_backlinks", "ui_history", "ui_gone", "ui_sources"]) expect(toolSpec(name)).toMatchObject({ surface: "http", write: false });
+    expect(["ui_tree", "ui_pages", "ui_backlinks"].map((n) => toolSpec(n)!.policy)).toEqual(["list", "list", "list"]);
+    expect(["ui_history", "ui_gone", "ui_sources"].map((n) => toolSpec(n)!.policy)).toEqual(["read", "read", "read"]);
+  });
+
   it("knows no tool by a name that only looks like an object property", () => {
     for (const name of ["constructor", "__proto__", "toString", "hasOwnProperty"]) expect(toolSpec(name)).toBeUndefined();
   });

@@ -1,14 +1,14 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
 import { canSee, type Identity, redactLinks, RESTRICTED, visibleMirror, visiblePages } from "./acl.js";
 import { stateDir } from "./audit-log.js";
 import { type MirrorPage, redactHiddenLinks, redactMirror, servedMirror, stillOwned } from "./mirror-view.js";
-import { CODEOWNERS_LOCATIONS } from "./codeowners.js";
-import { CONFIG_PATH, loadConfig } from "./config.js";
+import { CODEOWNERS_LOCATIONS, resolveTeamOwner } from "./codeowners.js";
+import { CONFIG_PATH, type Config, loadConfig, parseConfig } from "./config.js";
 import { formatDate, utcToday } from "./duration.js";
 import { pageStatus } from "./gate.js";
 import { polishChanges, polishSummary } from "./polish.js";
@@ -16,19 +16,77 @@ import { MIRRORED_NOTE, NOT_CITABLE_NOTE, WITHHELD_BY_POLICY_NOTE, WITHHELD_NOTE
 import { buildNewPage, NEW_PAGE_PREFIX, type NewPageType, slugify } from "./new-page.js";
 import { type Policy, toolRefusal } from "./policy.js";
 import { WRITE_TOOLS } from "./tool-registry.js";
-import { BlobTooLargeError, type GitHubClient, GitHubError, type PullDetail } from "./github.js";
+import { assetsDir, attachmentOwner, type AttachmentType, ownsAttachment, besidePages, checkAttachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL, MIME, readAttachment, sniff, typeOfPath } from "./attachments.js";
+import { BlobTooLargeError, decodeContent, type GitHubClient, GitHubError, type GitTreeEntry, type PullDetail, type PullFile, type PullListed } from "./github.js";
+import { checkDestination, linkingPages, linksTo, planMoves, rewriteLinks, type Rewrite, writeSegment } from "./move.js";
 import { EXTERNAL, linkPath, pageLinks } from "./links.js";
 import { extractHeadings, extractLinks, isPage, loadRepo, type Page, pagesStamp, parsePage, type Repo, resolveLink } from "./repo.js";
 import { ACL_INTERNAL, PAGE_TYPES, type PageType } from "./schema.js";
 import { frontmatterSpan, splitFrontmatter } from "./frontmatter.js";
-import { plainText, SearchIndex, snippet } from "./search.js";
+import { marksIn, pageSections, parseQuery, plainText, SearchIndex, snippet, snippetAround } from "./search.js";
+import { checkSources, codeSpan, type Pin, type PinChange, resolvePins, SOURCE_REASONS, SourceCache } from "./sources.js";
+import { goneFiles } from "./freshness.js";
+import { GIT, type GitRunner } from "./git.js";
+import { changedPaths, checkoutOf, datesOr, type FileCommit, fileLog, listTree, noHistory, overlayAt, readBlobs, versionOf } from "./history.js";
 import { listStale, type StaleEntry } from "./stale.js";
-import { applyEdits, assertProtectedFieldsUnchanged, checkFields, DOCSWORTH_BRANCH, type Edit, EMPTY_CHANGE, type FieldChanges, isOneLine, openPagePr, replaceBody, setFields, setLastVerified, WriteError } from "./writes.js";
+import { type Rewritten, rewriteFrontmatter } from "./verify-pages.js";
+import {
+  applyEdits,
+  assertProtectedFieldsUnchanged,
+  checkFields,
+  DOCSWORTH_BRANCH,
+  type Edit,
+  EMPTY_CHANGE,
+  type FieldChanges,
+  type FileChange,
+  gitBlobSha,
+  isOneLine,
+  isProposeBranch,
+  openChangePr,
+  openPagePr,
+  PrUpdateError,
+  replaceBody,
+  setFields,
+  updatePr,
+  WriteError,
+} from "./writes.js";
 
 export type ToolErrorCode = "not_found" | "forbidden" | "invalid" | "unavailable";
 
+/** How many times ownPr waits (0.5 s, 1 s, … more each time: about 7.5 s in all) for a PR's head to be its branch's. */
+const OWN_PR_WAITS = 5;
 /** A Docsworth PR touches one page; a few more is someone's push, and still checked file by file. */
 const MAX_PR_FILES = 20;
+
+/**
+ * How much of a blob's JSON (ui_attachment at a PR's head) is read: the base64 of the largest file
+ * taken, which GitHub writes in lines of 60, each ended by a newline that JSON escapes (62 for 60),
+ * and room for the rest. The file's own 5 MiB is checked on its decoded bytes.
+ */
+const BLOB_JSON_CAP = Math.ceil(((MAX_ATTACHMENT_BYTES * 4) / 3) * (62 / 60)) + 64 * 1024;
+
+/**
+ * Whether a PR has Docsworth's shape, and which kind: from this repo (a fork's head repo differs;
+ * a deleted fork's is null), a branch named as openPagePr names them, into the default branch.
+ * Only the shape: anyone with push can name a branch so, so its files say which pages it touches.
+ */
+function docsworthKind(pr: Pick<PullDetail, "head" | "base">, base: string): CheckPrResult["kind"] | null {
+  if (!pr.head.repo || pr.head.repo.id !== pr.base.repo.id || pr.base.ref !== base) return null;
+  return (DOCSWORTH_BRANCH.exec(pr.head.ref)?.[1] as CheckPrResult["kind"] | undefined) ?? null;
+}
+
+/**
+ * Open PRs' files by repo, number, head commit and the base branch's tip, for ui_page_prs. A PR's
+ * files are its head against where it meets the base, so both commits name them: a merge into
+ * the base can change them without touching the head. Null for a PR with more than MAX_PR_FILES
+ * files, which isn't Docsworth's. Kept to the last PR_FILES_KEPT read.
+ */
+const prFiles = new Map<string, readonly PullFile[] | null>();
+const PR_FILES_KEPT = 500;
+/** For tests: start each with nothing read, since PR numbers and commits repeat between fakes. */
+export function forgetPrFiles(): void {
+  prFiles.clear();
+}
 /** No page is near this; a head blob past it is refused unread. */
 const MAX_PAGE_BYTES = 1024 * 1024;
 
@@ -38,7 +96,9 @@ export interface PrPage {
   title: string;
   path: string;
   owner_team: string;
-  change: "added" | "modified";
+  /** `moved` names the old path in `from`; `attached` is a page whose own `.assets/` the PR changes, and nothing else of it. */
+  change: "added" | "modified" | "moved" | "attached";
+  from?: string;
   /** The page is on the default branch as loaded here, so id, title and owner came from it, not the head. */
   on_default: boolean;
 }
@@ -66,6 +126,21 @@ const openPr = (gh: GitHubClient, req: Parameters<typeof openPagePr>[1]) =>
   openPagePr(gh, req).catch((err: unknown) => {
     throw err instanceof WriteError && err.message === EMPTY_CHANGE ? new ToolError("invalid", EMPTY_CHANGE) : err;
   });
+
+/** An upload as `propose_edit` will commit it: checked, metadata stripped. */
+interface Upload {
+  name: string;
+  bytes: Buffer;
+}
+
+/** What `propose_edit` takes to change a page's text (applyProposal). */
+interface ProposalText {
+  edits?: Edit[];
+  body?: string;
+  content?: string;
+  append?: string;
+  polish?: boolean;
+}
 
 export class ToolError extends Error {
   constructor(
@@ -168,12 +243,50 @@ const { parentPort, workerData } = require("node:worker_threads");
 require("node:fs").watch(workerData, { recursive: true }, () => parentPort.postMessage(null));
 `;
 
+/** How many recently changed pages the overview lists. */
+export const RECENT_SHOWN = 10;
+/** The most commits of a page `ui_history` lists, and the window a `commit` must be in. */
+export const HISTORY_WINDOW = 100;
+/** How many of a page's versions `ui_history` reads at a time. */
+const HISTORY_BATCH = 8;
+/** Past this many pages changed between a commit and today, a version from it isn't shown. */
+export const HISTORY_OVERLAY_MAX = 500;
+/** GitHub requests one look at a page's sources may make, retries included. */
+export const UI_SOURCE_BUDGET = 200;
+const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+/** What `ui_pages` filters by: a status, or a review state. */
+export const UI_STATUSES: readonly string[] = ["canonical", "draft", "deprecated", "overdue", "due_soon"];
+export const UI_SORTS: readonly string[] = ["title", "changed", "due"];
+/** A side of a change that isn't shown: one value whatever the reason, so none can be told apart. */
+const WITHHELD = { withheld: true } as const;
+const ABSENT = { absent: true } as const;
+
+/** Reads of sources kept across sessions, per GitHub user: what a token can read is that token's. */
+const SOURCE_CACHES = new Map<string, SourceCache>();
+const SOURCE_CACHES_KEPT = 32;
+function sourceCacheFor(key: string): SourceCache {
+  let cache = SOURCE_CACHES.get(key);
+  if (!cache) {
+    SOURCE_CACHES.set(key, (cache = new SourceCache()));
+    while (SOURCE_CACHES.size > SOURCE_CACHES_KEPT) SOURCE_CACHES.delete(SOURCE_CACHES.keys().next().value!);
+  }
+  return cache;
+}
+
+/** Forgets every caller's kept source reads (tests: fake repositories reuse their commit ids). */
+export function resetSourceCaches(): void {
+  SOURCE_CACHES.clear();
+}
+
 /** A draft_page body's limit, and how many fresh names it tries before giving up. */
 export const DRAFT_MAX_CHARS = 512 * 1024;
 export const DRAFT_NAME_ATTEMPTS = 3;
 
 /** At most this many mirrored pages per search: context, not a second result list. */
 export const MIRROR_LIMIT = 3;
+
+/** A people's search result links to the heading it matched under only among a page's first this many. */
+export const MAX_LINKED_HEADINGS = 100;
 
 /** Stand-in identity for policy checks that don't depend on who is asking. */
 const LOCAL_IDENTITY_FOR_POLICY: Identity = { mode: "local", login: null, teams: new Set(), repoAccess: true, canWrite: false };
@@ -203,6 +316,8 @@ interface Loaded {
   readonly mirrorViews: Map<string, MirrorView>;
   /** Each page's title as an audience is shown it, by the same key: a listing names them all. */
   readonly titles: Map<string, WeakMap<Page, string>>;
+  /** The teams each page's title names where an audience is shown it (`teamsNamed`), by the same key. */
+  readonly titleTeams: Map<string, WeakMap<Page, string[]>>;
   /** mtimes of the non-page inputs (config, CODEOWNERS) it was built from. */
   readonly inputs: string;
   /** The pages' stamp (pagesStamp), taken before they were read. */
@@ -235,7 +350,11 @@ export class RepoLoader {
   /** Called after each load: serve moves its idle sessions onto it, so no old load is kept. */
   onLoad: (() => void) | null = null;
 
-  constructor(private readonly root: string) {}
+  /** `positions`: the index keeps each page's words in order, for people's phrases (`docsworth serve`). */
+  constructor(
+    private readonly root: string,
+    private readonly opts: { positions?: boolean } = {},
+  ) {}
 
   /** The current load: the same object until a change is seen, then a new one, built once. */
   current(): Loaded {
@@ -294,9 +413,10 @@ export class RepoLoader {
         // page ranks nothing. The headings are read from the redacted body.
         return { title: redact(p.title), headings: extractHeadings(body), description: p.description && redact(p.description), body, keywords: [p.id, ...(p.applies_to ?? [])] };
       }),
+      { positions: this.opts.positions },
     );
     // The snapshot is recomputed on first use, so it always names what is being served.
-    this.loaded = { repo, index, mirror, mirrorViews: new Map(), titles: new Map(), inputs: this.inputsStamp(repo), pages, snap: null };
+    this.loaded = { repo, index, mirror, mirrorViews: new Map(), titles: new Map(), titleTeams: new Map(), inputs: this.inputsStamp(repo), pages, snap: null };
     this.dirty = false;
     this.loads++;
     this.onLoad?.();
@@ -388,8 +508,14 @@ export class KnowledgeService {
   /** Team ACLs whose content this session has seen (write-path taint check). */
   private readonly tainted = new Set<string>();
 
+  /** How git is read (replaced in tests, to pause a call at its await). */
+  private git: GitRunner = GIT;
+
   /** The random end of a drafted page's id and file name (replaced in tests). */
   private draftSuffix = () => randomBytes(6).toString("hex");
+
+  /** How ownPr waits for GitHub to catch a PR up with its branch (replaced in tests). */
+  private sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
   /** `loader`: a load shared with other services (`docsworth serve`'s sessions); else its own. */
   constructor(
@@ -583,6 +709,29 @@ export class KnowledgeService {
    *  taints the session for the write-path check. */
   private taint(pages: Iterable<Pick<Page, "acl">>): void {
     for (const p of pages) if (p.acl !== ACL_INTERNAL) this.tainted.add(p.acl);
+  }
+
+  /**
+   * Taint for pages a listing names by title: each page, and the teams whose pages its title, as
+   * `who` is shown it, names (a title can link to a team's page that `who` sees). Only on what a
+   * response returns, once it's chosen.
+   */
+  private taintShown(pages: Iterable<Page>, who: Identity): void {
+    for (const p of pages) {
+      this.taint([p]);
+      this.taint(this.titleTeams(p, who).map((acl) => ({ acl })));
+    }
+  }
+
+  /** The teams `page`'s title names where `who` is shown it, kept per load and audience like `titleOf`. */
+  private titleTeams(page: Page, who: Identity): string[] {
+    if (!who.teams.size) return [];
+    const key = audience(who);
+    let named = this.loaded.titleTeams.get(key);
+    if (!named) this.loaded.titleTeams.set(key, (named = new WeakMap()));
+    let teams = named.get(page);
+    if (teams === undefined) named.set(page, (teams = this.teamsNamed(page, who, page.title, this.titleOf(page, who)).map((t) => t.acl)));
+    return teams;
   }
 
   private noteRead(tool: string, pages: Page[]): void {
@@ -796,7 +945,7 @@ export class KnowledgeService {
     if (args.type) {
       if (!PAGE_TYPES.includes(args.type)) throw new ToolError("invalid", `unknown type \`${args.type}\``);
       const pages = visible.filter((p) => p.type === args.type);
-      this.taint(pages);
+      this.taintShown(pages, who);
       return { type: args.type, pages: pages.map((p) => this.summary(p, who)) };
     }
 
@@ -817,7 +966,7 @@ export class KnowledgeService {
     ].sort();
     const index = inDir.find((p) => posix.basename(p.path) === "index.md");
     if (!index && inDir.length === 0 && dirs.length === 0) throw new ToolError("not_found", `no directory \`${rel}\``);
-    this.taint(inDir);
+    this.taintShown(inDir, who);
     return {
       path: rel,
       index: index ? this.summary(index, who) : null,
@@ -831,7 +980,6 @@ export class KnowledgeService {
     this.permit("stale", who);
     const repo = this.current();
     const pages = this.titled(listStale(visiblePages(repo, who), repo, this.now(), args.owner_team), who);
-    this.taint(pages.map((p) => repo.byId.get(p.id)!));
     return { pages };
   }
 
@@ -841,7 +989,9 @@ export class KnowledgeService {
    * `byId` has only the first, which may be one `who` can't see.
    */
   private titled(entries: StaleEntry[], who: Identity): StaleEntry[] {
-    return entries.map((e) => ({ ...e, title: this.titleOf(this.repo.byPath.get(e.path)!, who) }));
+    const pages = entries.map((e) => this.repo.byPath.get(e.path)!);
+    this.taintShown(pages, who);
+    return entries.map((e, i) => ({ ...e, title: this.titleOf(pages[i]!, who) }));
   }
 
   // The web app's views (HTTP sessions only; tool-registry.ts). Each answers to the `list`
@@ -883,6 +1033,8 @@ export class KnowledgeService {
       login: who.login,
       org: config.github.org,
       repo: config.github.repo ?? null,
+      // Where the pages are in the repository, so the app can place a page in the tree.
+      knowledge_root: config.knowledge_root,
       writes: writesOff === null,
       write_tools: writesOff === null ? allowed : [],
       teams,
@@ -898,10 +1050,13 @@ export class KnowledgeService {
    * first, with `due_soon_total` and `stale_total`. Only the pages returned are named, so only
    * those taint the session; the counts above the lists name no page.
    */
-  async uiOverview(args: { list_limit?: number } = {}) {
+  async uiOverview(args: { list_limit?: number; recent_all?: boolean } = {}) {
     const who = await this.identity.get();
     this.permit("ui_overview", who);
+    const { dates, why } = await datesOr(this.git, this.root, this.current().config.knowledge_root);
+    // The look at the repo after the last await, so a reload during the walk can't mix in.
     const repo = this.current();
+    this.permit("ui_overview", who);
     const visible = visiblePages(repo, who);
     const pages = visible.map((p) => ({ page: p, s: this.summary(p, who) }));
     // A deprecated page is retired, not up for review: like coverage and stale, the review
@@ -918,7 +1073,8 @@ export class KnowledgeService {
     const first = <T>(xs: T[]) => (args.list_limit === undefined ? xs : xs.slice(0, args.list_limit));
     const dueShown = first(dueSoon);
     const staleShown = first(stale);
-    this.taint([...dueShown.map((x) => x.page), ...staleShown.map((e) => repo.byId.get(e.id)!)]);
+    this.taintShown(dueShown.map((x) => x.page), who);
+    const recent = this.recentlyChanged(visible, dates, who, args.recent_all === true, why ?? "");
     return {
       as_of: formatDate(utcToday(this.now())),
       totals: { ...tally(pages), draft: pages.filter((x) => x.s.status === "draft").length, deprecated: pages.filter((x) => x.s.status === "deprecated").length },
@@ -927,6 +1083,7 @@ export class KnowledgeService {
       stale: this.titled(staleShown, who),
       due_soon_total: dueSoon.length,
       stale_total: stale.length,
+      ...recent,
       // Files under the knowledge root that aren't valid pages, which nothing here serves: a
       // count only, of every audience, never a path or a name (the owner's call, 2026-11-12;
       // anyone this server answers can read the repository's files anyway). It's what
@@ -954,7 +1111,19 @@ export class KnowledgeService {
       // Said, not inferred from the placeholder: a hidden reference definition leaves none.
       ...(r.shown.title !== page.title ? { title_redacted: true } : {}),
       ...(r.description !== (page.description ?? null) ? { description_redacted: true } : {}),
+      // How many sources it names, so the app asks for their state only where there are some.
+      source_count: page.sources?.length ?? 0,
+      sources_problem: Boolean(page.sourcesProblem),
     };
+    return { ...shown, links: this.linksShown(page, page, who, repo, shown) };
+  }
+
+  /**
+   * The visible pages `shown` (what the caller is shown of `text`, a version of `page`: the
+   * checkout's, or a PR head's) links to, by path, and the taint of all it names. ui_page's and
+   * ui_pr_page's, so the two can't drift.
+   */
+  private linksShown(page: Page, text: Pick<Page, "path" | "body" | "title" | "description" | "acl">, who: Identity, repo: Repo, shown: { content: string; title: string; description: string | null }): Record<string, string> {
     // The links in what the caller is shown: redaction can drop a whole line, and a link to
     // a visible page on it with it, which then names nothing and taints nothing.
     const linked = new Map<string, Page>();
@@ -969,10 +1138,154 @@ export class KnowledgeService {
     // The body and the description can name a team's page in forms those collectors don't read
     // (an HTML anchor, an absolute URL), and the title and the description get no routes at
     // all: the app shows them as text. Redaction reads every form, so ask it.
-    this.taint(this.teamsNamed(page, who, page.body, shown.content));
-    this.taint(this.teamsNamed(page, who, page.title, shown.title));
-    if (typeof page.description === "string") this.taint(this.teamsNamed(page, who, page.description, shown.description!));
-    return { ...shown, links: Object.fromEntries([...linked].map(([path, p]) => [path, p.id])) };
+    const source = text as Page;
+    this.taint(this.teamsNamed(source, who, text.body, shown.content));
+    this.taint(this.teamsNamed(source, who, text.title, shown.title));
+    if (typeof text.description === "string") this.taint(this.teamsNamed(source, who, text.description, shown.description!));
+    return Object.fromEntries([...linked].map(([path, p]) => [path, p.id]));
+  }
+
+  /**
+   * One of a page's attachments, for the web app to show: `src` must be a destination in the
+   * page as the caller is shown it, naming a file of an allowed type under the knowledge root,
+   * beside no page they can't see (its directory's pages, and the page whose `.assets/` it's
+   * in). Read from the checkout, no symbolic link followed. Every refusal before the bytes is
+   * one not_found, the same for a missing file and a hidden one; the id is resolved first, so a
+   * hidden page reads as an unknown one.
+   */
+  async uiAttachment(args: { id: string; src: string; pr_number?: number }) {
+    const who = await this.identity.get();
+    this.permit("ui_attachment", who);
+    const page = this.resolve(args.id, who);
+    const repo = this.repo;
+    const src = typeof args.src === "string" ? args.src : "";
+    const notFound = () => new ToolError("not_found", `no attachment \`${src.slice(0, 300)}\` on \`${page.id}\``);
+    if (args.pr_number !== undefined) return this.prAttachment(page, who, src, args.pr_number, notFound);
+    // Nothing the page doesn't show the caller: a destination in its text as they're shown it.
+    const { path, type, beside } = this.attachmentTarget(page, this.pageText(page, who), src, who, notFound);
+    const bytes = readAttachment(this.root, repo.config.knowledge_root.replace(/\/+$/, ""), path);
+    if (bytes === null) throw notFound();
+    return this.attachmentAnswer(page, src, path, type, bytes === "too big" ? null : bytes, beside.pages);
+  }
+
+  /**
+   * The file `src` names for `page`, by `text` (the page as the caller is shown it): a destination
+   * the text holds, of an allowed type, in no dot-directory below the knowledge root (the loader
+   * skips them; the root itself may be one, `.docs`), beside no page the caller can't see or that
+   * didn't load. Any of that wrong is `notFound`, the same as no file.
+   */
+  private attachmentTarget(page: Page, text: string, src: string, who: Identity, notFound: () => ToolError) {
+    if (!src || EXTERNAL.test(src) || !pageLinks(text).includes(src)) throw notFound();
+    const path = resolveLink(page.path, linkPath(src));
+    const root = this.repo.config.knowledge_root.replace(/\/+$/, "");
+    const type = typeOfPath(path);
+    // Under the root is checked where the file is read (readAttachment; at a PR head, the same here).
+    if (!type || !path.startsWith(`${root}/`) || path.slice(root.length + 1).split("/").some((seg) => seg === "" || seg.startsWith("."))) throw notFound();
+    const beside = besidePages(this.repo, path);
+    if (beside.unreadable || beside.pages.some((p) => !canSee(p, who))) throw notFound();
+    return { path, type, beside };
+  }
+
+  /** ui_attachment's answer, once the file is read: refused past the cap, or when it isn't what its name says. */
+  private attachmentAnswer(page: Page, src: string, path: string, type: AttachmentType, bytes: Buffer | null, beside: readonly Page[]) {
+    if (bytes === null || bytes.length > MAX_ATTACHMENT_BYTES) throw new ToolError("invalid", `\`${src}\` is over ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MiB`);
+    if (sniff(bytes) !== type) throw new ToolError("invalid", `\`${src}\` isn't the ${type.toUpperCase()} its name says`);
+    // What it shows is the page's, and as restricted as the pages it sits beside.
+    this.taint([page, ...beside]);
+    return { id: page.id, path, mime: MIME[type], size: bytes.length, data: bytes.toString("base64") };
+  }
+
+  /**
+   * ui_attachment for the caller's own open PR on `page` (`pr_number`), as the editor shows that
+   * version: ownPr's checks first (any PR that isn't theirs is its one not_found), then the file
+   * the head's page names, read from the head's tree: a file (no link, no submodule) at that path.
+   */
+  private async prAttachment(page: Page, who: Identity, src: string, n: number, notFound: () => ToolError) {
+    const gh = this.identity.github;
+    const repoSlug = this.current().config.github.repo;
+    if (who.mode !== "github" || !gh || !repoSlug) throw new ToolError("unavailable", "`pr_number` needs github.repo in .knowledge/config.yaml and a GitHub token");
+    if (!Number.isInteger(n) || n < 1 || n > 1e9) throw new ToolError("invalid", "`pr_number` must be a whole number from 1 to 1000000000");
+    const pr = await this.ownPr(gh, repoSlug, await this.baseBranch(gh, repoSlug), n, page, who);
+    const head = parsePage(page.path, pr.text) as Page; // ownPr parsed it as a page with the checkout's id, owner and acl
+    const { path, type, beside } = this.attachmentTarget(page, this.pageText(head, who), src, who, notFound);
+    const entries = await this.dirAt(gh, repoSlug, pr.head, posix.dirname(path), [posix.basename(path)], "open it on GitHub", "read");
+    const e = Array.isArray(entries) ? entries.find((x) => x.path === posix.basename(path)) : undefined;
+    if (!e || e.type !== "blob" || (e.mode !== "100644" && e.mode !== "100755")) throw notFound();
+    let bytes: Buffer | null;
+    try {
+      bytes = await gh.getBlobBytes(repoSlug, e.sha, BLOB_JSON_CAP);
+    } catch (err) {
+      if (err instanceof BlobTooLargeError) bytes = null;
+      else if (err instanceof GitHubError && err.status === 404) throw notFound();
+      else throw new ToolError("unavailable", `GitHub didn't answer while reading \`${src}\` from PR #${n}; try again`);
+    }
+    return this.attachmentAnswer(page, src, path, type, bytes, beside.pages);
+  }
+
+  /**
+   * A page as the caller's own open Docsworth PR has it, shown as ui_page shows the checkout's,
+   * for the editor to change that version (`propose_edit` with `pr_number`). Under ownPr's checks,
+   * the head's own page among them, before anything is shown or tainted.
+   */
+  async uiPrPage(args: { id: string; pr_number: number }) {
+    const who = await this.identity.get();
+    this.permit("ui_pr_page", who);
+    const page = this.resolve(args.id, who);
+    const gh = this.identity.github;
+    const repoSlug = this.current().config.github.repo;
+    if (who.mode !== "github" || !gh || !repoSlug) throw new ToolError("unavailable", "ui_pr_page needs github.repo in .knowledge/config.yaml and a GitHub token");
+    const n = args.pr_number;
+    if (!Number.isInteger(n) || n < 1 || n > 1e9) throw new ToolError("invalid", "`pr_number` must be a whole number from 1 to 1000000000");
+    const repo = this.repo;
+    const pr = await this.ownPr(gh, repoSlug, await this.baseBranch(gh, repoSlug), n, page, who);
+    const head = parsePage(page.path, pr.text) as Page; // ownPr parsed it as a page with the checkout's id, owner and acl
+    const description = typeof head.description === "string" ? this.pageText(head, who, head.description) : null;
+    const shown = { content: this.pageText(head, who), title: this.pageText(head, who, head.title), description };
+    this.taint([page]);
+    return {
+      id: page.id,
+      path: page.path,
+      type: head.type,
+      status: head.status,
+      review_every: head.review_every,
+      ...shown,
+      ...(shown.title !== head.title ? { title_redacted: true } : {}),
+      ...(description !== (head.description ?? null) ? { description_redacted: true } : {}),
+      links: this.linksShown(page, head, who, repo, shown),
+      pr: { number: pr.number, url: pr.url },
+    };
+  }
+
+  /**
+   * The pages the web editor's `[[` suggests, from page `id` (the page being edited) or, without
+   * one, for a new page. Only visible pages, and of those only the ones every reader of the edited
+   * page can see as well: internal pages and `id`'s own audience (internal only for a new page,
+   * whose audience can still change). A suggestion's title is written into the page as its link's
+   * text, and showing a title taints this session, which would refuse the PR on a page of another
+   * audience. For the same reason a page is left out whose title, as the caller sees it, names a
+   * page outside those audiences. So this taints with nothing the edited page didn't already.
+   */
+  async uiLinkTargets(args: { id?: string } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_link_targets", who);
+    const repo = this.current();
+    const allowed = new Set([ACL_INTERNAL, args.id === undefined ? ACL_INTERNAL : this.resolve(args.id, who).acl]);
+    // The teams a shown title names taint too, as reading that title would (all within `allowed`).
+    const named: { acl: string }[] = [];
+    const shown = visiblePages(repo, who)
+      .filter((p) => allowed.has(p.acl))
+      .map((page) => ({ page, title: this.titleOf(page, who) }))
+      .filter(({ page, title }) => {
+        const teams = this.teamsNamed(page, who, page.title, title);
+        if (!teams.every((t) => allowed.has(t.acl))) return false;
+        named.push(...teams);
+        return true;
+      });
+    this.taint([...shown.map((s) => s.page), ...named]);
+    return {
+      root: repo.config.knowledge_root,
+      pages: shown.map(({ page, title }) => ({ id: page.id, title, path: page.path })).sort((a, b) => a.title.localeCompare(b.title) || a.path.localeCompare(b.path)),
+    };
   }
 
   /**
@@ -997,13 +1310,17 @@ export class KnowledgeService {
    * chose from, and `teams` how many visible pages each team has, a count that names no
    * page. Only the returned pages are named, so only those taint the session.
    */
-  async uiGraph(args: { owner_team?: string; max_nodes?: number } = {}) {
+  async uiGraph(args: { owner_team?: string; max_nodes?: number; around?: string } = {}) {
     const who = await this.identity.get();
     this.permit("ui_graph", who);
     const repo = this.current();
     const all = visiblePages(repo, who);
+    // A page and its neighbours, for its page in the app: the visible pages it links to and that
+    // link to it. Hidden and unknown ids give the same not_found.
+    const centre = args.around === undefined ? null : this.resolve(args.around, who);
+    const near = centre && new Set([centre, ...this.linksOf(centre, repo).filter((p) => canSee(p, who)), ...this.linkingTo(centre, all, repo)]);
     // One team's pages, for its page in the app: only those are named, so only those taint.
-    const visible = all.filter((p) => !args.owner_team || p.owner_team === args.owner_team);
+    const visible = all.filter((p) => (!args.owner_team || p.owner_team === args.owner_team) && (!near || near.has(p)));
     const linked = (among: Set<Page>) => {
       const edges = new Map<string, { from: Page; to: Page }>();
       for (const p of among)
@@ -1024,13 +1341,538 @@ export class KnowledgeService {
     }
     const teams = new Map<string, number>();
     for (const p of all) teams.set(p.owner_team, (teams.get(p.owner_team) ?? 0) + 1);
-    this.taint(shown);
+    this.taintShown(shown, who);
     return {
       nodes: shown.map((p) => ({ ...this.summary(p, who), has_restricted_links: this.pageText(p, who).includes(RESTRICTED) })),
       edges: edges.map((e) => ({ from: e.from.id, to: e.to.id })),
       total: visible.length,
       teams: [...teams].sort(([a], [b]) => a.localeCompare(b)).map(([team, pages]) => ({ team, pages })),
     };
+  }
+
+  /** The visible pages `page` links to (the loader's links, as the graph reads them). */
+  private linksOf(page: Page, repo: Repo): Page[] {
+    const out = new Set<Page>();
+    for (const link of page.links) {
+      const target = repo.byPath.get(resolveLink(page.path, link));
+      if (target && target !== page) out.add(target);
+    }
+    return [...out];
+  }
+
+  /** The pages among `visible` that link to `page`: the graph's edges into it. */
+  private linkingTo(page: Page, visible: Page[], repo: Repo): Page[] {
+    return visible.filter((p) => p !== page && p.links.some((l) => repo.byPath.get(resolveLink(p.path, l)) === page));
+  }
+
+  /**
+   * Can a view show `p` without tainting a tab reading an `acl` page beyond what that page does?
+   * It's internal or for `acl`'s audience, and its title, as `who` is shown it, names no other
+   * team's page (`taintShown` would taint with that team).
+   */
+  private sameAudience(p: Page, acl: string, who: Identity): boolean {
+    const a = acl.toLowerCase();
+    return (p.acl === ACL_INTERNAL || p.acl.toLowerCase() === a) && this.titleTeams(p, who).every((t) => t.toLowerCase() === a);
+  }
+
+  /** A folder under the knowledge root, as `list` reads one: normalised, refused if it leaves the root. */
+  private folder(path: string | undefined, repo: Repo): { rel: string; dir: string } {
+    const rel = posix.normalize((path ?? "").replace(/^\/+|\/+$/g, "") || ".");
+    if (rel === ".." || rel.startsWith("../")) throw new ToolError("invalid", "path must stay inside the knowledge root");
+    const root = repo.config.knowledge_root;
+    return { rel, dir: rel === "." ? root : `${root}/${rel}` };
+  }
+
+  /**
+   * The overview's recently changed pages: by git's date of their last change, the internal ones
+   * (`all`: every visible one), and how many of the newest RECENT_SHOWN the filter left out.
+   * Internal pages taint nothing, so this list doesn't stop a tab from editing (the overview's
+   * due-soon and stale lists still can, as they did).
+   */
+  private recentlyChanged(visible: Page[], dates: Map<string, string> | null, who: Identity, all: boolean, why: string) {
+    if (!dates) return { recent: [], recent_others: 0, recent_why: why };
+    const dated = visible
+      .filter((p) => dates.has(p.path))
+      .sort((a, b) => dates.get(b.path)!.localeCompare(dates.get(a.path)!) || a.path.localeCompare(b.path));
+    const newest = dated.slice(0, RECENT_SHOWN);
+    const quiet = (p: Page) => this.sameAudience(p, ACL_INTERNAL, who);
+    const shown = (all ? dated : dated.filter(quiet)).slice(0, RECENT_SHOWN);
+    this.taintShown(shown, who);
+    return {
+      recent: shown.map((p) => ({ ...this.summary(p, who), changed: dates.get(p.path)! })),
+      recent_others: all ? 0 : newest.filter((p) => !quiet(p)).length,
+    };
+  }
+
+  /**
+   * One folder of the visible tree, for the app's sidebar: as `list` gives it, with each page's
+   * summary. `with_acl` keeps only internal pages and that audience's, counting the rest in
+   * `others`: a tab reading an `acl` page is tainted by nothing new, so it can still edit it.
+   * `current`, the page being read, is kept whatever the filter.
+   */
+  async uiTree(args: { path?: string; with_acl?: string; current?: string } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_tree", who);
+    const repo = this.current();
+    // The page being read stays in its folder whatever the filter: reading it tainted the tab
+    // with its audience and its title's teams already. Hidden or unknown, the same not_found.
+    const pinned = args.current === undefined ? null : this.resolve(args.current, who);
+    const visible = visiblePages(repo, who);
+    const { rel, dir } = this.folder(args.path, repo);
+    const inDir = visible.filter((p) => posix.dirname(p.path) === dir);
+    // Each subfolder holding a visible page, as `list` (a team-only folder isn't revealed to
+    // others), with the pages below it.
+    const below = new Map<string, Page[]>();
+    for (const p of visible)
+      if (p.path.startsWith(`${dir}/`) && posix.dirname(p.path) !== dir) {
+        const d = p.path.slice(dir.length + 1).split("/")[0]!;
+        below.set(d, [...(below.get(d) ?? []), p]);
+      }
+    if (inDir.length === 0 && below.size === 0) throw new ToolError("not_found", `no directory \`${rel}\``);
+    const quiet = (p: Page) => args.with_acl === undefined || p === pinned || this.sameAudience(p, args.with_acl, who);
+    const kept = inDir.filter(quiet);
+    // A folder's name comes from the pages in it. Filtered, only folders holding a page the filter
+    // keeps are listed (the rest counted).
+    const dirs = [...below].filter(([, ps]) => ps.some(quiet)).map(([d]) => d).sort();
+    // A folder listed for a team's pages alone taints with them, whoever asked: the server can't
+    // know the tab already read that audience (filtered, it adds nothing to one that did).
+    for (const d of dirs) {
+      const ps = below.get(d)!;
+      if (!ps.some((p) => this.sameAudience(p, ACL_INTERNAL, who))) this.taint(ps.filter(quiet));
+    }
+    const index = kept.find((p) => posix.basename(p.path) === "index.md");
+    this.taintShown(kept, who);
+    return {
+      path: rel,
+      index: index ? this.summary(index, who) : null,
+      pages: kept.filter((p) => p !== index).map((p) => this.summary(p, who)).sort((a, b) => a.title.localeCompare(b.title)),
+      dirs: dirs.map((d) => (rel === "." ? d : `${rel}/${d}`)),
+      others: inDir.length - kept.length + (below.size - dirs.length),
+    };
+  }
+
+  /**
+   * The visible pages, for the app's index: filtered, sorted, and each with the date git last
+   * changed it. Only the pages returned are named, so only those taint; `teams` counts every
+   * team's visible pages and names none.
+   */
+  async uiPages(args: { type?: PageType; owner_team?: string; status?: string; path?: string; sort?: string; limit?: number } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_pages", who);
+    if (args.type !== undefined && !PAGE_TYPES.includes(args.type)) throw new ToolError("invalid", `unknown type \`${args.type}\``);
+    if (args.status !== undefined && !UI_STATUSES.includes(args.status)) throw new ToolError("invalid", `unknown status \`${args.status}\``);
+    if (args.sort !== undefined && !UI_SORTS.includes(args.sort)) throw new ToolError("invalid", `unknown sort \`${args.sort}\``);
+    const { dates, why } = await datesOr(this.git, this.root, this.current().config.knowledge_root);
+    // The look at the repo after the last await.
+    const repo = this.current();
+    this.permit("ui_pages", who);
+    const visible = visiblePages(repo, who);
+    const where = args.path === undefined ? null : this.folder(args.path, repo);
+    const status = (p: Page) => {
+      const s = pageStatus(p, repo, this.now());
+      if (args.status === "overdue" || args.status === "due_soon") return p.status !== "deprecated" && s.sla.state === args.status;
+      return !args.status || p.status === args.status;
+    };
+    const chosen = visible.filter(
+      (p) => (!args.type || p.type === args.type) && (!args.owner_team || p.owner_team === args.owner_team) && (!where || where.rel === "." || p.path.startsWith(`${where.dir}/`)) && status(p),
+    );
+    const rows = chosen.map((p) => ({ page: p, s: { ...this.summary(p, who), changed: dates?.get(p.path) ?? null } }));
+    const last = (a: string | null, b: string | null, dir: 1 | -1) => (a === b ? 0 : a === null ? 1 : b === null ? -1 : dir * a.localeCompare(b));
+    // By the title shown: a sort by the written one could place a page by a hidden page's name.
+    const byTitle = (a: (typeof rows)[number], b: (typeof rows)[number]) => a.s.title.localeCompare(b.s.title) || a.s.path.localeCompare(b.s.path);
+    rows.sort((a, b) => (args.sort === "changed" ? last(a.s.changed, b.s.changed, -1) : args.sort === "due" ? last(a.s.due, b.s.due, 1) : 0) || byTitle(a, b));
+    const shown = args.limit === undefined ? rows : rows.slice(0, args.limit);
+    this.taintShown(shown.map((r) => r.page), who);
+    const teams = new Map<string, number>();
+    for (const p of visible) teams.set(p.owner_team, (teams.get(p.owner_team) ?? 0) + 1);
+    return {
+      pages: shown.map((r) => r.s),
+      total: rows.length,
+      teams: [...teams].sort(([a], [b]) => a.localeCompare(b)).map(([team, pages]) => ({ team, pages })),
+      ...(dates ? {} : { changed_why: why }),
+    };
+  }
+
+  /**
+   * The visible pages that link to page `id`: the graph's edges into it. Without `all`, only
+   * internal ones and those of the page's own audience, which taint nothing a reader of the page
+   * isn't already tainted by; `others` counts the rest.
+   */
+  async uiBacklinks(args: { id: string; all?: boolean }) {
+    const who = await this.identity.get();
+    this.permit("ui_backlinks", who);
+    const page = this.resolve(args.id, who);
+    const repo = this.repo;
+    const from = this.linkingTo(page, visiblePages(repo, who), repo);
+    const kept = args.all ? from : from.filter((p) => this.sameAudience(p, page.acl, who));
+    this.taintShown(kept, who);
+    return {
+      pages: kept.map((p) => this.summary(p, who)).sort((a, b) => a.title.localeCompare(b.title)),
+      others: from.length - kept.length,
+    };
+  }
+
+  /**
+   * `run` on page `id`, answered from one look at the repo: after its awaits `tool`'s policy is
+   * checked again and the id resolved again, and a page that changed meanwhile (a reload makes
+   * every page anew) is run once more. Hidden by then, it's the same not_found an unknown id gets.
+   */
+  private async stable<T>(tool: string, id: string, who: Identity, run: (page: Page) => Promise<T>): Promise<{ page: Page; out: T }> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const page = this.resolve(id, who);
+      const out = await run(page);
+      // The policy in force now, as `readWith` decides after its await: one that changed while
+      // git or GitHub was read refuses the call.
+      this.permit(tool, who);
+      if (this.resolve(id, who) === page) return { page, out };
+    }
+    throw new ToolError("unavailable", "the page changed while it was being read; try again");
+  }
+
+  /**
+   * The page's file as the checkout holds it, for git to date its lines by (`goneFiles` matches
+   * them to the text shown); null where it can't be read.
+   */
+  private fileOf(page: Page): string | null {
+    try {
+      return readFileSync(join(this.root, page.path), "utf8");
+    } catch {
+      return null;
+    }
+  }
+
+  /** `text` of the page at `path` as `who` may see it, redacted against `repo` (today's, or an overlay of it). */
+  private textIn(repo: Repo, path: string, who: Identity, text: string): string {
+    const shown = redactLinks(text, path, repo, who);
+    return this.mirror.length ? redactHiddenLinks(shown, this.mirror.filter((m) => !canSee(m, who)), RESTRICTED) : shown;
+  }
+
+  /**
+   * Page `id`'s history: the commits that changed its file, newest first, each a date, an author
+   * and a sha, never a subject (a subject can name a page the reader can't see). The list stops
+   * where an older version is another page, one the reader can't see, or the page for another
+   * audience than today's. With `commit` (one of
+   * the newest HISTORY_WINDOW listed), that change's two sides instead.
+   */
+  async uiHistory(args: { id: string; commit?: string; limit?: number }) {
+    const who = await this.identity.get();
+    this.permit("ui_history", who);
+    const asked = this.resolve(args.id, who);
+    const missing = () => new ToolError("not_found", `no change \`${String(args.commit)}\` to \`${asked.id}\``);
+    if (args.commit !== undefined && (typeof args.commit !== "string" || !SHA.test(args.commit))) throw missing();
+    const limit = args.limit ?? HISTORY_WINDOW;
+    const { page, out } = await this.stable("ui_history", args.id, who, async (page) => {
+      // Before anything reads an object: a clone git can't read without fetching isn't read.
+      if (!(await checkoutOf(this.git, this.root))) return { why: await noHistory(this.git, this.root) };
+      const log = await fileLog(this.git, this.root, page.path, HISTORY_WINDOW);
+      if (!log) return { why: await noHistory(this.git, this.root) };
+      // The versions are read a few at a time, and only as far as the answer needs: one more than
+      // the list shows, or the asked commit. The list stops at the first that isn't this page.
+      const window: FileCommit[] = [];
+      let cut = false;
+      for (let at = 0; at < log.length && !cut; at += HISTORY_BATCH) {
+        const batch = log.slice(at, at + HISTORY_BATCH);
+        const versions = await readBlobs(this.git, this.root, batch.map((c) => c.after ?? c.before ?? ""), MAX_PAGE_BYTES);
+        for (const c of batch) {
+          const v = versionOf(page.path, versions.get(c.after ?? c.before ?? ""));
+          // Another page, one the reader can't see, or the page for another audience than today's:
+          // listing that version's commits would draw what its audience saw, untainted.
+          if (!v || !isPage(v) || v.id !== page.id || !canSee(v, who) || v.acl.toLowerCase() !== page.acl.toLowerCase()) {
+            cut = true;
+            break;
+          }
+          window.push(c);
+        }
+        if (args.commit === undefined ? window.length > limit : window.some((x) => x.sha === args.commit)) break;
+      }
+      if (args.commit === undefined) return { window, full: !cut && window.length === HISTORY_WINDOW };
+      const c = window.find((x) => x.sha === args.commit);
+      // Said once `stable` has checked the policy and the page again, not from here.
+      if (!c) return { missing: true as const };
+      return { window, full: false, sides: await this.historySides(page, who, c) };
+    });
+    if ("why" in out) {
+      const why = String(out.why);
+      // A change asked for where history can't be read is refused, not answered in the list's shape.
+      if (args.commit !== undefined) throw new ToolError("unavailable", why);
+      return { checked: false, commits: [], more: false, why };
+    }
+    if ("missing" in out) throw missing();
+    this.taint([page]);
+    if ("sides" in out && out.sides) {
+      this.taint(out.sides.taint);
+      return { checked: true, before: out.sides.before, after: out.sides.after };
+    }
+    return {
+      checked: true,
+      commits: out.window.slice(0, limit).map((c) => ({ sha: c.sha, date: c.date, author: c.author })),
+      more: out.window.length > limit || out.full,
+    };
+  }
+
+  /**
+   * The two sides of change `c` to `page`: its file before (at the first parent) and after. Each
+   * is redacted against the pages as they were at its commit as well as today (`overlayAt`), and
+   * says what it shows to taint with. Withheld, one value whatever the reason, where it isn't
+   * this page, `who` couldn't see it, it's too large, or too much has changed since.
+   */
+  private async historySides(page: Page, who: Identity, c: FileCommit) {
+    const kr = this.repo.config.knowledge_root;
+    const at = await checkoutOf(this.git, this.root);
+    // Today as git has it: one named commit, and the working tree against that same commit.
+    const head = at && (await listTree(this.git, this.root, at.head, kr));
+    const dirty = at && (await changedPaths(this.git, this.root, at.head, kr));
+    const blobs = await readBlobs(this.git, this.root, [c.before ?? "", c.after ?? ""], MAX_PAGE_BYTES);
+    const taint: { acl: string }[] = [];
+    const side = async (blob: string | null, commit: string) => {
+      if (!blob) return ABSENT;
+      const v = versionOf(page.path, blobs.get(blob));
+      if (!v || !isPage(v) || v.id !== page.id || !canSee(v, who) || !head || !dirty) return WITHHELD;
+      // How links were read then: the config's docs site, knowledge root and repository. One that
+      // can't be read can't say, and one with another knowledge root listed pages this listing
+      // doesn't: either way the side isn't shown.
+      const cfg = await listTree(this.git, this.root, commit, CONFIG_PATH);
+      const cfgText = cfg?.get(CONFIG_PATH) ? (await readBlobs(this.git, this.root, [cfg.get(CONFIG_PATH)!], 1 << 20)).get(cfg.get(CONFIG_PATH)!) : undefined;
+      let config: Config;
+      try {
+        if (cfgText === undefined) return WITHHELD;
+        config = parseConfig(cfgText);
+      } catch {
+        return WITHHELD;
+      }
+      if (config.knowledge_root.replace(/\/+$/, "") !== kr.replace(/\/+$/, "")) return WITHHELD;
+      const then = await listTree(this.git, this.root, commit, kr);
+      if (!then) return WITHHELD;
+      // The page paths that differ between that commit and today: by blob, in one listing only,
+      // or changed in the working tree. Each is read as it was then.
+      const differ = new Set([...dirty, ...[...then].filter(([p, id]) => head.get(p) !== id).map(([p]) => p), ...[...head.keys()].filter((p) => !then.has(p))]);
+      const pages = [...differ].filter((p) => p.endsWith(".md") && then.has(p));
+      // What the overlay reads: the pages as they were then, not every file that changed.
+      if (pages.length > HISTORY_OVERLAY_MAX) return WITHHELD;
+      const texts = await readBlobs(this.git, this.root, pages.map((p) => then.get(p)!), MAX_PAGE_BYTES);
+      // A version that can't be read (too large, or missing) can't say what it was: its id and
+      // the routes a docs site gave it unknown, its links can't all be redacted. Fail closed.
+      if (pages.some((p) => !texts.has(then.get(p)!))) return WITHHELD;
+      return { v, then: new Map(pages.map((p) => [p, versionOf(p, texts.get(then.get(p)!))] as const)), config };
+    };
+    const before = await side(c.before, `${c.sha}^`);
+    const after = await side(c.after, c.sha);
+    // Built from the repo as it is after the awaits; `stable` checks the page didn't change since.
+    const repo = this.current();
+    /**
+     * The overlays a side's text is redacted against, in turn: as today's config reads links, and,
+     * where the config read them otherwise then (another docs site, knowledge root or repository),
+     * as it did. Each pass only takes away, so a link either reading hides stays hidden.
+     */
+    const overlays = (overlay: Repo, config: Config): Repo[] => {
+      const routing = (c: Config) => JSON.stringify([c.site_url ?? null, c.knowledge_root, c.github.repo ?? null, c.github.api_url ?? null]);
+      return routing(config) === routing(repo.config) ? [overlay] : [overlay, { ...overlay, config: { ...repo.config, site_url: config.site_url, knowledge_root: config.knowledge_root, github: { ...repo.config.github, repo: config.github.repo, api_url: config.github.api_url } } }];
+    };
+    const through = (rs: Repo[], who: Identity, t: string) => rs.reduce((acc, r) => this.textIn(r, page.path, who, acc), t);
+    const shown = (s: typeof before) => {
+      if (!("v" in s)) return s;
+      const { v, then, config } = s;
+      const { repo: overlay, kept } = overlayAt(repo, who, then);
+      const passes = overlays(overlay, config);
+      const text = (t: string) => through(passes, who, t);
+      const title = text(v.title);
+      const body = text(v.body);
+      const description = typeof v.description === "string" ? text(v.description) : null;
+      // What it shows taints the tab: its own audience, the pages it links to (today's and, where
+      // kept, as they were then), the pages its supersedes names, and teams its text names.
+      taint.push({ acl: v.acl });
+      const keptAt = new Map(kept.map((k) => [k.path, k]));
+      for (const link of new Set([...extractLinks(body), ...pageLinks(body).filter((d) => d && !EXTERNAL.test(d)).map(linkPath)])) {
+        const target = resolveLink(page.path, link);
+        const now = repo.byPath.get(target);
+        if (now && canSee(now, who)) taint.push({ acl: now.acl });
+        const thenPage = keptAt.get(target);
+        if (thenPage) {
+          // Kept as it was then: its audience then, and the page with its id now.
+          taint.push({ acl: thenPage.acl });
+          const sameId = repo.byId.get(thenPage.id);
+          if (sameId && canSee(sameId, who)) taint.push({ acl: sameId.acl });
+        }
+      }
+      const supersedes = (v.supersedes ?? []).filter((id) => {
+        const p = repo.byId.get(id);
+        return Boolean(p && canSee(p, who));
+      });
+      for (const id of supersedes) taint.push({ acl: repo.byId.get(id)!.acl });
+      // Only a team some page is restricted to, now or then, can change what the text names.
+      // (Mirrored pages too: the text is redacted against them, so a team only they're for counts.)
+      const audiences = new Set([...repo.pages, ...this.mirror, ...[...then.values()].filter((x): x is Page => Boolean(x && isPage(x)))].map((p) => p.acl.toLowerCase()));
+      for (const team of [...who.teams].filter((t) => audiences.has(t.toLowerCase()))) {
+        const without: Identity = { ...who, teams: new Set([...who.teams].filter((t) => t !== team)) };
+        const { repo: theirs } = overlayAt(repo, without, then);
+        const theirPasses = overlays(theirs, config);
+        const theirText = (t: string) => through(theirPasses, without, t);
+        if (theirText(v.title) !== title || theirText(v.body) !== body || (description !== null && theirText(v.description!) !== description)) taint.push({ acl: team });
+      }
+      return {
+        title,
+        body,
+        fields: {
+          type: v.type,
+          status: v.status,
+          owner_team: v.owner_team,
+          acl: v.acl,
+          review_every: v.review_every,
+          last_verified: v.last_verified,
+          applies_to: v.applies_to ?? [],
+          description,
+          supersedes,
+          sources: v.sources?.length ?? 0,
+        },
+      };
+    };
+    return { before: shown(before), after: shown(after), taint };
+  }
+
+  /**
+   * The files page `id` names that are gone, by `freshness`'s rule, from the page as `who` is
+   * shown it: never from the raw file, so a hidden link's text names nothing here.
+   */
+  async uiGone(args: { id: string }) {
+    const who = await this.identity.get();
+    this.permit("ui_gone", who);
+    const { page, out } = await this.stable("ui_gone", args.id, who, (page) => goneFiles(this.git, this.root, page.path, this.fileOf(page), this.pageText(page, who)));
+    // A file's name can come from text only a team sees (a link's label to its page): taint as
+    // ui_page does, with the teams whose pages the text names.
+    this.taint([page]);
+    this.taint(this.teamsNamed(page, who, page.body, this.pageText(page, who)));
+    return out;
+  }
+
+  /**
+   * Page `id`'s sources and whether each file changed since its pin, read with the caller's own
+   * token. A source's repository and path are shown only once its repository is confirmed as
+   * another one than the knowledge repo, by id (as verify shows them). Reads are kept per caller.
+   */
+  async uiSources(args: { id: string }) {
+    const who = await this.identity.get();
+    this.permit("ui_sources", who);
+    const first = this.resolve(args.id, who);
+    const count = first.sources?.length ?? 0;
+    const problem = Boolean(first.sourcesProblem);
+    if (!count && !problem) return { checked: true, sources: [], problem: false };
+    const gh = this.identity.github;
+    const repoSlug = this.current().config.github.repo;
+    if (who.mode !== "github" || !gh || !repoSlug || !who.login) {
+      this.taint([first]);
+      return { checked: false, count, problem, why: "reading sources needs GitHub mode, github.repo in .knowledge/config.yaml, and a token" };
+    }
+    // A malformed field names nothing that can be checked; its message isn't repeated here.
+    if (problem) {
+      this.taint([first]);
+      return { checked: true, sources: [], problem: true };
+    }
+    const cache = sourceCacheFor(`${repoSlug.toLowerCase()}\0${who.login.toLowerCase()}`);
+    const { page, out } = await this.stable("ui_sources", args.id, who, (page) => checkSources([page], gh, { knowledgeRepo: repoSlug, budget: UI_SOURCE_BUDGET, cache }));
+    this.taint([page]);
+    return {
+      checked: true,
+      problem: false,
+      sources: (out[0]?.sources ?? []).map((s) => {
+        const o = s.outcome;
+        if (!s.confirmed) return { state: "unchecked" as const, reason: o.state === "unchecked" ? o.reason : SOURCE_REASONS.unconfirmed };
+        const named = { repo: s.repo, path: s.path, commit: s.commit.slice(0, 7) };
+        if (o.state === "changed") return { ...named, state: o.state, change: o.change, compare_url: o.compare_url, file_url: o.file_url };
+        if (o.state === "unchecked") return { ...named, state: o.state, reason: o.reason };
+        return { ...named, state: o.state };
+      }),
+    };
+  }
+
+  /**
+   * People's search, for the web app: the agents' ranking plus the last word completed as it's
+   * typed, one typo forgiven and "quoted phrases" (SearchIndex.match), never offered to agents.
+   * Over `visiblePages` and the filters, through the citation gate as `search` is: `results` are
+   * the rows from `offset` (citable pages, or every match with `include_stale`), `total` how many
+   * rows there are, `excluded` the first five gated pages, on the first page only. Each result
+   * carries the ranges of its title and snippet to mark, and, when its best section sits under an
+   * h2–h6, `heading`: the text of every heading from the page's start through that one, which the
+   * app turns into that heading's id as the page view does. No score: IDF counts every page.
+   * Taints with every page it returns, as `search` does; nothing goes in the agents' usage log.
+   */
+  async uiSearch(args: { query: string; type?: PageType; owner_team?: string; include_stale?: boolean; limit?: number; offset?: number }) {
+    if (!args.query?.trim()) throw new ToolError("invalid", "query is empty");
+    const who = await this.identity.get();
+    this.permit("ui_search", who);
+    const repo = this.current();
+    const index = this.index;
+    const denied = repo.config.policy.include_stale === "denied";
+    const includeStale = Boolean(args.include_stale) && !denied;
+    const limit = Math.min(Math.max(args.limit ?? 25, 1), 100);
+    const offset = Math.max(args.offset ?? 0, 0);
+    const now = this.now();
+    const visible = new Set(visiblePages(repo, who));
+    const accept = (i: number) => {
+      const p = repo.pages[i]!;
+      return visible.has(p) && (!args.type || p.type === args.type) && (!args.owner_team || p.owner_team === args.owner_team);
+    };
+    const query = parseQuery(args.query);
+    if (query.phrases.length && !index.hasPositions) throw new ToolError("unavailable", "phrase search needs docsworth serve");
+    const found = index.match(query, accept);
+
+    const rows: Page[] = [];
+    const gated: { page: Page; reason: string }[] = [];
+    for (const hit of found.hits) {
+      const page = repo.pages[hit.index]!;
+      const status = pageStatus(page, repo, now);
+      if (status.citable || includeStale) rows.push(page);
+      else if (gated.length < 5) gated.push({ page, reason: status.gate_reason! });
+    }
+    const shown = rows.slice(offset, offset + limit);
+    const excluded = offset === 0 ? gated : [];
+    const results = shown.map((page) => {
+      const status = pageStatus(page, repo, now);
+      const title = this.titleOf(page, who);
+      const { snippet, heading, section } = this.whereMatched(page, who, title, found);
+      return {
+        ...this.summary(page, who),
+        snippet,
+        marks: { title: marksIn(title, found), snippet: marksIn(snippet, found) },
+        ...(heading ? { heading, section } : {}),
+        ...(status.citable ? {} : { gate: status.gate_reason }),
+      };
+    });
+    this.taint([...shown, ...excluded.map((x) => x.page)]);
+    return {
+      results,
+      excluded: excluded.map(({ page, reason }) => {
+        const title = this.titleOf(page, who);
+        return { id: page.id, title, owner_team: page.owner_team, reason, marks: { title: marksIn(title, found) } };
+      }),
+      total: rows.length,
+      ...(offset + limit < rows.length ? { next_offset: offset + limit } : {}),
+      ...(denied ? { stale_denied: true } : {}),
+    };
+  }
+
+  /**
+   * Where a people's query matched in `page` as `who` is shown it: the section (a heading and what
+   * follows it, up to the next) holding the most marked words, and a snippet cut from it; the
+   * whole page's text when no section holds one. The page is read as the page view reads it: the
+   * title line split off by `titleLine` and parsed apart (its heading still counts toward the ids
+   * after it). `heading` is the text of every heading through the section's, for an h2–h6 among
+   * the first MAX_LINKED_HEADINGS, and `section` the headings it sits under, from its h2 down.
+   */
+  private whereMatched(page: Page, who: Identity, title: string, found: { terms: ReadonlySet<string>; phrases: readonly string[][] }): { snippet: string; heading?: string[]; section?: string[] } {
+    const { headings, levels, sections } = pageSections(this.pageText(page, who), title);
+    let best: (typeof sections)[number] | null = null;
+    let most = 0;
+    for (const s of sections) {
+      const marked = marksIn(s.text, found).length;
+      if (marked > most) [best, most] = [s, marked];
+    }
+    const terms = new Set([...found.terms, ...found.phrases.flat()]);
+    const snippet = snippetAround(best ? best.text : sections.map((s) => s.text).join(" "), terms);
+    if (best === null || best.heading < 0 || best.level < 2 || best.heading >= MAX_LINKED_HEADINGS) return { snippet };
+    // The headings it sits under, h2 down, for the app to name it by: `Rollback > Steps`.
+    const section = [best.heading];
+    for (let i = best.heading - 1; i >= 0 && levels[section[0]!]! > 2; i--) if (levels[i]! < levels[section[0]!]! && levels[i]! >= 2) section.unshift(i);
+    return { snippet, heading: headings.slice(0, best.heading + 1), section: section.map((i) => headings[i]!) };
   }
 
   /** What every write needs first: the policy, a live identity, a GitHub repo. */
@@ -1093,11 +1935,18 @@ export class KnowledgeService {
     reason: string;
     draft?: boolean;
     polish?: boolean;
+    /** A new path for the page, under the knowledge root: one PR moves its file and attachments, and rewrites the links to them. */
+    move_to?: string;
+    /** Files committed in the page's `.assets/`, each linked from the page as it will be. */
+    attachments?: { name: string; data: string }[];
+    /** Add the change to this open Docsworth PR of the caller's, instead of opening one. */
+    pr_number?: number;
   }) {
     if (!args.reason?.trim()) throw new ToolError("invalid", "a reason is required");
     const modes = (args.edits ? 1 : 0) + (args.body !== undefined ? 1 : 0) + (args.content !== undefined ? 1 : 0) + (args.append !== undefined ? 1 : 0);
     if (modes > 1) throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`");
-    if (modes === 0 && args.frontmatter === undefined) throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`, or `frontmatter`");
+    if (modes === 0 && args.frontmatter === undefined && args.move_to === undefined && args.attachments === undefined)
+      throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`, or `frontmatter`");
     // Checked before GitHub is asked anything, so a refusal leaves no branch.
     let fields: FieldChanges | undefined;
     if (args.frontmatter !== undefined) {
@@ -1120,11 +1969,21 @@ export class KnowledgeService {
       // into the page it would read as one.
       if (args.append.includes(RESTRICTED)) throw new ToolError("invalid", `\`append\` contains \`${RESTRICTED}\`, which \`read\` shows in place of a link you can't see; leave it out`);
     }
-    const { who, gh, repoSlug, page, base } = await this.writeContext("propose_edit", args.id);
+    if (args.move_to !== undefined) {
+      if (args.polish) throw new ToolError("invalid", "a polish keeps every link as written, so it can't go with `move_to`");
+      if (args.pr_number !== undefined) throw new ToolError("invalid", "`move_to` can't go with `pr_number`: a PR that moves a page can't be updated here; open a new one");
+      const shape = checkDestination(this.current().config.knowledge_root, args.move_to, "");
+      if ("refused" in shape) throw new ToolError("invalid", shape.refused);
+    }
+    const uploads = this.checkUploads(args);
+    if (args.pr_number !== undefined && args.draft !== undefined) throw new ToolError("invalid", "`draft` can't change an open PR; leave it out with `pr_number`");
+    const ctx = await this.writeContext("propose_edit", args.id);
+    const { who, gh, repoSlug, page, base } = ctx;
 
     // Taint check: once this session has seen a team-only page, refuse to write into a
     // page with a different (broader) audience, which could carry that content out.
     this.refuseLeak("propose_edit", page.acl, "target pages with the same audience");
+    if (args.move_to !== undefined || args.attachments !== undefined || args.pr_number !== undefined) return this.proposeChange(args, ctx, fields, uploads);
 
     let checked: string | undefined;
     // The `frontmatter` fields the PR changes from the default branch's, by whichever argument:
@@ -1138,78 +1997,10 @@ export class KnowledgeService {
       pageId: page.id,
       path: page.path,
       transform: (current) => {
-        // A link the caller can't see shows in `read` as a placeholder. Checked before
-        // anything is applied, so neither a refusal nor whether an edit matched can tell
-        // the caller anything about it. On such a page no whole new body or file is taken,
-        // and no polish: written from the redacted view, they would overwrite or drop those
-        // links, and a polish refusal would name them. `edits`, an append and `frontmatter` are.
-        // An append alone adds to the page as it is on the default branch, and writes nothing
-        // else: as before `frontmatter`, nothing of the rest is checked, the frontmatter included.
-        if (args.append !== undefined && !fields) return `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`;
-        const { data, body: currentBody } = splitFrontmatter(current);
-        // As `read` shows it: links to hidden repo pages and, when the mirror is served,
-        // to hidden mirrored pages.
-        const hidesLinks = this.pageText(page, who, currentBody) !== currentBody;
-        // A whole new body or file, written from a view with links redacted, would overwrite or
-        // drop them. An append and `frontmatter` write none of the caller's view of the body.
-        if (hidesLinks && (args.polish || args.body !== undefined || args.content !== undefined))
-          throw new ToolError(
-            "invalid",
-            `this page links to pages you can't see (\`${RESTRICTED}\` in \`read\`), so ${args.polish ? "it can't be polished from your view" : "a whole new `body` or `content` written from your view would overwrite or drop those links"}; propose specific changes with \`edits\` instead`,
-          );
-        // The frontmatter, as the default branch has it, can name a page the caller can't see
-        // where their view shows nothing of it (a `supersedes` id `read` leaves out). A whole new
-        // file written from that view would drop it. `body` keeps the frontmatter as it is.
-        if (args.content !== undefined && !data)
-          throw new ToolError("invalid", "this page's frontmatter on the default branch can't be read, so a whole new `content` can't be checked against it; propose the change with `edits` instead");
-        if (args.content !== undefined && this.frontmatterHides(page, who, data!))
-          throw new ToolError(
-            "invalid",
-            "this page's frontmatter names pages you can't see, so a whole new `content` written from your view would drop them; propose the text with `body` or `edits`, and fields with `frontmatter`, instead",
-          );
-        // The same for the description, as the default branch has it: one the caller sees
-        // redacted can't be replaced from that view. Only a string is compared: pageText reads
-        // the page's body when given none.
-        const description = data?.description;
-        if (fields && "description" in fields && typeof description === "string" && this.pageText(page, who, description) !== description)
-          throw new ToolError("invalid", "this page's description links to a page you can't see, so it can't be replaced from your view");
-        // And the title: shown redacted (`titleOf`), it can't be replaced from that view either.
-        const title = data?.title;
-        if (fields && "title" in fields && typeof title === "string" && this.pageText(page, who, title) !== title)
-          throw new ToolError("invalid", "this page's title links to a page you can't see, so it can't be replaced from your view");
-        let next = current;
-        try {
-          if (args.edits) next = applyEdits(current, args.edits);
-          else if (args.body !== undefined) next = replaceBody(current, args.body);
-          else if (args.content !== undefined) next = args.content;
-          // An append adds to the page as it is on the default branch: the caller's view of
-          // the rest, redacted or stale, never goes back into it.
-          else if (args.append !== undefined) next = `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`;
-          if (fields) {
-            const unset = next;
-            // The caller's `edits` may have changed the frontmatter: a refusal then names them.
-            const head = (t: string) => t.slice(0, frontmatterSpan(t)?.bodyStart ?? 0);
-            next = setFields(next, fields, undefined, head(unset) === head(current) ? "main" : "edits");
-            const [was, now] = [data ?? {}, splitFrontmatter(next).data ?? {}];
-            changedFields = Object.keys(fields).filter((k) => !isDeepStrictEqual(was[k], now[k])).sort();
-          }
-          assertProtectedFieldsUnchanged(current, next);
-        } catch (err) {
-          throw new ToolError("invalid", (err as Error).message);
-        }
-        // An edit that writes the placeholder would leave it where a reader expects a link.
-        // Each edit's own text is checked: a total could balance a literal one removed.
-        if (hidesLinks && ((args.edits ?? []).some((e) => e.new.includes(RESTRICTED)) || count(next, RESTRICTED) > count(current, RESTRICTED)))
-          throw new ToolError("invalid", `the proposal contains \`${RESTRICTED}\`, which \`read\` shows in place of a link you can't see; writing it would replace that link. Leave those parts out: use \`edits\` and change only the text around them`);
-        // A polish keeps the frontmatter byte for byte and every link target, so the page
-        // stays as valid as it was: lint's page checks read only those.
-        if (args.polish) {
-          const changes = polishChanges(current, next);
-          if (changes.length)
-            throw new ToolError("invalid", `a polish must not change what the page says, but this one ${changes.slice(0, 8).join("; ")}${changes.length > 8 ? `; and ${changes.length - 8} more` : ""}. Keep those as they are, or propose it as an ordinary edit`);
-          checked = polishSummary(current);
-        }
-        return next;
+        const r = this.applyProposal(page, who, args, fields, current);
+        changedFields = r.changedFields;
+        checked = r.checked;
+        return r.next;
       },
       // Worked out after the transform, which finds what the fields change.
       commitMessage: () => `docs(${page.id}): ${args.polish ? "polish" : retiring() ? "retire" : args.append !== undefined ? "proposed addition" : "proposed edit"}\n\n${args.reason.trim()}`,
@@ -1237,6 +2028,518 @@ export class KnowledgeService {
       draft: args.draft,
     });
     return { pr_url: pr.url, pr_number: pr.number, branch: pr.branch };
+  }
+
+  /**
+   * A text change applied to `current`, the page as the branch it goes on has it: the caller's
+   * `edits`, `body`, `content` or `append`, then `frontmatter`, with every check that reads the
+   * text (hidden links, the frontmatter, the placeholder, the polish guard). Returns the new text,
+   * the fields it changed, and the polish guard's summary.
+   */
+  private applyProposal(page: Page, who: Identity, args: ProposalText, fields: FieldChanges | undefined, current: string): { next: string; changedFields: string[]; checked: string | undefined } {
+    // A link the caller can't see shows in `read` as a placeholder. Checked before
+    // anything is applied, so neither a refusal nor whether an edit matched can tell
+    // the caller anything about it. On such a page no whole new body or file is taken,
+    // and no polish: written from the redacted view, they would overwrite or drop those
+    // links, and a polish refusal would name them. `edits`, an append and `frontmatter` are.
+    // An append alone adds to the page as it is on the default branch, and writes nothing
+    // else: as before `frontmatter`, nothing of the rest is checked, the frontmatter included.
+    if (args.append !== undefined && !fields) return { next: `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`, changedFields: [], checked: undefined };
+    const { data, body: currentBody } = splitFrontmatter(current);
+    // As `read` shows it: links to hidden repo pages and, when the mirror is served,
+    // to hidden mirrored pages.
+    const hidesLinks = this.pageText(page, who, currentBody) !== currentBody;
+    // A whole new body or file, written from a view with links redacted, would overwrite or
+    // drop them. An append and `frontmatter` write none of the caller's view of the body.
+    if (hidesLinks && (args.polish || args.body !== undefined || args.content !== undefined))
+      throw new ToolError(
+        "invalid",
+        `this page links to pages you can't see (\`${RESTRICTED}\` in \`read\`), so ${args.polish ? "it can't be polished from your view" : "a whole new `body` or `content` written from your view would overwrite or drop those links"}; propose specific changes with \`edits\` instead`,
+      );
+    // The frontmatter, as the default branch has it, can name a page the caller can't see
+    // where their view shows nothing of it (a `supersedes` id `read` leaves out). A whole new
+    // file written from that view would drop it. `body` keeps the frontmatter as it is.
+    if (args.content !== undefined && !data)
+      throw new ToolError("invalid", "this page's frontmatter on the default branch can't be read, so a whole new `content` can't be checked against it; propose the change with `edits` instead");
+    if (args.content !== undefined && this.frontmatterHides(page, who, data!))
+      throw new ToolError(
+        "invalid",
+        "this page's frontmatter names pages you can't see, so a whole new `content` written from your view would drop them; propose the text with `body` or `edits`, and fields with `frontmatter`, instead",
+      );
+    // The same for the description, as the default branch has it: one the caller sees
+    // redacted can't be replaced from that view. Only a string is compared: pageText reads
+    // the page's body when given none.
+    const description = data?.description;
+    if (fields && "description" in fields && typeof description === "string" && this.pageText(page, who, description) !== description)
+      throw new ToolError("invalid", "this page's description links to a page you can't see, so it can't be replaced from your view");
+    // And the title: shown redacted (`titleOf`), it can't be replaced from that view either.
+    const title = data?.title;
+    if (fields && "title" in fields && typeof title === "string" && this.pageText(page, who, title) !== title)
+      throw new ToolError("invalid", "this page's title links to a page you can't see, so it can't be replaced from your view");
+    let next = current;
+    let changedFields: string[] = [];
+    let checked: string | undefined;
+    try {
+      if (args.edits) next = applyEdits(current, args.edits);
+      else if (args.body !== undefined) next = replaceBody(current, args.body);
+      else if (args.content !== undefined) next = args.content;
+      // An append adds to the page as it is on the default branch: the caller's view of
+      // the rest, redacted or stale, never goes back into it.
+      else if (args.append !== undefined) next = `${current.replace(/\s*$/, "")}\n\n${args.append.trim()}\n`;
+      if (fields) {
+        const unset = next;
+        // The caller's `edits` may have changed the frontmatter: a refusal then names them.
+        const head = (t: string) => t.slice(0, frontmatterSpan(t)?.bodyStart ?? 0);
+        next = setFields(next, fields, undefined, head(unset) === head(current) ? "main" : "edits");
+        const [was, now] = [data ?? {}, splitFrontmatter(next).data ?? {}];
+        changedFields = Object.keys(fields).filter((k) => !isDeepStrictEqual(was[k], now[k])).sort();
+      }
+      assertProtectedFieldsUnchanged(current, next);
+    } catch (err) {
+      throw new ToolError("invalid", (err as Error).message);
+    }
+    // An edit that writes the placeholder would leave it where a reader expects a link.
+    // Each edit's own text is checked: a total could balance a literal one removed.
+    if (hidesLinks && ((args.edits ?? []).some((e) => e.new.includes(RESTRICTED)) || count(next, RESTRICTED) > count(current, RESTRICTED)))
+      throw new ToolError("invalid", `the proposal contains \`${RESTRICTED}\`, which \`read\` shows in place of a link you can't see; writing it would replace that link. Leave those parts out: use \`edits\` and change only the text around them`);
+    // A polish keeps the frontmatter byte for byte and every link target, so the page
+    // stays as valid as it was: lint's page checks read only those.
+    if (args.polish) {
+      const changes = polishChanges(current, next);
+      if (changes.length)
+        throw new ToolError("invalid", `a polish must not change what the page says, but this one ${changes.slice(0, 8).join("; ")}${changes.length > 8 ? `; and ${changes.length - 8} more` : ""}. Keep those as they are, or propose it as an ordinary edit`);
+      checked = polishSummary(current);
+    }
+    return { next, changedFields, checked };
+  }
+
+  /** `attachments` checked before GitHub is asked anything: each file as it will be committed. */
+  private checkUploads(args: { attachments?: unknown; polish?: boolean }): Upload[] {
+    if (args.attachments === undefined) return [];
+    if (args.polish) throw new ToolError("invalid", "a polish adds no files, so it can't go with `attachments`");
+    if (!Array.isArray(args.attachments) || args.attachments.length === 0) throw new ToolError("invalid", "`attachments` is empty");
+    if (args.attachments.length > MAX_ATTACHMENTS) throw new ToolError("invalid", `at most ${MAX_ATTACHMENTS} attachments in one change`);
+    const uploads: Upload[] = [];
+    let total = 0;
+    args.attachments.forEach((a: { name?: unknown; data?: unknown } | null, i) => {
+      const r = checkAttachment(a?.name, a?.data, i + 1);
+      if ("refused" in r) throw new ToolError("invalid", r.refused);
+      const name = a!.name as string;
+      if (uploads.some((u) => u.name === name)) throw new ToolError("invalid", `attachment \`${name}\` is given twice`);
+      total += r.size; // as sent: metadata stripped after doesn't count toward the cap
+      uploads.push({ name, bytes: r.bytes });
+    });
+    if (total > MAX_ATTACHMENTS_TOTAL) throw new ToolError("invalid", `attachments over ${MAX_ATTACHMENTS_TOTAL / 1024 / 1024} MiB in all`);
+    return uploads;
+  }
+
+  /**
+   * propose_edit with `move_to`, `attachments` or `pr_number`: the change as one commit of every
+   * file it touches, in a new PR (`openChangePr`) or on the caller's own open PR (`updatePr`).
+   * Every read is pinned to the commit the change goes on. Whatever argument was given, the
+   * result's protected fields must be the default branch's page's.
+   */
+  private async proposeChange(
+    args: ProposalText & { id: string; reason: string; draft?: boolean; move_to?: string; pr_number?: number },
+    ctx: { who: Identity; gh: GitHubClient; repoSlug: string; page: Page; base: string },
+    fields: FieldChanges | undefined,
+    uploads: Upload[],
+  ) {
+    const { who, gh, repoSlug, page, base } = ctx;
+    const repo = this.current();
+    const org = repo.config.github.org;
+    const textChange = args.edits !== undefined || args.body !== undefined || args.content !== undefined || args.append !== undefined || fields !== undefined;
+    let dest: string | undefined;
+    if (args.move_to !== undefined) {
+      const d = checkDestination(repo.config.knowledge_root, args.move_to, page.path);
+      if ("refused" in d) throw new ToolError("invalid", d.refused);
+      // The page stays its owners': CODEOWNERS must give its new place to the same team.
+      const own = resolveTeamOwner(repo.codeowners, d.path, org);
+      if (!own.ok || own.team !== page.owner_team)
+        throw new ToolError("invalid", `CODEOWNERS ${own.ok ? `assigns @${org}/${own.team}` : "assigns no single team"} \`${args.move_to}\`, not @${org}/${page.owner_team}: move it where @${org}/${page.owner_team} owns`);
+      dest = d.path;
+    }
+    const stale = (p: Pick<Page, "id"> = page) => new ToolError("unavailable", `\`${p.id}\` on ${base} no longer matches the server's checkout; update the checkout, then try again`);
+    const samePage = (text: string | undefined, p: Page = page) => {
+      const parsed = text === undefined ? null : parsePage(p.path, text);
+      return Boolean(parsed && isPage(parsed) && parsed.id === p.id && parsed.owner_team === p.owner_team && parsed.acl === p.acl);
+    };
+    const readAt = async (path: string, ref: string): Promise<{ text: string; sha: string } | null> => {
+      try {
+        const f = await gh.getFile(repoSlug, path, ref);
+        return { text: decodeContent(f), sha: f.sha };
+      } catch (err) {
+        if (err instanceof GitHubError && err.status === 404) return null;
+        throw err;
+      }
+    };
+    // What building found, for the PR's title and body and the answer.
+    const done = { changedFields: [] as string[], checked: undefined as string | undefined, linked: [] as Page[], attached: [] as string[], textChanged: false };
+
+    /** The files, from commit `ref` (where `current` is the page), checked against `main` (the default branch's page). */
+    const build = async (ref: string, current: string, main: string): Promise<FileChange[]> => {
+      const changes: FileChange[] = [];
+      let next = current;
+      if (textChange) {
+        const r = this.applyProposal(page, who, args, fields, current);
+        [next, done.changedFields, done.checked] = [r.next, r.changedFields, r.checked];
+      }
+      done.textChanged = next !== current;
+      const finalPath = dest ?? page.path;
+      const dir = assetsDir(finalPath);
+      let uploadsLeft = uploads;
+      if (dest) {
+        const assets = await this.attachmentsAt(gh, repoSlug, ref, page);
+        await this.destinationFree(gh, repoSlug, ref, base, dest, args.move_to!);
+        // An upload of a name the attachments already have: the same bytes move with them; others can't.
+        uploadsLeft = uploads.filter((u) => {
+          const there = assets.find((a) => a.rel === u.name);
+          if (!there) return true;
+          if (there.sha === gitBlobSha(u.bytes)) return false;
+          throw new ToolError("invalid", `\`${posix.basename(assetsDir(page.path))}/${u.name}\` already exists; give the file another name`);
+        });
+        const moves = planMoves(page.path, dest, assets.map((a) => a.path), uploads.map((u) => u.name));
+        const linkers = linkingPages(repo, who, moves, page);
+        // The linking pages come from the checkout, the move from commit `ref`: where the two differ,
+        // a visible page that links to a moved file at `ref` joins them. A page the checkout doesn't
+        // have can't be judged (its audience isn't known), so the move waits for the checkout; a
+        // hidden page, or one that didn't load, is never read, as in the checkout.
+        for (const path of await this.differsFromCheckout(gh, repoSlug, ref, repo, page)) {
+          const v = repo.byPath.get(path);
+          if (!v) {
+            if (repo.invalid.some((i) => i.path === path)) continue;
+            throw new ToolError("unavailable", `${base} has pages the server's checkout doesn't; update the checkout, then try again`);
+          }
+          if (v.path === page.path || !canSee(v, who) || linkers.includes(v)) continue;
+          const f = await readAt(path, ref);
+          if (!f) continue; // gone at `ref`: nothing there to rewrite
+          if (!samePage(f.text, v)) throw stale(v);
+          if (linksTo(f.text.slice(frontmatterSpan(f.text)?.bodyStart ?? 0), v.path, moves)) linkers.push(v);
+        }
+        const files = 2 + 2 * assets.length + uploadsLeft.length + linkers.length;
+        if (files > MAX_PR_FILES) throw new ToolError("invalid", `this move would change ${files} files, and a Docsworth PR changes at most ${MAX_PR_FILES}: move it by hand`);
+        // The page's own links, for its new place.
+        const head = next.slice(0, frontmatterSpan(next)?.bodyStart ?? 0);
+        const own = rewriteLinks(next.slice(head.length), page.path, dest, moves);
+        if ("refused" in own) throw new ToolError("invalid", `a link on \`${page.id}\` (${this.linkShown(page, who, own)}) can't be rewritten for its new place: change it first, or move the page by hand`);
+        next = head + own.body;
+        changes.push({ path: page.path, delete: true }, { path: dest, bytes: Buffer.from(next, "utf8") });
+        // Moved as the same blobs, an executable bit kept.
+        for (const a of assets) changes.push({ path: a.path, delete: true }, { path: moves.get(a.path)!, blob: a.sha, mode: a.mode });
+        // The pages the caller can see that link to it, rewritten from the commit's text.
+        for (const v of linkers) {
+          const f = await readAt(v.path, ref);
+          if (!f || !samePage(f.text, v)) throw stale(v);
+          const vHead = f.text.slice(0, frontmatterSpan(f.text)?.bodyStart ?? 0);
+          const r = rewriteLinks(f.text.slice(vHead.length), v.path, v.path, moves);
+          if ("refused" in r) throw new ToolError("invalid", `a link in \`${v.id}\` (${this.linkShown(v, who, r)}) can't be rewritten to follow the move: change it first, or move the page by hand`);
+          if (!r.rewritten) continue;
+          changes.push({ path: v.path, bytes: Buffer.from(vHead + r.body, "utf8") });
+          done.linked.push(v);
+        }
+      } else if (next !== current) changes.push({ path: page.path, bytes: Buffer.from(next, "utf8") });
+      // What the attachments directory holds, from the tree (names and blob ids): the contents API
+      // reads no file past 1 MB, and the bytes aren't needed to tell the same file.
+      const listed = dest || !uploadsLeft.length ? null : await this.dirAt(gh, repoSlug, ref, dir, uploadsLeft.map((u) => u.name), "attach it");
+      if (typeof listed === "string") throw new ToolError("invalid", `\`${posix.basename(dir)}\` is a file, so attachments can't go under it`);
+      for (const u of uploadsLeft) {
+        const there = listed?.find((e) => e.path === u.name);
+        if (there?.type === "blob" && there.sha === gitBlobSha(u.bytes)) continue; // already there, byte for byte
+        if (there) throw new ToolError("invalid", `\`${posix.basename(dir)}/${u.name}\` already exists; give the file another name`);
+        changes.push({ path: `${dir}/${u.name}`, bytes: u.bytes });
+        done.attached.push(u.name);
+      }
+      // Each upload must be linked from the page as it will be.
+      const body = next.slice(frontmatterSpan(next)?.bodyStart ?? 0);
+      const linked = new Set(pageLinks(body).filter((d) => d && !EXTERNAL.test(d)).map((d) => resolveLink(finalPath, linkPath(d))));
+      for (const u of uploads)
+        if (!linked.has(`${dir}/${u.name}`)) {
+          // The link as the caller writes it: their text is read where the page is now (a move's
+          // rewriting comes after), and a name with a space or parentheses is encoded.
+          const segment = writeSegment(posix.basename(assetsDir(page.path)));
+          throw new ToolError(
+            "invalid",
+            segment === null
+              ? `attachment \`${u.name}\` can't be linked: this page's name holds \`#\` or \`?\`, which no relative link can name; move the page first`
+              : `attachment \`${u.name}\` isn't linked from the page: add \`![…](${EXTERNAL.test(segment) ? "./" : ""}${segment}/${u.name})\``,
+          );
+        }
+      // Whatever was given, and whatever the branch had: the protected fields are the default branch's.
+      try {
+        assertProtectedFieldsUnchanged(main, next);
+      } catch (err) {
+        throw new ToolError("invalid", (err as Error).message);
+      }
+      if (!changes.length) throw new ToolError("invalid", EMPTY_CHANGE);
+      return changes;
+    };
+
+    const what = () => [...(dest ? [`move to ${posix.relative(repo.config.knowledge_root, dest)}`] : []), ...(done.textChanged ? ["proposed edit"] : []), ...(done.attached.length ? ["attach files"] : [])].join(", ");
+    const commitMessage = () => `docs(${page.id}): ${what()}\n\n${args.reason.trim()}`;
+    const answer = (pr: { url: string; number: number; branch: string }) => {
+      // What it says of the pages it updated is theirs: it names them, so the session is tainted with them.
+      this.taint(done.linked);
+      return {
+        pr_url: pr.url,
+        pr_number: pr.number,
+        branch: pr.branch,
+        ...(dest ? { moved: { from: page.path, to: dest }, links_updated: done.linked.map((p) => p.id) } : {}),
+        ...(done.attached.length ? { attached: done.attached } : {}),
+      };
+    };
+
+    if (args.pr_number !== undefined) {
+      const pr = await this.ownPr(gh, repoSlug, base, args.pr_number, page, who);
+      const main = await readAt(page.path, base);
+      if (!main || !samePage(main.text)) throw stale();
+      const changes = await build(pr.head, pr.text, main.text);
+      // The PR stays within check_pr's bound, or neither it nor another update could read it.
+      const files = new Set([...pr.files, ...changes.map((c) => c.path)]).size;
+      if (files > MAX_PR_FILES) throw new ToolError("invalid", `this would make PR #${pr.number} change ${files} files, and a Docsworth PR changes at most ${MAX_PR_FILES}: open a new one`);
+      try {
+        await updatePr(gh, { repo: repoSlug, baseBranch: base, prNumber: pr.number, branch: pr.branch, head: pr.head, pageId: page.id, changes, commitMessage: commitMessage() });
+      } catch (err) {
+        if (err instanceof PrUpdateError) throw new ToolError("unavailable", err.message);
+        throw err;
+      }
+      return { ...answer({ url: pr.url, number: pr.number, branch: pr.branch }), updated: true };
+    }
+
+    const pr = await openChangePr(gh, {
+      repo: repoSlug,
+      baseBranch: base,
+      verb: "propose",
+      pageId: page.id,
+      changes: async (at) => {
+        const main = await readAt(page.path, at);
+        if (!main || !samePage(main.text)) throw stale();
+        return build(at, main.text, main.text);
+      },
+      commitMessage,
+      title: () => (dest ? `Move: ${page.title}` : done.textChanged ? `Proposed edit: ${page.title}` : `Attach files: ${page.title}`),
+      body: () =>
+        [
+          `**Page:** \`${page.id}\` (${page.path}), owned by @${org}/${page.owner_team}`,
+          ...(dest
+            ? [
+                "",
+                `**Moved:** ${codeSpan(page.path)} → ${codeSpan(dest)}`,
+                ...(done.linked.length ? [`**Links updated in:** ${done.linked.map((p) => codeSpan(p.path)).join(", ")}`] : []),
+                // The same words whether or not there are any: a count would say a hidden page links here.
+                `Links to it written as raw HTML or as docs-site URLs, and links in pages @${who.login} can't see in Docsworth, aren't rewritten here; \`docsworth lint\` reports any left broken.`,
+              ]
+            : []),
+          ...(done.attached.length ? ["", `**Attached:** ${done.attached.map((n) => codeSpan(n)).join(", ")}`] : []),
+          "",
+          "**Reason given:**",
+          "",
+          args.reason.trim(),
+          ...(done.changedFields.length ? ["", `**Fields changed:** ${done.changedFields.join(", ")}`] : []),
+          "",
+          `_Opened by Docsworth \`propose_edit\` on behalf of @${who.login}. Nothing merges without owner review._`,
+        ].join("\n"),
+      draft: args.draft,
+    });
+    return answer(pr);
+  }
+
+  /** How a refusal names a link: as written, or as `[restricted page]` where the caller sees that. */
+  private linkShown(page: Page, who: Identity, r: Extract<Rewrite, { refused: unknown }>): string {
+    const probe = `[x](<${r.refused.dest.replace(/[<>\n]/g, "")}>)`;
+    return this.pageText(page, who, probe) === probe ? `\`${r.refused.dest}\`` : `\`${RESTRICTED}\``;
+  }
+
+  /**
+   * The files under a page's `.assets/` at commit `ref`, each with its blob. Refused when it holds
+   * what a move can't carry as the page's attachment (by `ownsAttachment`, as check_pr will judge
+   * the PR): a Markdown file (the loader reads it as a page, maybe one the caller can't see), a
+   * file of another `.assets/` nested in it (another page's, by the rule), a link or a submodule.
+   * One message, naming nothing in it.
+   */
+  private async attachmentsAt(gh: GitHubClient, repoSlug: string, ref: string, page: Page): Promise<{ path: string; rel: string; sha: string; mode: "100644" | "100755" }[]> {
+    const dir = assetsDir(page.path);
+    const entries = await this.dirAt(gh, repoSlug, ref, posix.dirname(dir), [posix.basename(dir)], "move the page");
+    const entry = Array.isArray(entries) ? entries.find((e) => e.path === posix.basename(dir)) : undefined;
+    if (!entry) return [];
+    const cant = new ToolError(
+      "invalid",
+      `\`${page.id}\`'s attachments directory (\`${posix.basename(dir)}/\`) holds a Markdown file, another \`.assets\` directory, a link or a submodule, which a move doesn't carry: move it by hand`,
+    );
+    if (entry.type !== "tree") throw cant;
+    const t = await gh.getTree(repoSlug, entry.sha, { recursive: true });
+    if (t.truncated) throw new ToolError("unavailable", `GitHub didn't list all of \`${page.id}\`'s attachments: move it by hand`);
+    const files: { path: string; rel: string; sha: string; mode: "100644" | "100755" }[] = [];
+    for (const e of t.tree) {
+      if (e.type === "tree") continue;
+      if (e.type !== "blob" || (e.mode !== "100644" && e.mode !== "100755") || !ownsAttachment(page.path, `${dir}/${e.path}`)) throw cant;
+      files.push({ path: `${dir}/${e.path}`, rel: e.path, sha: e.sha, mode: e.mode as "100644" | "100755" });
+    }
+    return files;
+  }
+
+  /**
+   * The `.md` files the loader reads (under the knowledge root, outside dot-directories) whose blob
+   * at commit `ref` isn't the checkout's: changed on GitHub since, there and not here, or here and
+   * not there. A listing GitHub gives only in part is refused: a page it leaves out could link to
+   * `page`.
+   */
+  private async differsFromCheckout(gh: GitHubClient, repoSlug: string, ref: string, repo: Repo, page: Page): Promise<string[]> {
+    // As configured: the config has normalized it already (never `.`, `./x` or a trailing `/`), and
+    // a root may be a dot-directory of its own (`.docs`), which isn't `docs`.
+    const root = repo.config.knowledge_root;
+    let rootSha: string | null = null;
+    if (!root) rootSha = (await gh.getCommit(repoSlug, ref)).tree.sha;
+    else {
+      const parent = posix.dirname(root);
+      const entries = await this.dirAt(gh, repoSlug, ref, parent === "." ? "" : parent, [posix.basename(root)], "move the page");
+      const e = Array.isArray(entries) ? entries.find((x) => x.path === posix.basename(root) && x.type === "tree") : undefined;
+      rootSha = e ? e.sha : null;
+    }
+    const remote = new Map<string, string>();
+    if (rootSha) {
+      const t = await gh.getTree(repoSlug, rootSha, { recursive: true });
+      if (t.truncated)
+        throw new ToolError("unavailable", `GitHub listed \`${root || "."}\` only in part, so the pages that link to \`${page.id}\` there can't all be found: try again, or move the page by hand`);
+      for (const e of t.tree) {
+        // As walkMarkdown reads the checkout: files ending .md, no symbolic link, none in a dot-directory.
+        if (e.type !== "blob" || e.mode === "120000" || !e.path.endsWith(".md") || e.path.split("/").slice(0, -1).some((s) => s.startsWith("."))) continue;
+        remote.set(root ? `${root}/${e.path}` : e.path, e.sha);
+      }
+    }
+    const local = new Map<string, string>();
+    for (const p of [...repo.pages, ...repo.invalid]) {
+      try {
+        local.set(p.path, gitBlobSha(readFileSync(join(repo.root, p.path))));
+      } catch {
+        local.set(p.path, "");
+      }
+    }
+    return [...new Set([...remote.keys(), ...local.keys()])].filter((p) => remote.get(p) !== local.get(p));
+  }
+
+  /**
+   * Nothing at `dest`, nor at its `.assets/`, at commit `ref`, and no file where a directory of it
+   * would go. A destination a page the caller can't see holds is refused as "already exists" too,
+   * which says a file is there: not an existence oracle past their own access, as a move takes
+   * push access (`pushContext`, before any of this), and a token with push access lists every
+   * file of the repository through GitHub's own API. A move can't be useful and keep that from
+   * them (the owner's decision, 2026-12-10; the security model's "Moving a page").
+   */
+  private async destinationFree(gh: GitHubClient, repoSlug: string, ref: string, base: string, dest: string, moveTo: string): Promise<void> {
+    const entries = await this.dirAt(gh, repoSlug, ref, posix.dirname(dest), [posix.basename(dest), posix.basename(assetsDir(dest))], "move the page");
+    if (typeof entries === "string") throw new ToolError("invalid", `\`${posix.relative(this.current().config.knowledge_root, entries)}\` on ${base} is a file, so \`${moveTo}\` can't go under it`);
+    if (!entries) return;
+    if (entries.some((e) => e.path === posix.basename(dest))) throw new ToolError("invalid", `\`${moveTo}\` already exists on ${base}`);
+    const assets = posix.basename(assetsDir(dest));
+    if (entries.some((e) => e.path === assets)) throw new ToolError("invalid", `\`${posix.join(posix.dirname(moveTo), assets)}/\` already exists on ${base}`);
+  }
+
+  /**
+   * A directory's entries at commit `ref`, read down from the root tree one level at a time; null
+   * when it doesn't exist, or the path of the first file found where a directory of it would be.
+   * GitHub lists a tree too big for it only in part (`truncated`), and an entry missing from such
+   * a listing proves nothing: it's refused rather than taken as free, on the way down and for any
+   * of `needs` (the names the caller will look for) in the directory itself. `action` is what to do
+   * by hand instead; `purpose`, whether the caller wants a name free (a write) or a file (a read).
+   */
+  private async dirAt(gh: GitHubClient, repoSlug: string, ref: string, dir: string, needs: readonly string[], action: string, purpose: "free" | "read" = "free"): Promise<GitTreeEntry[] | string | null> {
+    const partly = (where: string, name: string) =>
+      new ToolError(
+        "unavailable",
+        purpose === "free"
+          ? `GitHub listed \`${where || "."}\` only in part, so whether \`${name}\` is free there can't be told: try again, or ${action} by hand`
+          : `GitHub listed \`${where || "."}\` only in part, so \`${name}\` can't be found there: try again, or ${action}`,
+      );
+    let sha = (await gh.getCommit(repoSlug, ref)).tree.sha;
+    const segments = dir.split("/").filter((s) => s && s !== ".");
+    for (let i = 0; i < segments.length; i++) {
+      const t = await gh.getTree(repoSlug, sha);
+      const e = t.tree.find((x) => x.path === segments[i]);
+      if (!e) {
+        if (t.truncated) throw partly(segments.slice(0, i).join("/"), segments[i]!);
+        return null;
+      }
+      if (e.type !== "tree") return segments.slice(0, i + 1).join("/");
+      sha = e.sha;
+    }
+    const t = await gh.getTree(repoSlug, sha);
+    const missing = needs.filter((n) => !t.tree.some((x) => x.path === n));
+    if (t.truncated && missing.length) throw partly(segments.join("/"), missing[0]!);
+    return t.tree;
+  }
+
+  /**
+   * Whether `path` is one of `page`'s own attachments: not a `.md` (a page, wherever it is), and in
+   * the page's `.assets/` with no nearer page's (`a.assets/b.assets/x.png` is `a.assets/b.md`'s).
+   */
+  private ownAttachment(path: string | undefined, page: Page): boolean {
+    return path !== undefined && ownsAttachment(page.path, path);
+  }
+
+  /** Whether every page a file sits beside is one `who` can see, and none failed to load (ui_attachment's rule). */
+  private besideVisible(path: string, who: Identity): boolean {
+    const beside = besidePages(this.repo, path);
+    return !beside.unreadable && beside.pages.every((p) => canSee(p, who));
+  }
+
+  /**
+   * PR `n`, if it's an open Docsworth PR of the caller's that changes only `page` and files under
+   * its `.assets/` (never a `.md`, which is another page), with the page as its head has it: the
+   * head's own blob, parsed as the loader parses it, with the checkout's id, owner and audience.
+   * Every refusal is one not_found, so a PR touching a page the caller can't see, or another
+   * person's, can't be told from no PR.
+   */
+  private async ownPr(gh: GitHubClient, repoSlug: string, base: string, n: number, page: Page, who: Identity): Promise<{ number: number; url: string; branch: string; head: string; text: string; files: string[] }> {
+    const notFound = () => new ToolError("not_found", `no open Docsworth PR #${n} of yours changes only \`${page.id}\``);
+    const getPull = async () => {
+      try {
+        return await gh.getPull(repoSlug, n);
+      } catch (err) {
+        if (err instanceof GitHubError && err.status === 404) throw notFound();
+        if (err instanceof GitHubError && err.status === 403 && !err.rateLimited && !err.headers?.has("x-github-sso"))
+          throw new ToolError("unavailable", `your token can't read pull requests in ${repoSlug}: grant it Pull requests: read`);
+        throw err;
+      }
+    };
+    let pr: PullDetail = await getPull();
+    try {
+      const shaped = (x: PullDetail) =>
+        x.state === "open" &&
+        !x.merged_at &&
+        x.base.ref === base &&
+        Boolean(x.head.repo) &&
+        x.head.repo!.id === x.base.repo.id &&
+        isProposeBranch(x.head.ref, page.id) &&
+        Boolean(x.user && who.login && x.user.login.toLowerCase() === who.login.toLowerCase());
+      if (!shaped(pr)) throw notFound();
+      // GitHub updates a PR's head, and its files, a moment after its branch moves (seen live:
+      // right after an update, the PR still named the commit before it). Read at the PR's head
+      // only once it's the branch's, waiting a few seconds for GitHub to catch up. Only for a PR
+      // that is already the caller's own, so no other PR answers anything but not_found.
+      for (let wait = 1; (await gh.getBranchSha(repoSlug, pr.head.ref)) !== pr.head.sha; wait++) {
+        if (wait > OWN_PR_WAITS) throw new ToolError("unavailable", `PR #${n} is still updating on GitHub; try again in a moment`);
+        await this.sleep(500 * wait);
+        pr = await getPull();
+        if (!shaped(pr)) throw notFound();
+      }
+      const { files, more } = await gh.listPullFiles(repoSlug, n, MAX_PR_FILES + 1);
+      if (more || files.length < 1 || files.length > MAX_PR_FILES) throw notFound();
+      const attachment = (p: string | undefined) => this.ownAttachment(p, page);
+      for (const f of files) {
+        if (f.filename === page.path) {
+          if (f.status !== "modified") throw notFound();
+        } else if (!attachment(f.filename) || (f.previous_filename !== undefined && !attachment(f.previous_filename))) throw notFound();
+      }
+      const text = decodeContent(await gh.getFile(repoSlug, page.path, pr.head.sha));
+      const head = parsePage(page.path, text);
+      if (!isPage(head) || head.id !== page.id || head.owner_team !== page.owner_team || head.acl !== page.acl) throw notFound();
+      return { number: n, url: pr.html_url, branch: pr.head.ref, head: pr.head.sha, text, files: files.flatMap((f) => [f.filename, ...(f.previous_filename ? [f.previous_filename] : [])]) };
+    } catch (err) {
+      if (err instanceof ToolError) throw err;
+      // Refused past the PR itself (a blob the token can't read, say): the same not_found.
+      if (err instanceof GitHubError && err.status >= 400 && err.status < 500 && !err.rateLimited && !err.headers?.has("x-github-sso")) throw notFound();
+      throw err;
+    }
   }
 
   /**
@@ -1360,18 +2663,113 @@ export class KnowledgeService {
     if (!who.teams.has(page.owner_team.toLowerCase()))
       throw new ToolError("forbidden", `only members of @${this.repo.config.github.org}/${page.owner_team} can verify \`${page.id}\``);
     const today = formatDate(utcToday(this.now()));
+    // Pins come from the page as loaded, which the caller may see. A source's repo and path are
+    // shown only once its repo is confirmed as another repository than this one.
+    const plan = page.sources?.length ? await resolvePins(page.sources, gh, { knowledgeRepo: repoSlug }) : { pins: [], left: [] };
+    const done: { out?: Rewritten } = {};
+    /** After the transform: where the pins went. */
+    const summary = () => (page.sources?.length || page.sourcesProblem ? verifiedSources(page, plan, done.out!) : null);
     const pr = await openPr(gh, {
       repo: repoSlug,
       baseBranch: base,
       verb: "verify",
       pageId: page.id,
       path: page.path,
-      transform: (current) => setLastVerified(current, today),
+      transform: (current) => {
+        // The page on the default branch must be the one checked above: the same id, owner and
+        // audience. Otherwise nothing of it is read, and the checkout is what needs updating.
+        const now = parsePage(page.path, current);
+        if (!isPage(now) || now.id !== page.id || now.owner_team !== page.owner_team || now.acl !== page.acl)
+          throw new ToolError("unavailable", `\`${page.id}\` on ${base} no longer matches the server's checkout; update the checkout, then try again`);
+        const out = rewriteFrontmatter(current, { last_verified: today }, plan.pins);
+        if ("reason" in out) throw new ToolError("invalid", `can't verify \`${page.id}\`: ${out.reason}`);
+        done.out = out;
+        return out.text;
+      },
       commitMessage: `docs(${page.id}): verified ${today}`,
       title: `Verify: ${page.title} (${today})`,
-      body: `@${who.login} (@${this.repo.config.github.org}/${page.owner_team}) verified \`${page.id}\` on ${today} via Docsworth \`verify\`.`,
+      body: () => {
+        const sources = summary();
+        const said = `@${who.login} (@${this.repo.config.github.org}/${page.owner_team}) verified \`${page.id}\` on ${today} via Docsworth \`verify\`.`;
+        return sources ? `${said}\n\n**Sources**\n\n${sourceLines(sources).join("\n")}\n` : said;
+      },
     });
-    return { pr_url: pr.url, pr_number: pr.number, branch: pr.branch, last_verified: today };
+    const sources = summary();
+    // What it says of the sources is the page's, so the session is tainted as a read of it would be.
+    if (sources) this.taint([page]);
+    return { pr_url: pr.url, pr_number: pr.number, branch: pr.branch, last_verified: today, ...(sources ? { sources } : {}) };
+  }
+
+  /**
+   * The open Docsworth PRs that change page `id` (ui_page_prs, for the web app). A PR is
+   * Docsworth's by check_pr's test of its shape and file count, and changes the page when one of
+   * its own files is the page's, now or before a rename, whatever its branch says. Each is said by
+   * number, link, kind, opener, date and whether it's a draft: no title, branch or other file,
+   * which could name a page the caller can't see. Taints with the page alone, as reading it does.
+   * Without GitHub (local mode, or a token that can't read pull requests) it says so, `checked:
+   * false` and why, for a view to show; GitHub not answering is still an error.
+   */
+  async uiPagePrs(args: { id: string }) {
+    const who = await this.identity.get();
+    this.permit("ui_page_prs", who);
+    // Hidden and unknown alike, before GitHub is asked anything.
+    this.resolve(args.id, who);
+    const gh = this.identity.github;
+    const repoSlug = this.current().config.github.repo;
+    // Where there's no GitHub to ask, the answer says why, for the page rail to show.
+    if (who.mode !== "github" || !gh || !repoSlug) return { id: args.id, checked: false as const, why: "open pull requests need github.repo in .knowledge/config.yaml and a GitHub token" };
+    let found: { pr: PullListed; kind: CheckPrResult["kind"]; files: readonly PullFile[] | null }[];
+    let more: boolean;
+    try {
+      const base = await this.baseBranch(gh, repoSlug);
+      const listed = await gh.listOpenPulls(repoSlug, base, 100);
+      more = listed.more;
+      const ours = listed.pulls.flatMap((pr) => {
+        const kind = docsworthKind(pr, base);
+        return kind ? [{ pr, kind }] : [];
+      });
+      found = [];
+      for (let i = 0; i < ours.length; i += 8)
+        found.push(...(await Promise.all(ours.slice(i, i + 8).map(async (o) => ({ ...o, files: await this.filesOf(gh, repoSlug, o.pr) })))));
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 403 && !err.rateLimited && !err.headers?.has("x-github-sso"))
+        return { id: args.id, checked: false as const, why: `your token can't read pull requests in ${repoSlug}: grant it Pull requests: read` };
+      if (!(err instanceof GitHubError)) process.stderr.write(`docsworth: ui_page_prs: ${(err as Error)?.stack ?? String(err)}\n`);
+      throw new ToolError("unavailable", "GitHub didn't answer while listing open pull requests; try again");
+    }
+    // After the last await: the page as the repo is now.
+    const page = this.resolve(args.id, who);
+    const prs = found
+      // The page, or a file of its own attachments the viewer may hear of: a PR of the caller's
+      // that changes only those is one the editor can add to.
+      .filter((f) => f.files?.some((file) => [file.filename, file.previous_filename].some((p) => p === page.path || (this.ownAttachment(p, page) && this.besideVisible(p!, who)))))
+      .map(({ pr, kind }) => ({
+        number: pr.number,
+        url: /^https:\/\//.test(pr.html_url) ? pr.html_url : null,
+        kind,
+        author: pr.user?.login ?? null,
+        opened: pr.created_at,
+        draft: Boolean(pr.draft),
+      }));
+    this.taint([page]);
+    return { id: page.id, checked: true as const, prs, truncated: more };
+  }
+
+  /** A PR's files against its base (one page of them), or null past MAX_PR_FILES; a PR gone since is none. */
+  private async filesOf(gh: GitHubClient, repoSlug: string, pr: PullListed): Promise<readonly PullFile[] | null> {
+    const key = `${repoSlug}#${pr.number}@${pr.head.sha}^${pr.base.sha}`;
+    if (prFiles.has(key)) return prFiles.get(key)!;
+    let files: readonly PullFile[] | null;
+    try {
+      const page = await gh.listPullFiles(repoSlug, pr.number, MAX_PR_FILES + 1);
+      files = page.more || page.files.length > MAX_PR_FILES ? null : page.files;
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 404) return [];
+      throw err;
+    }
+    prFiles.set(key, files);
+    if (prFiles.size > PR_FILES_KEPT) prFiles.delete(prFiles.keys().next().value!);
+    return files;
   }
 
   /**
@@ -1421,11 +2819,9 @@ export class KnowledgeService {
 
   private async inspectPr(gh: GitHubClient, repoSlug: string, base: string, pr: PullDetail, who: Identity, notFound: () => ToolError): Promise<CheckPrResult> {
     const n = pr.number;
-    // Docsworth's shape: from this repo (a fork's head repo differs; a deleted fork's is null),
-    // a branch named as openPagePr names them, into the default branch, a few files.
-    if (!pr.head.repo || pr.head.repo.id !== pr.base.repo.id) throw notFound();
-    const kind = DOCSWORTH_BRANCH.exec(pr.head.ref)?.[1] as CheckPrResult["kind"] | undefined;
-    if (!kind || pr.base.ref !== base) throw notFound();
+    // Docsworth's shape (docsworthKind), and a few files.
+    const kind = docsworthKind(pr, base);
+    if (!kind) throw notFound();
     if (!(pr.changed_files >= 1 && pr.changed_files <= MAX_PR_FILES)) throw notFound();
     // One page, not paginated: a push between the two calls can't grow it past the cap.
     const { files, more } = await gh.listPullFiles(repoSlug, n, MAX_PR_FILES + 1);
@@ -1437,24 +2833,91 @@ export class KnowledgeService {
     const invalid = new Set(repo.invalid.map((p) => p.path));
     const pages: PrPage[] = [];
     const acls: string[] = [];
-    for (const f of files) {
-      // Docsworth only adds or modifies a page; a removal, rename or copy is someone else's.
-      if (f.status !== "added" && f.status !== "modified") throw notFound();
-      const segments = f.filename.split("/");
-      if (!f.filename.startsWith(`${root}/`) || !f.filename.endsWith(".md") || segments.some((s) => s === "" || s === "." || s === "..")) throw notFound();
-      // The default branch, through visiblePages: a modified page must be one the caller sees;
-      // an added path must not be an invalid page (no trustworthy ACL), nor a page they can't see.
-      const seen = visible.get(f.filename);
-      if (f.status === "modified" && !seen) throw notFound();
-      if (f.status === "added" && (invalid.has(f.filename) || (repo.byPath.has(f.filename) && !seen))) throw notFound();
-      // The head, by blob sha (no path lookup to follow), through the loader's own parser.
-      if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(f.sha)) throw notFound();
-      const head = parsePage(f.filename, await gh.getBlob(repoSlug, f.sha, MAX_PAGE_BYTES));
-      if (!isPage(head) || !canSee(head, who)) throw notFound();
-      if (seen && head.id !== seen.id) throw notFound();
-      const from = seen ?? head;
-      pages.push({ id: from.id, title: this.titleOf(from, who), path: f.filename, owner_team: from.owner_team, change: f.status, on_default: Boolean(seen) });
-      acls.push(head.acl, ...(seen ? [seen.acl] : []));
+    const underRoot = (p: string | undefined): p is string => p !== undefined && p.startsWith(`${root}/`) && !p.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
+    const isMd = (p: string | undefined) => p !== undefined && p.endsWith(".md");
+    // A path the caller can't be told about: a page that didn't load (no trustworthy ACL), or one they can't see.
+    const unknowable = (p: string) => invalid.has(p) || (repo.byPath.has(p) && !visible.has(p));
+    // A page as the PR has it, by blob sha (no path lookup to follow), through the loader's own parser.
+    const pageAt = async (path: string, sha: string) => {
+      if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)) throw notFound();
+      const p = parsePage(path, await gh.getBlob(repoSlug, sha, MAX_PAGE_BYTES));
+      if (!isPage(p) || !canSee(p, who)) throw notFound();
+      return p;
+    };
+    // Pages first, a file being one by its name on either side of a rename; attachments after,
+    // owned through the pages the PR changes. Docsworth adds, modifies and moves pages; it
+    // removes one only as the old side of a move, which GitHub lists as removed plus added when
+    // the move changed it a lot.
+    const pageFiles = files.filter((f) => isMd(f.filename) || isMd(f.previous_filename));
+    const removed = pageFiles.filter((f) => f.status === "removed");
+    const paired = new Set<(typeof files)[number]>();
+    const carriers = new Set<string>(); // page paths whose `.assets/` this PR may change
+    for (const f of pageFiles) {
+      if (!underRoot(f.filename) || !isMd(f.filename)) throw notFound();
+      if (f.status === "removed") continue;
+      if (f.status !== "added" && f.status !== "modified" && f.status !== "renamed") throw notFound();
+      let from: string | null = null;
+      if (f.status === "renamed") {
+        if (!underRoot(f.previous_filename) || !isMd(f.previous_filename)) throw notFound();
+        from = f.previous_filename;
+      }
+      const head = await pageAt(f.filename, f.sha);
+      if (f.status === "added")
+        for (const r of removed) {
+          if (paired.has(r)) continue;
+          const old = await pageAt(r.filename, r.sha);
+          if (old.id !== head.id) continue;
+          from = r.filename;
+          paired.add(r);
+          acls.push(old.acl);
+          break;
+        }
+      if (f.status === "modified") {
+        const seen = visible.get(f.filename);
+        if (!seen || head.id !== seen.id) throw notFound();
+        pages.push({ id: seen.id, title: this.titleOf(seen, who), path: f.filename, owner_team: seen.owner_team, change: "modified", on_default: true });
+        acls.push(head.acl, seen.acl);
+        carriers.add(f.filename);
+      } else if (from === null) {
+        // A new page: its path must not be an invalid page, nor a page the caller can't see.
+        const seen = visible.get(f.filename);
+        if (unknowable(f.filename) || (seen && head.id !== seen.id)) throw notFound();
+        const p = seen ?? head;
+        pages.push({ id: p.id, title: this.titleOf(p, who), path: f.filename, owner_team: p.owner_team, change: "added", on_default: Boolean(seen) });
+        acls.push(head.acl, ...(seen ? [seen.acl] : []));
+        carriers.add(f.filename);
+      } else {
+        // A move: the checkout has the page at the old path (before the merge, or a stale checkout
+        // after it) or at the new one (refreshed after it), with the head's id; neither path is a
+        // page the caller can't be told about.
+        if (unknowable(from) || unknowable(f.filename)) throw notFound();
+        const seen = [visible.get(from), visible.get(f.filename)].find((p) => p?.id === head.id);
+        if (!seen) throw notFound();
+        pages.push({ id: seen.id, title: this.titleOf(seen, who), path: f.filename, from, owner_team: seen.owner_team, change: "moved", on_default: true });
+        acls.push(head.acl, seen.acl);
+        carriers.add(from).add(f.filename);
+      }
+    }
+    if (removed.some((r) => !paired.has(r))) throw notFound();
+    // Attachments: a file that isn't a page, under `<stem>.assets/` of a page this PR changes (on
+    // either side of a move) or one the caller can see; for a rename or copy, its source too.
+    const attached = new Map<string, Page>();
+    const owned = (p: string | undefined) => {
+      if (!underRoot(p)) return false;
+      const owner = attachmentOwner(p);
+      if (!owner) return false;
+      if (carriers.has(owner)) return true;
+      const seen = visible.get(owner);
+      if (seen) attached.set(owner, seen);
+      return Boolean(seen);
+    };
+    for (const f of files.filter((x) => !pageFiles.includes(x))) {
+      if (!["added", "modified", "removed", "renamed", "copied"].includes(f.status) || !owned(f.filename)) throw notFound();
+      if ((f.status === "renamed" || f.status === "copied") && !owned(f.previous_filename)) throw notFound();
+    }
+    for (const [path, p] of attached) {
+      pages.push({ id: p.id, title: this.titleOf(p, who), path, owner_team: p.owner_team, change: "attached", on_default: true });
+      acls.push(p.acl);
     }
 
     // The latest decision per reviewer; a dismissal clears it, a comment isn't one.
@@ -1496,4 +2959,40 @@ export class KnowledgeService {
       note,
     };
   }
+}
+
+/** Where verify's pins went: those it moved, and those that stay, each source shown only where its repo was confirmed. */
+export interface VerifiedSources {
+  repinned: Pin[];
+  left: ({ repo: string; path: string; reason: string } | { reason: string })[];
+}
+
+function verifiedSources(page: Page, plan: Awaited<ReturnType<typeof resolvePins>>, out: Rewritten): VerifiedSources {
+  if (page.sourcesProblem) return { repinned: [], left: [{ reason: "the page's `sources` isn't valid, so no pin moved: run `docsworth lint`" }] };
+  return {
+    repinned: out.moved,
+    left: [
+      ...plan.left.map((l) => (l.confirmed ? { repo: l.repo, path: l.path, reason: l.reason } : { reason: l.reason })),
+      // Pins resolved, so their repos were confirmed, that the page as GitHub has it couldn't take.
+      ...out.left.map((l) => ({ repo: l.pin.repo, path: l.pin.path, reason: l.reason })),
+    ],
+  };
+}
+
+/** The PR body's lines for verify's sources: repos and paths as code spans, which render nothing but their text. */
+function sourceLines(s: VerifiedSources): string[] {
+  return [
+    ...s.repinned.map((p) => `- Moved the pin of ${codeSpan(p.path)} in ${codeSpan(p.repo)} from \`${p.from.slice(0, 7)}\` to \`${p.to.slice(0, 7)}\`.${changeNote(p.change)}`),
+    ...s.left.map((l) => ("repo" in l ? `- Left the pin of ${codeSpan(l.path)} in ${codeSpan(l.repo)}: ${l.reason}.` : `- Left a source's pin: ${l.reason}.`)),
+  ];
+}
+
+/** What verify knew of a repinned file, for the PR's reviewer: once it merges, stale no longer reports the change. */
+function changeNote(c: PinChange | undefined): string {
+  if (!c) return "";
+  if (c.state === "unchanged") return " The file is unchanged.";
+  if (c.state === "unchecked") return ` Whether the file changed couldn't be read: ${c.reason}.`;
+  // GitHub's URL for the repository and two commit ids: an autolink, unless it holds what would end one.
+  const link = /^https:\/\/[^\s<>]+$/.test(c.compare_url) ? `<${c.compare_url}>` : codeSpan(c.compare_url);
+  return ` The file changed in between: check the page against ${link}.`;
 }

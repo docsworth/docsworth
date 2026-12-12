@@ -14,6 +14,9 @@
  * 4: KnowledgeService.read leaves out a page's text when the page isn't citable, unless
  *    include_stale.
  * 5: AuditEvent's kind gains "pairing": serve records each step of pairing the extension.
+ * 6: Page gains `sources` and `sourcesProblem`, and KnowledgeService.verify moves each source's
+ *    pin and reports where they went (`sources` in its result), each moved pin with whether
+ *    its file changed (`change`).
  */
 import type { AuditActor, AuditLog, AuditSink } from "./audit-log.js";
 import type { Config } from "./config.js";
@@ -22,7 +25,7 @@ import type { MirrorPage } from "./mirror-view.js";
 import type { Repo } from "./repo.js";
 import type { PageType } from "./schema.js";
 
-export const HOST_API = 5;
+export const HOST_API = 6;
 
 export { canSee, type Identity, visiblePages } from "./acl.js";
 export { type AuditActor, type AuditEvent, type AuditLog, type AuditSink, actorOf, resolveAuditDir, writeAll } from "./audit-log.js";

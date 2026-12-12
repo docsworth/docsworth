@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { isAlias, isMap, isNode, isScalar, type Node, parseDocument, type Scalar, visit } from "yaml";
 import { DURATION_RE } from "./duration.js";
@@ -225,16 +225,6 @@ export function replaceBody(text: string, body: string): string {
   return m[0] + (m[0].endsWith("\n") || body === "" ? "" : "\n") + body;
 }
 
-/** Set last_verified in the frontmatter block, leaving every other byte alone. */
-export function setLastVerified(text: string, date: string): string {
-  const m = /^(---\r?\n)([\s\S]*?)(\r?\n---[ \t]*(?:\r?\n|$))/.exec(text);
-  if (!m) throw new WriteError("page has no frontmatter block");
-  const fm = /^last_verified:.*$/m.test(m[2]!)
-    ? m[2]!.replace(/^last_verified:.*$/m, `last_verified: ${date}`)
-    : `${m[2]}\nlast_verified: ${date}`;
-  return m[1] + fm + m[3] + text.slice(m[0].length);
-}
-
 /** openPagePr's refusal of a transform that leaves the file as it is. */
 export const EMPTY_CHANGE = "the change is empty";
 
@@ -279,6 +269,12 @@ export function branchName(verb: string, pageId: string, at: Date, nonce = rando
  */
 export const DOCSWORTH_BRANCH = /^docsworth\/(propose|verify|draft)\/.+-\d{8}T\d{6}-[0-9a-f]{6}$/;
 
+/** Is `branch` exactly the shape `branchName("propose", pageId, …)` gives: this page's, not one whose id starts the same? */
+export function isProposeBranch(branch: string, pageId: string): boolean {
+  const rest = branch.startsWith(`docsworth/propose/${pageId}-`) ? branch.slice(`docsworth/propose/${pageId}-`.length) : null;
+  return rest !== null && /^\d{8}T\d{6}-[0-9a-f]{6}$/.test(rest);
+}
+
 /**
  * The only write path: read the file at the default branch, transform it, create a new
  * branch, commit to that branch (explicitly), open a PR. Nothing ever targets the
@@ -305,19 +301,132 @@ export async function openPagePr(gh: GitHubClient, req: PrRequest): Promise<PrRe
 
   const baseSha = await gh.getBranchSha(req.repo, req.baseBranch);
   await gh.createBranch(req.repo, branch, baseSha);
-  try {
-    const text = (v: string | (() => string)) => (typeof v === "function" ? v() : v);
-    await gh.putFile(req.repo, req.path, { message: text(req.commitMessage), content: after, sha: file.sha, branch });
-    const pr = await gh.createPull(req.repo, { title: text(req.title), head: branch, base: req.baseBranch, body: text(req.body), draft: req.draft });
+  return withCleanup(gh, req.repo, branch, req.baseBranch, async () => {
+    await gh.putFile(req.repo, req.path, { message: textOf(req.commitMessage), content: after, sha: file.sha, branch });
+    const pr = await gh.createPull(req.repo, { title: textOf(req.title), head: branch, base: req.baseBranch, body: textOf(req.body), draft: req.draft });
     return { number: pr.number, url: pr.html_url, branch };
+  });
+}
+
+const textOf = (v: string | (() => string)) => (typeof v === "function" ? v() : v);
+
+/**
+ * Run `steps` on a branch just created; if they fail, delete the branch, but only once GitHub
+ * confirms no PR has it as its head. The PR may exist even though its response was lost (a
+ * timeout, a reset): never delete the head branch of a live PR.
+ */
+async function withCleanup(gh: GitHubClient, repo: string, branch: string, base: string, steps: () => Promise<PrResult>): Promise<PrResult> {
+  try {
+    return await steps();
   } catch (err) {
-    // The PR may exist even though its response was lost (timeout, reset): never delete
-    // the head branch of a live PR. Only clean up when GitHub confirms there is none.
-    const existing = await gh.findPull(req.repo, branch, req.baseBranch).catch(() => undefined);
+    const existing = await gh.findPull(repo, branch, base).catch(() => undefined);
     if (existing) return { number: existing.number, url: existing.html_url, branch };
     if (existing === undefined) throw new WriteError(`${(err as Error).message}; branch ${branch} was kept because its PR state is unknown`);
-    const cleanup = await gh.deleteBranch(req.repo, branch).then(() => null, (e: unknown) => e as Error);
+    const cleanup = await gh.deleteBranch(repo, branch).then(() => null, (e: unknown) => e as Error);
     if (cleanup) throw new WriteError(`${(err as Error).message}; also failed to delete branch ${branch}: ${cleanup.message}`);
     throw err;
+  }
+}
+
+/** One file of a change of several: its new bytes, a blob already in the repo (a file moved as it is), or its removal. */
+export type FileChange = { path: string; bytes: Buffer } | { path: string; blob: string; mode?: "100644" | "100755" } | { path: string; delete: true };
+
+/** A blob's id as git computes it: GitHub reports a file's this way, so the same bytes are known without reading them. */
+export function gitBlobSha(bytes: Buffer): string {
+  return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+}
+
+/**
+ * One commit of `changes` on commit `parent`, through the Git Data API: a blob per file (bytes,
+ * so binary survives), one tree on the parent's tree (a removal is an entry with no blob), one
+ * commit. It creates objects only: no ref reaches them until `openChangePr` creates one or
+ * `updatePr` moves one, so a failure part-way changes no branch.
+ */
+export async function commitFiles(gh: GitHubClient, repo: string, parent: string, changes: readonly FileChange[], message: string): Promise<string> {
+  if (!changes.length) throw new WriteError(EMPTY_CHANGE);
+  if (new Set(changes.map((c) => c.path)).size !== changes.length) throw new WriteError("a change names one path twice");
+  const { tree } = await gh.getCommit(repo, parent);
+  const entries: { path: string; sha: string | null; mode?: "100644" | "100755" }[] = [];
+  for (const c of changes)
+    entries.push({ path: c.path, sha: "delete" in c ? null : "blob" in c ? c.blob : await gh.createBlob(repo, c.bytes), ...("blob" in c && c.mode ? { mode: c.mode } : {}) });
+  return gh.createCommit(repo, message, await gh.createTree(repo, tree.sha, entries), parent);
+}
+
+export interface ChangeRequest {
+  repo: string;
+  baseBranch: string;
+  verb: "propose";
+  pageId: string;
+  /** The files to commit, from the default branch's head commit (`base`), which every read is pinned to. */
+  changes: (base: string) => Promise<FileChange[]>;
+  /** Functions when they depend on what `changes` found. */
+  commitMessage: string | (() => string);
+  title: string | (() => string);
+  body: string | (() => string);
+  draft?: boolean;
+  /** Injected for tests; defaults to now. */
+  timestamp?: Date;
+}
+
+/**
+ * A PR of several files: the default branch's head, the change built from it, one commit on it
+ * (`commitFiles`), then the only ref this changes, a fresh `docsworth/` branch created at that
+ * commit, then the PR, with `openPagePr`'s cleanup if the PR fails.
+ */
+export async function openChangePr(gh: GitHubClient, req: ChangeRequest): Promise<PrResult> {
+  const branch = branchName(req.verb, req.pageId, req.timestamp ?? new Date());
+  if (branch === req.baseBranch || !branch.startsWith("docsworth/")) throw new WriteError(`refusing to write to ${branch}`);
+  const base = await gh.getBranchSha(req.repo, req.baseBranch);
+  const commit = await commitFiles(gh, req.repo, base, await req.changes(base), textOf(req.commitMessage));
+  await gh.createBranch(req.repo, branch, commit);
+  return withCleanup(gh, req.repo, branch, req.baseBranch, async () => {
+    const pr = await gh.createPull(req.repo, { title: textOf(req.title), head: branch, base: req.baseBranch, body: textOf(req.body), draft: req.draft });
+    return { number: pr.number, url: pr.html_url, branch };
+  });
+}
+
+/** updatePr's refusal when the PR's head moved: `unavailable` to the caller. */
+export const prMoved = (n: number) => `PR #${n} changed while this was written; try again`;
+/** updatePr's answer when it can't tell whether the head moved to its commit. */
+export const prUncertain = (n: number) => `PR #${n} may or may not have the change; check it before trying again`;
+
+export class PrUpdateError extends WriteError {}
+
+export interface UpdateRequest {
+  repo: string;
+  baseBranch: string;
+  prNumber: number;
+  /** The PR's head branch, and the head commit every read was pinned to. */
+  branch: string;
+  head: string;
+  pageId: string;
+  changes: readonly FileChange[];
+  commitMessage: string;
+}
+
+/**
+ * Add one commit to an open PR: the commit on the head that was read, then the head moved to it,
+ * fast-forward only (`updateRef`). Only a `docsworth/propose/<id>-…` branch, never the base. The
+ * head is read again just before the move, which narrows, but can't close, the window in which a
+ * head rewound to an ancestor would be fast-forwarded past (GitHub takes no expected head).
+ *
+ * Only a 4xx proves the move was refused. After no answer or a 5xx the ref is read again, and only
+ * this commit there proves it moved: anything else, the old head included (a request that timed
+ * out can still land after the read), is `prUncertain`.
+ */
+export async function updatePr(gh: GitHubClient, req: UpdateRequest): Promise<{ commit: string }> {
+  if (req.branch === req.baseBranch || !isProposeBranch(req.branch, req.pageId)) throw new WriteError(`refusing to write to ${req.branch}`);
+  const commit = await commitFiles(gh, req.repo, req.head, req.changes, req.commitMessage);
+  if ((await gh.getBranchSha(req.repo, req.branch)) !== req.head) throw new PrUpdateError(prMoved(req.prNumber));
+  try {
+    await gh.updateRef(req.repo, req.branch, commit);
+    return { commit };
+  } catch (err) {
+    if (!(err instanceof GitHubError)) throw err;
+    if (err.status === 422) throw new PrUpdateError(prMoved(req.prNumber));
+    if (err.status >= 400 && err.status < 500) throw err;
+    const now = await gh.getBranchSha(req.repo, req.branch).catch(() => null);
+    if (now === commit) return { commit };
+    throw new PrUpdateError(prUncertain(req.prNumber));
   }
 }

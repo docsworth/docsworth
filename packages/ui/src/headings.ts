@@ -3,60 +3,11 @@ import type { Node } from "commonmark";
 import GithubSlugger from "github-slugger";
 
 // Headings and fragments in page text, read without backtracking: page text is untrusted, and
-// a regex that backtracks on a run of spaces hangs every tab that shows the page.
+// a regex that backtracks on a run of spaces hangs every tab that shows the page. The title
+// line's reading lives in core (src/core/title-line.ts), which the server's search reads too.
+import { atxText, isBlank, isTerminator, lineEnd, SPACE } from "../../../src/core/title-line.js";
 
-/** A line terminator to a regex's `.`: what an opening heading's text can't cross. */
-const isTerminator = (c: string | undefined) => c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029";
-const isBlank = (c: string | undefined) => c === " " || c === "\t";
-/** JS `\s`. */
-const SPACE = /\s/;
-
-/** Where the line that starts at `from` ends (its terminator), and how long its `\r?\n` is, if it ends in one. */
-function lineEnd(text: string, from: number): { end: number; eol: number | null } {
-  let end = from;
-  while (end < text.length && !isTerminator(text[end])) end++;
-  if (end === text.length) return { end, eol: 0 };
-  if (text[end] === "\n") return { end, eol: 1 };
-  if (text[end] === "\r" && text[end + 1] === "\n") return { end, eol: 2 };
-  return { end, eol: null };
-}
-
-/**
- * The heading's text between `#` (at `hash`) and the line's end (`end`), as a lazy `(.+?)` after
- * `#[ \t]+` reads it: it ends as early as the rest of the line may follow it, and `[ \t]+` gives
- * up a space only when nothing else is left to be the text. `earliest(min)` is the first point at
- * or after `min` from which the rest of the line may follow the text.
- */
-function headingText(text: string, hash: number, end: number, earliest: (min: number) => number): string | null {
-  let run = hash + 1;
-  while (run < end && isBlank(text[run])) run++;
-  const spaces = run - hash - 1;
-  if (spaces === 0) return null;
-  // With every space taken, the text starts at `run`; with none left after them, one space is the text.
-  if (run < end) return text.slice(run, earliest(run + 1));
-  return spaces >= 2 ? text.slice(end - 1, end) : null;
-}
-
-/**
- * The line the page view drops: a first line `# <title>` (after any whitespace) whose text, less
- * a closing run of `#`, is the page's title. The same as `/^\s*#[ \t]+(.+?)[ \t]*#*[ \t]*(?:\r?\n|$)/`
- * with its first group trimmed and compared, in one pass.
- */
-export function titleLine(content: string, title: string): string | null {
-  let at = 0;
-  while (at < content.length && SPACE.test(content[at]!)) at++;
-  if (content[at] !== "#") return null;
-  const { end, eol } = lineEnd(content, at + 1);
-  if (eol === null) return null;
-  // `[ \t]*#*[ \t]*` may end the line from `m` on, and from any point after it: none of its
-  // suffixes needs more than it has.
-  let m = end;
-  while (m > at + 1 && isBlank(content[m - 1])) m--;
-  while (m > at + 1 && content[m - 1] === "#") m--;
-  while (m > at + 1 && isBlank(content[m - 1])) m--;
-  const heading = headingText(content, at, end, (min) => Math.max(m, min));
-  return heading !== null && heading.trim() === title.trim() ? content.slice(0, end + eol) : null;
-}
+export { titleLine } from "../../../src/core/title-line.js";
 
 /**
  * The text of the heading a page opens with, for the edit screen: after blank lines, `#` indented
@@ -88,7 +39,7 @@ export function firstHeadingText(content: string): string | null {
   let opens = hashes;
   while (opens > hash + 1 && isBlank(content[opens - 1])) opens--;
   const closing = hashes < blanks && opens < hashes;
-  return headingText(content, hash, end, (min) => (closing && min <= hashes - 1 ? Math.max(opens, min) : Math.max(blanks, min)));
+  return atxText(content, hash, end, (min) => (closing && min <= hashes - 1 ? Math.max(opens, min) : Math.max(blanks, min)));
 }
 
 /**

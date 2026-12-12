@@ -1,19 +1,24 @@
 import type { ComponentChildren, TargetedMouseEvent } from "preact";
+import { useState } from "preact/hooks";
+import { nextTheme, savedTheme, saveTheme, type ThemeChoice } from "../theme.js";
 import { DocsworthError } from "../client.js";
 import type { PageSummary, SlaState, StaleEntry, Tally } from "../types.js";
 
 /** Where an in-app link goes; the host app (web or extension) decides how to show it. */
 export type Navigate = (href: string) => void;
 
-/** An anchor with a real href that the host app routes itself (new-tab clicks still work). */
-export function Link(props: { href: string; navigate: Navigate; children: ComponentChildren; class?: string }) {
+/**
+ * An anchor with a real href that the host app routes itself (new-tab clicks still work).
+ * `current`: the page the reader is on (true), or the place in it ("location").
+ */
+export function Link(props: { href: string; navigate: Navigate; children: ComponentChildren; class?: string; current?: boolean | "location" }) {
   const onClick = (e: TargetedMouseEvent<HTMLAnchorElement>) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     props.navigate(props.href);
   };
   return (
-    <a href={props.href} class={props.class} onClick={onClick}>
+    <a href={props.href} class={props.class} onClick={onClick} aria-current={props.current === true ? "page" : props.current || undefined}>
       {props.children}
     </a>
   );
@@ -156,5 +161,27 @@ export function ErrorNotice({ error }: { error: unknown }) {
     <div class="dw-note dw-error" role="alert">
       {message}
     </div>
+  );
+}
+
+const THEME_LABEL: Record<ThemeChoice, string> = { system: "System theme", light: "Light theme", dark: "Dark theme" };
+
+/** Cycles the colour theme: the system's, light, dark. */
+export function ThemeToggle() {
+  const [choice, setChoice] = useState<ThemeChoice>(savedTheme);
+  const next = nextTheme(choice);
+  return (
+    <button
+      type="button"
+      class="dw-theme secondary"
+      data-theme-choice={choice}
+      title={`${THEME_LABEL[choice]}: switch to ${THEME_LABEL[next].toLowerCase()}`}
+      onClick={() => {
+        saveTheme(next);
+        setChoice(next);
+      }}
+    >
+      {THEME_LABEL[choice]}
+    </button>
   );
 }

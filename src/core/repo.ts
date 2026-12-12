@@ -4,7 +4,7 @@ import { join, posix, relative, sep } from "node:path";
 import { type Codeowners, loadCodeowners } from "./codeowners.js";
 import { type Config, loadConfig } from "./config.js";
 import { splitFrontmatter } from "./frontmatter.js";
-import { type FieldIssue, type Frontmatter, validateFrontmatter } from "./schema.js";
+import { type FieldIssue, type Frontmatter, parseSources, type Source, validateFrontmatter } from "./schema.js";
 
 export interface Page extends Frontmatter {
   /** Repo-relative posix path, e.g. `knowledge/runbooks/deploy.md`. */
@@ -17,6 +17,10 @@ export interface Page extends Frontmatter {
   unknownFields: string[];
   /** Its frontmatter `slug`, if a string: where a docs site serves it (`siteRoute`). Not in the format; read for redaction and lint. */
   slug?: string;
+  /** The files it describes (`sources`), when it names any; empty when the field is malformed. */
+  sources?: Source[];
+  /** Why `sources` is malformed: lint's error, and the check's "not checked". The page still loads. */
+  sourcesProblem?: string;
 }
 
 export interface InvalidPage {
@@ -81,7 +85,8 @@ export function resolveLink(fromPath: string, target: string): string {
   return t.startsWith("/") ? posix.normalize(t.slice(1)) : posix.normalize(posix.join(posix.dirname(fromPath), t));
 }
 
-function walkMarkdown(dir: string): string[] {
+/** The markdown files under `dir` that `loadRepo` reads, skipping dot-directories. */
+export function walkMarkdown(dir: string): string[] {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -102,9 +107,12 @@ export function parsePage(path: string, text: string): Page | InvalidPage {
   const slug = typeof doc.data.slug === "string" ? { slug: doc.data.slug } : {};
   const v = validateFrontmatter(doc.data);
   if (!v.ok) return { path, id: rawId, ...slug, issues: v.issues };
+  const parsed = doc.data.sources === undefined ? null : parseSources(doc.data.sources);
+  const sources = !parsed ? {} : "problem" in parsed ? { sources: [], sourcesProblem: parsed.problem } : { sources: parsed.sources };
   return {
     ...v.value,
     ...slug,
+    ...sources,
     path,
     body: doc.body,
     headings: extractHeadings(doc.body),
@@ -112,6 +120,19 @@ export function parsePage(path: string, text: string): Page | InvalidPage {
     sha256: createHash("sha256").update(text).digest("hex"),
     unknownFields: v.unknownFields,
   };
+}
+
+/**
+ * A source in the knowledge repo itself is refused, by slug here and by id where the check
+ * reads GitHub. A page naming its own file would alarm again after every verify, and one
+ * naming another page could show the caller a page they can't see. The problem names the
+ * entry by its index, never its path.
+ */
+function refuseKnowledgeRepo(page: Page, knowledgeRepo: string): void {
+  const i = page.sources?.findIndex((s) => s.repo.toLowerCase() === knowledgeRepo.toLowerCase()) ?? -1;
+  if (i < 0) return;
+  page.sources = [];
+  page.sourcesProblem = `\`sources[${i}]\` names this knowledge repository: a page's sources are files in other repositories`;
 }
 
 export function isPage(p: Page | InvalidPage): p is Page {
@@ -131,6 +152,7 @@ export function loadRepo(root: string, config: Config = loadConfig(root)): Repo 
     const parsed = parsePage(path, readFileSync(abs, "utf8"));
     (isPage(parsed) ? pages : invalid).push(parsed as never);
   }
+  if (config.github.repo) for (const p of pages) refuseKnowledgeRepo(p, config.github.repo);
   const byId = new Map<string, Page>();
   for (const p of pages) if (!byId.has(p.id)) byId.set(p.id, p);
   return {

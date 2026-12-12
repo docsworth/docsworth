@@ -179,6 +179,30 @@ describe("audit at the JSON-RPC boundary", () => {
     expect(JSON.stringify(sink.events)).not.toMatch(/SECRET|deprecated/);
   });
 
+  // The write path's moves, attachments and PR updates: where to, which PR, the files' names,
+  // never their bytes; each typed by the caller, so a token-shaped one is redacted.
+  it("records move_to, pr_number and attachments' names, never their bytes", async () => {
+    const { service } = localAcme();
+    const sink = new MemorySink();
+    const { call, audit } = await connect(service, [sink], async () => LOCAL_IDENTITY);
+    const data = Buffer.from("SECRET-BYTES").toString("base64");
+    await call("propose_edit", { id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", pr_number: 7, attachments: [{ name: "shot.png", data }, { name: "flow.pdf", data }], reason: "r" });
+    // A token in lower case fits both shapes (one in mixed case is refused by the name rule).
+    const lowerToken = GHP.toLowerCase();
+    await call("propose_edit", { id: "rb-deploy-prod", move_to: `runbooks/${lowerToken}.md`, attachments: [{ name: `${lowerToken}.png`, data }], reason: "r" });
+    await call("propose_edit", { id: "rb-deploy-prod", move_to: "../escape.md", attachments: [{ name: "Bad Name.png", data }], reason: "r" });
+    await audit.flush();
+    const args = sink.events.filter((e) => e.kind === "tool_intent").map((e) => [e.args?.move_to, e.args?.pr_number, e.args?.attachments]);
+    expect(args[0]).toEqual(["runbooks/deploy/production.md", 7, "shot.png,flow.pdf"]);
+    expect(args[1]).toEqual(["<redacted>", undefined, "<redacted>"]);
+    expect(args[2]).toEqual(["<invalid>", undefined, "<invalid>"]);
+    // A move_to checkDestination takes is recorded as given: two dots inside a name are no `..`.
+    await call("propose_edit", { id: "rb-deploy-prod", move_to: "runbooks/notes..v2.md", reason: "r" });
+    await audit.flush();
+    expect(sink.events.filter((e) => e.kind === "tool_intent").at(-1)?.args?.move_to).toBe("runbooks/notes..v2.md");
+    expect(JSON.stringify(sink.events)).not.toMatch(/SECRET|U0VDUkVU/);
+  });
+
   // Codex merge gate, PR 1, round 14: client-chosen strings are validated too.
   it("records a malformed tool name or client name as <invalid>", async () => {
     const { service } = localAcme();

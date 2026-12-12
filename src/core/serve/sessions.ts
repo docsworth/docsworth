@@ -42,6 +42,8 @@ interface Session {
 export const MAX_SESSIONS = 16;
 /** An initialize request is a few hundred bytes; a first request bigger than this isn't one. */
 const MAX_START_BYTES = 64 * 1024;
+/** The largest `/mcp` request: 10 MiB of attachments is about 13.4 MB of base64, and the rest of the call. */
+export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 export const SESSION_IDLE_MS = 30 * 60_000;
 
 function json(res: ServerResponse, status: number, body: object): void {
@@ -95,8 +97,9 @@ export class SessionTable {
     // still landing. It watches pages only. The config and CODEOWNERS (the policy, admins,
     // owners) sit outside the knowledge root, and every call already stats them, so a
     // tightened policy applies to an open session's next call (test/serve.test.ts,
-    // "applies a tightened policy").
-    this.loader = new RepoLoader(opts.root);
+    // "applies a tightened policy"). Its index keeps each page's words in order, for the web
+    // app's quoted phrases (`ui_search`).
+    this.loader = new RepoLoader(opts.root, { positions: true });
     // A new load is built inside one session's call; every session with nothing in flight
     // moves onto it now, and a busy one when its last request ends (handle). So however
     // the repo changes, the sessions hold one load between them, not one each.
@@ -178,6 +181,8 @@ export class SessionTable {
     const http = new StreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       enableJsonResponse: true,
+      // propose_edit's attachments: up to 10 MiB of files, as base64, in one call.
+      maxRequestBodySize: MAX_REQUEST_BYTES,
       onsessioninitialized: (id) => {
         this.sessions.set(id, session);
         joined();

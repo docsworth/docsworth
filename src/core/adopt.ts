@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
@@ -12,12 +11,14 @@ import { DURATION_RE, formatDate, utcToday } from "./duration.js";
 import { siteBuilding } from "./docs-site.js";
 import { applyEdits, type Edit } from "./edits.js";
 import { UserError } from "./errors.js";
-import { gitAt } from "./git.js";
+import { honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./freshness.js";
+import { gitAt, gitBytesAt } from "./git.js";
 import { frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
 import { EXTERNAL, isAttachment, isCategoryIndex, type LinkSpan, linkFault, linkPath, linkSpans, pageLinks, readDestination, routePages, servedFrom, shownPath, siteRoute, unprefixed } from "./links.js";
 
 export { unprefixed };
-import { ID_RE, OPTIONAL_FIELDS, type PageType, REQUIRED_FIELDS, SLUG_RE, validateFrontmatter } from "./schema.js";
+import { ID_RE, OPTIONAL_FIELDS, type PageType, parseSources, REQUIRED_FIELDS, SLUG_RE, SOURCE_REPO_RE, type Source as SourceEntry, validateFrontmatter } from "./schema.js";
+import { isGithubApi } from "./url.js";
 
 // `docsworth adopt`: give existing markdown docs the frontmatter Docsworth needs, and turn
 // their route links into links to page files, in the working tree only. A page's id is its
@@ -36,6 +37,8 @@ export interface AdoptOptions {
   dryRun?: boolean;
   /** Git repos the pages were copied from (`--dates-from`): a page adopt dates gets the newest commit there with its content. */
   datesFrom?: string[];
+  /** With `datesFrom`: name each copied page's file in `sources` (default true; `--no-sources` is false). */
+  sources?: boolean;
 }
 
 export interface AdoptResult {
@@ -56,6 +59,13 @@ export interface AdoptResult {
   datedFrom?: { repo: string; pages: number }[];
   /** With `--dates-from` only: adopted pages no commit had the content of, dated today. */
   datedToday?: string[];
+  /**
+   * With `--dates-from`, unless sources are off: each repo as GitHub names it, with its default
+   * branch, or why it names none; the adopted pages adopt pinned to it, and those copied from it.
+   */
+  sourcesFrom?: { repo: string; github: string | null; branch: string | null; pinned: number; matched: number; why: string | null }[];
+  /** With `--dates-from`, unless sources are off: adopted pages copied from a repo adopt can name, that got no `sources`, and why. */
+  unpinned?: { path: string; reason: string }[];
   /** Keys added to the config's `frontmatter.extra_fields`: the adopted pages' unknown keys (R3). */
   extraFields: string[];
 }
@@ -178,15 +188,43 @@ function firstHeading(body: string): string | null {
   return null;
 }
 
-/** Each file's last commit date (author, YYYY-MM-DD), by repo-relative path; empty outside git. */
-function lastCommitDates(repo: string, knowledgeRel: string): Map<string, string> {
+/** On every git call: a missing object is an error, never a fetch (git 2.44.1, 2.45.1, 2.46+). */
+const NO_FETCH = { GIT_NO_LAZY_FETCH: "1" };
+
+/**
+ * Why adopt won't read `repo`'s history, or null: a partial clone whose git would fetch what
+ * it lacks (and run a transport to do it), as freshness refuses one. Asks only git's version
+ * and the repo's config: no object is read before this says yes.
+ */
+function wontRead(repo: string): string | null {
+  const config = gitAt(repo, ["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"], NO_FETCH);
+  if (!isPartialClone(config.stdout)) return null;
+  const v = parseGitVersion(gitAt(repo, ["--version"], NO_FETCH).stdout);
+  if (v && honoursNoLazyFetch(v)) return null;
+  return `is in a partial clone, and git ${v ? `${v.major}.${v.minor}.${v.patch}` : "(its version unread)"} can't be kept from fetching what it lacks (2.44.1, 2.45.1, and 2.46 or later can): upgrade git, or use a full clone`;
+}
+
+/**
+ * Each file's last commit date (author, YYYY-MM-DD), by repo-relative path; empty outside git, or
+ * where git would fetch. `why`: the log git refused, so no page is dated from it.
+ */
+function lastCommitDates(repo: string, knowledgeRel: string): { dates: Map<string, string>; why: string | null } {
   const out = new Map<string, string>();
+  if (wontRead(repo)) return { dates: out, why: null };
   // --literal-pathspecs: the root is a path, whatever it's called (`:(attr:x)kb` is pathspec magic).
-  const r = spawnSync("git", ["-C", repo, "--literal-pathspecs", "log", "--format=%x00dwdate:%as", "--name-only", "-z", "--relative", "--", knowledgeRel], {
-    encoding: "utf8",
-    maxBuffer: 1 << 28,
-  });
-  if (r.status !== 0 || typeof r.stdout !== "string") return out;
+  // Signatures off: log.showSignature would have git run the repository's gpg.program. No renames:
+  // their similarity reads blobs a blob-filtered clone never fetched (a rename still lists the new
+  // path, in the same commit). No log.follow, which one pathspec would turn on.
+  const r = gitAt(
+    repo,
+    ["-c", "log.showSignature=false", "-c", "log.follow=false", "--literal-pathspecs", "log", "--no-renames", "--format=%x00dwdate:%as", "--name-only", "-z", "--relative", "--", knowledgeRel],
+    NO_FETCH,
+  );
+  // Outside a repository, or in one with no commits yet, there's no history: nothing to say.
+  if (r.error || r.status !== 0 || typeof r.stdout !== "string") {
+    if (gitAt(repo, ["rev-parse", "--verify", "--quiet", "HEAD"], NO_FETCH).status !== 0) return { dates: out, why: null };
+    return { dates: out, why: r.error ? `couldn't read it (${r.error.message})` : `git says \`${(r.stderr ?? "").trim().split("\n").at(-1)}\`` };
+  }
   let date = "";
   for (const token of r.stdout.split("\0")) {
     if (token.startsWith("dwdate:")) date = token.slice("dwdate:".length);
@@ -195,7 +233,7 @@ function lastCommitDates(repo: string, knowledgeRel: string): Map<string, string
       if (!out.has(path)) out.set(path, date);
     }
   }
-  return out;
+  return { dates: out, why: null };
 }
 
 // `--dates-from`: copied pages dated by content, from other repos' history.
@@ -207,39 +245,70 @@ export interface ContentIndex {
   dates: Map<string, string>;
 }
 
-/** A repo's top level, object format and content index; `null` when `dir` isn't in a git repo with commits. */
+/** One `--raw` entry of a markdown file, with its commit; the path as git wrote it, one latin1 character per byte. */
+interface BlobEntry {
+  commit: string;
+  date: string;
+  beforeMode: string;
+  afterMode: string;
+  before: string;
+  after: string;
+  path: string;
+}
+
+/**
+ * `rev`'s history of the repo's markdown files, as entries. --root: log.showRoot=false would
+ * hide the first commit's files. --full-history: with a pathspec, git otherwise drops a merged
+ * branch's commits when the merge's tree equals one parent's. Merges aren't diffed, as `log`
+ * has them by default.
+ */
+function blobLog(repo: string, rev: string, extra: string[] = []): BlobEntry[] | { error: string } {
+  const log = gitBytesAt(
+    repo,
+    ["-c", "log.showSignature=false", "log", "-z", "--root", "--full-history", "--no-renames", "--raw", "--no-abbrev", "--format=dw:%H %as", ...extra, rev, "--", ":(glob)**/*.md", ":(glob)**/*.mdx"],
+    NO_FETCH,
+  );
+  if (log.error || log.status !== 0) return { error: log.error?.message ?? log.stderr.toString("utf8").trim().split("\n")[0]! };
+  const out: BlobEntry[] = [];
+  let commit = "";
+  let date = "";
+  let entry: Omit<BlobEntry, "path"> | null = null;
+  for (const raw of log.stdout.toString("latin1").split("\0")) {
+    if (entry) {
+      out.push({ ...entry, path: raw }); // a path as it is: a name can start with a line break
+      entry = null;
+      continue;
+    }
+    const token = raw.replace(/^\n/, "");
+    const header = /^dw:([0-9a-f]+) (\S*)$/.exec(token);
+    if (header) {
+      [, commit, date] = header as unknown as [string, string, string];
+      continue;
+    }
+    const m = /^:(\d{6}) (\d{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*$/.exec(token);
+    if (m) entry = { commit, date, beforeMode: m[1]!, afterMode: m[2]!, before: m[3]!, after: m[4]! };
+  }
+  return out;
+}
+
+/** A repo's top level, object format and content index; why not, when `dir` isn't in a git repo with commits adopt may read. */
 function contentIndex(dir: string): ContentIndex | { refused: string } {
-  const top = gitAt(dir, ["rev-parse", "--show-toplevel"]);
+  const top = gitAt(dir, ["rev-parse", "--show-toplevel"], NO_FETCH);
   if (top.status !== 0 || !top.stdout.trim()) return { refused: "isn't a git repository" };
   const repo = realpathSync(top.stdout.trim());
-  if (gitAt(repo, ["rev-parse", "--verify", "--quiet", "HEAD"]).status !== 0) return { refused: "has no commits to date pages from" };
-  const format = gitAt(repo, ["rev-parse", "--show-object-format"]).stdout.trim();
+  const wont = wontRead(repo);
+  if (wont) return { refused: wont };
+  if (gitAt(repo, ["rev-parse", "--verify", "--quiet", "HEAD"], NO_FETCH).status !== 0) return { refused: "has no commits to date pages from" };
+  const format = gitAt(repo, ["rev-parse", "--show-object-format"], NO_FETCH).stdout.trim();
   if (format !== "sha1" && format !== "sha256") return { refused: `uses an object format adopt doesn't read (\`${format}\`)` };
-  // --root: log.showRoot=false would hide the first commit's files. --full-history: with a pathspec,
-  // git otherwise drops a merged branch's commits when the merge's tree equals one parent's.
-  const log = gitAt(repo, ["-c", "log.showSignature=false", "log", "-z", "--root", "--full-history", "--no-renames", "--raw", "--no-abbrev", "--format=dwdate:%as", "HEAD", "--", ":(glob)**/*.md", ":(glob)**/*.mdx"]);
-  if (log.error || log.status !== 0) return { refused: `has a history adopt couldn't read (${log.error?.message ?? log.stderr.trim().split("\n")[0]})` };
+  const log = blobLog(repo, "HEAD");
+  if ("error" in log) return { refused: `has a history adopt couldn't read (${log.error})` };
   const dates = new Map<string, string>();
-  let date = "";
-  let pathNext = false;
-  for (const raw of log.stdout.split("\0")) {
-    const token = raw.replace(/^\n/, "");
-    if (pathNext) {
-      pathNext = false; // the path of the entry just read: not needed
-      continue;
-    }
-    if (token.startsWith("dwdate:")) {
-      date = token.slice("dwdate:".length);
-      continue;
-    }
-    const entry = /^:\d{6} \d{6} ([0-9a-f]+) ([0-9a-f]+) [A-Z]\d*$/.exec(token);
-    if (!entry) continue;
-    pathNext = true;
-    const [, before, blob] = entry as unknown as [string, string, string];
+  for (const e of log) {
     // The same blob on both sides is a mode change (chmod), not new content.
-    if (before === blob) continue;
+    if (e.before === e.after) continue;
     // A maximum, not the first seen: rebases and backdated commits put author dates out of walk order.
-    if (!/^0+$/.test(blob) && date > (dates.get(blob) ?? "")) dates.set(blob, date);
+    if (!/^0+$/.test(e.after) && e.date > (dates.get(e.after) ?? "")) dates.set(e.after, e.date);
   }
   return { repo, format, dates };
 }
@@ -259,6 +328,162 @@ function newestIn(index: ContentIndex, bytes: Buffer): string {
     if (d && d > best) best = d;
   }
   return best;
+}
+
+// `--dates-from`'s sources: the file each copied page came from, named as `stale` reads it on
+// GitHub (docs/format-spec.md, "Sources"). Offline: a repo is named by its remote's URL, and
+// pinned only to commits its remote-tracking default branch holds, which were fetched from
+// GitHub, so GitHub should have them (a pin it lacks, `stale` reports as unchecked).
+
+/**
+ * The GitHub the config names, by the host its repositories are cloned from: github.com, or
+ * `github.api_url`'s host. GitHub Enterprise Server serves its API under the same host
+ * (`https://ghe.example.com/api/v3`); GHE.com from `api.` before it (`https://api.acme.ghe.com`).
+ */
+export function githubHost(config: Pick<Config, "github">): string {
+  const api = config.github.api_url;
+  if (!api || isGithubApi(api)) return "github.com";
+  const u = new URL(api);
+  const host = u.hostname.toLowerCase();
+  return host.startsWith("api.") && u.pathname.replace(/\/+$/, "") === "" ? host.slice("api.".length) : host;
+}
+
+/**
+ * A remote URL's repository as GitHub names it (`owner/name`), or why it names none. Forms:
+ * `https://`, `ssh://`, `git://` and scp-like (`git@host:owner/name`). The host must be `host`,
+ * or an SSH alias (`~/.ssh/config`'s `Host`: a name without a dot), which only ssh reads. A
+ * reason names the host only, never the URL, which can hold a token.
+ */
+export function githubName(url: string, host: string): { slug: string } | { why: string } {
+  const local = { why: "is a path on this machine, not a repository on GitHub" };
+  const notRepo = { why: "doesn't name a repository as owner/name" };
+  let at: string;
+  let path: string;
+  let ssh: boolean;
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url);
+  if (scheme) {
+    const s = scheme[1]!.toLowerCase();
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      return notRepo;
+    }
+    if (!u.hostname) return local; // file:///x, and file://localhost/x, which URL reads without a host
+    [at, path, ssh] = [u.hostname.toLowerCase(), u.pathname, s === "ssh" || s === "git+ssh" || s === "ssh+git"];
+  } else {
+    // scp-like, as git reads it: a colon before any slash.
+    const m = /^(?:[^@/]+@)?([^/:]+):(.*)$/.exec(url);
+    if (!m) return local;
+    [at, path, ssh] = [m[1]!.toLowerCase(), `/${m[2]!}`, true];
+  }
+  // An alias is a name: not localhost, and not an IPv6 literal (`[::1]`), which has no dot either.
+  if (at !== host.toLowerCase() && !(ssh && !at.includes(".") && at !== "localhost" && !at.startsWith("["))) return { why: `is on ${at}, not on ${host}` };
+  const slug = path.replace(/^\//, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  return SOURCE_REPO_RE.test(slug) ? { slug } : notRepo;
+}
+
+/** A --dates-from repo adopt can name a page's file in: its GitHub name, and the history of its default branch, frozen at one commit. */
+interface Named {
+  github: string;
+  remote: string;
+  branch: string;
+  tip: string;
+  /** Each blob a regular file took on that branch, by id: where and in which commit, newest first. */
+  intros: Map<string, { path: string; commit: string; seq: number }[]>;
+  /** The tip's regular markdown files, by blob id. */
+  current: Map<string, string[]>;
+}
+
+const REGULAR = (mode: string) => mode === "100644" || mode === "100755";
+const PAGE_FILE = /\.mdx?$/;
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** `index`'s repo as a source: its remote, GitHub name and default branch, read; or why adopt names no file in it. */
+function nameSource(index: ContentIndex, config: Config, knowledgeTop: string | null): Named | { why: string } {
+  const repo = index.repo;
+  if (repo === knowledgeTop) return { why: "is the knowledge repository itself" };
+  const remotes = gitAt(repo, ["remote"], NO_FETCH).stdout.split("\n").filter(Boolean);
+  if (!remotes.length) return { why: "has no remote to name it on GitHub" };
+  const remote = remotes.includes("origin") ? "origin" : remotes.length === 1 ? remotes[0]! : null;
+  if (!remote) return { why: "has several remotes and none named origin" };
+  // The URL as configured: `remote get-url` would apply insteadOf, which can turn github.com into
+  // an alias. The first, which fetch uses: a remote can list more (to push to several).
+  const url = gitAt(repo, ["config", "--get-all", `remote.${remote}.url`], NO_FETCH).stdout.split("\n")[0]!.trim();
+  if (!url) return { why: `its remote \`${remote}\` has no URL` };
+  const name = githubName(url, githubHost(config));
+  if ("why" in name) return { why: `its remote \`${remote}\` ${name.why}` };
+  if (config.github.repo && name.slug.toLowerCase() === config.github.repo.toLowerCase()) return { why: `its remote \`${remote}\` is the knowledge repository itself (github.repo)` };
+
+  const head = `refs/remotes/${remote}/HEAD`;
+  const prefix = `refs/remotes/${remote}/`;
+  const fix = `run \`git remote set-head ${remote} --auto\` in it`;
+  const sym = gitAt(repo, ["symbolic-ref", "--quiet", head], NO_FETCH);
+  const target = sym.status === 0 ? sym.stdout.trim() : "";
+  if (!target) return { why: `doesn't know ${remote}'s default branch (${head}): ${fix}` };
+  if (!target.startsWith(prefix) || target === prefix || target === head) return { why: `its ${head} points outside ${prefix}: ${fix}` };
+  // Frozen: the walk and the tip's tree read this one commit, whatever the ref does meanwhile.
+  const tip = gitAt(repo, ["rev-parse", "--verify", "--quiet", `${target}^{commit}`], NO_FETCH).stdout.trim();
+  if (!COMMIT_ID.test(tip)) return { why: `its ${head} names no commit: ${fix}` };
+
+  // --topo-order: each commit before its parents, so the first introduction seen is the newest.
+  const log = blobLog(repo, tip, ["--topo-order"]);
+  if ("error" in log) return { why: `has a history adopt couldn't read (${log.error})` };
+  const intros = new Map<string, { path: string; commit: string; seq: number }[]>();
+  log.forEach((e, seq) => {
+    // A regular file taking a blob: not a deletion, a symbolic link, or a mode change alone.
+    if (!REGULAR(e.afterMode) || /^0+$/.test(e.after) || (e.before === e.after && REGULAR(e.beforeMode))) return;
+    const list = intros.get(e.after) ?? [];
+    list.push({ path: e.path, commit: e.commit, seq });
+    intros.set(e.after, list);
+  });
+  const ls = gitBytesAt(repo, ["ls-tree", "-r", "-z", tip], NO_FETCH);
+  if (ls.error || ls.status !== 0) return { why: `has a tree adopt couldn't read (${ls.error?.message ?? ls.stderr.toString("utf8").trim().split("\n")[0]})` };
+  const current = new Map<string, string[]>();
+  for (const line of ls.stdout.toString("latin1").split("\0")) {
+    const m = /^(\d{6}) blob ([0-9a-f]+)\t([\s\S]*)$/.exec(line);
+    if (!m || !REGULAR(m[1]!) || !PAGE_FILE.test(m[3]!)) continue;
+    current.set(m[2]!, [...(current.get(m[2]!) ?? []), m[3]!]);
+  }
+  return { github: name.slug, remote, branch: target.slice(prefix.length), tip, intros, current };
+}
+
+/** A latin1 name as UTF-8 text, or null where its bytes aren't UTF-8. */
+function utf8Text(name: string): string | null {
+  const text = Buffer.from(name, "latin1").toString("utf8");
+  return Buffer.from(text, "utf8").equals(Buffer.from(name, "latin1")) ? text : null;
+}
+
+/**
+ * The page's file in `named` and its pin, from the page's blob ids; or why adopt names none.
+ * One path holds the content at the tip: that path, at the newest commit that gave it the
+ * content, else at the tip (a merge, which isn't diffed, moved it there). None does: the one
+ * path that had it, at its newest such commit (the file changed since, and `stale` says so).
+ */
+function pinFor(named: Named, ids: string[]): { entry: SourceEntry } | { reason: string } {
+  const where = `${named.remote}/${named.branch}`;
+  const intros = ids.flatMap((id) => named.intros.get(id) ?? []).sort((a, b) => a.seq - b.seq);
+  const current = [...new Set(ids.flatMap((id) => named.current.get(id) ?? []))].sort();
+  const paths = current.length ? current : [...new Set(intros.map((i) => i.path))].sort();
+  if (!paths.length) return { reason: `no commit on ${where} gave a file this content` };
+  if (paths.length > 1) {
+    const shown = paths.slice(0, 3).map((p) => utf8Text(p) ?? Buffer.from(p, "latin1").toString("utf8"));
+    const more = paths.length > 3 ? ` and ${paths.length - 3} more` : "";
+    return { reason: `its content is in ${paths.length} files on ${where} (${shown.join(", ")}${more}): add \`sources\` by hand` };
+  }
+  const path = paths[0]!;
+  const commit = intros.find((i) => i.path === path)?.commit ?? named.tip;
+  const text = utf8Text(path);
+  if (text === null) return { reason: `its file's path on ${where} isn't UTF-8, which \`sources\` can't name` };
+  const entry = { repo: named.github, path: text, commit };
+  const parsed = parseSources([entry]);
+  return "problem" in parsed ? { reason: `\`sources\` can't name it: ${parsed.problem}` } : { entry };
+}
+
+/** A `sources` field holding `entries`, as lines ending in `eol`; a value YAML would read as other than its text (a commit of digits) is quoted. */
+export function sourcesLines(entries: SourceEntry[], eol: string): string {
+  const v = (s: string) => yamlScalar(s, true);
+  return `sources:${eol}${entries.map((e) => `  - repo: ${v(e.repo)}${eol}    path: ${v(e.path)}${eol}    commit: ${v(e.commit)}${eol}`).join("")}`;
 }
 
 type Field = (typeof REQUIRED_FIELDS)[number];
@@ -423,6 +648,15 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
         by: new Map<string, ContentIndex | "today">(),
       }
     : null;
+  // Each --dates-from repo as a source pages can name, or why it can't be one.
+  const naming =
+    dating && opts.sources !== false
+      ? (() => {
+          const top = gitAt(repo, ["rev-parse", "--show-toplevel"], NO_FETCH);
+          const knowledgeTop = top.status === 0 && top.stdout.trim() ? realpathSync(top.stdout.trim()) : null;
+          return new Map(dating.sources.map((index) => [index, nameSource(index, config, knowledgeTop)]));
+        })()
+      : null;
 
   const found = { files: [] as string[], symlinks: [] as string[] };
   walk(knowledge, found);
@@ -433,7 +667,12 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
   const sources = found.files.sort().map((abs) => read(abs, repo, knowledge));
   const ids = assignIds(sources, siteBuilding(repo, knowledge)?.kind === "mkdocs");
   const knowledgeRel = rel(knowledge);
-  const dates = dating ? new Map<string, string>() : lastCommitDates(repo, knowledgeRel);
+  const own = dating ? { dates: new Map<string, string>(), why: null } : lastCommitDates(repo, knowledgeRel);
+  const dates = own.dates;
+  if (own.why) result.hints.push(`this repository's history couldn't be read, so its pages are dated today: ${own.why}`);
+  // Its own history unread, pages it would have dated are dated today: said, not silent.
+  const ownUnread = wontRead(repo);
+  if (ownUnread) result.hints.push(`this repository's history wasn't read, so pages it would date are dated today: it ${ownUnread}`);
   const today = formatDate(utcToday(opts.now));
   const unowned = new Map<string, string[]>(); // CODEOWNERS problem → pages --team owns despite it
   const writes: { abs: string; text: string; inside: string }[] = [];
@@ -447,19 +686,43 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
    */
   const dateFor = (s: Source): string => {
     if (!dating) return dates.get(s.path) || today;
+    let pick = copiedFrom(s);
+    if (!pick && dating.own) {
+      const date = newestIn(dating.own, readFileSync(s.abs));
+      if (date) pick = { date, from: dating.own };
+    }
+    dating.by.set(s.path, pick ? pick.from : "today");
+    return pick ? pick.date : today;
+  };
+
+  /** The --dates-from repo whose history has the page's bytes, at the newest date, and that date; null when none has them. */
+  const copies = new Map<string, { date: string; from: ContentIndex } | null>();
+  const copiedFrom = (s: Source): { date: string; from: ContentIndex } | null => {
+    if (!dating) return null;
+    if (copies.has(s.path)) return copies.get(s.path)!;
     const bytes = readFileSync(s.abs);
     let pick: { date: string; from: ContentIndex } | null = null;
     for (const index of dating.sources) {
       const date = newestIn(index, bytes);
       if (date && (!pick || date > pick.date)) pick = { date, from: index };
     }
-    if (!pick && dating.own) {
-      const date = newestIn(dating.own, bytes);
-      if (date) pick = { date, from: dating.own };
-    }
-    dating.by.set(s.path, pick ? pick.from : "today");
-    return pick ? pick.date : today;
+    copies.set(s.path, pick);
+    return pick;
   };
+
+  /**
+   * The `sources` entry naming the file a page was copied from, or why it gets none; null where
+   * none is asked for: sources are off, the page has its own `sources`, or no --dates-from repo
+   * has its content, or the one that has it can't be named (said once, for the repo).
+   */
+  const pinOf = (s: Source): { entry: SourceEntry } | { reason: string } | null => {
+    if (!naming || s.data!.sources !== undefined) return null;
+    const pick = copiedFrom(s);
+    const named = pick && naming.get(pick.from);
+    if (!pick || !named || "why" in named) return null;
+    return pinFor(named, blobIds(readFileSync(s.abs), pick.from.format));
+  };
+  const pinned = new Map<string, { entry: SourceEntry } | { reason: string }>(); // by page path
 
   /** The fields a page lacks, as lines to insert, and its frontmatter with them added; or why it gets none. */
   const addedFields = (s: Source, missing: Field[]): { lines: string; merged: Record<string, unknown>; ownerProblem?: string } | { problem: string } => {
@@ -487,7 +750,7 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
   };
 
   /** A page with every field: adopt adds none, but leaves it alone if its id or values aren't valid. */
-  const asItIs = (s: Source): { lines: ""; merged: Record<string, unknown>; ownerProblem?: undefined } | { problem: string } => {
+  const asItIs = (s: Source): { lines: string; merged: Record<string, unknown>; ownerProblem?: undefined } | { problem: string } => {
     const id = ids.get(s);
     if (id && "problem" in id) return id;
     const valid = validateFrontmatter(s.data!);
@@ -512,11 +775,17 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
       continue;
     }
     const missing = REQUIRED_FIELDS.filter((f) => s.data![f] === undefined);
-    const fields = missing.length ? addedFields(s, missing) : asItIs(s);
+    let fields = missing.length ? addedFields(s, missing) : asItIs(s);
     if ("problem" in fields) {
       leave(fields.problem);
       continue;
     }
+    // Where it was copied from, read now, before any page is written: the report counts it.
+    if (naming) copiedFrom(s);
+    // The file it was copied from, after the fields adopt adds: checked with them below.
+    const pin = pinOf(s);
+    if (pin) pinned.set(s.path, pin);
+    if (pin && "entry" in pin) fields = { ...fields, lines: fields.lines + sourcesLines([pin.entry], eol(s.text)), merged: { ...fields.merged, sources: [pin.entry] } };
     const converted = convertLinks(s, links);
     result.linksLeft.push(...converted.left.map((l) => ({ path: s.path, link: l.link, why: l.why })));
     leftDests.push(...converted.left);
@@ -611,6 +880,27 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
     result.datedFrom = dating.sources.map((index) => ({ repo: index.repo, pages: count(index) }));
     if (dating.own && count(dating.own)) result.datedFrom.push({ repo: dating.own.repo, pages: count(dating.own) });
     result.datedToday = result.adopted.filter((path) => dating.by.get(path) === "today");
+  }
+  if (naming) {
+    // Counted over the pages adopt read through: adopted, or unchanged (a copy with every field
+    // whose file adopt can't name still says why).
+    const read = new Set([...result.adopted, ...result.unchanged]);
+    const adopted = sources.filter((s) => read.has(s.path));
+    result.sourcesFrom = [...naming].map(([index, named]) => {
+      const mine = adopted.filter((s) => copiedFrom(s)?.from === index);
+      return {
+        repo: index.repo,
+        github: "why" in named ? null : named.github,
+        branch: "why" in named ? null : named.branch,
+        pinned: mine.filter((s) => "entry" in (pinned.get(s.path) ?? {})).length,
+        matched: mine.length,
+        why: "why" in named ? named.why : null,
+      };
+    });
+    result.unpinned = adopted.flatMap((s) => {
+      const p = pinned.get(s.path);
+      return p && "reason" in p ? [{ path: s.path, reason: p.reason }] : [];
+    });
   }
   return result;
 }

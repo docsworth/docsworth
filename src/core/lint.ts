@@ -142,6 +142,8 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
     for (const id of page.supersedes ?? [])
       if (!seen.has(id)) warn(page.path, "supersedes-unknown", `supersedes \`${id}\`, which is not a page in this repo`);
     for (const f of page.unknownFields) if (!extraFields.has(f)) warn(page.path, "unknown-field", `unknown frontmatter field \`${f}\``);
+    // A malformed `sources` (or one naming this repo) fails lint, though the page is served.
+    if (page.sourcesProblem) err(page.path, "sources", page.sourcesProblem);
 
     const dir = page.path.slice(root.length + 1).split("/")[0] ?? "";
     const wantType = DIR_TYPES[dir];

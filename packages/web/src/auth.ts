@@ -7,6 +7,7 @@
 // - a link or token pasted into the connect screen, which navigates nowhere.
 // A fragment is taken out of the address bar as soon as it is read.
 
+import { forgetDrafts } from "@docsworth/ui/drafts";
 import { parsePairing, serverOrigin } from "@docsworth/ui/link";
 
 const TOKEN = "docsworth-token";
@@ -41,9 +42,15 @@ function clearFragment(loc: Here, history: Pick<History, "replaceState">): void 
   history.replaceState(null, "", `${loc.origin}${loc.pathname}${loc.search}`);
 }
 
-/** Keeps a token for this tab. A new token means a new server, or a rotated token: its sessions are new too. */
+/**
+ * Keeps a token for this tab. A new token means a new server, or a rotated token: its sessions are
+ * new too, and the drafts kept under the old one go (another server's pages, or another person's).
+ */
 export function keepToken(storage: Storage, token: string): void {
-  if (read(storage, TOKEN) !== token) write(storage, SESSION, null);
+  if (read(storage, TOKEN) !== token) {
+    write(storage, SESSION, null);
+    forgetDrafts(storage);
+  }
   write(storage, TOKEN, token);
 }
 
