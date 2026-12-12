@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { InitError, initRepo } from "../src/core/init.js";
 import { ownedPackage, PACKAGE_NAME, PACKAGE_VERSION, PUBLISHED_PACKAGE } from "../src/core/version.js";
-import { launcherPackage } from "../scripts/release-guard.js";
+import { launcherPackage, PIN_FILE } from "../scripts/release-guard.js";
 import { NOW } from "./helpers.js";
 
 // Another publisher owns `agent-kb` (and `akb`), our old names, on npm, and nobody owns the
@@ -14,7 +14,7 @@ import { NOW } from "./helpers.js";
 // command a doc or skill tells someone to run. Our package is `@docsworth/cli`, in the
 // `@docsworth` scope we own on npm, and nothing else in that scope is published.
 
-const LAUNCHER = "plugin/bin/docsworth-mcp.mjs";
+const LAUNCHER = "plugin/scripts/docsworth-mcp.mjs";
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
 const fresh = () => {
@@ -28,7 +28,7 @@ describe("only our package is ever fetched", () => {
   // would let a later publish reach every user before the plugin that names it is reviewed.
   // `docsworth init --ci` keeps PUBLISHED_PACKAGE's range: a customer's CI takes patches.
   it("the launcher runs exactly this release of our package, not a range", () => {
-    expect(launcherPackage(readFileSync(LAUNCHER, "utf8"))).toBe(`${PACKAGE_NAME}@${PACKAGE_VERSION}`);
+    expect(launcherPackage(readFileSync(PIN_FILE, "utf8"))).toBe(`${PACKAGE_NAME}@${PACKAGE_VERSION}`);
   });
 
   it("never accepts a name another publisher owns, scoped forms aside", () => {
@@ -55,14 +55,14 @@ describe("only our package is ever fetched", () => {
   });
 
   it("is @docsworth/cli, in the range of this version", () => {
-    expect(PUBLISHED_PACKAGE).toBe("@docsworth/cli@^0.6");
+    expect(PUBLISHED_PACKAGE).toBe("@docsworth/cli@^0.7");
   });
 
   it("docsworth init --ci runs the published package unless told another", () => {
     const root = fresh();
     initRepo(root, { org: "acme", team: "platform", ci: true, now: NOW });
     const wf = readFileSync(join(root, ".github/workflows/knowledge.yml"), "utf8");
-    expect(wf.match(/npx -y \S+/g)).toEqual(Array(1).fill('npx -y "@docsworth/cli@^0.6"'));
+    expect(wf.match(/npx -y \S+/g)).toEqual(Array(1).fill('npx -y "@docsworth/cli@^0.7"'));
   });
 
   it("docsworth init --ci refuses a package we don't own, before writing anything", () => {

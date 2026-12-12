@@ -9,7 +9,7 @@ to a GitHub release.
 1. Bump the version in `package.json` (and the lockfile), `PACKAGE_VERSION` in
    `src/core/version.ts`, `plugin/.claude-plugin/plugin.json` and
    `.claude-plugin/marketplace.json`, and in `server.json` its own `version` and its npm
-   package's. Bump `PLUGIN_PACKAGE` in `plugin/bin/docsworth-mcp.mjs` too: the plugin runs
+   package's. Bump `PLUGIN_PACKAGE` in `plugin/scripts/docsworth-cli.mjs` too: the plugin runs
    exactly this version, since Anthropic's plugin directory refuses a range. If the version
    leaves the range in `PUBLISHED_PACKAGE` (`src/core/version.ts`), move the range too:
    `docsworth init --ci` fetches it.

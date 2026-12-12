@@ -1,0 +1,637 @@
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import type { Identity } from "../src/core/acl.js";
+import { loadConfig } from "../src/core/config.js";
+import { GIT, type GitRunner } from "../src/core/git.js";
+import { GitHubClient } from "../src/core/github.js";
+import { IdentityProvider, LOCAL_IDENTITY } from "../src/core/identity.js";
+import { loadRepo } from "../src/core/repo.js";
+import { KnowledgeService, resetSourceCaches, type ToolError } from "../src/core/service.js";
+import { pageStatus } from "../src/core/gate.js";
+import { FAKE_REPO_ID, FakeGitHub } from "./fake-github.js";
+import { FakeSourceRepos } from "./fake-source-repos.js";
+import { gitAt } from "./git-fixture.js";
+import { mirrorPage, serveMirror, writeMirror } from "./mirror-helpers.js";
+import { acmeOnGitHub, copyAcme, fixedIdentity, NOW, page } from "./helpers.js";
+
+// The web app's wiki views (docs/security-model.md, "docsworth serve"): the sidebar's folders,
+// the index of pages, a page's backlinks, history, gone files and sources, a page's neighbours,
+// and recently changed. Every list goes through visiblePages; a hidden id and an unknown one
+// read the same; what a view draws taints the tab, and only that: a tab reading an internal
+// page must still be able to edit it.
+
+const SAM: Identity = { mode: "github", login: "sam", teams: new Set(["security"]), repoAccess: true, canWrite: true };
+const DRAFT = { type: "runbook", title: "Drain a Kafka partition", owner_team: "platform", body: "# Drain a Kafka partition\n\n## Steps\n\n1. Pause the consumer.\n", reason: "r" } as const;
+const EDIT = { id: "rb-deploy-prod", edits: [{ old: "30 minutes", new: "45 minutes" }], reason: "r" };
+const REFUSED = { code: "forbidden", message: expect.stringContaining("this session read pages restricted to @acme/security") };
+
+const rejection = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as ToolError);
+const taintOf = (s: KnowledgeService) => [...(s as unknown as { tainted: Set<string> }).tainted].sort();
+
+/** acme with: a security page among the runbooks, a security page linking to the deploy runbook, and an internal page whose title links to a security page. */
+const EXTRA: Record<string, string> = {
+  "knowledge/runbooks/rotate-keys.md": page({ id: "rb-rotate-keys", title: "Rotate the signing keys", owner_team: "platform", acl: "security", last_verified: "2026-10-20" }),
+  "knowledge/security/deploy-notes.md": page({ id: "sec-deploy-notes", title: "Deploy notes", owner_team: "security", acl: "security", last_verified: "2026-10-20" }, "# Deploy notes\n\nSee [the deploy](../runbooks/deploy-production.md).\n"),
+  "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Deploy ([key rotation](../security/rotate-db-credentials.md))", type: "guide", owner_team: "devex", last_verified: "2026-10-20" }),
+};
+
+function write(root: string, files: Record<string, string>) {
+  for (const [p, text] of Object.entries(files)) writeFileSync(join(root, p), text);
+}
+
+let acme: ReturnType<typeof acmeOnGitHub>;
+let gh: FakeGitHub;
+beforeEach(() => {
+  acme = acmeOnGitHub();
+  write(acme.root, EXTRA);
+  gh = new FakeGitHub("acme/knowledge", "acme", { sam: { login: "sam", teams: ["security"], push: true }, alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
+});
+const others: (() => void)[] = [];
+afterEach(() => {
+  acme.cleanup();
+  for (const c of others.splice(0)) c();
+  resetSourceCaches();
+  expect(gh.violations).toEqual([]);
+});
+
+const as = (login: string, root = acme.root, fetch = gh.fetch) => new KnowledgeService(root, new IdentityProvider(loadConfig(root), new GitHubClient(login, { fetch })), () => NOW);
+const local = (root = acme.root) => new KnowledgeService(root, fixedIdentity(LOCAL_IDENTITY), () => NOW);
+
+/** A second acme copy with `remove`d, for "a hidden id reads like a missing one". */
+function without(...remove: string[]) {
+  const c = copyAcme();
+  write(c.root, EXTRA);
+  for (const p of remove) rmSync(join(c.root, p));
+  others.push(c.cleanup);
+  return c.root;
+}
+
+describe("ui_tree: the sidebar's folders", () => {
+  it("lists a folder's pages and only the subfolders holding a visible page", async () => {
+    const root = await local().uiTree();
+    expect(root.dirs).not.toContain("security");
+    expect((await as("sam").uiTree()).dirs).toContain("security");
+    const runbooks = await local().uiTree({ path: "runbooks" });
+    expect(runbooks.pages.map((p) => p.id)).not.toContain("rb-rotate-keys");
+    expect(runbooks.others).toBe(0);
+  });
+
+  it("with_acl keeps internal pages and that audience's, and counts the rest", async () => {
+    const all = await as("sam").uiTree({ path: "runbooks" });
+    expect(all.pages.map((p) => p.id)).toContain("rb-rotate-keys");
+    const internal = await as("sam").uiTree({ path: "runbooks", with_acl: "internal" });
+    expect(internal.pages.map((p) => p.id)).not.toContain("rb-rotate-keys");
+    expect(internal.others).toBe(1);
+    expect((await as("sam").uiTree({ path: "runbooks", with_acl: "security" })).pages.map((p) => p.id)).toContain("rb-rotate-keys");
+  });
+
+  it("a folder listed for one team's pages alone taints with that team, filtered or not", async () => {
+    const s = as("sam");
+    expect((await s.uiTree({ with_acl: "security" })).dirs).toContain("security");
+    expect(taintOf(s)).toEqual(["security"]);
+  });
+
+  it("with_acl lists only folders holding a page it keeps; unfiltered, a team's own folder taints", async () => {
+    const filtered = as("sam");
+    const root = await filtered.uiTree({ with_acl: "internal" });
+    expect(root.dirs).not.toContain("security");
+    expect(root.others).toBeGreaterThan(0);
+    expect(taintOf(filtered)).toEqual([]);
+    const all = as("sam");
+    expect((await all.uiTree()).dirs).toContain("security");
+    expect(taintOf(all)).toEqual(["security"]);
+  });
+
+  it("with_acl also leaves out an internal page whose title names another audience's page", async () => {
+    write(acme.root, { "knowledge/runbooks/named.md": page({ id: "rb-named", title: "Steps ([keys](../security/rotate-db-credentials.md))", type: "runbook", owner_team: "platform" }) });
+    const s = as("sam");
+    const r = await s.uiTree({ path: "runbooks", with_acl: "internal" });
+    expect(r.pages.map((p) => p.id)).not.toContain("rb-named");
+    expect(r.others).toBe(2);
+    expect(taintOf(s)).toEqual([]);
+    expect((await s.proposeEdit(EDIT)).pr_url).toMatch(/pull\/\d+$/);
+  });
+
+  it("keeps the page being read in its folder whatever the filter, and refuses a hidden one as an unknown one", async () => {
+    write(acme.root, { "knowledge/runbooks/named.md": page({ id: "rb-named", title: "Steps ([keys](../security/rotate-db-credentials.md))", type: "runbook", owner_team: "platform" }) });
+    const r = await as("sam").uiTree({ path: "runbooks", with_acl: "internal", current: "rb-named" });
+    expect(r.pages.map((p) => p.id)).toContain("rb-named");
+    expect(r.pages.map((p) => p.id)).not.toContain("rb-rotate-keys");
+    const hidden = await rejection(local().uiTree({ path: "runbooks", with_acl: "internal", current: "pol-secrets" }));
+    const missing = await rejection(local(without("knowledge/security/index.md")).uiTree({ path: "runbooks", with_acl: "internal", current: "pol-secrets" }));
+    expect(hidden).toMatchObject({ code: "not_found", message: "no page with id `pol-secrets`" });
+    expect({ code: hidden!.code, message: hidden!.message }).toEqual({ code: missing!.code, message: missing!.message });
+  });
+
+  it("keeps editing working: a tab that opened the deploy runbook's folder with its audience can still propose an edit to it", async () => {
+    const s = as("sam");
+    await s.uiTree({ path: "runbooks", with_acl: "internal" });
+    expect(taintOf(s)).toEqual([]);
+    expect((await s.proposeEdit(EDIT)).pr_url).toMatch(/pull\/\d+$/);
+    const t = as("sam");
+    await t.uiTree({ path: "runbooks" });
+    expect(await rejection(t.proposeEdit(EDIT))).toMatchObject(REFUSED);
+  });
+
+  it("answers a folder of hidden pages as it answers one that isn't there, and refuses one outside the root", async () => {
+    const hidden = await rejection(local().uiTree({ path: "security" }));
+    const missing = await rejection(local(without("knowledge/security/index.md", "knowledge/security/rotate-db-credentials.md", "knowledge/security/deploy-notes.md")).uiTree({ path: "security" }));
+    expect(hidden).toMatchObject({ code: "not_found" });
+    expect({ code: hidden!.code, message: hidden!.message }).toEqual({ code: missing!.code, message: missing!.message });
+    expect(await rejection(local().uiTree({ path: "../.." }))).toMatchObject({ code: "invalid", message: "path must stay inside the knowledge root" });
+  });
+});
+
+describe("ui_pages: the index", () => {
+  it("lists exactly the visible pages, by the title shown", async () => {
+    const r = await local().uiPages();
+    const visible = loadRepo(acme.root).pages.filter((p) => p.acl === "internal");
+    expect(r.pages.map((p) => p.id).sort()).toEqual(visible.map((p) => p.id).sort());
+    expect(r.total).toBe(visible.length);
+    expect(r.pages.map((p) => p.title)).toEqual([...r.pages.map((p) => p.title)].sort((a, b) => a.localeCompare(b)));
+    expect(JSON.stringify(r)).not.toMatch(/rb-rotate-keys|pol-secrets|Rotate database credentials/);
+  });
+
+  it("sorts by the title its reader is shown, not the title as written", async () => {
+    write(acme.root, {
+      "knowledge/runbooks/zebra.md": page({ id: "rb-zebra", title: "[Zebra](../security/rotate-db-credentials.md)", owner_team: "platform" }),
+      "knowledge/runbooks/tiger.md": page({ id: "rb-tiger", title: "[Tiger] notes", owner_team: "platform" }),
+    });
+    const order = (r: Awaited<ReturnType<KnowledgeService["uiPages"]>>) => r.pages.map((p) => p.id).filter((id) => id === "rb-zebra" || id === "rb-tiger");
+    // Shown "[restricted page]", it comes before "[Tiger] notes"; as written, "[Zebra]…" after.
+    expect(order(await local().uiPages())).toEqual(["rb-zebra", "rb-tiger"]);
+    expect(order(await as("sam").uiPages())).toEqual(["rb-tiger", "rb-zebra"]);
+  });
+
+  it("filters by type, team, status and folder", async () => {
+    const s = local();
+    expect((await s.uiPages({ type: "policy" })).pages.every((p) => p.type === "policy")).toBe(true);
+    expect((await s.uiPages({ owner_team: "devex" })).pages.every((p) => p.owner_team === "devex")).toBe(true);
+    const repo = loadRepo(acme.root);
+    const overdue = repo.pages.filter((p) => p.acl === "internal" && p.status !== "deprecated" && pageStatus(p, repo, NOW).sla.state === "overdue").map((p) => p.id);
+    expect(overdue.length).toBeGreaterThan(0);
+    expect((await s.uiPages({ status: "overdue" })).pages.map((p) => p.id).sort()).toEqual(overdue.sort());
+    expect((await s.uiPages({ status: "draft" })).pages.every((p) => p.status === "draft")).toBe(true);
+    expect((await s.uiPages({ path: "services" })).pages.every((p) => p.path.startsWith("knowledge/services/"))).toBe(true);
+    expect((await s.uiPages({ path: "services/payments" })).pages.length).toBeGreaterThan(0);
+    // A folder of hidden pages answers as a missing one: empty.
+    expect(await s.uiPages({ path: "security" })).toMatchObject({ pages: [], total: 0 });
+    expect(await s.uiPages({ path: "nowhere" })).toMatchObject({ pages: [], total: 0 });
+    expect(await rejection(s.uiPages({ path: "../x" }))).toMatchObject({ code: "invalid" });
+    expect(await rejection(s.uiPages({ status: "stale" }))).toMatchObject({ code: "invalid", message: "unknown status `stale`" });
+  });
+
+  it("dates each page from git, sorts by it, and says why there are no dates outside git", async () => {
+    expect(await local().uiPages({ limit: 1 })).toMatchObject({ changed_why: "the served folder isn't a git checkout with commits" });
+    const g = gitAt(acme.root);
+    g.commit("2026-09-01");
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex" }, "# Titled\n\nchanged\n") });
+    g.commit("2026-10-05");
+    const r = await local().uiPages({ sort: "changed" });
+    expect(r.pages[0]).toMatchObject({ id: "rb-titled", changed: "2026-10-05" });
+    expect(r.pages[1]!.changed).toBe("2026-09-01");
+    expect(r).not.toHaveProperty("changed_why");
+    const due = (await local().uiPages({ sort: "due" })).pages.map((p) => p.due);
+    expect(due).toEqual([...due].sort((a, b) => (a === b ? 0 : a === null ? 1 : b === null ? -1 : a.localeCompare(b))));
+  });
+
+  it("taints with what it returns and no more", async () => {
+    const adr = as("sam");
+    await adr.uiPages({ type: "adr" });
+    expect(await rejection(adr.draftPage(DRAFT))).toBeUndefined();
+    const policies = as("sam");
+    await policies.uiPages({ type: "policy" });
+    expect(await rejection(policies.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+});
+
+describe("ui_backlinks: linked from", () => {
+  it("lists the visible pages linking to a page, internal and its own audience's first, the rest counted", async () => {
+    const repo = loadRepo(acme.root);
+    const deploy = repo.byId.get("rb-deploy-prod")!;
+    const linking = repo.pages.filter((p) => p !== deploy && p.links.some((l) => join("/", p.path, "..", l).slice(1).replace(/#.*/, "") === deploy.path));
+    const l = await local().uiBacklinks({ id: "rb-deploy-prod" });
+    expect(l.pages.map((p) => p.id).sort()).toEqual(linking.filter((p) => p.acl === "internal").map((p) => p.id).sort());
+    expect(l.others).toBe(0);
+    const s = await as("sam").uiBacklinks({ id: "rb-deploy-prod" });
+    expect(s.pages.map((p) => p.id)).not.toContain("sec-deploy-notes");
+    expect(s.others).toBe(1);
+    expect((await as("sam").uiBacklinks({ id: "rb-deploy-prod", all: true })).pages.map((p) => p.id)).toContain("sec-deploy-notes");
+  });
+
+  it("taints with what it lists: the default leaves a tab free to draft, all doesn't", async () => {
+    const s = as("sam");
+    await s.uiBacklinks({ id: "rb-deploy-prod" });
+    expect(await rejection(s.draftPage(DRAFT))).toBeUndefined();
+    const t = as("sam");
+    await t.uiBacklinks({ id: "rb-deploy-prod", all: true });
+    expect(await rejection(t.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+});
+
+describe("every id tool: a hidden id reads like one that isn't there", () => {
+  const tools: [string, (s: KnowledgeService) => Promise<unknown>][] = [
+    ["ui_backlinks", (s) => s.uiBacklinks({ id: "pol-secrets" })],
+    ["ui_history", (s) => s.uiHistory({ id: "pol-secrets" })],
+    ["ui_history with a commit", (s) => s.uiHistory({ id: "pol-secrets", commit: "a".repeat(40) })],
+    ["ui_history with a malformed commit", (s) => s.uiHistory({ id: "pol-secrets", commit: "abc" })],
+    ["ui_gone", (s) => s.uiGone({ id: "pol-secrets" })],
+    ["ui_sources", (s) => s.uiSources({ id: "pol-secrets" })],
+    ["ui_graph around", (s) => s.uiGraph({ around: "pol-secrets" })],
+  ];
+  it.each(tools)("%s", async (_name, call) => {
+    const hidden = await rejection(call(local()));
+    const missing = await rejection(call(local(without("knowledge/security/index.md"))));
+    expect(hidden).toMatchObject({ code: "not_found", message: "no page with id `pol-secrets`" });
+    expect({ code: hidden!.code, message: hidden!.message }).toEqual({ code: missing!.code, message: missing!.message });
+  });
+});
+
+describe("ui_graph around: a page and its neighbours", () => {
+  it("draws the page, the visible pages it links to and that link to it, and nothing hidden", async () => {
+    const g = await local().uiGraph({ around: "rb-deploy-prod" });
+    const ids = g.nodes.map((n) => n.id);
+    expect(ids).toContain("rb-deploy-prod");
+    expect(ids).toContain("rb-deploy-legacy"); // it links there
+    expect(ids).toContain("rb-rollback-deploy"); // it links here
+    expect(ids).not.toContain("sec-deploy-notes");
+    expect(ids.length).toBeLessThan((await local().uiGraph()).nodes.length);
+    for (const e of g.edges) expect(ids).toEqual(expect.arrayContaining([e.from, e.to]));
+    const s = as("sam");
+    expect((await s.uiGraph({ around: "rb-deploy-prod" })).nodes.map((n) => n.id)).toContain("sec-deploy-notes");
+    expect(taintOf(s)).toEqual(["security"]);
+  });
+});
+
+describe("titles: a listing taints with the teams a title it shows names", () => {
+  const listings: [string, (s: KnowledgeService) => Promise<unknown>][] = [
+    ["list", (s) => s.list({ path: "onboarding" })],
+    ["list by type", (s) => s.list({ type: "guide" })],
+    // Unfiltered ("Show N more"): with_acl leaves such a page out (its own test).
+    ["ui_tree", (s) => s.uiTree({ path: "onboarding" })],
+    ["ui_pages", (s) => s.uiPages({ type: "guide" })],
+    ["ui_graph", (s) => s.uiGraph({ owner_team: "devex" })],
+  ];
+  it.each(listings)("%s", async (_name, call) => {
+    const s = as("sam");
+    await call(s);
+    expect(taintOf(s)).toEqual(["security"]);
+    expect(await rejection(s.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+
+  it("stale and the overview's stale list, where the titled page is stale", async () => {
+    write(acme.root, { "knowledge/onboarding/titled.md": readFileSync(join(acme.root, "knowledge/onboarding/titled.md"), "utf8").replace("last_verified: 2026-10-20", "last_verified: 2025-01-01") });
+    for (const call of [(s: KnowledgeService) => s.stale({ owner_team: "devex" }), (s: KnowledgeService) => s.uiOverview({})]) {
+      const s = as("sam");
+      await call(s);
+      expect(taintOf(s)).toContain("security");
+    }
+  });
+
+  it("not where a response leaves the page out", async () => {
+    const s = as("sam");
+    await s.uiPages({ type: "adr" });
+    await s.uiOverview({ list_limit: 1 });
+    await s.uiTree({ path: "decisions" });
+    expect(taintOf(s)).toEqual([]);
+  });
+});
+
+describe("ui_overview: recently changed", () => {
+  function dated() {
+    const g = gitAt(acme.root);
+    g.commit("2026-09-01");
+    write(acme.root, { "knowledge/security/deploy-notes.md": `${readFileSync(join(acme.root, "knowledge/security/deploy-notes.md"), "utf8")}\nmore\n` });
+    g.commit("2026-10-10");
+    write(acme.root, { "knowledge/runbooks/flush-cdn-cache.md": `${readFileSync(join(acme.root, "knowledge/runbooks/flush-cdn-cache.md"), "utf8")}\nmore\n` });
+    g.commit("2026-10-01");
+    return g;
+  }
+
+  it("lists the newest internal pages, counts the team pages it left out, and all of them on asking", async () => {
+    dated();
+    const o = await as("sam").uiOverview({});
+    expect(o.recent![0]).toMatchObject({ id: "rb-flush-cdn", changed: "2026-10-01" });
+    expect(o.recent!.every((p) => !["sec-deploy-notes", "rb-rotate-keys", "pol-secrets"].includes(p.id))).toBe(true);
+    expect(o.recent).toHaveLength(10);
+    expect(o.recent_others).toBeGreaterThan(0);
+    const all = await as("sam").uiOverview({ recent_all: true });
+    expect(all.recent![0]).toMatchObject({ id: "sec-deploy-notes", changed: "2026-10-10" });
+    // Local mode sees no team page either way.
+    expect(JSON.stringify((await local().uiOverview({ recent_all: true })).recent)).not.toMatch(/sec-deploy-notes|rb-rotate-keys/);
+  });
+
+  it("leaves the landing page free to draft and edit; recent_all doesn't", async () => {
+    // The page whose title names a security page is among the newest: left out by the filter.
+    dated();
+    const s = as("sam");
+    await s.uiOverview({ list_limit: 20 });
+    expect(await rejection(s.draftPage(DRAFT))).toBeUndefined();
+    const t = as("sam");
+    await t.uiOverview({ list_limit: 20, recent_all: true });
+    expect(await rejection(t.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+
+  it("says why there's nothing outside git", async () => {
+    expect(await local().uiOverview({})).toMatchObject({ recent: [], recent_why: "the served folder isn't a git checkout with commits" });
+  });
+});
+
+describe("the editing case end to end", () => {
+  it("a tab that opened the overview, then the deploy runbook and its rail, can propose an edit to it", async () => {
+    const g = gitAt(acme.root);
+    g.commit("2026-09-01");
+    const s = as("sam");
+    await s.uiOverview({ list_limit: 20 });
+    await s.uiTree({ with_acl: "internal" });
+    await s.uiPage({ id: "rb-deploy-prod" });
+    await s.uiTree({ path: "runbooks", with_acl: "internal" });
+    await s.uiBacklinks({ id: "rb-deploy-prod" });
+    await s.uiHistory({ id: "rb-deploy-prod", limit: 5 });
+    await s.uiGone({ id: "rb-deploy-prod" });
+    await s.uiSources({ id: "rb-deploy-prod" });
+    expect(taintOf(s)).toEqual([]);
+    expect((await s.proposeEdit(EDIT)).pr_url).toMatch(/pull\/\d+$/);
+  });
+});
+
+describe("ui_gone", () => {
+  it("reports a deleted file named in the page as its reader sees it, and nothing a hidden link names", async () => {
+    write(acme.root, {
+      "knowledge/onboarding/titled.md": page(
+        { id: "rb-titled", title: "Titled", owner_team: "platform" },
+        "# Titled\n\nUses `src/payments/charge.ts`. See [the `src/payments/keys.ts` runbook](../security/rotate-db-credentials.md).\n",
+      ),
+    });
+    const g = gitAt(acme.root);
+    g.write({ "src/payments/charge.ts": "c", "src/payments/keys.ts": "k" });
+    g.commit("2026-09-01");
+    g.remove("src/payments/charge.ts", "src/payments/keys.ts");
+    const gone = g.commit("2026-10-01");
+    expect(await local().uiGone({ id: "rb-titled" })).toEqual({ checked: true, files: [{ path: "src/payments/charge.ts", removed: "2026-10-01", commit: gone.slice(0, 7) }], undated: false });
+    // sam sees the link, and so its file: a security page named it, so the tab is tainted.
+    const sam = as("sam");
+    const forSam = await sam.uiGone({ id: "rb-titled" });
+    expect(forSam.checked && forSam.files.map((f) => f.path)).toEqual(["src/payments/charge.ts", "src/payments/keys.ts"]);
+    expect(taintOf(sam)).toEqual(["security"]);
+  });
+
+  it("dates a reference by its line in the page's file, as freshness does", async () => {
+    const line = "Uses `src/payments/charge.ts`.";
+    const titled = (body: string) => ({ "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", owner_team: "platform" }, body) });
+    write(acme.root, titled(`# Titled\n\n${line}\n`));
+    const g = gitAt(acme.root);
+    g.write({ "src/payments/charge.ts": "c" });
+    g.commit("2026-09-01");
+    g.remove("src/payments/charge.ts");
+    const gone = g.commit("2026-10-01");
+    // The page's newest change came after the file went: only its line's date finds it.
+    write(acme.root, titled(`# Titled\n\nIntro.\n\n${line}\n`));
+    g.commit("2026-10-15");
+    expect(await local().uiGone({ id: "rb-titled" })).toEqual({ checked: true, files: [{ path: "src/payments/charge.ts", removed: "2026-10-01", commit: gone.slice(0, 7) }], undated: false });
+  });
+
+  it("says why it couldn't check outside git", async () => {
+    expect(await local().uiGone({ id: "rb-deploy-prod" })).toEqual({ checked: false, why: "the served folder isn't a git checkout with commits" });
+  });
+});
+
+describe("ui_sources", () => {
+  function withSources() {
+    const fake = new FakeSourceRepos();
+    fake.add("acme/payments", { id: 10 });
+    fake.add("acme/knowledge", { id: FAKE_REPO_ID });
+    const old = fake.commit("acme/payments", { "docs/a.md": "A", "docs/b.md": "B" });
+    fake.commit("acme/payments", { "docs/a.md": "A", "docs/b.md": "B2" });
+    fake.rename("acme/old-name", "acme/knowledge");
+    gh.sources = fake;
+    const sources = [
+      { repo: "acme/payments", path: "docs/a.md", commit: old },
+      { repo: "acme/payments", path: "docs/b.md", commit: old },
+      { repo: "acme/old-name", path: "knowledge/security/index.md", commit: old },
+    ];
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", sources }) });
+    return { fake, old };
+  }
+
+  it("in local mode, says it needs GitHub, with the count and no repository or path", async () => {
+    withSources();
+    const r = await local().uiSources({ id: "rb-titled" });
+    expect(r).toEqual({ checked: false, count: 3, problem: false, why: "reading sources needs GitHub mode, github.repo in .knowledge/config.yaml, and a token" });
+    expect(await local().uiSources({ id: "rb-deploy-prod" })).toEqual({ checked: true, sources: [], problem: false });
+  });
+
+  it("says each file's state, naming a repository and path only once it's confirmed as another repository", async () => {
+    const { old } = withSources();
+    const r = await as("sam").uiSources({ id: "rb-titled" });
+    expect(r.checked).toBe(true);
+    expect(r.sources).toEqual([
+      { repo: "acme/payments", path: "docs/a.md", commit: old.slice(0, 7), state: "unchanged" },
+      expect.objectContaining({ repo: "acme/payments", path: "docs/b.md", state: "changed", change: "modified" }),
+      { state: "unchecked", reason: "this is the knowledge repository itself" },
+    ]);
+    expect(JSON.stringify(r)).not.toMatch(/knowledge\/security|old-name|"title"/);
+  });
+
+  it("keeps reads per caller: a second look reads no commit or tree, another login reads its own, and a page's new sources miss", async () => {
+    const { fake, old } = withSources();
+    await as("sam").uiSources({ id: "rb-titled" });
+    const n = fake.requests.length;
+    await as("sam").uiSources({ id: "rb-titled" });
+    expect(fake.requests.slice(n).filter((q) => /\/git\/(commits|trees)\//.test(q))).toEqual([]);
+    const m = fake.requests.length;
+    await as("alice").uiSources({ id: "rb-titled" });
+    expect(fake.requests.slice(m).some((q) => /\/git\/commits\//.test(q))).toBe(true);
+    const third = fake.commit("acme/payments", { "docs/a.md": "A3", "docs/c.md": "C" });
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", sources: [{ repo: "acme/payments", path: "docs/c.md", commit: third }] }) });
+    const k = fake.requests.length;
+    const again = await as("sam").uiSources({ id: "rb-titled" });
+    // The head is kept for five minutes, so the state is as of then; the new pin is read now.
+    expect(again.sources).toEqual([expect.objectContaining({ repo: "acme/payments", path: "docs/c.md", commit: third.slice(0, 7) })]);
+    expect(fake.requests.slice(k).some((q) => q.includes(third))).toBe(true);
+    expect(old).not.toBe(third);
+  });
+
+  it("refuses without github.repo, and reports a malformed field by that fact alone", async () => {
+    withSources();
+    const plain = copyAcme();
+    others.push(plain.cleanup);
+    write(plain.root, { "knowledge/onboarding/titled.md": readFileSync(join(acme.root, "knowledge/onboarding/titled.md"), "utf8") });
+    // A GitHub identity, its client, and no github.repo to confirm a source against.
+    const noRepo = new KnowledgeService(plain.root, { get: async () => SAM, fresh: async () => SAM, github: new GitHubClient("sam", { fetch: gh.fetch }) }, () => NOW);
+    expect(await noRepo.uiSources({ id: "rb-titled" })).toMatchObject({ checked: false, count: 3 });
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", sources: "acme/payments" }) });
+    expect(await as("sam").uiSources({ id: "rb-titled" })).toEqual({ checked: true, sources: [], problem: true });
+  });
+
+  it("answers from one look: a page hidden while GitHub is read is not found", async () => {
+    withSources();
+    let open!: () => void;
+    let started!: () => void;
+    const gate = new Promise<void>((r) => (open = r));
+    const began = new Promise<void>((r) => (started = r));
+    let paused = false;
+    const slow: typeof gh.fetch = async (url, init) => {
+      if (!paused && String(url).includes("acme/payments")) {
+        paused = true;
+        started();
+        await gate;
+      }
+      return gh.fetch(url, init);
+    };
+    const s = as("alice", acme.root, slow);
+    const call = rejection(s.uiSources({ id: "rb-titled" }));
+    // Held at GitHub, after the first look at the page: the change lands between the looks.
+    await began;
+    write(acme.root, { "knowledge/onboarding/titled.md": readFileSync(join(acme.root, "knowledge/onboarding/titled.md"), "utf8").replace("owner_team: devex", "owner_team: devex\nacl: security") });
+    s.invalidate();
+    open();
+    expect(await call).toMatchObject({ code: "not_found", message: "no page with id `rb-titled`" });
+  });
+});
+
+/** A runner that holds its first call until `open`: a reload can happen meanwhile. */
+function pausing(): { git: GitRunner; open: () => void; started: Promise<void> } {
+  let open!: () => void;
+  let started!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  const began = new Promise<void>((r) => (started = r));
+  let first = true;
+  const hold = async () => {
+    if (!first) return;
+    first = false;
+    started();
+    await gate;
+  };
+  return {
+    git: { run: async (cwd, args, opts) => (await hold(), GIT.run(cwd, args, opts)), lines: async (cwd, args, on, sep) => (await hold(), GIT.lines(cwd, args, on, sep)) },
+    open,
+    started: began,
+  };
+}
+
+describe("ui_history and mirrored pages", () => {
+  it("taints a shown side with a team only a mirrored page it links to is for", async () => {
+    const LEGAL = mirrorPage("LEG", "800", "Legal hold procedure", "Hold everything.", { acl: "legal", owner_team: "legal" });
+    await writeMirror(acme.root, { LEG: [LEGAL] });
+    serveMirror(acme.root);
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex" }, `# Titled\n\nSee [the legal hold](${LEGAL.url}).\n`) });
+    const g = gitAt(acme.root);
+    const c = g.commit("2026-08-01");
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex" }, "# Titled\n\nNothing now.\n") });
+    g.commit("2026-09-01");
+    const LEE: Identity = { mode: "github", login: "lee", teams: new Set(["legal"]), repoAccess: true, canWrite: true };
+    const s = new KnowledgeService(acme.root, fixedIdentity(LEE), () => NOW);
+    const change = (await s.uiHistory({ id: "rb-titled", commit: c })) as unknown as { after: { body: string } };
+    expect(change.after.body).toContain("the legal hold");
+    expect(taintOf(s)).toEqual(["legal"]);
+    expect((await local().uiHistory({ id: "rb-titled", commit: c }) as unknown as { after: { body: string } }).after.body).not.toContain("the legal hold");
+  });
+});
+
+describe("ui_gone and ui_history answer under the policy in force when they answer", () => {
+  it.each([
+    ["ui_gone", (s: KnowledgeService) => s.uiGone({ id: "rb-titled" })],
+    ["ui_history", (s: KnowledgeService) => s.uiHistory({ id: "rb-titled" })],
+  ])("%s: a policy that refuses read while git is read refuses the call", async (_name, call) => {
+    gitAt(acme.root).commit("2026-09-01");
+    const s = local();
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = rejection(call(s));
+    await p.started;
+    const cfg = join(acme.root, ".knowledge/config.yaml");
+    writeFileSync(cfg, `${readFileSync(cfg, "utf8")}\npolicy:\n  tools:\n    read: { teams: [] }\n`);
+    s.invalidate();
+    p.open();
+    expect(await pending).toMatchObject({ code: "forbidden" });
+  });
+});
+
+describe("ui_pages and ui_overview answer under the policy in force when they answer", () => {
+  it.each([
+    ["ui_pages", (s: KnowledgeService) => s.uiPages({})],
+    ["ui_overview", (s: KnowledgeService) => s.uiOverview({})],
+  ])("%s: a policy that refuses list while git is read refuses the call", async (_name, call) => {
+    gitAt(acme.root).commit("2026-09-01");
+    const s = local();
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = rejection(call(s));
+    await p.started;
+    const cfg = join(acme.root, ".knowledge/config.yaml");
+    writeFileSync(cfg, `${readFileSync(cfg, "utf8")}\npolicy:\n  tools:\n    list: { teams: [] }\n`);
+    s.invalidate();
+    p.open();
+    expect(await pending).toMatchObject({ code: "forbidden" });
+  });
+});
+
+describe("ui_history with a commit answers its refusals after its last await", () => {
+  it("a policy that refuses read while git is read refuses, whatever the commit", async () => {
+    gitAt(acme.root).commit("2026-09-01");
+    const s = local();
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = rejection(s.uiHistory({ id: "rb-titled", commit: "c".repeat(40) }));
+    await p.started;
+    const cfg = join(acme.root, ".knowledge/config.yaml");
+    writeFileSync(cfg, `${readFileSync(cfg, "utf8")}\npolicy:\n  tools:\n    read: { teams: [] }\n`);
+    s.invalidate();
+    p.open();
+    expect(await pending).toMatchObject({ code: "forbidden" });
+  });
+
+  it("a page hidden while git is read is not found, as an unknown id, whatever the commit", async () => {
+    gitAt(acme.root).commit("2026-09-01");
+    const s = local();
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = rejection(s.uiHistory({ id: "rb-titled", commit: "c".repeat(40) }));
+    await p.started;
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", acl: "security" }) });
+    s.invalidate();
+    p.open();
+    expect(await pending).toMatchObject({ code: "not_found", message: "no page with id `rb-titled`" });
+  });
+});
+
+describe("ui_pages and ui_overview choose their pages after their last await", () => {
+  it.each([
+    ["ui_pages", (s: KnowledgeService) => s.uiPages({ type: "guide" }).then((r) => JSON.stringify(r))],
+    ["ui_overview", (s: KnowledgeService) => s.uiOverview({}).then((r) => JSON.stringify(r))],
+  ])("%s: a page hidden while git is read isn't listed", async (_name, call) => {
+    // Stale, so the overview would list it.
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", last_verified: "2025-01-01" }) });
+    gitAt(acme.root).commit("2026-09-01");
+    expect(await call(local())).toContain("rb-titled");
+    const s = local();
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = call(s);
+    await p.started;
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", last_verified: "2025-01-01", acl: "security" }) });
+    s.invalidate();
+    p.open();
+    expect(await pending).not.toContain("rb-titled");
+  });
+});
+
+describe("ui_gone and ui_history answer from one look", () => {
+  it.each([
+    ["ui_gone", (s: KnowledgeService) => s.uiGone({ id: "rb-titled" })],
+    ["ui_history", (s: KnowledgeService) => s.uiHistory({ id: "rb-titled" })],
+  ])("%s: a page hidden while git is read is not found", async (_name, call) => {
+    gitAt(acme.root).commit("2026-09-01");
+    const s = local();
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = rejection(call(s));
+    await p.started;
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", acl: "security" }) });
+    s.invalidate();
+    p.open();
+    expect(await pending).toMatchObject({ code: "not_found", message: "no page with id `rb-titled`" });
+  });
+});

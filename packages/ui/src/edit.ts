@@ -19,6 +19,8 @@ export {
   TOO_SHORT,
   UNANCHORED,
 } from "./edits.js";
-export { ALREADY_HINT, CONFLICT_HINT, EditPage, FIELDS_HINT, TWICE_HINT } from "./components/edit.js";
+export { ALREADY_HINT, CONFLICT_HINT, EditPage, FIELDS_HINT, type PagePr, type PagePrs, TWICE_HINT } from "./components/edit.js";
 export { type Details, DetailsForm, detailProblems, detailsOf, fieldChanges } from "./components/details.js";
 export { type LoadEditor, MarkdownEditor } from "./components/editor.js";
+export { applyFormat, type FormatOp } from "./format.js";
+export { type LinkTarget, linkMarkdown, newPagePath, relativeLink } from "./page-links.js";

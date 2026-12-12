@@ -1,5 +1,8 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent } from "preact";
+import { PAGE_TEMPLATES } from "../../../../src/core/templates.js";
+import { DRAFT_PREFIX, type DraftStore, DraftKeeper, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
+import { DocsworthError } from "../client.js";
 import type { Capabilities, DraftResult, PageType, WriteResult } from "../types.js";
 import { ErrorNotice } from "./basics.js";
 
@@ -14,6 +17,20 @@ export interface DraftInput {
   source_url?: string;
   reason: string;
 }
+
+const FIELDS = ["title", "owner_team", "acl", "dir", "description", "body", "source_url", "reason"] as const;
+/** A kept draft over a fresh form: its text fields, and its type if it's one Capture offers. */
+function restored(fresh: DraftInput, kept: Partial<Record<keyof DraftInput, unknown>>): DraftInput {
+  const out: DraftInput = { ...fresh };
+  for (const k of FIELDS) if (typeof kept[k] === "string") out[k] = kept[k] as string;
+  if (typeof kept.type === "string" && Object.hasOwn(PAGE_TEMPLATES, kept.type)) out.type = kept.type as DraftInput["type"];
+  return out;
+}
+
+/** Each type's template: a body that's still one of these hasn't been written yet. */
+const TEMPLATES: ReadonlySet<string> = new Set(Object.values(PAGE_TEMPLATES));
+/** The body for `type`: its template, unless something of the person's is there already. */
+const bodyFor = (type: DraftInput["type"], body: string) => (!body.trim() || TEMPLATES.has(body) ? PAGE_TEMPLATES[type] : body);
 
 const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "page";
 const PREFIX: Record<DraftInput["type"], string> = { runbook: "rb", service: "svc", guide: "guide", policy: "pol" };
@@ -42,10 +59,15 @@ function Field(props: { label: string; hint?: string; children: ComponentChildre
 export function PrDone({ result, what }: { result: WriteResult; what: string }) {
   return (
     <div class="dw-note" role="status">
-      {what}:{" "}
+      {result.updated ? "Added to your " : `${what}: `}
       <a href={result.pr_url} target="_blank" rel="noopener noreferrer">
         PR #{result.pr_number}
       </a>
+      {result.moved && (
+        <>
+          , moving the page to <code>{result.moved.to}</code>
+        </>
+      )}
       . Its owners review it there; nothing changes until they merge it.
     </div>
   );
@@ -61,10 +83,84 @@ export function CaptureForm(props: {
   teams: string[];
   initial?: Partial<DraftInput>;
   onSubmit: (input: DraftInput) => Promise<DraftResult>;
-  bodyEditor?: (body: string, setBody: (body: string) => void) => ComponentChildren;
+  /**
+   * The body's editor, given the body, a way to set it, the rest of the form (where the page will
+   * land), and a count that goes up each time the form itself replaces the body (a template, a
+   * restored draft, Cancel), for an editor that reads its text once.
+   */
+  bodyEditor?: (body: string, setBody: (body: string) => void, input: DraftInput, replaced: number) => ComponentChildren;
+  /** Where an unsent page is kept so a reload doesn't lose it (the web app's: this tab's session storage). */
+  drafts?: DraftStore | null;
+  /** Cancel: the form is emptied and its draft dropped, then this (the web app leaves the screen). */
+  onCancel?: () => void;
+  /**
+   * With `drafts`: the MCP session this tab is in, null until a call has been answered in one. A
+   * draft kept in another session is only offered to discard (it holds none of that one's taint),
+   * and none is offered, or kept, before the session is known.
+   */
+  session?: string | null;
+  /** Whether the form holds writing a reload would lose (the web app keeps its session alive then). */
+  onWritten?: (written: boolean) => void;
 }) {
   const { caps, teams } = props;
-  const [v, setV] = useState<DraftInput>({ type: "runbook", title: "", owner_team: teams[0] ?? "", body: "", reason: "", acl: "internal", ...props.initial });
+  // An empty body starts as the type's template (core's, which lints clean where the page lands).
+  const fresh = (): DraftInput => {
+    const start: DraftInput = { type: "runbook", title: "", owner_team: teams[0] ?? "", body: "", reason: "", acl: "internal", ...props.initial };
+    return { ...start, body: bodyFor(start.type, start.body) };
+  };
+  const [v, setV] = useState<DraftInput>(fresh);
+  // Each time the form replaces the body itself, rather than the person typing it.
+  const [replaced, setReplaced] = useState(0);
+  const replace = (next: DraftInput | ((cur: DraftInput) => DraftInput)) => {
+    setV(next);
+    setReplaced((n) => n + 1);
+  };
+  // The draft: offered back on return, kept while anything's written, gone once the PR opens
+  // or the person cancels. Nothing here writes over one that's still on offer.
+  const session = props.session ?? null;
+  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<{ input: DraftInput; session: string | null }>(props.drafts, `${DRAFT_PREFIX}capture`) : null));
+  const [offer, setOffer] = useState<Kept<{ input: DraftInput; session: string | null }> | null>(() => {
+    const d = keeper?.read() ?? null;
+    return d && d.input && typeof d.input === "object" && typeof d.input.body === "string" ? d : null;
+  });
+  const restorable = offer !== null && session !== null && offer.session === session;
+  // Only the person's own writing declines an offer, never the form filling itself in (its
+  // owner, once the capabilities arrive).
+  const wrote = useRef(false);
+  const written =
+    ["title", "description", "source_url", "dir", "reason"].some((k) => Boolean((v[k as keyof DraftInput] as string | undefined)?.trim())) ||
+    (Boolean(v.body.trim()) && !TEMPLATES.has(v.body)) ||
+    (v.acl ?? "internal") !== "internal";
+  useEffect(() => props.onWritten?.(written), [written]);
+  // What the last PR opened from: kept no more, though the form still shows it. What's written
+  // after it (a second page) is kept as the first was.
+  const [sent, setSent] = useState<string | null>(null);
+  // Writing instead of answering an offer declines it: the new writing is kept.
+  useEffect(() => {
+    if (!keeper) return;
+    if (offer) {
+      // Nothing written over it until the person answers it, or writes while it's on screen.
+      if (session === null || !wrote.current) return;
+      keeper.clear();
+      setOffer(null);
+      return;
+    }
+    if (session === null) return; // kept once the session is known, with it
+    if (written && JSON.stringify(v) !== sent) keeper.save({ input: v, session });
+    else keeper.clear();
+  }, [JSON.stringify(v), offer, sent, session]);
+  // What leaving keeps: the form as it is now, unless an offer is still unanswered.
+  const latest = useRef<{ input: DraftInput; session: string | null } | null>(null);
+  latest.current = offer || session === null || !written || JSON.stringify(v) === sent ? null : { input: v, session };
+  useEffect(() => {
+    if (!keeper) return;
+    const flush = () => keeper.flush();
+    addEventListener("pagehide", flush);
+    return () => {
+      removeEventListener("pagehide", flush);
+      keeper.retire(latest.current);
+    };
+  }, []);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [done, setDone] = useState<DraftResult | null>(null);
@@ -73,7 +169,12 @@ export function CaptureForm(props: {
   useEffect(() => {
     if (!v.owner_team && teams[0]) setV((cur) => ({ ...cur, owner_team: teams[0]! }));
   }, [teams.join(",")]);
-  const set = (k: keyof DraftInput) => (e: TargetedEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => setV({ ...v, [k]: e.currentTarget.value });
+  // From the form as it is now, not as this render saw it: two inputs before a render keep both.
+  const set = (k: keyof DraftInput) => (e: TargetedEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
+    const value = e.currentTarget.value;
+    if (session !== null) wrote.current = true; // writing declines only an offer that's on screen
+    setV((cur) => ({ ...cur, [k]: value }));
+  };
   const ready = !blocked && v.title.trim() && v.owner_team && v.body.trim() && v.reason.trim();
 
   const submit = async (e: TargetedEvent<HTMLFormElement>) => {
@@ -81,16 +182,39 @@ export function CaptureForm(props: {
     if (!ready || busy) return;
     setBusy(true);
     setError(null);
+    // What's being sent stays kept until the PR opens, in case it doesn't: as it is now, which an
+    // effect may not have saved yet.
+    if (latest.current) keeper?.save(latest.current);
+    keeper?.flush();
+    keeper?.suspend();
+    const sending = JSON.stringify(v);
     try {
       const input: DraftInput = { ...v, title: v.title.trim(), reason: v.reason.trim() };
       for (const k of ["dir", "description", "source_url"] as const) if (!input[k]?.trim()) delete input[k];
       if (input.acl === "internal") delete input.acl;
-      setDone(await props.onSubmit(input));
+      const result = await props.onSubmit(input);
+      // Opened: that draft goes, and keeping starts again for whatever's written next. What the
+      // screen last showed was what was sent: leaving now (the cleanup may run after this) keeps none of it.
+      latest.current = null;
+      keeper?.clear();
+      keeper?.resume();
+      setSent(sending);
+      setDone(result);
     } catch (err) {
+      keeper?.resume();
+      if (latest.current) keeper?.save(latest.current);
       setError(err);
     } finally {
       setBusy(false);
     }
+  };
+  const cancel = () => {
+    // Nothing of this form is kept, even if leaving (onCancel) comes before it shows empty.
+    latest.current = null;
+    keeper?.clear();
+    setOffer(null);
+    replace(fresh());
+    props.onCancel?.();
   };
 
   const preview = [
@@ -111,9 +235,44 @@ export function CaptureForm(props: {
   return (
     <form class="dw-form" onSubmit={submit}>
       {blocked && <div class="dw-note">Drafting is off here: {blocked}.</div>}
+      {offer && (restorable || session !== null) && (
+        <div class="dw-note dw-draft" role="status">
+          {restorable
+            ? `You were writing a page here at ${keptAt(offer.saved)} and didn't open a PR. Restore it, or discard it; writing here instead discards it. `
+            : `You were writing a page here at ${keptAt(offer.saved)}, but this tab's session with the server has ended since, so it can't be restored here; writing here discards it. `}
+          {restorable && (
+            <button
+              type="button"
+              onClick={() => {
+                replace(restored(fresh(), offer.input));
+                setOffer(null);
+              }}
+            >
+              Restore it
+            </button>
+          )}{" "}
+          <button
+            type="button"
+            class="secondary"
+            onClick={() => {
+              keeper?.clear();
+              setOffer(null);
+            }}
+          >
+            Discard it
+          </button>
+        </div>
+      )}
       <div class="dw-row">
         <Field label="Type">
-          <select value={v.type} onChange={set("type")}>
+          <select
+            value={v.type}
+            onChange={(e) => {
+              const type = e.currentTarget.value as DraftInput["type"];
+              if (session !== null) wrote.current = true;
+              replace((cur) => ({ ...cur, type, body: bodyFor(type, cur.body) }));
+            }}
+          >
             {(["runbook", "service", "guide", "policy"] as const).map((t) => (
               <option value={t} key={t}>
                 {t}
@@ -146,12 +305,28 @@ export function CaptureForm(props: {
           <span>
             Body<span class="dw-muted"> · markdown</span>
           </span>
-          {props.bodyEditor(v.body, (body) => setV((cur) => ({ ...cur, body })))}
+          {props.bodyEditor(
+            v.body,
+            (body) => {
+              // The editor reports the form's own replacements too: only a different body is the person's.
+              setV((cur) => {
+                if (cur.body !== body && session !== null) wrote.current = true;
+                return { ...cur, body };
+              });
+            },
+            v,
+            replaced,
+          )}
         </div>
       ) : (
         <Field label="Body" hint="markdown">
           <textarea value={v.body} onInput={set("body")} required />
         </Field>
+      )}
+      {TEMPLATES.has(v.body) && (
+        <div class="dw-hint" role="note">
+          The body is still the {v.type} template: replace each section's prompt, and delete the sections that don't apply.
+        </div>
       )}
       <div class="dw-row">
         <Field label="Source" hint="optional link">
@@ -173,11 +348,17 @@ export function CaptureForm(props: {
         whatever its audience. The page is a draft, so agents won't cite it until its owners make it canonical.
       </div>
       {error ? <ErrorNotice error={error} /> : null}
+      {error instanceof DocsworthError && error.code === "session_expired" && <div class="dw-note">{SESSION_ENDED_HINT}</div>}
       {done && <PrDone result={done} what={`Drafted ${done.id}`} />}
-      <div>
+      <div class="dw-actions">
         <button type="submit" disabled={!ready || busy}>
           {busy ? "Opening the PR…" : "Open a draft PR"}
         </button>
+        {props.onCancel && (
+          <button type="button" class="secondary" disabled={busy} onClick={cancel}>
+            Cancel
+          </button>
+        )}
       </div>
     </form>
   );

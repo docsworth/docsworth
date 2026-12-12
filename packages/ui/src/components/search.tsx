@@ -1,0 +1,246 @@
+import type { ComponentChildren } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
+import { hashFor } from "../headings.js";
+import { pageRoute } from "../markdown.js";
+import { headingIdFor, usableMarks } from "../search.js";
+import type { PageType, UiSearchResponse, UiSearchResult } from "../types.js";
+import { ErrorNotice, Link, type Navigate, PageMeta } from "./basics.js";
+
+// The web app's search page: people's search (`ui_search`) as the person types, with filters held
+// in the URL, matched words marked, each result linked to the heading it matched under, and more
+// than one page of results. Page text reaches the screen only as text nodes.
+
+/**
+ * `text` with the ranges in `marks` wrapped in `<mark>`, every piece a text node. Ranges the text
+ * can't be cut at (usableMarks) mark nothing: the text shows plain.
+ */
+export function Highlighted({ text, marks }: { text: string; marks?: unknown }) {
+  const ranges = usableMarks(text, marks);
+  if (ranges.length === 0) return <>{text}</>;
+  const out: ComponentChildren[] = [];
+  let at = 0;
+  ranges.forEach(([start, end], i) => {
+    if (start > at) out.push(text.slice(at, start));
+    out.push(<mark key={i}>{text.slice(start, end)}</mark>);
+    at = end;
+  });
+  if (at < text.length) out.push(text.slice(at));
+  return <>{out}</>;
+}
+
+/** What the search page is asked for: in its URL, `/search?q=…&type=…&team=…&stale=1`. */
+export interface SearchParams {
+  q: string;
+  type: PageType | "";
+  team: string;
+  stale: boolean;
+}
+
+export const PAGE_TYPES: readonly PageType[] = ["runbook", "guide", "service", "policy", "adr"];
+
+/** The search page's address for `p`, only what's set. */
+export function searchHref(p: SearchParams): string {
+  const u = new URLSearchParams();
+  if (p.q) u.set("q", p.q);
+  if (p.type) u.set("type", p.type);
+  if (p.team) u.set("team", p.team);
+  if (p.stale) u.set("stale", "1");
+  const s = u.toString();
+  return s ? `/search?${s}` : "/search";
+}
+
+/** A search page's parameters from its URL's query string. */
+export function searchParams(search: string): SearchParams {
+  const u = new URLSearchParams(search);
+  const type = u.get("type") ?? "";
+  return { q: u.get("q") ?? "", type: (PAGE_TYPES as readonly string[]).includes(type) ? (type as PageType) : "", team: u.get("team") ?? "", stale: u.get("stale") === "1" };
+}
+
+/** Where a result goes: its page, at the heading it matched under when it has one the app can name. */
+export function resultHref(r: Pick<UiSearchResult, "id" | "heading">): string {
+  const id = r.heading ? headingIdFor(r.heading) : null;
+  return pageRoute(r.id) + ((id !== null && hashFor(id)) || "");
+}
+
+type Shown = { gen: number; results: UiSearchResult[]; excluded: UiSearchResponse["excluded"]; total: number; next?: number; staleDenied: boolean };
+
+/**
+ * The search page. `params` are read once, when it mounts (the app remounts it for Back, Forward
+ * and a new search); after that what's typed and chosen is its own, written to the URL with
+ * `replace`, so an answer never rewrites what's being typed. Each request carries a generation;
+ * an answer, or a "More", from an older one is dropped.
+ */
+export function SearchPage(props: {
+  params: SearchParams;
+  teams: readonly string[];
+  search: (args: Record<string, unknown>) => Promise<UiSearchResponse>;
+  navigate: Navigate;
+  replace: (href: string) => void;
+  pageSize?: number;
+  debounceMs?: number;
+}) {
+  const pageSize = props.pageSize ?? 25;
+  const [p, setP] = useState<SearchParams>(props.params);
+  const [shown, setShown] = useState<Shown | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const gen = useRef(0);
+  const first = useRef(true);
+  const replace = useRef(props.replace);
+  replace.current = props.replace;
+
+  const argsFor = (offset: number) => ({
+    query: p.q,
+    ...(p.type ? { type: p.type } : {}),
+    ...(p.team ? { owner_team: p.team } : {}),
+    ...(p.stale ? { include_stale: true } : {}),
+    limit: pageSize,
+    offset,
+  });
+
+  useEffect(() => {
+    const mine = ++gen.current;
+    // The first search, from the URL, runs at once; each change after it waits for a pause.
+    const wait = first.current ? 0 : (props.debounceMs ?? 250);
+    first.current = false;
+    const timer = setTimeout(() => {
+      if (mine !== gen.current) return;
+      replace.current(searchHref(p));
+      setError(null);
+      if (!p.q.trim()) {
+        setShown(null);
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      props.search(argsFor(0)).then(
+        (r) => {
+          if (mine !== gen.current) return;
+          setShown({ gen: mine, results: r.results, excluded: r.excluded, total: r.total, next: r.next_offset, staleDenied: Boolean(r.stale_denied) });
+          setLoading(false);
+        },
+        (e: unknown) => {
+          if (mine !== gen.current) return;
+          setError(e);
+          setLoading(false);
+        },
+      );
+    }, wait);
+    return () => clearTimeout(timer);
+  }, [p.q, p.type, p.team, p.stale]);
+
+  const more = () => {
+    // Nothing to add to once a newer search is on its way.
+    if (!shown || shown.next === undefined || shown.gen !== gen.current) return;
+    const mine = shown.gen;
+    setLoading(true);
+    props.search(argsFor(shown.next)).then(
+      (r) => {
+        if (mine !== gen.current) return;
+        setShown((s) => {
+          if (!s || s.gen !== mine) return s;
+          const have = new Set(s.results.map((x) => x.id));
+          return { ...s, results: [...s.results, ...r.results.filter((x) => !have.has(x.id))], total: r.total, next: r.next_offset };
+        });
+        setLoading(false);
+      },
+      (e: unknown) => {
+        if (mine !== gen.current) return;
+        setError(e);
+        setLoading(false);
+      },
+    );
+  };
+
+  const set = <K extends keyof SearchParams>(k: K, v: SearchParams[K]) => setP((was) => ({ ...was, [k]: v }));
+  const staleDenied = shown?.staleDenied ?? false;
+  return (
+    <>
+      <h1>Search</h1>
+      <form class="dw-search dw-search-live" role="search" onSubmit={(e) => e.preventDefault()}>
+        <input type="search" value={p.q} placeholder="Search the knowledge base" aria-label="Search" autoFocus onInput={(e) => set("q", e.currentTarget.value)} />
+        <div class="dw-filters">
+          <select aria-label="Type" value={p.type} onChange={(e) => set("type", e.currentTarget.value as SearchParams["type"])}>
+            <option value="">All types</option>
+            {PAGE_TYPES.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+          <select aria-label="Team" value={p.team} onChange={(e) => set("team", e.currentTarget.value)}>
+            <option value="">All teams</option>
+            {[...new Set([...props.teams, ...(p.team ? [p.team] : [])])].map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+          <label title={staleDenied ? "The policy keeps drafts and pages past review out of search" : undefined}>
+            <input type="checkbox" checked={p.stale && !staleDenied} disabled={staleDenied} onChange={(e) => set("stale", e.currentTarget.checked)} /> Include drafts and pages past
+            review
+          </label>
+        </div>
+      </form>
+      {error ? <ErrorNotice error={error} /> : null}
+      {!p.q.trim() ? (
+        <p class="dw-muted">
+          Results come as you type: the last word is completed, one typo in a longer word is forgiven, and "quoted words" must stand together. Agents search the same pages
+          without these.
+        </p>
+      ) : shown ? (
+        <Results shown={shown} navigate={props.navigate} loading={loading} onMore={more} />
+      ) : (
+        <p class="dw-muted">Searching…</p>
+      )}
+    </>
+  );
+}
+
+function Results({ shown, navigate, loading, onMore }: { shown: Shown; navigate: Navigate; loading: boolean; onMore: () => void }) {
+  const { results, excluded, total } = shown;
+  return (
+    <div aria-busy={loading}>
+      <p class="dw-muted" aria-live="polite">
+        {total === 0 ? "No page matched." : total === 1 ? "1 page matched." : results.length < total ? `${results.length} of ${total} pages.` : `${total} pages matched.`}
+      </p>
+      {results.length > 0 && (
+        <ul class="dw-results">
+          {results.map((r) => (
+            <li class="dw-result" key={r.id}>
+              <h3>
+                <Link href={resultHref(r)} navigate={navigate}>
+                  <Highlighted text={r.title} marks={r.marks?.title} />
+                </Link>
+              </h3>
+              <PageMeta page={r} navigate={navigate} />
+              {r.section && r.section.length > 0 && <div class="dw-section">In {r.section.map((h) => h.replace(/\s+/g, " ")).join(" \u203a ")}</div>}
+              {r.gate && <div class="dw-section">Agents won't cite this page: {r.gate}.</div>}
+              <p>
+                <Highlighted text={r.snippet} marks={r.marks?.snippet} />
+              </p>
+            </li>
+          ))}
+        </ul>
+      )}
+      {shown.next !== undefined && (
+        <button type="button" class="secondary dw-more" disabled={loading} onClick={onMore}>
+          More results
+        </button>
+      )}
+      {excluded.length > 0 && (
+        <section aria-label="Excluded">
+          <h2>Matched, but not citable</h2>
+          {excluded.map((x) => (
+            <div class="dw-excluded" key={x.id}>
+              <Link href={pageRoute(x.id)} navigate={navigate}>
+                <Highlighted text={x.title} marks={x.marks?.title} />
+              </Link>{" "}
+              <span class="dw-muted">· {x.reason}</span>
+            </div>
+          ))}
+        </section>
+      )}
+    </div>
+  );
+}

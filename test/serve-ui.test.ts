@@ -15,12 +15,15 @@ import { createMcpServer } from "../src/core/mcp/server.js";
 import { loadRepo } from "../src/core/repo.js";
 import { type ServeOptions, startServer } from "../src/core/serve/server.js";
 import { KnowledgeService } from "../src/core/service.js";
+import { toolSpec } from "../src/core/tool-registry.js";
 import { computeSla } from "../src/core/sla.js";
 import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
 
 const TOKEN = "u".repeat(43);
-const UI_TOOLS = ["ui_capabilities", "ui_graph", "ui_overview", "ui_page"];
+const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_capabilities", "ui_gone", "ui_graph", "ui_history", "ui_link_targets", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_search", "ui_sources", "ui_tree"];
+/** The web app's views that answer to `read`, not `list`: a page's own. */
+const UI_READ_TOOLS = ["ui_attachment", "ui_gone", "ui_history", "ui_page", "ui_page_prs", "ui_pr_page", "ui_sources"];
 const STDIO_TOOLS = ["check_pr", "draft_page", "list", "propose_edit", "read", "search", "stale", "verify"];
 
 class MemorySink implements AuditSink {
@@ -104,8 +107,12 @@ describe("ui tools: the HTTP surface and its policy (R4)", () => {
     const { client, call } = await httpClient(s.port);
     const names = async () => (await client.listTools()).tools.map((t) => t.name);
     expect(await names()).not.toEqual(expect.arrayContaining(["list"]));
-    for (const ui of UI_TOOLS.filter((t) => t !== "ui_page")) expect(await names()).not.toContain(ui);
-    expect(await names()).toContain("ui_page"); // it answers to read
+    for (const ui of UI_TOOLS.filter((t) => !UI_READ_TOOLS.includes(t) && t !== "ui_search")) expect(await names()).not.toContain(ui);
+    for (const ui of UI_READ_TOOLS) expect(await names()).toContain(ui); // they answer to read: ui_page, ui_page_prs, a page's history, gone files and sources, its attachments and the caller's PR's version
+    expect(await names()).toContain("ui_search"); // and it to search
+    // Each view by the policy it answers to: `list`'s drop out; `read`'s and `search`'s stay.
+    for (const ui of UI_TOOLS) expect(await names()).toEqual(toolSpec(ui)!.policy === "list" ? expect.not.arrayContaining([ui]) : expect.arrayContaining([ui]));
+    expect(UI_TOOLS.filter((t) => toolSpec(t)!.policy === "read")).toEqual(UI_READ_TOOLS);
     // A disabled tool is refused by the SDK before any handler runs.
     expect((await call("ui_graph")).isError).toBe(true);
 

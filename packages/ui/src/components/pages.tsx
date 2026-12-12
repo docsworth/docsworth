@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent, TargetedMouseEvent } from "preact";
+import { downloadAttachment, drawAttachments, type LoadAttachment } from "../attachments.js";
 import { hashTarget, type Target, titleLine } from "../headings.js";
 import { renderMarkdown } from "../markdown.js";
 import { type AnyPage, isMirror, type ReadResponse, type SearchResponse } from "../types.js";
@@ -134,6 +135,59 @@ function scrollToFragment(root: HTMLElement, fragment: string, focus: boolean, s
   }
 }
 
+/** A heading of the rendered page, for its contents: the id without `dw-h-`, its text, and its level. */
+export interface PageHeading {
+  id: string;
+  text: string;
+  level: 2 | 3;
+}
+
+/** The rendered page's h2 and h3 with ids, read as text (never HTML). */
+export function headingsIn(root: HTMLElement): PageHeading[] {
+  return [...root.querySelectorAll<HTMLElement>("h2[id], h3[id]")]
+    .filter((h) => h.id.startsWith("dw-h-"))
+    .map((h) => ({ id: h.id.slice(5), text: (h.textContent ?? "").trim(), level: h.tagName === "H2" ? 2 : 3 }));
+}
+
+/**
+ * The page view's tools, added to the rendered page: a copy button on each code block, and an
+ * "Edit section" link beside each h2 and h3 to `sectionEdit(heading id)`. Both are labelled by
+ * `aria-label` and drawn by CSS, so the code's and the heading's text stay as they are.
+ */
+function addTools(root: HTMLElement, sectionEdit: ((id: string) => string | null) | undefined): void {
+  for (const pre of root.querySelectorAll("pre")) {
+    if (pre.querySelector(":scope > .dw-copy")) continue;
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.className = "dw-copy";
+    copy.setAttribute("aria-label", "Copy code");
+    pre.prepend(copy);
+  }
+  if (!sectionEdit) return;
+  for (const h of root.querySelectorAll<HTMLElement>("h2[id], h3[id]")) {
+    if (!h.id.startsWith("dw-h-") || h.querySelector(":scope > .dw-section-edit")) continue;
+    const href = sectionEdit(h.id.slice(5));
+    if (!href) continue;
+    const a = document.createElement("a");
+    a.className = "dw-section-edit";
+    a.href = href;
+    a.setAttribute("aria-label", "Edit this section");
+    a.title = "Edit this section";
+    h.append(a);
+  }
+}
+
+/** Copies a code block's text, and says so on its button for a moment. */
+function copyCode(button: HTMLElement): void {
+  const code = button.closest("pre")?.querySelector("code");
+  const text = code?.textContent ?? "";
+  const done = () => {
+    button.dataset.copied = "";
+    setTimeout(() => delete button.dataset.copied, 1500);
+  };
+  void navigator.clipboard?.writeText(text).then(done, () => undefined);
+}
+
 /**
  * Page markdown rendered safely (markdown.ts), the one way the app shows page text. Links to
  * other visible pages route inside the app: `pageIds` maps their repo paths to ids, relative to
@@ -153,10 +207,43 @@ export function Prose(props: {
   hashLinks?: boolean;
   target?: Target | null;
   onTargetSettled?: (key: number) => void;
+  /** The page view's: copy buttons, and "Edit section" links where this gives an href. */
+  codeTools?: boolean;
+  sectionEdit?: (id: string) => string | null;
+  /** Called with the rendered page, once its HTML is in place (the rail reads its headings). */
+  onRendered?: (root: HTMLElement) => void;
+  /**
+   * The page's own images and attachments, the files under `knowledgeRoot` it links to, drawn
+   * from `loadAttachment` (ui_attachment's bytes): images in place, other files as downloads.
+   * Without both, an image is a link and an attachment link text, as before.
+   */
+  knowledgeRoot?: string | null;
+  loadAttachment?: LoadAttachment;
 }) {
-  const { markdown, pagePath, pageIds, navigate, before, hashLinks = false, target } = props;
-  const html = useMemo(() => renderMarkdown(markdown, { pagePath, pageIds, before, hashLinks }), [markdown, pagePath, pageIds, before, hashLinks]);
+  const { markdown, pagePath, pageIds, navigate, before, hashLinks = false, target, knowledgeRoot } = props;
+  const drawing = Boolean(knowledgeRoot && props.loadAttachment);
+  // The destinations the marked images and links stand for, by their `data-dw-att` index.
+  const { html, found } = useMemo(() => {
+    const found: string[] = [];
+    const attachments = drawing ? { knowledgeRoot: knowledgeRoot!, found } : undefined;
+    return { html: renderMarkdown(markdown, { pagePath, pageIds, before, hashLinks, attachments }), found };
+  }, [markdown, pagePath, pageIds, before, hashLinks, knowledgeRoot, drawing]);
+  const load = useRef(props.loadAttachment);
+  load.current = props.loadAttachment;
   const box = useRef<HTMLDivElement>(null);
+  // Once per HTML: the tools go on the nodes it made, and the host reads them after.
+  useLayoutEffect(() => {
+    if (!box.current) return;
+    if (props.codeTools) addTools(box.current, props.sectionEdit);
+    props.onRendered?.(box.current);
+  }, [html]);
+  // The attachments, after the HTML: again when only a destination changed (`a.png` to `b.png`
+  // renders the same HTML, and `found` is new each time the text is rendered), and when their
+  // source did (another version of the page, the same text): each image asks anew, so an answer
+  // from the source before is dropped.
+  useLayoutEffect(() => {
+    if (box.current && drawing && found.length) drawAttachments(box.current, found, (src) => load.current!(src));
+  }, [html, found, props.loadAttachment]);
   // Once per target, after its HTML is in place.
   useLayoutEffect(() => {
     if (!target || !box.current) return;
@@ -165,6 +252,16 @@ export function Prose(props: {
   }, [target?.key]);
   // In-app links are rendered as plain anchors; route them without a reload.
   const onClick = (e: TargetedMouseEvent<HTMLDivElement>) => {
+    const copy = (e.target as Element | null)?.closest?.(".dw-copy");
+    if (copy) return copyCode(copy as HTMLElement);
+    // An attachment link (its href is `#`): the file saved, never opened from page text.
+    const file = (e.target as Element | null)?.closest?.("a[data-dw-att]");
+    if (file) {
+      e.preventDefault();
+      const src = found[Number(file.getAttribute("data-dw-att"))];
+      if (src !== undefined && load.current) void downloadAttachment(src, load.current).then((ok) => file.classList.toggle("dw-attachment-missing", !ok));
+      return;
+    }
     const a = (e.target as Element | null)?.closest?.("a");
     const href = a?.getAttribute("href");
     if (!href || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -229,6 +326,15 @@ export function PageView(props: {
   hashLinks?: boolean;
   target?: Target | null;
   onTargetSettled?: (key: number) => void;
+  /** The web app's: copy buttons, "Edit section" links (a repo page only), and the rendered page for the rail. */
+  codeTools?: boolean;
+  sectionEdit?: (id: string) => string | null;
+  onRendered?: (root: HTMLElement) => void;
+  /** Shown before the title (the web app's breadcrumbs). */
+  above?: ComponentChildren;
+  /** The page's images and attachments (see Prose): a repo page's only. */
+  knowledgeRoot?: string | null;
+  loadAttachment?: LoadAttachment;
 }) {
   const { page, pageIds, navigate, children, target } = props;
   // Pages usually open with "# <title>", which the view already shows above the meta. Its
@@ -238,6 +344,7 @@ export function PageView(props: {
   const mine = target === undefined ? undefined : target?.page === page.id ? target : null;
   return (
     <article class="dw-page">
+      {props.above}
       <h1>{page.title}</h1>
       {isMirror(page) ? (
         <div class="dw-meta">
@@ -266,6 +373,11 @@ export function PageView(props: {
         hashLinks={props.hashLinks}
         target={mine}
         onTargetSettled={props.onTargetSettled}
+        codeTools={props.codeTools}
+        sectionEdit={isMirror(page) ? undefined : props.sectionEdit}
+        onRendered={props.onRendered}
+        knowledgeRoot={isMirror(page) ? null : props.knowledgeRoot}
+        loadAttachment={isMirror(page) ? undefined : props.loadAttachment}
       />
     </article>
   );

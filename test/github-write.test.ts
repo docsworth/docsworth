@@ -3,7 +3,8 @@ import { loadConfig } from "../src/core/config.js";
 import { GitHubClient } from "../src/core/github.js";
 import { IdentityProvider } from "../src/core/identity.js";
 import { KnowledgeService } from "../src/core/service.js";
-import { applyEdits, setLastVerified } from "../src/core/writes.js";
+import { rewriteFrontmatter } from "../src/core/verify-pages.js";
+import { applyEdits } from "../src/core/writes.js";
 import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, NOW } from "./helpers.js";
 
@@ -49,6 +50,22 @@ describe("propose_edit: R13 PR-only writes", () => {
     // Neutral, as in draft_page: a person in the web app may have written the reason, and
     // the server can't tell who did.
     expect(gh.pulls[0]?.body).toContain("\n**Reason given:**\n\nStaging soak time was raised to 45 minutes in October.\n");
+  });
+
+  // R18 (the write path's moves, attachments and PR updates): without those arguments a proposal
+  // makes exactly the calls it made before them, one file through the contents API.
+  it("makes the same calls as before the Git Data API was added: one GET, one ref, one PUT, one PR", async () => {
+    await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "30 minutes", new: "45 minutes" }], reason: "r" });
+    const writePath = gh.requests
+      .map((q) => `${q.method} ${q.path.replace(/^\/repos\/acme\/knowledge/, "")}`)
+      .filter((k) => /^\w+ \/(contents|git|pulls)\b/.test(k));
+    expect(writePath).toEqual([
+      `GET /contents/${DEPLOY}`,
+      "GET /git/ref/heads/main",
+      "POST /git/refs",
+      `PUT /contents/${DEPLOY}`,
+      "POST /pulls",
+    ]);
   });
 
   it("puts to exactly the branch it created", async () => {
@@ -176,8 +193,8 @@ describe("edit primitives", () => {
   it("applies sequential exact edits", () => {
     expect(applyEdits("a b c", [{ old: "a", new: "x" }, { old: "c", new: "z" }])).toBe("x b z");
   });
-  it("sets last_verified without touching anything else", () => {
+  it("sets last_verified without touching anything else: only the value, where YAML has it", () => {
     const src = "---\ntitle: T\nlast_verified: 2026-01-01   \nreview_every: 90d\n---\nbody last_verified: keep\n";
-    expect(setLastVerified(src, "2026-11-02")).toBe("---\ntitle: T\nlast_verified: 2026-11-02\nreview_every: 90d\n---\nbody last_verified: keep\n");
+    expect(rewriteFrontmatter(src, { last_verified: "2026-11-02" }, [])).toEqual({ text: "---\ntitle: T\nlast_verified: 2026-11-02   \nreview_every: 90d\n---\nbody last_verified: keep\n", moved: [], left: [] });
   });
 });

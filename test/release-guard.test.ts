@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
-import { inRange, launcherPackage, type ReleaseState, releaseProblems, tarballProblems } from "../scripts/release-guard.js";
+import { inRange, launcherPackage, PIN_FILE, type ReleaseState, releaseProblems, tarballProblems } from "../scripts/release-guard.js";
 
 // The release workflow publishes only what passes this: the tag, every version and the
 // published package name agree, and the name is ours.
@@ -37,7 +37,7 @@ describe("release guard", () => {
     ["a launcher that runs a range", { launcher: spec("@docsworth/cli", "^0.2") }, /^the plugin launcher runs @docsworth\/cli@\^0.2, not exactly @docsworth\/cli@0.2.0$/m],
     ["a launcher behind the package", { launcher: spec("@docsworth/cli", "0.1.0") }, /^the plugin launcher runs @docsworth\/cli@0.1.0, not exactly @docsworth\/cli@0.2.0$/m],
     ["a launcher that runs another package", { launcher: spec("@docsworth/other", "0.2.0") }, /^the plugin launcher runs @docsworth\/other@0.2.0, not exactly @docsworth\/cli@0.2.0$/m],
-    ["a launcher with no PLUGIN_PACKAGE", { launcher: null }, /^the plugin launcher \(plugin\/bin\/docsworth-mcp.mjs\) declares no PLUGIN_PACKAGE$/m],
+    ["a launcher with no PLUGIN_PACKAGE", { launcher: null }, /^the plugin \(plugin\/scripts\/docsworth-cli.mjs\) declares no PLUGIN_PACKAGE$/m],
     ["a prerelease", { tag: "v0.2.0-beta.1", version: "0.2.0-beta.1", codeVersion: "0.2.0-beta.1", pluginVersion: "0.2.0-beta.1", server: listing("0.2.0-beta.1") }, /isn't a plain major.minor.patch version/],
     // The MCP registry listing (server.json): the registry checks that the npm package's
     // mcpName is the listing's name, and installs the version the listing names.
@@ -78,7 +78,7 @@ describe("release guard", () => {
       version: string;
       packages: { registryType: string; identifier: string; version: string; transport: { type: string }; packageArguments: { type: string; value: string }[]; environmentVariables: { name: string }[] }[];
     };
-    expect(releaseProblems({ ...ok, tag: `v${pkg.version}`, name: pkg.name, version: pkg.version, codeVersion: pkg.version, pluginVersion: pkg.version, published: spec(pkg.name, `^${pkg.version.split(".").slice(0, 2).join(".")}`), launcher: launcherPackage(readFileSync("plugin/bin/docsworth-mcp.mjs", "utf8")), mcpName: pkg.mcpName, server })).toEqual([]);
+    expect(releaseProblems({ ...ok, tag: `v${pkg.version}`, name: pkg.name, version: pkg.version, codeVersion: pkg.version, pluginVersion: pkg.version, published: spec(pkg.name, `^${pkg.version.split(".").slice(0, 2).join(".")}`), launcher: launcherPackage(readFileSync(PIN_FILE, "utf8")), mcpName: pkg.mcpName, server })).toEqual([]);
     expect(server.name).toMatch(/^io\.github\.docsworth\/[a-zA-Z0-9._-]+$/);
     expect(server.description.length).toBeLessThanOrEqual(100);
     const [npm] = server.packages;

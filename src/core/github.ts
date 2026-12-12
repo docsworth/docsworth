@@ -43,11 +43,21 @@ const MAX_WAIT_S = 10;
 const TIMEOUT_MS = 30_000;
 
 export interface RepoInfo {
+  /** Stays the same through a rename, which the slug doesn't. */
+  id: number;
+  html_url: string;
   full_name: string;
   default_branch: string;
   private: boolean;
   permissions?: { admin?: boolean; push?: boolean; pull?: boolean };
   owner?: { login: string; id: number };
+}
+/** An entry of a git tree: `mode` 100644 or 100755 is a regular file, 120000 a symbolic link, 160000 a submodule, 040000 a directory. */
+export interface GitTreeEntry {
+  path: string;
+  mode: string;
+  type: string;
+  sha: string;
 }
 export interface TeamInfo {
   slug: string;
@@ -77,6 +87,19 @@ export interface PullDetail {
   changed_files: number;
   head: { ref: string; sha: string; repo: { id: number } | null };
   base: { ref: string; repo: { id: number } };
+  /** Who opened it; null for a deleted account. */
+  user: { login: string } | null;
+}
+/** An open PR as the list of them gives it. `user` is null for a deleted account. */
+export interface PullListed {
+  number: number;
+  html_url: string;
+  draft?: boolean;
+  created_at: string;
+  user: { login: string } | null;
+  head: { ref: string; sha: string; repo: { id: number } | null };
+  /** `sha`: the base branch's tip. */
+  base: { ref: string; sha: string; repo: { id: number } };
 }
 export interface PullFile {
   filename: string;
@@ -212,6 +235,14 @@ export class GitHubClient {
     }
   }
 
+  /**
+   * The same client, with each HTTP attempt, a retry included, going through `wrap` first:
+   * the sources check counts them against its budget.
+   */
+  wrapped(wrap: (fetch: FetchLike) => FetchLike): GitHubClient {
+    return new GitHubClient(this.token, { fetch: wrap(this.fetch), baseUrl: this.baseUrl, sleep: this.sleep, now: this.now, timeoutMs: this.timeoutMs });
+  }
+
   private async get<T>(path: string): Promise<T> {
     return (await this.request<T>("GET", path)).data;
   }
@@ -292,6 +323,40 @@ export class GitHubClient {
   getFile(repo: string, path: string, ref: string): Promise<ContentFile> {
     return this.get(`/repos/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`);
   }
+  /** A commit object: its root tree. */
+  getCommit(repo: string, sha: string): Promise<{ sha: string; tree: { sha: string } }> {
+    return this.get(`/repos/${repo}/git/commits/${encodeURIComponent(sha)}`);
+  }
+  /**
+   * One tree: one level, or every level with `recursive` (GitHub recurses when the parameter is
+   * present at all, so it's sent only then). `truncated` says GitHub left entries out.
+   */
+  getTree(repo: string, sha: string, opts: { recursive?: boolean } = {}): Promise<{ sha: string; tree: GitTreeEntry[]; truncated: boolean }> {
+    return this.get(`/repos/${repo}/git/trees/${encodeURIComponent(sha)}${opts.recursive ? "?recursive=1" : ""}`);
+  }
+  // The Git Data API's writes: objects only, which no ref reaches until one is created or moved
+  // to the commit (`createBranch`, `updateRef`). A blob carries bytes, so binary survives.
+  /** A blob of `bytes`; returns its sha. */
+  async createBlob(repo: string, bytes: Buffer): Promise<string> {
+    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/blobs`, { content: bytes.toString("base64"), encoding: "base64" })).data.sha;
+  }
+  /** A tree on `baseTree`: each entry sets a path to a blob (a plain file unless `mode` says executable), or removes it (`sha: null`). */
+  async createTree(repo: string, baseTree: string, entries: readonly { path: string; sha: string | null; mode?: "100644" | "100755" }[]): Promise<string> {
+    const tree = entries.map((e) => ({ path: e.path, mode: e.mode ?? "100644", type: "blob", sha: e.sha }));
+    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/trees`, { base_tree: baseTree, tree })).data.sha;
+  }
+  /** A commit of `tree` with one parent. */
+  async createCommit(repo: string, message: string, tree: string, parent: string): Promise<string> {
+    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/commits`, { message, tree, parents: [parent] })).data.sha;
+  }
+  /**
+   * Move branch `branch` to commit `sha`, fast-forward only: `force: false` is always sent, so
+   * GitHub refuses (422) a commit that doesn't descend from the branch's head. It takes no
+   * expected head, so a branch rewound to an ancestor in the meantime is fast-forwarded past.
+   */
+  async updateRef(repo: string, branch: string, sha: string): Promise<void> {
+    await this.request("PATCH", `/repos/${repo}/git/refs/heads/${encodePath(branch)}`, { sha, force: false });
+  }
   async getBranchSha(repo: string, branch: string): Promise<string> {
     return (await this.get<{ object: { sha: string } }>(`/repos/${repo}/git/ref/heads/${encodePath(branch)}`)).object.sha;
   }
@@ -319,6 +384,12 @@ export class GitHubClient {
   async createPull(repo: string, args: { title: string; head: string; base: string; body: string; draft?: boolean }): Promise<PullInfo> {
     return (await this.request<PullInfo>("POST", `/repos/${repo}/pulls`, args)).data;
   }
+  /** One page of the open PRs into `base`, newest first, and whether GitHub has more. */
+  async listOpenPulls(repo: string, base: string, perPage: number): Promise<{ pulls: PullListed[]; more: boolean }> {
+    const q = `state=open&base=${encodeURIComponent(base)}&sort=created&direction=desc&per_page=${perPage}`;
+    const { data, headers } = await this.request<PullListed[]>("GET", `/repos/${repo}/pulls?${q}`);
+    return { pulls: data, more: /rel="next"/.test(headers.get("link") ?? "") };
+  }
   getPull(repo: string, n: number): Promise<PullDetail> {
     return this.get(`/repos/${repo}/pulls/${n}`);
   }
@@ -329,6 +400,15 @@ export class GitHubClient {
   }
   listPullReviews(repo: string, n: number): Promise<PullReview[]> {
     return this.paginate(`/repos/${repo}/pulls/${n}/reviews`);
+  }
+  /**
+   * A blob's bytes, by sha, through its base64 JSON form (the raw form is read as text, which a
+   * binary file doesn't survive). BlobTooLargeError past `maxBytes` of the response.
+   */
+  async getBlobBytes(repo: string, sha: string, maxBytes: number): Promise<Buffer> {
+    const { data } = await this.request<{ content?: unknown; encoding?: unknown }>("GET", `/repos/${repo}/git/blobs/${encodeURIComponent(sha)}`, undefined, "application/vnd.github+json", { maxBytes });
+    if (data.encoding !== "base64" || typeof data.content !== "string") throw new Error(`blob ${sha} came as ${String(data.encoding)}, not base64`);
+    return Buffer.from(data.content, "base64");
   }
   /** A blob's own bytes as text, by sha: no path lookup, and nothing past `maxBytes` is read. */
   async getBlob(repo: string, sha: string, maxBytes: number): Promise<string> {

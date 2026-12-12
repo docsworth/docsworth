@@ -1,6 +1,7 @@
 import { pageStatus } from "./gate.js";
 import type { Page, Repo } from "./repo.js";
 import type { SlaState } from "./sla.js";
+import { type ChangedSource, changedOf, type PageSourceReport } from "./sources.js";
 
 export interface StaleEntry {
   id: string;
@@ -54,4 +55,27 @@ export function listDrafts(pages: Page[], repo: Repo, now: Date, ownerTeam?: str
     .filter((p) => p.status === "draft" && (!ownerTeam || p.owner_team === ownerTeam))
     .map((p) => ({ id: p.id, title: p.title, path: p.path, owner_team: p.owner_team, changed: p.last_verified, sla_state: pageStatus(p, repo, now).sla.state }))
     .sort((a, b) => b.changed.localeCompare(a.changed) || a.path.localeCompare(b.path));
+}
+
+/**
+ * What `stale` read of a draft's sources: one changed since its pin (re-sync the draft before
+ * verifying it), all unchanged, some not read (and none changed), or it names none.
+ */
+export type DraftSourceState = "changed" | "unchanged" | "unchecked" | "none";
+
+export interface DraftWithSources extends DraftEntry {
+  source: DraftSourceState;
+  changed_sources: ChangedSource[];
+}
+
+/** Each draft with what its sources' reports say: `reports` from `checkSources` on the drafts. A malformed `sources` is unchecked. */
+export function withSourceStates(drafts: DraftEntry[], reports: PageSourceReport[]): DraftWithSources[] {
+  const byPath = new Map(reports.map((r) => [r.path, r]));
+  return drafts.map((d) => {
+    const r = byPath.get(d.path);
+    if (!r) return { ...d, source: "none" as const, changed_sources: [] };
+    const changed = changedOf(r);
+    const unread = r.problem !== null || r.sources.some((s) => s.outcome.state === "unchecked");
+    return { ...d, source: changed.length ? ("changed" as const) : unread ? ("unchecked" as const) : ("unchanged" as const), changed_sources: changed };
+  });
 }

@@ -6,7 +6,11 @@ import { assignHeadingIds, fragmentOf, hashFor, isHeadingId } from "./headings.j
 // Page markdown is untrusted text written by people. It renders through commonmark.js in
 // safe mode (raw HTML dropped), after the tree is rewritten so that what reaches the page
 // can only be text, in-app links and plain external links:
-//   - an image becomes a link to it: nothing on a page is fetched by the viewer's browser
+//   - an image becomes a link to it: nothing on a page is fetched by the viewer's browser. Where
+//     the host draws attachments (`attachments`), an image naming one of the page's own (a
+//     relative PNG, JPEG, GIF or WebP) is an `<img>` with no `src`, and a link to one (or a PDF)
+//     a link to `#`; each carries `data-dw-att` = the index of its destination, which the host
+//     fetches through `ui_attachment` and fills in. Page text never reaches a `src` or `href`.
 //   - a relative link that resolves to a page the viewer can see becomes an app route;
 //     any other relative link becomes its text
 //   - only http, https and mailto links stay links; every other scheme becomes its text
@@ -28,6 +32,30 @@ export interface RenderOptions {
   before?: string;
   /** A `#` link beside each h2–h6 with an id, to copy a section's link: the web app's page view only. */
   hashLinks?: boolean;
+  /**
+   * Draw the page's attachments, the files under `knowledgeRoot` it links to: their destinations
+   * are pushed to `found`, each element marked with its index in `data-dw-att`, for the host to
+   * fetch and fill. Without it, every image is a link and every attachment link text, as before.
+   */
+  attachments?: { knowledgeRoot: string; found: string[] };
+}
+
+const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp)$/i;
+const ATTACHMENT_EXT = /\.(?:png|jpe?g|gif|webp|pdf)$/i;
+
+/** The repo path a relative destination names, if it's an attachment of the kind `ext` takes. */
+function attachmentPath(destination: string, opts: RenderOptions, ext: RegExp): string | null {
+  if (!destination || SCHEME.test(destination) || destination.startsWith("//") || destination.startsWith("#")) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURI(destination.split(/[?#]/)[0]!);
+  } catch {
+    return null;
+  }
+  const path = decoded ? resolveRelative(opts.pagePath, decoded) : null;
+  // Under the knowledge root only, where ui_attachment serves from: anything else stays a link.
+  const root = opts.attachments?.knowledgeRoot.replace(/\/+$/, "");
+  return path && root && path.startsWith(`${root}/`) && ext.test(path) ? path : null;
 }
 
 const EXTERNAL = /^(?:https?:|mailto:)/i;
@@ -126,9 +154,21 @@ export function renderDocument(doc: Node, opts: RenderOptions, ids: ReadonlyMap<
     if (e.node.type === "link") links.push(e.node);
     else if (e.node.type === "image") images.push(e.node);
   }
+  // Attachments the host draws: images kept as images, marked; links to them kept, marked. The
+  // destination goes to the host's list, never into the element.
+  const drawn = new Map<Node, number>();
+  const marked = (node: Node) => {
+    const n = opts.attachments!.found.push(node.destination ?? "") - 1;
+    node.destination = "";
+    return n;
+  };
   // Images first: each becomes a link (to the same destination) labelled with its alt text,
   // or, inside a link, that label as text, since a link can't hold another link.
   for (const img of images) {
+    if (opts.attachments && !insideLink(img) && attachmentPath(img.destination ?? "", opts, IMAGE_EXT)) {
+      drawn.set(img, marked(img));
+      continue;
+    }
     const label = new Node("text");
     label.literal = `image: ${textOf(img) || img.destination || ""}`;
     if (insideLink(img)) {
@@ -142,12 +182,16 @@ export function renderDocument(doc: Node, opts: RenderOptions, ids: ReadonlyMap<
     }
     img.unlink();
   }
+  const downloads = new Map<Node, number>();
   for (const link of links) {
     const dest = (link.destination ?? "").trim();
     if (EXTERNAL.test(dest)) continue;
     const route = SCHEME.test(dest) || dest.startsWith("//") ? null : routeFor(dest, opts);
     if (route) link.destination = route;
-    else unwrap(link);
+    else if (opts.attachments && attachmentPath(link.destination ?? "", opts, ATTACHMENT_EXT)) {
+      downloads.set(link, marked(link));
+      link.destination = "#";
+    } else unwrap(link);
   }
   // After the rewriting, which they needn't go through: a link to each heading's own id.
   const hashLinks = new Set<Node>();
@@ -168,7 +212,23 @@ export function renderDocument(doc: Node, opts: RenderOptions, ids: ReadonlyMap<
     const id = node.type === "heading" ? ids.get(node) : undefined;
     if (id !== undefined && isHeadingId(id)) out.push(["id", this.esc(`dw-h-${id}`)]);
     if (hashLinks.has(node)) for (const [name, value] of HASH_LINK) out.push([name, value]);
+    const n = downloads.get(node);
+    if (n !== undefined) out.push(["class", "dw-attachment-link"], ["data-dw-att", String(n)]);
     return out;
+  };
+  // A drawn image: fixed attributes and its index, no `src` (so nothing is fetched until the
+  // host sets one), its alt text as commonmark.js writes it, escaped.
+  const image = (renderer as unknown as Record<string, (node: Node, entering: boolean) => void>).image!;
+  (renderer as unknown as Record<string, unknown>).image = function (this: Renderer & { disableTags: number; lit(s: string): void }, node: Node, entering: boolean) {
+    const n = drawn.get(node);
+    if (n === undefined) return image.call(this, node, entering);
+    if (entering) {
+      if (this.disableTags === 0) this.lit(`<img class="dw-attachment" data-dw-att="${n}" alt="`);
+      this.disableTags += 1;
+    } else {
+      this.disableTags -= 1;
+      if (this.disableTags === 0) this.lit(`"${node.title ? ` title="${this.esc(node.title)}"` : ""} />`);
+    }
   };
   const html = renderer.render(doc);
   // External links open in a new tab and say nothing about where the reader came from.

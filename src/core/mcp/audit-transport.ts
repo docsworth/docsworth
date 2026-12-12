@@ -53,7 +53,8 @@ function safeArgs(tool: string, raw: unknown, query: boolean, known: KnownValues
     else if (CLOSED[k]) out[k] = known?.[CLOSED[k]!].has(v) ? v : "<unknown>";
     else out[k] = redactSecret(v); // `type` (an enum) and `path` (withheld unless shown)
   }
-  // Query text only when the operator opted in, and only for search.
+  // Query text only when the operator opted in, and only for the agents' search: `ui_search`'s
+  // is sent as a person types (tool-registry.ts), and is never recorded.
   const q = (raw as Record<string, unknown>).query;
   if (query && tool === "search" && typeof q === "string") out.query = redactSecret(q.slice(0, 500));
   return Object.keys(out).length ? out : undefined;

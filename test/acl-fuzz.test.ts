@@ -6,7 +6,7 @@ import { canSee, type Identity, redactLinks } from "../src/core/acl.js";
 import { GitHubClient } from "../src/core/github.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { loadRepo, type Page } from "../src/core/repo.js";
-import { KnowledgeService } from "../src/core/service.js";
+import { KnowledgeService, RepoLoader } from "../src/core/service.js";
 import { body, labelsLeft, leaks, type Rng, rng, routeBody, siteModel } from "./acl-oracle.js";
 import { FUZZ_IDENTITIES, NO_PAGES, NO_ROUTES, REPO_PATHS, fuzzRepo, routeRepo } from "./acl-fuzz-fixture.js";
 import { FakeGitHub } from "./fake-github.js";
@@ -176,7 +176,8 @@ describe("every tool, on random repos", () => {
       let hiddenSeen = 0;
       let titlesNaming = 0;
       for (const who of identities) {
-        const s = new KnowledgeService(acme.root, { get: async () => who, fresh: async () => who, github: who.mode === "github" ? new GitHubClient("tok", { fetch: gh.fetch }) : null }, () => NOW);
+        // Positions on, as serve's shared load has them: ui_search's phrases read them.
+        const s = new KnowledgeService(acme.root, { get: async () => who, fresh: async () => who, github: who.mode === "github" ? new GitHubClient("tok", { fetch: gh.fetch }) : null }, () => NOW, new RepoLoader(acme.root, { positions: true }));
         const hidden = repo.pages.filter((p) => !canSee(p, who));
         const visible = repo.pages.filter((p) => canSee(p, who));
         hiddenSeen += hidden.length;
@@ -202,6 +203,9 @@ describe("every tool, on random repos", () => {
           for (const query of [p.title, p.id, p.description ?? p.title, "kestrel otter lynx fuzz page"]) {
             check(`search(${query})`, await s.search({ query }));
             check(`search(${query}, include_stale)`, await s.search({ query, include_stale: true }));
+            // People's search too, and the word being typed (its completions and corrections), and
+            // quoted: with include_stale, which returns all a plain search does and the gated pages.
+            for (const q of [query, query.slice(0, -1), `"${query}"`]) check(`ui_search(${q}, include_stale)`, await settle(() => s.uiSearch({ query: q, include_stale: true })));
           }
           const unknown = (await settle(() => s.read({ id: "zz-unknown" }))) as { error: string };
           const read = (await settle(() => s.read({ id: p.id }))) as { error: string };

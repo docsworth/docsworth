@@ -5,7 +5,8 @@ import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { adoptionLines, formatFreshness, freshness, FreshnessError, type FreshnessReport, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "../src/core/freshness.js";
+import { adoptionLines, formatFreshness, freshness, FreshnessError, type FreshnessOptions, type FreshnessReport, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "../src/core/freshness.js";
+import { gitBytesAt } from "../src/core/git.js";
 import { NOW } from "./helpers.js";
 
 // Every test builds a real repository whose commits carry the dates it names, and NOW is
@@ -638,6 +639,7 @@ describe("freshness: the CLI", () => {
       files: [{ path: "a.md", changed: "2024-01-01" }],
       review_dates: {},
       bulk: [],
+      gone: { naming: 0, unchecked: 0, undated: 0, pages: [] },
     });
   });
 
@@ -646,5 +648,1066 @@ describe("freshness: the CLI", () => {
     const res = spawnSync(process.execPath, ["--import", TSX, CLI, "freshness", plain], { encoding: "utf8" });
     expect(res.status).toBe(2);
     expect(res.stderr.trim()).toBe(`docsworth: ${plain} isn't in a git repository: freshness dates pages by their commits`);
+  });
+});
+
+describe("freshness: files a page names that are gone", () => {
+  const gone = (dir: string, opts: Partial<FreshnessOptions> = {}) => freshness(dir, { now: NOW, ...opts }).report.gone;
+  const short = (r: ReturnType<typeof gitRepo>, rev = "HEAD") => r.git(["rev-parse", "--short=7", rev]).trim();
+  const remove = (r: ReturnType<typeof gitRepo>, ...paths: string[]) => {
+    for (const p of paths) rmSync(join(r.root, p));
+  };
+  const realGit = () => execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+
+  it("reports a file a code span or a link names that's gone, with when and where it went, and not one that's still there", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "src/b.ts": "b", "docs/page.md": "Uses `src/a.py` and [b](../src/b.ts).\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-03-01", "Drop a");
+    const sha = short(r);
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "docs/page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-03-01", commit: sha }] }] });
+    const text = formatFreshness(run(r.root), []).split("\n");
+    expect(text).toContain("1 page names a file that's gone:");
+    expect(text).toContain(`  docs/page.md: src/a.py, removed 2025-03-01 (${sha})`);
+    // Run on the docs folder, the page's path is under it; the file's is from the repository's top.
+    expect(gone(join(r.root, "docs")).pages).toEqual([{ path: "page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-03-01", commit: sha }] }]);
+  });
+
+  it("doesn't report a file that was already gone when the page last changed", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "x" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "Uses `src/a.py`.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("follows a moved file a code span still finds by its unique ending, and reports one it no longer finds", () => {
+    const r = gitRepo();
+    r.write({ "svc/app/x.py": "x", "svc/app/y.py": "y", "page.md": "See `app/x.py` and `app/y.py`.\n" });
+    r.commit("2024-01-01");
+    mkdirSync(join(r.root, "svc2/app"), { recursive: true });
+    mkdirSync(join(r.root, "svc2/lib"), { recursive: true });
+    r.git(["mv", "svc/app/x.py", "svc2/app/x.py"]);
+    r.git(["mv", "svc/app/y.py", "svc2/lib/y.py"]);
+    r.commit("2025-02-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "page.md", plan: false, files: [{ path: "svc/app/y.py", removed: "2025-02-01", commit: short(r) }] }] });
+  });
+
+  it("reads only inline code spans and links: not fenced or indented code, URLs, anchors, pages, placeholders, home paths or links above the top", () => {
+    const r = gitRepo();
+    r.write({
+      "src/gone.py": "g",
+      "other.md": "o",
+      "docs/page.md": [
+        "```",
+        "src/gone.py",
+        "```",
+        "",
+        "    src/gone.py",
+        "",
+        "[u](https://example.org/src/gone.py) [h](#src/gone.py) [m](../other.md) [up](../../src/gone.py)",
+        "`path/to/file.py` `~/src/gone.py` `$HOME/src/gone.py` `/src/gone.py` and src/gone.py in plain text.",
+        "",
+      ].join("\n"),
+    });
+    r.commit("2024-01-01");
+    remove(r, "src/gone.py", "other.md");
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("drops a line number, and keeps a link to a folder alive while the folder is there", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "src/b.py": "b", "docs/page.md": "At `src/a.py:12-30`; the [sources](../src/).\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] }]);
+  });
+
+  it("resolves a page's relative link from the name it had when it last changed", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "docs/old/page.md": "[a](../../src/a.py)\n" });
+    r.commit("2024-01-01");
+    r.git(["mv", "docs/old/page.md", "docs/page.md"]); // a pure move: the page keeps its date and its old name's meaning
+    r.commit("2024-06-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] }]);
+  });
+
+  it("reads file names that aren't ASCII, in a link and in a code span", () => {
+    const r = gitRepo();
+    r.write({ "src/café.py": "c", "src/naïve.py": "n", "docs/page.md": "[c](../src/caf%C3%A9.py) and `src/naïve.py`\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/café.py", "src/naïve.py");
+    r.commit("2025-01-01");
+    const sha = short(r);
+    expect(gone(r.root).pages).toEqual([
+      { path: "docs/page.md", plan: false, files: [{ path: "src/café.py", removed: "2025-01-01", commit: sha }, { path: "src/naïve.py", removed: "2025-01-01", commit: sha }] },
+    ]);
+  });
+
+  it("doesn't take an ending more than one file now has for a file that's gone", () => {
+    const r = gitRepo();
+    r.write({ "pkg-a/src/task.py": "a", "one.md": "`src/task.py`\n" });
+    r.commit("2024-01-01");
+    r.write({ "pkg-b/src/task.py": "b" });
+    r.commit("2024-06-01");
+    // Its file is still there, though the ending is now ambiguous.
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [] });
+    // Gone, but two files end that way now: not "nothing", so not reported.
+    remove(r, "pkg-a/src/task.py");
+    r.write({ "pkg-c/src/task.py": "c" });
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([]);
+  });
+
+  it("gives a link no ending fallback: its file is gone though another ends the same way", () => {
+    const r = gitRepo();
+    r.write({ "src/task.py": "t", "archive/src/task.py": "old", "docs/link.md": "[t](../src/task.py)\n", "docs/span.md": "`src/task.py`\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/task.py");
+    r.commit("2025-01-01");
+    // The span now finds archive/src/task.py by its unique ending; the link names src/task.py only.
+    expect(gone(r.root)).toEqual({ naming: 2, unchecked: 0, undated: 0, pages: [{ path: "docs/link.md", plan: false, files: [{ path: "src/task.py", removed: "2025-01-01", commit: short(r) }] }] });
+  });
+
+  it("judges the newest change to a page, not its newest date: a backdated edit naming a file already gone isn't reported", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "x" });
+    r.commit("2026-06-01");
+    remove(r, "src/a.py");
+    r.commit("2026-07-01");
+    r.write({ "page.md": "Uses `src/a.py`.\n" });
+    r.commit("2026-03-01"); // committed after, dated before: the page's date stays 2026-06-01
+    expect(datesOf(report(r.root))).toEqual({ "page.md": "2026-06-01" });
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("reads pages and trees by object id: names with invalid UTF-8 and a line break, and a file it can't date", () => {
+    const r = gitRepo();
+    const blob = (text: string) => r.git(["hash-object", "-w", "--stdin"], undefined, text).trim();
+    /** A tree from a flat map of latin1 names to blob ids, nested as git nests it. */
+    const tree = (files: Record<string, string>): string => {
+      const here = new Map<string, string>();
+      const below = new Map<string, Record<string, string>>();
+      for (const [name, oid] of Object.entries(files)) {
+        const slash = name.indexOf("/");
+        if (slash < 0) here.set(name, `100644 blob ${oid}`);
+        else below.set(name.slice(0, slash), { ...(below.get(name.slice(0, slash)) ?? {}), [name.slice(slash + 1)]: oid });
+      }
+      for (const [dir, sub] of below) here.set(dir, `040000 tree ${tree(sub)}`);
+      const entries = [...here].map(([name, head]) => Buffer.concat([Buffer.from(`${head}\t`), Buffer.from(name, "latin1"), Buffer.from([0])]));
+      return r.git(["mktree", "-z"], undefined, Buffer.concat(entries)).trim();
+    };
+    const page = blob("Uses `src/x.py`.\n");
+    const first = r.git(["commit-tree", tree({ "docs/p\xff\n.md": page, "d\xfe/src/x.py": blob("x") }), "-m", "first"], { committer: "2024-01-01" }).trim();
+    const second = r.git(["commit-tree", tree({ "docs/p\xff\n.md": page }), "-p", first, "-m", "second"], { committer: "2025-01-01" }).trim();
+    r.git(["update-ref", "refs/heads/main", second]);
+    expect(gone(r.root)).toEqual({
+      naming: 1,
+      unchecked: 0,
+      undated: 0,
+      pages: [{ path: "docs/p�\n.md", plan: false, files: [{ path: "d�/src/x.py", removed: null, commit: null }] }],
+    });
+  });
+
+  it("dates a file whose name is pathspec magic by that file, not one the pattern also matches", () => {
+    const r = gitRepo();
+    r.write({ "src/a[1].ts": "x", "src/a1.ts": "y", "docs/page.md": "[a](../src/a%5B1%5D.ts)\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a[1].ts");
+    r.commit("2025-02-01");
+    const sha = short(r);
+    remove(r, "src/a1.ts");
+    r.commit("2025-05-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/page.md", plan: false, files: [{ path: "src/a[1].ts", removed: "2025-02-01", commit: sha }] }]);
+  });
+
+  it("dates a signed removal without running the repository's gpg.program", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "`src/a.py`\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.git(["add", "-A"]);
+    const when = Date.UTC(2025, 0, 1, 12) / 1000;
+    const signed = [
+      `tree ${r.git(["write-tree"]).trim()}`,
+      `parent ${r.git(["rev-parse", "HEAD"]).trim()}`,
+      `author t <t@example.com> ${when} +0000`,
+      `committer t <t@example.com> ${when} +0000`,
+      "gpgsig -----BEGIN PGP SIGNATURE-----",
+      " ",
+      " abc",
+      " -----END PGP SIGNATURE-----",
+      "",
+      "Signed removal",
+      "",
+    ].join("\n");
+    r.git(["update-ref", "refs/heads/main", r.git(["hash-object", "-t", "commit", "-w", "--stdin"], undefined, signed).trim()]);
+    const marker = join(tempDir(), "ran");
+    const verifier = join(tempDir(), "verify.sh");
+    writeFileSync(verifier, `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
+    r.git(["config", "gpg.program", verifier]);
+    r.git(["config", "log.showSignature", "true"]);
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] }]);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("counts a page over 1 MB as not checked, and never reads it", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "big.md": `\`src/a.py\`\n${"x".repeat(1 << 20)}`, "small.md": "`src/a.py`\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    const bigBlob = r.git(["rev-parse", "HEAD:big.md"]).trim();
+    const log = join(tempDir(), "requests");
+    withFakeGit(`case "$*" in *"cat-file --batch") tee -a '${log}' | '${realGit()}' "$@"; exit $?;; esac`, () => {
+      expect(gone(r.root)).toEqual({ naming: 1, unchecked: 1, undated: 0, pages: [{ path: "small.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] }] });
+    });
+    const asked = execFileSync("cat", [log], { encoding: "utf8" });
+    expect(asked).toContain(r.git(["rev-parse", "HEAD:small.md"]).trim());
+    expect(asked).not.toContain(bigBlob);
+  });
+
+  it("reads pages in more than one request when together they're over a chunk, and checks them all", () => {
+    const r = gitRepo();
+    const pad = "y".repeat(700);
+    r.write({ "src/a.py": "a", "p1.md": pad, "p2.md": pad, "p3.md": pad, "p4.md": `\`src/a.py\`\n${pad}` });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    const calls = join(tempDir(), "calls");
+    withFakeGit(`case "$*" in *"cat-file --batch") echo call >> '${calls}';; esac`, () => {
+      expect(gone(r.root, { chunkBytes: 1600 })).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "p4.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] }] });
+    });
+    expect(execFileSync("cat", [calls], { encoding: "utf8" }).trim().split("\n").length).toBeGreaterThan(1);
+  });
+
+  it("counts a page past the cap on old trees as not checked, never leaving it out silently", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "src/b.py": "b", "a.md": "`src/a.py`\n" });
+    r.commit("2024-01-01");
+    r.write({ "b.md": "`src/b.py`\n" });
+    r.commit("2024-02-01");
+    remove(r, "src/a.py", "src/b.py");
+    r.commit("2025-01-01");
+    const sha = short(r);
+    expect(gone(r.root)).toMatchObject({ unchecked: 0, undated: 0, pages: [{ path: "a.md" }, { path: "b.md" }] });
+    expect(gone(r.root, { maxTrees: 1 })).toEqual({ naming: 1, unchecked: 1, undated: 0, pages: [{ path: "a.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: sha }] }] });
+  });
+
+  it("prints at most 10 pages, a line when none is gone, and how many weren't checked", () => {
+    const r = gitRepo();
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 11; i++) Object.assign(files, { [`src/f${i}.py`]: "f", [`p${String(i).padStart(2, "0")}.md`]: `\`src/f${i}.py\`\n` });
+    r.write(files);
+    r.commit("2024-01-01");
+    remove(r, ...Array.from({ length: 11 }, (_, i) => `src/f${i}.py`));
+    r.commit("2025-01-01");
+    const text = formatFreshness(run(r.root), []).split("\n");
+    expect(text).toContain("11 pages name a file that's gone:");
+    expect(text.filter((l) => /^ {2}p\d\d\.md: /.test(l))).toHaveLength(10);
+    expect(text).toContain("… and 1 more page (--json lists them all)");
+
+    const none = gitRepo();
+    none.write({ "src/a.py": "a", "a.md": "`src/a.py`\n", "b.md": "[a](src/a.py)\n", "c.md": "nothing" });
+    none.commit("2024-01-01");
+    expect(formatFreshness(run(none.root), []).split("\n")).toContain("2 pages name a file in the repository; none of those files is gone.");
+
+    const capped = formatFreshness(freshness(r.root, { now: NOW, maxTrees: 0 }), []).split("\n");
+    expect(capped).toContain("(11 pages not checked: over 1 MB, or past 0 old trees)");
+  });
+
+  it("runs every git call it adds with lazy fetching off", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "src/b.py": "b", "page.md": "`src/a.py` `src/b.py`\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    const log = join(tempDir(), "fetching");
+    withFakeGit(`[ "$GIT_NO_LAZY_FETCH" = 1 ] || case "$*" in *--version*|*" config "*) ;; *) echo "$*" >> '${log}';; esac`, () => {
+      expect(gone(r.root).pages).toHaveLength(1);
+    });
+    expect(existsSync(log) ? execFileSync("cat", [log], { encoding: "utf8" }) : "").toBe("");
+  });
+
+  it("takes no file for an ending two files had when the page last changed", () => {
+    const r = gitRepo();
+    r.write({ "pkg-a/src/task.py": "a", "pkg-b/src/task.py": "b", "page.md": "`src/task.py`\n" });
+    r.commit("2024-01-01");
+    remove(r, "pkg-a/src/task.py", "pkg-b/src/task.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("gives a link at the top no ending fallback either", () => {
+    const r = gitRepo();
+    r.write({ "src/task.py": "t", "archive/src/task.py": "old", "link.md": "[t](src/task.py)\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/task.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "link.md", plan: false, files: [{ path: "src/task.py", removed: "2025-01-01", commit: short(r) }] }]);
+  });
+
+  it("doesn't report a file that's still there, though the page moved and its link now points elsewhere", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "docs/old/page.md": "[a](../../src/a.py)\n" });
+    r.commit("2024-01-01");
+    r.git(["mv", "docs/old/page.md", "docs/page.md"]);
+    r.commit("2024-06-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("doesn't date a name that isn't UTF-8 by the file its replacement characters would name", () => {
+    const r = gitRepo();
+    const blob = (text: string) => r.git(["hash-object", "-w", "--stdin"], undefined, text).trim();
+    const tree = (files: Record<string, string>): string => {
+      const here = new Map<string, string>();
+      const below = new Map<string, Record<string, string>>();
+      for (const [name, oid] of Object.entries(files)) {
+        const slash = name.indexOf("/");
+        if (slash < 0) here.set(name, `100644 blob ${oid}`);
+        else below.set(name.slice(0, slash), { ...(below.get(name.slice(0, slash)) ?? {}), [name.slice(slash + 1)]: oid });
+      }
+      for (const [dir, sub] of below) here.set(dir, `040000 tree ${tree(sub)}`);
+      const entries = [...here].map(([name, head]) => Buffer.concat([Buffer.from(`${head}\t`), Buffer.from(name, "latin1"), Buffer.from([0])]));
+      return r.git(["mktree", "-z"], undefined, Buffer.concat(entries)).trim();
+    };
+    const commit = (t: string, date: string, parent?: string) => r.git(["commit-tree", t, ...(parent ? ["-p", parent] : []), "-m", date], { committer: date }).trim();
+    // A file named with U+FFFD itself (its UTF-8 bytes), removed in 2023; then one whose name holds an invalid byte.
+    const fffd = "d\xef\xbf\xbd/src/x.py";
+    const page = blob("Uses `src/x.py`.\n");
+    const c1 = commit(tree({ [fffd]: blob("old") }), "2023-01-01");
+    const c2 = commit(tree({}), "2023-06-01", c1);
+    const c3 = commit(tree({ "page.md": page, "d\xfe/src/x.py": blob("x") }), "2024-01-01", c2);
+    const c4 = commit(tree({ "page.md": page }), "2025-01-01", c3);
+    r.git(["update-ref", "refs/heads/main", c4]);
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [{ path: "d�/src/x.py", removed: null, commit: null }] }]);
+  });
+
+  it("reads what a page's body names, not its frontmatter", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "---\ndescription: See `src/a.py`\n---\n# Page\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("doesn't take a URL with a scheme for a file, though the repository has a file of that name", () => {
+    const r = gitRepo();
+    r.write({ "x-doc:gone.py": "g", "page.md": "[a](x-doc:gone.py)\n" });
+    r.commit("2024-01-01");
+    remove(r, "x-doc:gone.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("needs no old tree for a link to a folder that's still there", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "[s](src/)\n" });
+    r.commit("2024-01-01");
+    expect(gone(r.root, { maxTrees: 0 })).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("reads a link's path as a browser resolves it and a server decodes it", () => {
+    const r = gitRepo();
+    r.write({ "src/a#b.py": "x", "src/a%23b.py": "literal", "src/c.py": "c", "src/d.py": "d", "docs/page.md": "[x](../src/a%23b.py) [y](../src%2Fc.py) [z](%2e%2e/src/d.py)\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a#b.py", "src/c.py", "src/d.py");
+    r.commit("2025-01-01");
+    const sha = short(r);
+    expect(gone(r.root).pages).toEqual([
+      { path: "docs/page.md", plan: false, files: ["src/a#b.py", "src/c.py", "src/d.py"].map((path) => ({ path, removed: "2025-01-01", commit: sha })) },
+    ]);
+  });
+
+  it("keeps a link's empty segment for its dot segments, as a browser does", () => {
+    const r = gitRepo();
+    r.write({ "src/old.py": "kept", "old.py": "top", "docs/page.md": "[o](../src//../old.py)\n" });
+    r.commit("2024-01-01");
+    remove(r, "old.py"); // `..` takes the empty segment: the link is src/old.py, still there
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [] });
+    remove(r, "src/old.py");
+    r.commit("2025-06-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/page.md", plan: false, files: [{ path: "src/old.py", removed: "2025-06-01", commit: short(r) }] }]);
+  });
+
+  it("works in a blob-filtered sparse clone without fetching, asking sizes of its pages only", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "src/b.py": "b", "docs/page.md": "`src/a.py`\n", "notes/x.md": "`src/a.py`, outside the sparse checkout\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    const sha = short(r);
+    r.git(["config", "uploadpack.allowFilter", "true"]);
+    const clone = join(tempDir(), "sparse");
+    const env = { ...process.env, ...FIXTURE_ENV };
+    execFileSync("git", ["clone", "-q", "--filter=blob:none", "--sparse", `file://${r.root}`, clone], { env });
+    execFileSync("git", ["-C", clone, "sparse-checkout", "set", "docs"], { env });
+    // src/b.py's blob was never fetched.
+    expect(spawnSync("git", ["-C", clone, "cat-file", "-e", "HEAD:src/b.py"], { env: { ...env, GIT_NO_LAZY_FETCH: "1" } }).status).not.toBe(0);
+    const packs = () => readdirSync(join(clone, ".git/objects/pack")).sort();
+    const before = packs();
+    if (honoursNoLazyFetch(parseGitVersion(execFileSync("git", ["--version"], { encoding: "utf8" }))!)) {
+      // notes/x.md's blob was never fetched either: not checked, rather than fetched or fatal.
+      expect(gone(clone)).toEqual({ naming: 1, unchecked: 1, undated: 0, pages: [{ path: "docs/page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: sha }] }] });
+    } else {
+      expect(() => run(clone)).toThrow(/is in a partial clone, and git [\d.]+ can't be kept from fetching what it lacks/);
+    }
+    expect(packs()).toEqual(before);
+  });
+
+  it("dates a removal a two-parent commit lands by that commit", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "`src/a.py`\n" });
+    r.commit("2024-01-01");
+    const base = r.git(["rev-parse", "HEAD"]).trim();
+    remove(r, "src/a.py");
+    r.git(["add", "-A"]);
+    const side = r.git(["commit-tree", r.git(["write-tree"]).trim(), "-p", base, "-m", "side drops a"], { committer: "2024-06-01" }).trim();
+    r.git(["read-tree", base]);
+    r.write({ "q.md": "q" });
+    r.git(["add", "q.md"]);
+    const main = r.git(["commit-tree", r.git(["write-tree"]).trim(), "-p", base, "-m", "main moves on"], { committer: "2024-07-01" }).trim();
+    r.git(["rm", "-q", "--cached", "src/a.py"]);
+    const joined = r.git(["commit-tree", r.git(["write-tree"]).trim(), "-p", main, "-p", side, "-m", "join side"], { committer: "2025-01-01" }).trim();
+    r.git(["update-ref", "refs/heads/main", joined]);
+    r.git(["reset", "-q", "--hard"]);
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: joined.slice(0, 7) }] }]);
+  });
+
+  it("feeds git's stdin as bytes through the real helper", () => {
+    const r = gitRepo();
+    const oid = r.git(["hash-object", "-w", "--stdin"], undefined, "hello").trim();
+    const out = gitBytesAt(r.root, ["cat-file", "--batch"], { GIT_NO_LAZY_FETCH: "1" }, Buffer.from(`${oid}\n`));
+    expect(out.status).toBe(0);
+    expect(out.stdout.toString("utf8")).toBe(`${oid} blob 5\nhello\n`);
+  });
+});
+
+describe("freshness: each reference dated by the line that names it (dogfood finding 21)", () => {
+  const gone = (dir: string, opts: Partial<FreshnessOptions> = {}) => freshness(dir, { now: NOW, ...opts }).report.gone;
+  const short = (r: ReturnType<typeof gitRepo>, rev = "HEAD") => r.git(["rev-parse", "--short=7", rev]).trim();
+  const remove = (r: ReturnType<typeof gitRepo>, ...paths: string[]) => {
+    for (const p of paths) rmSync(join(r.root, p));
+  };
+  const merge = (r: ReturnType<typeof gitRepo>, date: string, branch: string, ...extra: string[]) => r.git(["merge", "-q", "--no-ff", ...extra, "-m", `merge ${branch}`, branch], { committer: date });
+  const file = (path: string, removed: string | null, commit: string | null) => ({ path, removed, commit });
+
+  it("doesn't let a later, unrelated edit to the page hide a file deleted before it", () => {
+    const r = gitRepo();
+    r.write({ "src/tools.py": "t", "docs/os.md": "# OS\n\nCreate it in `src/tools.py`.\n\nEnv files live in `.env`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/tools.py");
+    r.commit("2024-06-01", "drop tools");
+    const dropped = short(r);
+    r.write({ "docs/os.md": "# OS\n\nCreate it in `src/tools.py`.\n\nEnv files live in `.env.qa`.\n" });
+    r.commit("2025-01-01", "rename env files");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "docs/os.md", plan: false, files: [file("src/tools.py", "2024-06-01", dropped)] }] });
+  });
+
+  it("dates a span by its own line, in a paragraph whose other lines are newer", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Use `src/a.py` here.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    const dropped = short(r);
+    r.write({ "page.md": "Use `src/a.py` here.\nAnd a newer line.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-06-01", dropped)] }]);
+  });
+
+  /** A plan names a file before it exists; a branch adds it, edits the plan, deletes the file, and merges: the page's last change. */
+  function addedAfterThePlan(named: string, added: string, opts: { diffMerges?: string } = {}) {
+    const r = gitRepo();
+    if (opts.diffMerges) r.git(["config", "log.diffMerges", opts.diffMerges]);
+    r.write({ "docs/plan.md": `# Plan\n\nDeploy with \`${named}\`.\n` });
+    r.commit("2024-01-01", "plan");
+    r.git(["checkout", "-qb", "forge"]);
+    r.write({ [added]: "{}" });
+    r.commit("2024-02-01", "add the config");
+    r.write({ "docs/plan.md": `# Plan\n\nDeploy with \`${named}\`.\n\n## Proof\n\nRan it.\n` });
+    r.commit("2024-03-01", "proof");
+    remove(r, added);
+    r.commit("2024-04-01", "move off the config");
+    const removed = short(r);
+    r.git(["checkout", "-q", "main"]);
+    merge(r, "2024-05-01", "forge");
+    return { r, removed };
+  }
+
+  it("finds a file added after the line named it and deleted on a branch before the merge that is the page's last change", () => {
+    const { r, removed } = addedAfterThePlan("infra/forge/railway.json", "infra/forge/railway.json");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/plan.md", plan: true, files: [file("infra/forge/railway.json", "2024-04-01", removed)] }]);
+  });
+
+  it("finds it when the span names it by its unique ending", () => {
+    const { r, removed } = addedAfterThePlan("forge/railway.json", "infra/forge/railway.json");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/plan.md", plan: true, files: [file("infra/forge/railway.json", "2024-04-01", removed)] }]);
+  });
+
+  it("finds it with log.diffMerges set to combined, where a branch commit adds it (the merge case is its own test)", () => {
+    const { r, removed } = addedAfterThePlan("infra/forge/railway.json", "infra/forge/railway.json", { diffMerges: "combined" });
+    expect(gone(r.root).pages).toEqual([{ path: "docs/plan.md", plan: true, files: [file("infra/forge/railway.json", "2024-04-01", removed)] }]);
+  });
+
+  it("finds two files that were each the unique ending at different times, never together", () => {
+    const r = gitRepo();
+    r.write({ "page.md": "Run `app/x.py`.\n" });
+    r.commit("2024-01-01");
+    r.write({ "one/app/x.py": "1" });
+    r.commit("2024-02-01");
+    remove(r, "one/app/x.py");
+    r.commit("2024-03-01");
+    const first = short(r);
+    r.write({ "two/app/x.py": "2" });
+    r.commit("2024-04-01");
+    remove(r, "two/app/x.py");
+    r.commit("2024-05-01");
+    const second = short(r);
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("one/app/x.py", "2024-03-01", first), file("two/app/x.py", "2024-05-01", second)] }]);
+  });
+
+  it("reads a span that climbs from a deep page from the page only, handing git no glob that climbs", () => {
+    const r = gitRepo();
+    r.write({ "docs/deep/page.md": "See `../../src/a.py`.\n" });
+    r.commit("2024-01-01");
+    r.write({ "src/a.py": "a" });
+    r.commit("2024-02-01");
+    remove(r, "src/a.py");
+    r.commit("2024-03-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/deep/page.md", plan: false, files: [file("src/a.py", "2024-03-01", short(r))] }]);
+  });
+
+  it("dates an entity-written destination by its own line, not its paragraph's older one", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Introduction.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "Introduction.\nSee [source](src/a&#46;py).\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("takes no line for a span whose literal its paragraph holds elsewhere too: nested, or beside a multi-line span", () => {
+    for (const [old, added] of [
+      ["Example: ``not a reference `src/a.py` here``.", "Now use `src/a.py`."],
+      ["Old: ``a `src/a.py` b``.", "New: `\nsrc/a.py\n`."],
+    ]) {
+      const r = gitRepo();
+      r.write({ "src/a.py": "a", "page.md": `${old}\n` });
+      r.commit("2024-01-01");
+      remove(r, "src/a.py");
+      r.commit("2024-06-01");
+      r.write({ "page.md": `${old}\n${added}\n` });
+      r.commit("2025-01-01");
+      expect(gone(r.root), old).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+    }
+  });
+
+  it("dates a span its page's newest change reads as ambiguous by its line, where it named one file", () => {
+    const r = gitRepo();
+    r.write({ "svc/app/x.py": "x", "page.md": "Run `app/x.py`.\n" });
+    r.commit("2024-01-01");
+    r.write({ "old/app/x.py": "o", "page.md": "Run `app/x.py`.\nMore.\n" });
+    r.commit("2024-02-01", "a second file with the ending, and an edit");
+    remove(r, "svc/app/x.py", "old/app/x.py");
+    r.commit("2024-03-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("svc/app/x.py", "2024-03-01", short(r))] }]);
+  });
+
+  it("dates a span whose literal its line holds twice (a span and its link, say) by that line", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Use `src/a.py` (also linked as src/a.py).\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    const dropped = short(r);
+    r.write({ "page.md": "Use `src/a.py` (also linked as src/a.py).\nMore.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "page.md", plan: false, files: [file("src/a.py", "2024-06-01", dropped)] }] });
+  });
+
+  it("locates at most 200 span literals a page, and counts the page undated past them", () => {
+    const r = gitRepo();
+    const paths = Array.from({ length: 201 }, (_, i) => `p${i}/x.py`);
+    r.write({ "page.md": `${paths.map((p) => `\`${p}\``).join(" ")}\n` });
+    r.commit("2024-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+    r.write({ "page.md": `${paths.slice(1).map((p) => `\`${p}\``).join(" ")}\n` });
+    r.commit("2024-02-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("dates a reference link by its definition's line", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Intro.\n\n[r]: src/a.py\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    const dropped = short(r);
+    r.write({ "page.md": "Intro, see [the code][r].\n\n[r]: src/a.py\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-06-01", dropped)] }]);
+  });
+
+  it("resolves a line's relative link from the name the page had when the line was written", () => {
+    const r = gitRepo();
+    const body = (extra: string) => `# Page\n\nSee [a](../../src/a.py) for it.\n\n${"Some prose that stays put.\n".repeat(12)}${extra}`;
+    r.write({ "src/a.py": "a", "docs/old/page.md": body("") });
+    r.commit("2024-01-01");
+    mkdirSync(join(r.root, "docs/new/deeper"), { recursive: true });
+    r.git(["mv", "docs/old/page.md", "docs/new/deeper/page.md"]);
+    r.write({ "docs/new/deeper/page.md": body("One more line.\n") });
+    r.commit("2024-06-01", "move and edit");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/new/deeper/page.md", plan: false, files: [file("src/a.py", "2025-01-01", short(r))] }]);
+  });
+
+  it("reports the deletion after the line's witness: not one on main before a branch recreated the file", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-02-01", "main drops a");
+    r.git(["checkout", "-qb", "again"]);
+    r.write({ "src/a.py": "a2", "page.md": "# Page\n\nUses `src/a.py`.\n" });
+    r.commit("2024-03-01", "recreate, and name it");
+    remove(r, "src/a.py");
+    r.commit("2024-04-01", "drop it again");
+    const branchDrop = short(r);
+    r.git(["checkout", "-q", "main"]);
+    merge(r, "2024-05-01", "again");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-04-01", branchDrop)] }]);
+  });
+
+  it("reports the deletion after the line's witness: not one on a sibling line the witness doesn't descend from", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    r.git(["checkout", "-qb", "side"]);
+    r.git(["checkout", "-q", "main"]);
+    remove(r, "src/a.py");
+    r.commit("2024-02-01", "main drops a");
+    r.git(["checkout", "-q", "side"]);
+    r.write({ "page.md": "# Page\n\nUses `src/a.py`.\n" });
+    r.commit("2024-03-01", "name it on the side");
+    remove(r, "src/a.py");
+    r.commit("2024-04-01", "side drops it too");
+    const sideDrop = short(r);
+    r.git(["checkout", "-q", "main"]);
+    merge(r, "2024-05-01", "side");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-04-01", sideDrop)] }]);
+  });
+
+  it("dates a deletion on the default branch after a branch's line merged, not a later merge of a stale branch", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    r.git(["checkout", "-qb", "p"]);
+    r.write({ "page.md": "# Page\n\nUses `src/a.py`.\n" });
+    r.commit("2024-02-01", "name it on a branch");
+    r.write({ "x.txt": "x" });
+    r.commit("2024-02-02", "more on the branch");
+    r.git(["checkout", "-q", "main"]);
+    merge(r, "2024-03-01", "p");
+    r.git(["checkout", "-qb", "q"]);
+    r.write({ "y.txt": "y" });
+    r.commit("2024-04-01", "a branch from before the deletion");
+    r.git(["checkout", "-q", "main"]);
+    remove(r, "src/a.py");
+    r.commit("2024-06-01", "drop a");
+    const dropped = short(r);
+    merge(r, "2024-07-01", "q");
+    r.write({ "page.md": "# Page\n\nUses `src/a.py`.\n\nAnother line.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-06-01", dropped)] }]);
+  });
+
+  it("dates a deletion by the merge that brought it to the default branch, though the line was written on a branch", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    r.git(["checkout", "-qb", "p"]);
+    r.write({ "page.md": "# Page\n\nUses `src/a.py`.\n" });
+    r.commit("2024-02-01", "name it on a branch");
+    r.write({ "x.txt": "x" });
+    r.commit("2024-02-02", "more on the branch");
+    r.git(["checkout", "-q", "main"]);
+    merge(r, "2024-03-01", "p");
+    r.git(["checkout", "-qb", "d"]);
+    remove(r, "src/a.py");
+    r.commit("2024-05-01", "a branch drops a");
+    r.git(["checkout", "-q", "main"]);
+    r.write({ "w.txt": "w" });
+    r.commit("2024-05-15", "main moves on");
+    merge(r, "2024-06-01", "d");
+    const landed = short(r);
+    r.write({ "page.md": "# Page\n\nUses `src/a.py`.\n\nAnother line.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-06-01", landed)] }]);
+  });
+
+  it("dates a branch's own deletion before a later merge of a branch cut before it, which still had the file", () => {
+    const { r, removed } = addedAfterThePlan("infra/forge/railway.json", "infra/forge/railway.json");
+    // A branch cut from the forge branch while the file was there, merged later.
+    r.git(["checkout", "-qb", "stale", r.git(["rev-parse", "forge~1"]).trim()]);
+    r.write({ "z.txt": "z" });
+    r.commit("2024-06-01", "stale work");
+    r.git(["checkout", "-q", "main"]);
+    merge(r, "2024-07-01", "stale", "-s", "ours");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/plan.md", plan: true, files: [file("infra/forge/railway.json", "2024-04-01", removed)] }]);
+  });
+
+  it("reads no file name as a commit: a file called dw:abc added after the line", () => {
+    const r = gitRepo();
+    r.write({ "page.md": "See [x](./dw:abc) and [y](./other.txt).\n" });
+    r.commit("2024-01-01");
+    r.write({ "dw:abc": "x", "other.txt": "y" });
+    r.commit("2024-02-01");
+    remove(r, "dw:abc", "other.txt");
+    r.commit("2024-03-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("dw:abc", "2024-03-01", short(r)), file("other.txt", "2024-03-01", short(r))] }]);
+  });
+
+  it("dates a file a merge discards, which only its second parent had, by that merge", () => {
+    const r = gitRepo();
+    r.write({ "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    r.git(["checkout", "-qb", "side"]);
+    r.write({ "src/b.py": "b", "page.md": "# Page\n\nUses `src/b.py`.\n" });
+    r.commit("2024-02-01", "add b and name it");
+    r.git(["checkout", "-q", "main"]);
+    r.write({ "other.txt": "o" });
+    r.commit("2024-03-01");
+    merge(r, "2024-04-01", "side", "--no-commit");
+    r.git(["rm", "-q", "-f", "src/b.py"]);
+    r.git(["commit", "-q", "-m", "merge side, without b"], { committer: "2024-04-01" });
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/b.py", "2024-04-01", short(r))] }]);
+  });
+
+  it("puts plans and specs apart, in the JSON and the text", () => {
+    const r = gitRepo();
+    const names = ["handbook/sdlc/forge/plan.md", "docs/MIGRATION_PLAN.md", "docs/plan-q3.md", "docs/specs/api.md", "docs/guide.md", "docs/planning.md"];
+    r.write(Object.fromEntries([["src/a.py", "a"], ...names.map((n) => [n, "Uses `src/a.py`.\n"])]));
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2025-01-01");
+    const got = gone(r.root);
+    expect(Object.fromEntries(got.pages.map((p) => [p.path, p.plan]))).toEqual({
+      "handbook/sdlc/forge/plan.md": true,
+      "docs/MIGRATION_PLAN.md": true,
+      "docs/plan-q3.md": true,
+      "docs/specs/api.md": true,
+      "docs/guide.md": false,
+      "docs/planning.md": false,
+    });
+    const text = formatFreshness(run(r.root), []).split("\n");
+    const start = text.indexOf("2 pages name a file that's gone:");
+    expect(text.slice(start, start + 8)).toEqual([
+      "2 pages name a file that's gone:",
+      `  docs/guide.md: src/a.py, removed 2025-01-01 (${short(r)})`,
+      `  docs/planning.md: src/a.py, removed 2025-01-01 (${short(r)})`,
+      "4 plans or specs name a file that's gone, which a plan may have meant to remove:",
+      `  docs/MIGRATION_PLAN.md: src/a.py, removed 2025-01-01 (${short(r)})`,
+      `  docs/plan-q3.md: src/a.py, removed 2025-01-01 (${short(r)})`,
+      `  docs/specs/api.md: src/a.py, removed 2025-01-01 (${short(r)})`,
+      `  handbook/sdlc/forge/plan.md: src/a.py, removed 2025-01-01 (${short(r)})`,
+    ]);
+    // Only plans: said so.
+    for (const n of ["docs/guide.md", "docs/planning.md"]) r.write({ [n]: "Nothing here.\n" });
+    r.commit("2025-02-01");
+    const plans = formatFreshness(run(r.root), []).split("\n");
+    expect(plans).toContain("No other page names a file that's gone.");
+    expect(plans).toContain("4 plans or specs name a file that's gone, which a plan may have meant to remove:");
+  });
+
+  it("runs blame with no ignore-revs file a config names: such a file would date the line before the deletion", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "# Page\n\nUses `src/a.py` today.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "# Page\n\nUses `src/a.py` still, today.\n" });
+    r.commit("2025-01-01", "reword");
+    r.write({ ".git-blame-ignore-revs": `${r.git(["rev-parse", "HEAD"]).trim()}\n` });
+    r.git(["config", "blame.ignoreRevsFile", ".git-blame-ignore-revs"]);
+    // The control: git's own blame, reading the config, gives the line to the first commit.
+    const first = r.git(["rev-list", "--max-parents=0", "HEAD"]).trim();
+    expect(r.git(["blame", "--porcelain", "-L", "3,3", "HEAD", "--", "page.md"]).split(" ")[0]).toBe(first);
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("runs blame with no textconv program a repository's config names", () => {
+    const r = gitRepo();
+    const marker = join(tempDir(), "textconv-ran");
+    const tool = join(tempDir(), "conv.sh");
+    writeFileSync(tool, `#!/bin/sh\ntouch '${marker}'\ncat "$1"\n`, { mode: 0o755 });
+    r.write({ ".gitattributes": "*.md diff=conv\n", "src/a.py": "a", "page.md": "Uses `src/a.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "Uses `src/a.py`.\nMore.\n" });
+    r.commit("2025-01-01");
+    r.git(["config", "diff.conv.textconv", tool]);
+    // The control: git's own blame runs it.
+    r.git(["blame", "--porcelain", "HEAD", "--", "page.md"]);
+    expect(existsSync(marker)).toBe(true);
+    rmSync(marker);
+    expect(gone(r.root).pages).toHaveLength(1);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it("counts as undated a page whose lines git can't date: a name that isn't UTF-8, or the line budget spent", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Uses `src/a.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "Uses `src/a.py`.\nMore.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root, { maxBlames: 0 })).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+    expect(formatFreshness(freshness(r.root, { now: NOW, maxBlames: 0 }), []).split("\n")).toContain(
+      "(1 page checked only at its newest change: git couldn't date its lines, or the run's 0 line reads were spent)",
+    );
+    // The same page under a name that isn't UTF-8, which blame can't be given.
+    const page = r.git(["rev-parse", "HEAD:page.md"]).trim();
+    const tree = r.git(["mktree", "-z"], undefined, Buffer.concat([Buffer.from(`100644 blob ${page}\t`), Buffer.from("p\xfe.md", "latin1"), Buffer.from([0])])).trim();
+    r.git(["update-ref", "refs/heads/main", r.git(["commit-tree", tree, "-p", "HEAD", "-m", "rename"], { committer: "2025-02-01" }).trim()]);
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+  });
+
+  it("dates no line in a page with a lone CR, a line end to commonmark.js and not to blame", () => {
+    // Read by commonmark.js, the span is on line 2; to blame, line 2 is the old line below it.
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "first\nold prose\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "intro\rUses `src/a.py` here.\nold prose\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+  });
+
+  it("dates no line by a name blame had to quote (a control character in it)", () => {
+    const r = gitRepo();
+    r.write({ "d\tx/sub.py": "s", "d\tx/page.md": "[s](sub.py)\n" });
+    r.commit("2024-01-01");
+    remove(r, "d\tx/sub.py");
+    r.commit("2024-06-01");
+    r.write({ "d\tx/page.md": "[s](sub.py)\nMore.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+  });
+
+  it("finds a file only a merge brought in after the line, with log.diffMerges set to combined", () => {
+    // The side branch adds it before the line exists, so only the merge's own diff shows it arriving.
+    const r = gitRepo();
+    r.git(["config", "log.diffMerges", "combined"]);
+    r.write({ "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    r.git(["checkout", "-qb", "side"]);
+    r.write({ "src/f.py": "f" });
+    r.commit("2024-02-01", "side adds f");
+    r.git(["checkout", "-q", "main"]);
+    r.write({ "page.md": "# Page\n\nUses `src/f.py`.\n" });
+    r.commit("2024-03-01", "name it");
+    merge(r, "2024-04-01", "side");
+    remove(r, "src/f.py");
+    r.commit("2024-05-01", "drop f");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/f.py", "2024-05-01", short(r))] }]);
+  });
+
+  it("blames no other page for one whose name isn't UTF-8: not the page its name would turn into", () => {
+    const r = gitRepo();
+    const blob = (text: string) => r.git(["hash-object", "-w", "--stdin"], undefined, text).trim();
+    const tree = (files: [string, string][]) => r.git(["mktree", "-z"], undefined, Buffer.concat(files.flatMap(([name, oid]) => [Buffer.from(`100644 blob ${oid}\t`), Buffer.from(name, "latin1"), Buffer.from([0])]))).trim();
+    const page = blob("Uses `src/a.py`.\n");
+    const src = tree([["a.py", blob("a")]]);
+    const withSrc = (files: [string, string][]) => r.git(["mktree", "-z"], undefined, Buffer.concat([...files.flatMap(([name, oid]) => [Buffer.from(`100644 blob ${oid}\t`), Buffer.from(name, "latin1"), Buffer.from([0])]), Buffer.from(`040000 tree ${src}\tsrc`), Buffer.from([0])])).trim();
+    // "p\xef\xbf\xbd.md" is valid UTF-8 (U+FFFD): what the invalid "p\xfe.md" decodes to.
+    const replacement = "p\xef\xbf\xbd.md";
+    const c1 = r.git(["commit-tree", withSrc([[replacement, page]]), "-m", "one"], { committer: "2024-01-01" }).trim();
+    const c2 = r.git(["commit-tree", tree([[replacement, page]]), "-p", c1, "-m", "drop a"], { committer: "2024-06-01" }).trim();
+    const c3 = r.git(["commit-tree", tree([[replacement, page], ["p\xfe.md", page]]), "-p", c2, "-m", "a new page, after"], { committer: "2025-01-01" }).trim();
+    r.git(["update-ref", "refs/heads/main", c3]);
+    const got = gone(r.root);
+    // The valid page named it while it existed; the other was written after: undated, not dated by the first.
+    expect(got.pages.map((p) => p.path)).toEqual(["p\ufffd.md"]);
+    expect(got.undated).toBe(1);
+  });
+
+  it("dates lines though the user's config names an ignore-revs file this repository lacks (the usual global setting)", () => {
+    const r = gitRepo();
+    r.write({ "src/tools.py": "t", "os.md": "Create it in `src/tools.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/tools.py");
+    r.commit("2024-06-01");
+    const dropped = short(r);
+    r.write({ "os.md": "Create it in `src/tools.py`.\nEnv files live elsewhere.\n" });
+    r.commit("2025-01-01");
+    const global = join(tempDir(), "gitconfig");
+    writeFileSync(global, "[blame]\n\tignoreRevsFile = .git-blame-ignore-revs\n");
+    // The control: with it, git's own blame dies.
+    expect(spawnSync("git", ["-C", r.root, "blame", "--porcelain", "HEAD", "--", "os.md"], { env: { ...process.env, GIT_CONFIG_GLOBAL: global } }).status).not.toBe(0);
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = global;
+    try {
+      expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "os.md", plan: false, files: [file("src/tools.py", "2024-06-01", dropped)] }] });
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved;
+    }
+  });
+
+  it("dates lines though the repository's own config names an ignore-revs file it lacks", () => {
+    const r = gitRepo();
+    r.write({ "src/tools.py": "t", "os.md": "Create it in `src/tools.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/tools.py");
+    r.commit("2024-06-01");
+    r.write({ "os.md": "Create it in `src/tools.py`.\nMore.\n" });
+    r.commit("2025-01-01");
+    r.git(["config", "blame.ignoreRevsFile", ".git-blame-ignore-revs"]);
+    // The control: git's own blame dies on it.
+    expect(spawnSync("git", ["-C", r.root, "blame", "--porcelain", "HEAD", "--", "os.md"], { env: { ...process.env, ...FIXTURE_ENV } }).status).not.toBe(0);
+    expect(gone(r.root)).toMatchObject({ undated: 0, pages: [{ path: "os.md" }] });
+  });
+
+  it("hands git no reading with a NUL in it: a link whose destination decodes to one", () => {
+    const r = gitRepo();
+    r.write({ "page.md": "See [x](a%00.py).\n" });
+    r.commit("2024-01-01");
+    r.write({ "page.md": "See [x](a%00.py).\nMore.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("finds a file moved into place after the line, with log.follow set: one pathspec would follow it back", () => {
+    const r = gitRepo();
+    r.git(["config", "log.follow", "true"]);
+    r.write({ "page.md": "Configure [it](infra/new.json).\n" });
+    r.commit("2024-01-01");
+    r.write({ "infra/old.json": "{}" });
+    r.commit("2024-02-01");
+    r.git(["mv", "infra/old.json", "infra/new.json"]);
+    r.commit("2024-03-01", "rename");
+    remove(r, "infra/new.json");
+    r.commit("2024-04-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("infra/new.json", "2024-04-01", short(r))] }]);
+  });
+
+  it("keeps rule 1's own cap on old trees: dating one page's lines leaves no later page unchecked", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "a.md": "Uses `src/a.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-02-01");
+    r.write({ "a.md": "Uses `src/a.py`.\nMore.\n" });
+    r.commit("2024-03-01");
+    r.write({ "src/b.py": "b", "b.md": "Uses `src/b.py`.\n" });
+    r.commit("2024-04-01");
+    remove(r, "src/b.py");
+    r.commit("2024-05-01");
+    // Two old trees: a.md's newest change and b.md's. a.md's line reads another, from the line budget.
+    const got = gone(r.root, { maxTrees: 2 });
+    expect(got).toMatchObject({ unchecked: 0, undated: 0 });
+    expect(got.pages.map((p) => p.path)).toEqual(["a.md", "b.md"]);
+  });
+
+  it("counts a page undated, and goes on, where git refuses the lookup of what was added since a line", () => {
+    const { r } = addedAfterThePlan("infra/forge/railway.json", "infra/forge/railway.json");
+    withFakeGit(`case "$*" in *--diff-filter=A*) echo refused >&2; exit 128;; esac`, () => {
+      expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+    });
+  });
+
+  it("dates a line below frontmatter by its own commit: line numbers count the frontmatter", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Uses `src/a.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    const dropped = short(r);
+    // Three frontmatter lines written after the deletion, above the old line.
+    r.write({ "page.md": "---\ntitle: Page\n---\nUses `src/a.py`.\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [file("src/a.py", "2024-06-01", dropped)] }]);
+  });
+
+  it("dates lines in a checkout another user owns, which the user's config trusts", () => {
+    const r = gitRepo();
+    r.write({ "src/tools.py": "t", "os.md": "Create it in `src/tools.py`.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/tools.py");
+    r.commit("2024-06-01");
+    r.write({ "os.md": "Create it in `src/tools.py`.\nMore.\n" });
+    r.commit("2025-01-01");
+    const global = join(tempDir(), "gitconfig");
+    writeFileSync(global, `[safe]\n\tdirectory = ${r.root}\n`);
+    const saved = { global: process.env.GIT_CONFIG_GLOBAL, owner: process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER };
+    // git's own test hook: every repository reads as another user's.
+    process.env.GIT_CONFIG_GLOBAL = global;
+    process.env.GIT_TEST_ASSUME_DIFFERENT_OWNER = "1";
+    try {
+      expect(gone(r.root)).toMatchObject({ undated: 0, pages: [{ path: "os.md" }] });
+    } finally {
+      for (const [key, value] of [["GIT_CONFIG_GLOBAL", saved.global], ["GIT_TEST_ASSUME_DIFFERENT_OWNER", saved.owner]] as const)
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+  });
+
+  it("spends no blame on a page none of whose references has a certain line", () => {
+    const r = gitRepo();
+    r.write({ "src/a.py": "a", "page.md": "Old: ``a `src/a.py` b``.\n" });
+    r.commit("2024-01-01");
+    remove(r, "src/a.py");
+    r.commit("2024-06-01");
+    r.write({ "page.md": "Old: ``a `src/a.py` b``.\nNow use `src/a.py`.\n", "other.md": "Uses `src/a.py`.\n" });
+    r.commit("2025-01-01");
+    r.write({ "other.md": "Uses `src/a.py`.\nMore.\n" });
+    r.commit("2025-02-01");
+    // One line read: page.md has no certain line and spends none; other.md's blame takes it.
+    expect(gone(r.root, { maxBlames: 1 })).toEqual({ naming: 0, unchecked: 0, undated: 2, pages: [] });
+    const calls = join(tempDir(), "calls");
+    withFakeGit(`case "$*" in *" blame "*) echo "$*" >> '${calls}';; esac`, () => gone(r.root));
+    expect(execFileSync("cat", [calls], { encoding: "utf8" }).trim().split("\n")).toEqual([expect.stringMatching(/ -- other\.md$/)]);
+  });
+
+  // 52 commits to build: its own timeout, as long work gets (a loaded runner is several times slower).
+  it("reads at most 25 trees of commits that added a span's ending for one line, and says the page is undated past them", { timeout: 120_000 }, () => {
+    const r = gitRepo();
+    r.write({ "page.md": "Run `app/x.py`.\n" });
+    r.commit("2024-01-01");
+    for (let i = 0; i < 26; i++) {
+      r.write({ [`v${i}/app/x.py`]: "x" });
+      r.commit(`2024-02-${String(i + 1).padStart(2, "0")}`);
+      remove(r, `v${i}/app/x.py`);
+      r.commit(`2024-03-${String(i + 1).padStart(2, "0")}`);
+    }
+    const got = gone(r.root);
+    expect(got.undated).toBe(1);
+    expect(got.pages[0]!.files).toHaveLength(25);
+  });
+
+  it("keeps lazy fetching off on blame, the later-added lookup and the branch removal lookup", () => {
+    const { r } = addedAfterThePlan("infra/forge/railway.json", "infra/forge/railway.json");
+    const log = join(tempDir(), "fetching");
+    withFakeGit(`[ "$GIT_NO_LAZY_FETCH" = 1 ] || case "$*" in *--version*|*" config "*) ;; *) echo "$*" >> '${log}';; esac`, () => {
+      expect(gone(r.root).pages).toHaveLength(1);
+    });
+    expect(existsSync(log) ? execFileSync("cat", [log], { encoding: "utf8" }) : "").toBe("");
   });
 });

@@ -17,8 +17,11 @@ const CLOSE = /\r?\n---[ \t]*(\r?\n|$)/;
  * The YAML "core" schema is used on purpose: under YAML 1.1 rules `2026-10-15` would
  * become a Date and `review_every: 90d` could be coerced oddly. Here every scalar that
  * isn't a plain number/bool/null stays a string, so dates round-trip exactly.
+ *
+ * `quiet` keeps the YAML parser's warnings off stderr: each quotes the line it's about, and
+ * a memory note's line can be the secret it's held back for.
  */
-export function splitFrontmatter(text: string): SplitDoc {
+export function splitFrontmatter(text: string, opts: { quiet?: boolean } = {}): SplitDoc {
   if (!OPEN.test(text)) return { data: null, body: text, error: "missing frontmatter block" };
   const span = frontmatterSpan(text);
   if (!span) return { data: null, body: text, error: "unterminated frontmatter block" };
@@ -29,7 +32,7 @@ export function splitFrontmatter(text: string): SplitDoc {
   // hostile input (64 KB of `}&`: 650 ms, paid on every reload).
   if (Buffer.byteLength(yamlSrc, "utf8") > FRONTMATTER_MAX) return { data: null, body, error: `frontmatter is over ${FRONTMATTER_MAX / 1024} KB` };
   try {
-    const data = parseYaml(yamlSrc, { schema: "core" }) as unknown;
+    const data = parseYaml(yamlSrc, { schema: "core", ...(opts.quiet ? { logLevel: "error" as const } : {}) }) as unknown;
     if (data === null || typeof data !== "object" || Array.isArray(data)) {
       return { data: null, body, error: "frontmatter is not a mapping" };
     }

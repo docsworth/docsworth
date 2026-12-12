@@ -298,4 +298,21 @@ describe("a token resolver", () => {
     await expect(c.call("ui_overview")).rejects.toMatchObject({ code: "unrecognised" });
     expect(s.seen).toEqual([]);
   });
+
+  it("says its session once a call was answered in it, and pings that session without running a tool", async () => {
+    const s = fakeServer({ "tools/call": (b) => toolResult(b.id, { structuredContent: {} }), ping: (b) => json(200, { jsonrpc: "2.0", id: b.id, result: {} }) });
+    const c = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl });
+    expect(c.sessionId).toBeNull();
+    await c.ping(); // no session yet: nothing sent
+    expect(s.seen).toEqual([]);
+    await c.call("ui_capabilities");
+    expect(c.sessionId).toBe("s1");
+    await c.ping();
+    expect(s.seen.at(-1)).toMatchObject({ method: "ping", headers: { "mcp-session-id": "s1" } });
+    // A session kept from before a reload is said only once a call is answered in it.
+    const reloaded = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl, session: "s1" });
+    expect(reloaded.sessionId).toBeNull();
+    await reloaded.call("ui_capabilities");
+    expect(reloaded.sessionId).toBe("s1");
+  });
 });

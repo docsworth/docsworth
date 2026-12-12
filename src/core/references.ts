@@ -787,6 +787,20 @@ export function destinationHides(dest: string, from: string, names: PageNames, h
 const isUrlPath = (p: string) => /^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(p);
 
 /**
+ * Whether a repo path (folded) is in the attachments of a page the caller can't see, or of one
+ * that didn't load: `<dir>/<stem>.assets/…` belongs to `<dir>/<stem>.md`, so a link into it
+ * names that page as a link to it does. Any enclosing `.assets` counts.
+ */
+function inHiddenAssets(path: string, names: PageNames): boolean {
+  const segments = path.split("/");
+  for (let i = 0; i < segments.length - 1; i++) {
+    const stem = segments[i]!.endsWith(".assets") ? segments[i]!.slice(0, -".assets".length) : "";
+    if (stem && names.paths.get([...segments.slice(0, i), `${stem}.md`].join("/")) === true) return true;
+  }
+  return false;
+}
+
+/**
  * Whether a URL (decoded) names a hidden page: on the docs site, by its path's tail, or one
  * into the repo naming no page. `link` if it's a link (`destinationHides`'s `links`): then a
  * route on the docs site naming nothing fails closed too.
@@ -808,6 +822,7 @@ function readingHides(path: string, fromKey: string, names: PageNames, failClose
   const known = names.paths.get(resolved);
   if (known !== undefined) return known;
   const underRoot = resolved === names.root || resolved.startsWith(`${names.root}/`);
+  if (underRoot && inHiddenAssets(resolved, names)) return true;
   if (liberal && underRoot && resolved.endsWith(".md")) return true;
   // As a docs site serves it (the owner's decision, 2026-11-13): a hidden page's route, or
   // its file's stem, hides it; a visible page's route keeps it.
@@ -3371,6 +3386,7 @@ function namesNoPageAs(url: string, names: PageNames): boolean {
     // Past a few readings it fails closed: no real branch name holds that many.
     if (++readings > READINGS) return u.endsWith(".md");
     const path = posix.normalize(u.slice(at + 1));
+    if (inHiddenAssets(path, names)) return true;
     if (names.paths.get(path) === false) return false;
     if (path.endsWith(".md")) noPage = true;
   }

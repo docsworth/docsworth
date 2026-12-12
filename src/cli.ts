@@ -25,10 +25,13 @@ import { pairingAsk, sanitizeLabel } from "./core/serve/dialog.js";
 import { maybeOpen } from "./core/serve/open-browser.js";
 import { DEFAULT_PORT, startServer } from "./core/serve/server.js";
 import { loadToken } from "./core/serve/token.js";
+import { memoryDirFor, offerNotes, readMemoryNotes } from "./core/memory-notes.js";
 import { KnowledgeService } from "./core/service.js";
-import { listDrafts, listStale } from "./core/stale.js";
+import { sessionContextAt } from "./core/session-context.js";
+import { changedSourceLines, checkSources, type PageSourceReport, pinLine, pinResolver, sourcesClient, staleSourceEntries, uncheckedLines } from "./core/sources.js";
+import { listDrafts, listStale, withSourceStates } from "./core/stale.js";
 import { printable, printableJson } from "./core/printable.js";
-import { verifyPages } from "./core/verify-pages.js";
+import { type PinPlan, sourcesOf, verifyPages } from "./core/verify-pages.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/version.js";
 import { existsSync, readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
@@ -268,14 +271,15 @@ program
   .option("--review-every <period>", "review period for pages without one", "90d")
   .option(
     "--dates-from <repo>",
-    "a git repo the pages were copied from: date each page by the newest commit there with its exact content (repeatable)",
+    "a git repo the pages were copied from: date each page by the newest commit there with its exact content, and name its file there in `sources` (repeatable)",
     (repo: string, repos: string[]) => [...repos, repo],
     [] as string[],
   )
+  .option("--no-sources", "with --dates-from: don't name each copied page's file in `sources`")
   .option("--dry-run", "report what would change; write nothing")
   .option("--json", "machine-readable output")
-  .action((dir: string, opts: { team?: string; reviewEvery: string; datesFrom: string[]; dryRun?: boolean; json?: boolean }) => {
-    const r = adoptRepo(resolve(dir), { now: now(), team: opts.team, reviewEvery: opts.reviewEvery, datesFrom: opts.datesFrom.map((repo) => resolve(repo)), dryRun: opts.dryRun });
+  .action((dir: string, opts: { team?: string; reviewEvery: string; datesFrom: string[]; sources: boolean; dryRun?: boolean; json?: boolean }) => {
+    const r = adoptRepo(resolve(dir), { now: now(), team: opts.team, reviewEvery: opts.reviewEvery, datesFrom: opts.datesFrom.map((repo) => resolve(repo)), sources: opts.sources, dryRun: opts.dryRun });
     if (opts.json) return console.log(printableJson(r));
     // Paths, links, keys and reasons quote what pages hold: printed escaped.
     const say = (line: string) => console.log(printable(line));
@@ -286,6 +290,11 @@ program
     const n = (count: number, what: string) => `${count} ${what}${count === 1 ? "" : "s"}`;
     for (const d of r.datedFrom ?? []) say(`dated      ${n(d.pages, "page")} from ${d.repo}`);
     for (const path of r.datedToday ?? []) say(`today      ${path}: no commit here or in --dates-from has this content`);
+    for (const f of r.sourcesFrom ?? []) {
+      if (f.github) say(`pinned     ${n(f.pinned, "page")} to ${f.github} at ${f.branch} (from ${f.repo})`);
+      else say(`not pinned ${f.repo}: ${f.why} (${n(f.matched, "page")} copied from it)`);
+    }
+    for (const u of r.unpinned ?? []) say(`unpinned   ${u.path}: ${u.reason}`);
     console.log(
       `\n${r.dryRun ? "Would adopt" : "Adopted"} ${n(r.adopted.length, "page")} (${r.unchanged.length} unchanged, ${r.left.length} left); ` +
         `${r.linksRewritten} ${r.linksRewritten === 1 ? "link" : "links"} rewritten, ${r.linksLeft.length} left.`,
@@ -299,20 +308,49 @@ program
 
 program
   .command("verify")
-  .description("verify pages: each draft or canonical page under the paths becomes canonical, verified today (working tree only)")
+  .description("verify pages: each draft or canonical page under the paths becomes canonical, verified today, its sources pinned to their repos' current commits (working tree only)")
   .argument("<paths...>", "pages, or directories of them")
   .option("--dir <dir>", "knowledge repo root", ".")
   .option("--dry-run", "report what would change; write nothing")
   .option("--json", "machine-readable output")
-  .action((paths: string[], opts: { dir: string; dryRun?: boolean; json?: boolean }) => {
+  .action(async (paths: string[], opts: { dir: string; dryRun?: boolean; json?: boolean }) => {
     // Paths are the shell's, relative to where it runs, whatever --dir says.
-    const r = verifyPages(resolve(opts.dir), paths.map((p) => resolve(p)), { now: now(), dryRun: opts.dryRun });
+    const root = resolve(opts.dir);
+    const abs = paths.map((p) => resolve(p));
+    // Each source moves to its repo's head where that's a regular file. Sources never stop a
+    // page being verified: one that can't be read keeps its pin, and says why.
+    const named = sourcesOf(root, abs);
+    const pins = new Map<string, PinPlan>();
+    if (named.length) {
+      const config = loadConfig(root);
+      const client = sourcesClient(config);
+      // One resolver for the run: pages naming the same file share its reads and one budget.
+      const resolve = "gh" in client ? pinResolver(client.gh, { knowledgeRepo: config.github.repo }) : null;
+      for (const n of named) {
+        if (!resolve) pins.set(n.path, { pins: [], left: n.sources.map((s) => ({ repo: s.repo, path: s.path, from: s.commit, reason: `not read: ${"why" in client ? client.why : ""}` })) });
+        else {
+          const r = await resolve(n.sources);
+          pins.set(n.path, { pins: r.pins, left: r.left.map(({ confirmed: _, ...l }) => l) });
+        }
+      }
+    }
+    const r = verifyPages(root, abs, { now: now(), dryRun: opts.dryRun, pins });
     if (opts.json) return console.log(printableJson(r));
     for (const l of r.left) console.log(printable(`left  ${l.path}: ${l.reason}`));
+    for (const m of r.sources?.moved ?? []) console.log(printable(pinLine(m)));
+    for (const l of r.sources?.left ?? []) console.log(printable(`left pin ${l.repo}/${l.path} (${l.page}): ${l.reason}`));
+    // Once the pin moves, stale no longer reports the change: say it once more where it can't be missed.
+    const past = (r.sources?.moved ?? []).filter((m) => m.change?.state === "changed").length;
+    if (past)
+      console.log(
+        past === 1
+          ? "\n1 pin moved past a changed file: check its page against the change before you commit."
+          : `\n${past} pins moved past a changed file: check each page against its change before you commit.`,
+      );
     console.log(`\n${r.dryRun ? "Would verify" : "Verified"} ${r.verified.length} page${r.verified.length === 1 ? "" : "s"} (${r.unchanged.length} already verified today, ${r.left.length} left).`);
     if (r.dryRun) return console.log("Dry run: nothing written.");
     console.log(
-      localOnlyRepo(resolve(opts.dir))
+      localOnlyRepo(root)
         ? "Nothing is committed: this repository has no remote, so review the diff and commit it."
         : "Nothing is committed: open a pull request, which the owning team reviews.",
     );
@@ -320,22 +358,48 @@ program
 
 program
   .command("stale")
-  .description("pages past their review SLA or without a team owner")
+  .description("pages past their review SLA or without a team owner, then pages whose sources changed since they were verified")
   .argument("[dir]", "knowledge repo root", ".")
   .option("--owner-team <team>", "only this team's pages")
+  .option("--no-sources", "don't ask GitHub whether the files pages name in `sources` changed")
   .option("--json", "machine-readable output")
-  .action((dir: string, opts: { ownerTeam?: string; json?: boolean }) => {
+  .addHelpText("after", "\nSources are read as GitHub has them now, whatever --as-of says. Reading them needs a token (GITHUB_TOKEN, GH_TOKEN or `gh auth login`).")
+  .action(async (dir: string, opts: { ownerTeam?: string; json?: boolean; sources: boolean }) => {
     const repo = repoAt(dir);
     const stale = listStale(repo.pages, repo, now(), opts.ownerTeam);
-    if (opts.json) return console.log(JSON.stringify(stale, null, 2));
-    for (const s of stale) console.log(`${s.reason.padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
-    console.log(`${stale.length} stale or unowned pages`);
+    // The pages stale reports on, as listStale picks them: not deprecated, and the team's if one is named.
+    const named = repo.pages.filter((p) => p.status !== "deprecated" && (!opts.ownerTeam || p.owner_team === opts.ownerTeam) && (p.sources?.length || p.sourcesProblem));
+    let reports: PageSourceReport[] = [];
+    if (opts.sources && named.length) {
+      const client = sourcesClient(repo.config);
+      if ("why" in client) console.error(`docsworth: ${named.length} ${named.length === 1 ? "page names" : "pages name"} sources; not checked: ${client.why}`);
+      else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
+    }
+    const changed = staleSourceEntries(reports, repo, now());
+    if (opts.json) console.log(JSON.stringify([...stale, ...changed], null, 2));
+    else {
+      // A draft isn't verified yet: past its review date, it's old, not wrong. Listed apart.
+      const drafts = stale.filter((s) => s.status === "draft" && s.reason === "overdue");
+      const rest = stale.filter((s) => !drafts.includes(s));
+      for (const s of rest) console.log(`${s.reason.padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
+      console.log(`${rest.length} stale or unowned pages`);
+      for (const s of drafts) console.log(`${"draft".padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
+      if (drafts.length)
+        console.log(
+          drafts.length === 1
+            ? "1 draft past its review date. A draft isn't verified yet, so that says it's old, not wrong: `docsworth drafts` is the verify queue."
+            : `${drafts.length} drafts past their review date. A draft isn't verified yet, so that says they're old, not wrong: \`docsworth drafts\` is the verify queue.`,
+        );
+      for (const line of changedSourceLines(reports)) console.log(printable(line));
+      if (reports.length) console.log(`${changed.length} ${changed.length === 1 ? "page" : "pages"} with a changed source`);
+    }
+    for (const line of uncheckedLines(reports)) console.error(printable(line));
   });
 
 program
   .command("freshness")
   .description(
-    "how long since each page changed, from git alone: no init, no config, any repository's docs folder. Read-only; in a partial clone it needs git 2.44.1, 2.45.1, or 2.46 or later, which fetch nothing",
+    "how long since each page changed, and which pages name a file that's gone, from git alone: no init, no config, any repository's docs folder. Read-only; in a partial clone it needs git 2.44.1, 2.45.1, or 2.46 or later, which fetch nothing",
   )
   .argument("[dir]", "a folder of pages in a git repository", ".")
   .option("--older-than <period>", "count a page unchanged for longer than this: 365d, 26w, 6m, 1y", "365d")
@@ -350,18 +414,45 @@ program
   .description("the verify queue: draft pages, newest content first (a draft with invalid frontmatter is a lint error, not listed: run lint first)")
   .argument("[dir]", "knowledge repo root", ".")
   .option("--owner-team <team>", "only this team's pages")
+  .option("--no-sources", "don't ask GitHub whether the files drafts name in `sources` changed")
   .option("--json", "machine-readable output")
-  .action((dir: string, opts: { ownerTeam?: string; json?: boolean }) => {
+  .addHelpText("after", "\nA draft whose source changed since it was copied is marked `re-sync`: copy it again before verifying it. Reading sources needs a token, as for `stale`.")
+  .action(async (dir: string, opts: { ownerTeam?: string; json?: boolean; sources: boolean }) => {
     const repo = repoAt(dir);
     const drafts = listDrafts(repo.pages, repo, now(), opts.ownerTeam);
-    if (opts.json) return console.log(printableJson(drafts));
-    // Column widths, once: a reduce, not a spread, so a long queue can't overflow the call stack.
-    const widest = (f: (d: (typeof drafts)[number]) => string) => drafts.reduce((w, d) => Math.max(w, f(d).length), 0);
-    const [states, owners, paths] = [widest((d) => d.sla_state), widest((d) => `@${d.owner_team}`), widest((d) => d.path)];
-    // Titles and paths quote what pages hold: printed escaped.
-    for (const d of drafts) console.log(printable(`${d.changed}  ${d.sla_state.padEnd(states)}  ${`@${d.owner_team}`.padEnd(owners)}  ${d.path.padEnd(paths)}  ${d.title}`));
-    const n = `${drafts.length} ${drafts.length === 1 ? "draft" : "drafts"}`;
-    console.log(drafts.length ? `\n${n}. A team verifies a page once it has read it: docsworth verify <path>` : `${n}.`);
+    // The drafts' sources, read as `stale` reads them; not read, the queue is as it was.
+    const byPath = new Map(repo.pages.map((p) => [p.path, p]));
+    const named = drafts.map((d) => byPath.get(d.path)!).filter((p) => p.sources?.length || p.sourcesProblem);
+    let reports: PageSourceReport[] | null = null;
+    if (opts.sources && named.length) {
+      const client = sourcesClient(repo.config);
+      if ("why" in client) console.error(`docsworth: ${named.length} ${named.length === 1 ? "draft names" : "drafts name"} sources; not checked: ${client.why}`);
+      else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
+    }
+    const queue = reports ? withSourceStates(drafts, reports) : drafts;
+    if (opts.json) console.log(printableJson(queue));
+    else {
+      const resync = (d: (typeof queue)[number]) => ("source" in d && d.source === "changed" ? "re-sync" : "");
+      // Column widths, once: a reduce, not a spread, so a long queue can't overflow the call stack.
+      const widest = (f: (d: (typeof queue)[number]) => string) => queue.reduce((w, d) => Math.max(w, f(d).length), 0);
+      const [states, marks, owners, paths] = [widest((d) => d.sla_state), widest(resync), widest((d) => `@${d.owner_team}`), widest((d) => d.path)];
+      // Titles and paths quote what pages hold: printed escaped. The re-sync column only when one is.
+      for (const d of queue)
+        console.log(printable(`${d.changed}  ${d.sla_state.padEnd(states)}  ${marks ? `${resync(d).padEnd(marks)}  ` : ""}${`@${d.owner_team}`.padEnd(owners)}  ${d.path.padEnd(paths)}  ${d.title}`));
+      const n = `${queue.length} ${queue.length === 1 ? "draft" : "drafts"}`;
+      console.log(queue.length ? `\n${n}. A team verifies a page once it has read it: docsworth verify <path>` : `${n}.`);
+      const changed = queue.filter((d) => resync(d));
+      if (changed.length) {
+        console.log(
+          changed.length === 1
+            ? "1 draft's source changed since it was copied: re-sync it from its source, then verify it."
+            : `${changed.length} drafts' sources changed since they were copied: re-sync each from its source, then verify it.`,
+        );
+        // The reports are the drafts' only: each change, as `stale` prints it.
+        for (const line of changedSourceLines(reports ?? [])) console.log(printable(line));
+      }
+    }
+    for (const line of uncheckedLines(reports ?? [])) console.error(printable(line));
   });
 
 program
@@ -455,6 +546,48 @@ program
           }) : stdio;
     await createMcpServer(service, { who, whoami: () => identity.get() }).connect(transport);
     process.stderr.write(`docsworth: serving ${root} (${who.mode}${who.login ? ` as ${who.login}` : ""}) over stdio\n`);
+  });
+
+program
+  .command("session-context")
+  .description("what the Claude Code plugin tells each new session: the pages a reader on no team sees, counted, and when to search them first")
+  .argument("[dir]", "knowledge repo root (default: DOCSWORTH_KNOWLEDGE_DIR, else the current directory)")
+  .option("--hook", "print it as a SessionStart hook's JSON, and print nothing when there's nothing to say or anything fails")
+  .action((dir: string | undefined, opts: { hook?: boolean }) => {
+    const root = resolve(dir ?? (process.env.DOCSWORTH_KNOWLEDGE_DIR || "."));
+    if (!opts.hook) {
+      const r = sessionContextAt(root, now());
+      if ("text" in r) console.log(r.text);
+      else console.error(`docsworth: nothing to say: ${printable(r.silent)}`);
+      return;
+    }
+    // A hook that fails would show the person an error as their session starts: it says
+    // nothing instead, and the server says what's wrong when it's called.
+    try {
+      const r = sessionContextAt(root, now());
+      if ("text" in r) process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: r.text } })}\n`);
+    } catch {
+      // nothing to add
+    }
+  });
+
+program
+  .command("memory-notes")
+  .description("Claude Code's memory notes worth a page: a project's project and reference notes, each with the draft_page arguments it suggests (writes nothing)")
+  .argument("[project]", "the project whose notes to read (default: the current directory)")
+  .option("--memory-dir <dir>", "read the notes in this directory instead of the project's")
+  .option("--json", "print the report as JSON, for the plugin's memory-to-pages skill")
+  .action((project: string | undefined, opts: { memoryDir?: string; json?: boolean }) => {
+    const dir = resolve(opts.memoryDir ?? memoryDirFor(project ?? "."));
+    if (!existsSync(dir)) throw new ConfigError(`no memory notes at ${dir}; name the directory with --memory-dir`);
+    const report = offerNotes(dir, readMemoryNotes(dir));
+    if (opts.json) {
+      console.log(printableJson(report));
+      return;
+    }
+    console.log(`${printable(dir)}: ${report.offered.length} to offer as draft pages, ${report.held.length} held back, ${report.skipped.length} of other types`);
+    for (const n of report.offered) console.log(`  offer  ${printable(n.file)} (${n.type}${n.modified ? `, ${n.modified.slice(0, 10)}` : ""}): ${printable(n.draft.title)}`);
+    for (const n of report.held) console.log(`  held   ${printable(n.file)} (${n.type}): ${n.why}`);
   });
 
 program

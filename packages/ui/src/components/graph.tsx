@@ -45,12 +45,28 @@ export function layout(graph: Graph, width: number, height: number): Placed[] {
   return nodes;
 }
 
+/**
+ * A page and its neighbours: the page in the middle, the rest evenly round an ellipse, in the
+ * order given. Deterministic, and readable at the few pages one page links with.
+ */
+export function radial(graph: Graph, centre: string, width: number, height: number): Placed[] {
+  const others = graph.nodes.filter((n) => n.id !== centre);
+  const rx = width * 0.34;
+  const ry = height * 0.36;
+  return graph.nodes.map((n) => {
+    if (n.id === centre) return { ...n, x: width / 2, y: height / 2 };
+    const a = (2 * Math.PI * others.indexOf(n)) / Math.max(1, others.length) - Math.PI / 2;
+    return { ...n, x: width / 2 + rx * Math.cos(a), y: height / 2 + ry * Math.sin(a) };
+  });
+}
+
 /** Room for each page: past a few dozen, a 560-high frame pinned most of them to its edges. */
 const AREA_PER_NODE = 6000;
 
-export function LinkGraph({ graph, navigate, width = 1000, height: fixed }: { graph: Graph; navigate: Navigate; width?: number; height?: number }) {
+/** `centre`: one page's neighbours, drawn round it (`radial`). */
+export function LinkGraph({ graph, navigate, width = 1000, height: fixed, centre }: { graph: Graph; navigate: Navigate; width?: number; height?: number; centre?: string }) {
   const height = fixed ?? Math.max(560, Math.ceil((graph.nodes.length * AREA_PER_NODE) / width));
-  const placed = useMemo(() => layout(graph, width, height), [graph, width, height]);
+  const placed = useMemo(() => (centre ? radial(graph, centre, width, height) : layout(graph, width, height)), [graph, width, height, centre]);
   const at = new Map(placed.map((n) => [n.id, n]));
   const colors = teamColors(graph.nodes.map((n) => n.owner_team));
   return (
@@ -80,11 +96,11 @@ export function LinkGraph({ graph, navigate, width = 1000, height: fixed }: { gr
               class={n.citable ? undefined : "dim"}
               cx={n.x}
               cy={n.y}
-              r={8}
+              r={n.id === centre ? 12 : 8}
               fill={colors.get(n.owner_team)}
               onClick={() => navigate(`/p/${encodeURIComponent(n.id)}`)}
             />
-            <text x={(n.x ?? 0) + 11} y={(n.y ?? 0) + 4}>
+            <text x={(n.x ?? 0) + (n.id === centre ? 16 : 11)} y={(n.y ?? 0) + 4} class={n.id === centre ? "dw-graph-centre" : undefined}>
               {n.title.length > 28 ? `${n.title.slice(0, 27)}…` : n.title}
             </text>
           </g>

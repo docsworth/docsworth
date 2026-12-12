@@ -1,0 +1,296 @@
+import { existsSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import type { Identity } from "./acl.js";
+import { canSee } from "./acl.js";
+import { type GitRunner, type GitVersion, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./git.js";
+import { type InvalidPage, isPage, type Page, parsePage, type Repo } from "./repo.js";
+
+// A page's history from git, for the web app: when each page last changed, a page's commits,
+// and its text before and after one. Read-only, async (`docsworth serve` answers every tab from
+// one process), with the flags GitRunner always passes.
+//
+// Commit subjects are never read: a subject can name a page the reader can't see ("Add the
+// payments-secret runbook"), so history is a date, an author and a sha.
+
+const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+const ZERO = /^0+$/;
+
+export interface Checkout {
+  /** The checkout's top, by git. */
+  top: string;
+  /** The served root's path from the top, with a trailing slash ("" at the top). */
+  prefix: string;
+  head: string;
+}
+
+export const NOT_A_CHECKOUT = "the served folder isn't a git checkout with commits";
+
+/** Each runner's git version, asked once. */
+const VERSIONS = new WeakMap<GitRunner, Promise<GitVersion | null>>();
+function versionOfGit(git: GitRunner): Promise<GitVersion | null> {
+  let v = VERSIONS.get(git);
+  if (!v) VERSIONS.set(git, (v = git.run(".", ["--version"]).then((r) => (r.status === 0 ? parseGitVersion(r.stdout.toString("utf8")) : null))));
+  return v;
+}
+
+/**
+ * The git checkout `root` is in, and its HEAD, or why it isn't read: outside git or before the
+ * first commit; a shallow clone, whose oldest commit would date every page it holds; or a partial
+ * clone with a git that would fetch what it lacks (it ignores GIT_NO_LAZY_FETCH), as freshness
+ * refuses them.
+ */
+async function inspect(git: GitRunner, root: string): Promise<Checkout | { why: string }> {
+  const r = await git.run(root, ["rev-parse", "--show-toplevel", "--show-prefix", "--is-shallow-repository", "HEAD"]);
+  if (r.status !== 0) return { why: NOT_A_CHECKOUT };
+  const [top, prefix, shallow, head] = r.stdout.toString("utf8").split("\n");
+  if (!top || !head || !SHA.test(head)) return { why: NOT_A_CHECKOUT };
+  if (shallow === "true") return { why: "this is a shallow clone, whose oldest commit would date every page it holds" };
+  const config = await git.run(root, ["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"]);
+  // 1 is "no such key"; any other failure can't say it isn't a partial clone.
+  if (config.status !== 0 && config.status !== 1) return { why: "git couldn't read this checkout's config" };
+  if (isPartialClone(config.stdout.toString("utf8"))) {
+    const v = await versionOfGit(git);
+    if (!v || !honoursNoLazyFetch(v)) {
+      const which = v ? `git ${v.major}.${v.minor}.${v.patch}` : "this git";
+      return { why: `this is a partial clone, and ${which} can't be kept from fetching what it lacks (2.44.1, 2.45.1, and 2.46 or later can)` };
+    }
+  }
+  return { top, prefix: prefix ?? "", head };
+}
+
+/**
+ * Whether git could find a repository from `root`: a `.git` (a directory, or a worktree's file) in
+ * it or a folder above. Git runs here with GIT_DIR and the ceiling variables taken out
+ * (`gitEnv`), so this is the search it makes; asking it spawns a process, and the overview asks
+ * on every visit. Found, git is asked; not found, it isn't a checkout.
+ */
+function gitAbove(root: string): boolean {
+  for (let dir = resolve(root); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, ".git"))) return true;
+    if (dirname(dir) === dir) return false;
+  }
+}
+
+async function inspectKept(git: GitRunner, root: string): Promise<Checkout | { why: string }> {
+  return gitAbove(root) ? inspect(git, root) : { why: NOT_A_CHECKOUT };
+}
+
+/** The git checkout `root` is in, and its HEAD; null where it isn't read (`noHistory` says why). */
+export async function checkoutOf(git: GitRunner, root: string): Promise<Checkout | null> {
+  const at = await inspectKept(git, root);
+  return "why" in at ? null : at;
+}
+
+/** Why there's no history for `root`: why `checkoutOf` gave null, or that git didn't read it. */
+export async function noHistory(git: GitRunner, root: string): Promise<string> {
+  const at = await inspectKept(git, root);
+  return "why" in at ? at.why : "git couldn't read this checkout's history";
+}
+
+/** One walk per checkout, HEAD and knowledge root; a few kept, and a walk in flight shared. */
+const DATES = new Map<string, Promise<Map<string, string> | null>>();
+const DATES_KEPT = 8;
+
+/**
+ * When git last changed each file under `knowledgeRoot`, by its path from `root`: the
+ * first-parent chain, a merge as one change. A moved page dates from the move. Stops once every
+ * file git tracks there has its date. Null outside git.
+ */
+export async function pageDates(git: GitRunner, root: string, knowledgeRoot: string): Promise<Map<string, string> | null> {
+  return (await datesOr(git, root, knowledgeRoot)).dates;
+}
+
+/** `pageDates`, with why there are none, from the one look at the checkout. */
+export async function datesOr(git: GitRunner, root: string, knowledgeRoot: string): Promise<{ dates: Map<string, string>; why: null } | { dates: null; why: string }> {
+  const at = await inspectKept(git, root);
+  if ("why" in at) return { dates: null, why: at.why };
+  const dates = await walkFor(git, root, at, knowledgeRoot);
+  return dates ? { dates, why: null } : { dates: null, why: "git couldn't read this checkout's history" };
+}
+
+async function walkFor(git: GitRunner, root: string, at: Checkout, knowledgeRoot: string): Promise<Map<string, string> | null> {
+  const key = `${root}\0${at.head}\0${knowledgeRoot}`;
+  let walk = DATES.get(key);
+  if (!walk) {
+    const started = walkDates(git, root, at.head, knowledgeRoot);
+    // A walk git didn't finish isn't kept: the next call walks again.
+    walk = started.then((dates) => {
+      if (dates) return dates;
+      if (DATES.get(key) === walk) DATES.delete(key);
+      return null;
+    });
+    DATES.set(key, walk);
+    walk.catch(() => DATES.delete(key));
+    while (DATES.size > DATES_KEPT) DATES.delete(DATES.keys().next().value!);
+  }
+  return walk;
+}
+
+/** The walk, or null where git didn't finish it (a status other than 0, not the stop asked for). */
+async function walkDates(git: GitRunner, root: string, head: string, knowledgeRoot: string): Promise<Map<string, string> | null> {
+  const tracked = await git.run(root, ["ls-files", "-z", "--", knowledgeRoot]);
+  if (tracked.status !== 0) return null;
+  const want = new Set(tracked.stdout.toString("utf8").split("\0").filter(Boolean));
+  const dates = new Map<string, string>();
+  let left = want.size;
+  if (left === 0) return dates;
+  let date = "";
+  let done = false;
+  // NUL-separated: git C-quotes a name holding a quote, a backslash or a control character on a
+  // line, quotePath or not, and that name wouldn't match the one `ls-files -z` gave.
+  // Each commit is `\x01<date>`, then its names, the first after a line end.
+  const status = await git.lines(
+    root,
+    ["log", "-z", "--first-parent", "--diff-merges=first-parent", "--no-renames", "--relative", "--name-only", "--format=%x01%cs", head, "--", knowledgeRoot],
+    (record) => {
+      if (record.startsWith("\x01")) {
+        date = record.slice(1);
+        return true;
+      }
+      const name = record.startsWith("\n") ? record.slice(1) : record;
+      if (!name || dates.has(name)) return true;
+      dates.set(name, date);
+      if (want.has(name) && --left === 0) done = true;
+      return !done;
+    },
+    "\0",
+  );
+  return status === 0 || (status === null && done) ? dates : null;
+}
+
+export interface FileCommit {
+  sha: string;
+  author: string;
+  date: string;
+  /** The file's blob before and after the commit; null where it wasn't there. */
+  before: string | null;
+  after: string | null;
+}
+
+/** The commits that changed `path` (from `root`), newest first, on the first-parent chain: at most `limit`. */
+export async function fileLog(git: GitRunner, root: string, path: string, limit: number): Promise<FileCommit[] | null> {
+  const r = await git.run(root, [
+    "log",
+    "--first-parent",
+    "--diff-merges=first-parent",
+    "--no-renames",
+    "--relative",
+    "--raw",
+    "--no-abbrev",
+    `-n${limit}`,
+    "--format=%x01%H%x00%an%x00%cs",
+    "HEAD",
+    "--",
+    path,
+  ]);
+  if (r.status !== 0) return null;
+  const out: FileCommit[] = [];
+  for (const line of r.stdout.toString("utf8").split("\n")) {
+    if (line.startsWith("\x01")) {
+      const [sha, author, date] = line.slice(1).split("\0");
+      if (sha && SHA.test(sha)) out.push({ sha, author: author ?? "", date: date ?? "", before: null, after: null });
+    } else if (line.startsWith(":") && out.length) {
+      // `:<mode> <mode> <old> <new> <status>\t<path>`: the pathspec names one file, so one line.
+      const [, , old, now] = line.slice(1).split("\t")[0]!.split(" ");
+      const c = out[out.length - 1]!;
+      c.before = old && !ZERO.test(old) ? old : null;
+      c.after = now && !ZERO.test(now) ? now : null;
+    }
+  }
+  return out;
+}
+
+/** Blobs by id, as text; one over `max` bytes, or missing, is left out. */
+export async function readBlobs(git: GitRunner, root: string, ids: string[], max: number): Promise<Map<string, string>> {
+  const unique = [...new Set(ids.filter((id) => SHA.test(id)))];
+  const texts = new Map<string, string>();
+  if (!unique.length) return texts;
+  const check = await git.run(root, ["cat-file", "--batch-check"], { input: Buffer.from(unique.map((id) => `${id}\n`).join("")) });
+  if (check.status !== 0) return texts;
+  const small = check.stdout
+    .toString("latin1")
+    .split("\n")
+    .map((l) => /^([0-9a-f]+) blob (\d+)$/.exec(l))
+    .filter((m): m is RegExpExecArray => Boolean(m) && Number(m![2]) <= max)
+    .map((m) => m[1]!);
+  if (!small.length) return texts;
+  const cat = await git.run(root, ["cat-file", "--batch"], { input: Buffer.from(small.map((id) => `${id}\n`).join("")) });
+  if (cat.status !== 0) return texts;
+  let at = 0;
+  for (const id of small) {
+    const eol = cat.stdout.indexOf(10, at);
+    if (eol < 0) break;
+    const header = /^([0-9a-f]+) blob (\d+)$/.exec(cat.stdout.subarray(at, eol).toString("latin1"));
+    if (!header || header[1] !== id) break;
+    const size = Number(header[2]);
+    texts.set(id, cat.stdout.subarray(eol + 1, eol + 1 + size).toString("utf8"));
+    at = eol + 1 + size + 1;
+  }
+  return texts;
+}
+
+/** Every blob under `dir` at `treeish`, by its path from `root`; null when git can't list it. */
+export async function listTree(git: GitRunner, root: string, treeish: string, dir: string): Promise<Map<string, string> | null> {
+  const r = await git.run(root, ["ls-tree", "-r", "-z", treeish, "--", dir]);
+  if (r.status !== 0) return null;
+  const out = new Map<string, string>();
+  for (const entry of r.stdout.toString("utf8").split("\0")) {
+    const m = /^\d{6} blob ([0-9a-f]+)\t([\s\S]+)$/.exec(entry);
+    if (m) out.set(m[2]!, m[1]!);
+  }
+  return out;
+}
+
+/**
+ * Paths under `dir` (from `root`) where the working tree differs from commit `base`, a file git
+ * doesn't track as well where it was in `base` (it reads as removed). Against one named commit, so
+ * a commit made meanwhile can't move what it's compared with. Null when git can't say.
+ */
+export async function changedPaths(git: GitRunner, root: string, base: string, dir: string): Promise<Set<string> | null> {
+  const diff = await git.run(root, ["diff", "--name-only", "-z", "--no-renames", "--relative", base, "--", dir]);
+  if (diff.status !== 0) return null;
+  return new Set(diff.stdout.toString("utf8").split("\0").filter(Boolean));
+}
+
+/**
+ * Today's repo, with every page path that held, at some commit, a version `who` mustn't be shown
+ * added as a page that didn't load, which redaction treats as hidden (`pageNames`): so a link to
+ * it reads `[restricted page]` whatever holds that path now; a version shown takes its path's
+ * place (a stand-in where no page is now). `then` is each path that differs
+ * between that commit and today, with its version then (absent where it wasn't there). A
+ * version is shown only if `who` could see it then, and can see both today's page at that path
+ * and today's page with its id, where they exist.
+ */
+export function overlayAt(repo: Repo, who: Identity, then: ReadonlyMap<string, Page | InvalidPage | null>): { repo: Repo; kept: Page[] } {
+  const hidden: InvalidPage[] = [];
+  const kept = new Map<string, Page>();
+  // A page that doesn't load now counts as hidden, at its path and under its id: its ACL can't be read.
+  const invalidAt = new Set(repo.invalid.map((i) => i.path));
+  const invalidIds = new Set(repo.invalid.flatMap((i) => (i.id === undefined ? [] : [i.id])));
+  for (const [path, version] of then) {
+    if (!version) continue;
+    const now = repo.byPath.get(path);
+    const sameId = isPage(version) ? repo.byId.get(version.id) : undefined;
+    const shown =
+      isPage(version) &&
+      canSee(version, who) &&
+      (!now || canSee(now, who)) &&
+      (!sameId || canSee(sameId, who)) &&
+      !invalidAt.has(path) &&
+      !invalidIds.has(version.id);
+    if (shown) kept.set(path, version);
+    // With its id and slug, so the routes a docs site gave it then are hidden too.
+    else hidden.push({ path, id: version.id, ...(version.slug === undefined ? {} : { slug: version.slug }), issues: [{ field: "(history)", message: "not shown at that commit" }] });
+  }
+  // A version shown takes its path's place, as it was then: its slug gives the routes a relative
+  // link in it, or to it, resolved by. Where no page is now (it moved, say) it stands in, so a link
+  // to it reads as a link to a page the reader may see, not one naming nothing. Either way the
+  // reader can see it both then and now, so no audience changes.
+  const pages = kept.size ? [...repo.pages.map((p) => kept.get(p.path) ?? p), ...[...kept.values()].filter((v) => !repo.byPath.has(v.path))] : repo.pages;
+  return { repo: { ...repo, pages, invalid: [...repo.invalid, ...hidden] }, kept: [...kept.values()] };
+}
+
+/** `parsePage` for a blob that may not be a page at all. */
+export function versionOf(path: string, text: string | undefined): Page | InvalidPage | null {
+  return text === undefined ? null : parsePage(path, text);
+}

@@ -51,6 +51,15 @@ export class DocsworthClient {
   /** That session ended: nothing more runs until the page reloads. */
   private lost = false;
 
+  /**
+   * The session a call has been answered in, or null before one has. The edit and capture screens
+   * offer back only a draft kept in this same session: a new one (the old one expired, or the
+   * server restarted) holds none of the old one's taint.
+   */
+  get sessionId(): string | null {
+    return this.served && !this.lost ? this.session : null;
+  }
+
   constructor(private readonly opts: ClientOptions) {
     if (opts.session) {
       this.session = opts.session;
@@ -90,7 +99,7 @@ export class DocsworthClient {
         jsonrpc: "2.0",
         id: ++this.nextId,
         method: "initialize",
-        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.6.0" } },
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.7.0" } },
       });
       if (!res.ok) throw await DocsworthClient.failure(res);
       const session = res.headers.get("mcp-session-id");
@@ -164,6 +173,15 @@ export class DocsworthClient {
       throw new DocsworthError(e?.code ?? (/ disabled$/.test(text) ? "forbidden" : "error"), e?.message ?? text.replace(/^MCP error -?\d+: /, ""));
     }
     return (result.structuredContent ?? {}) as T;
+  }
+
+  /**
+   * Keeps the session from going idle while a screen holds unsent changes: an MCP ping, so no tool
+   * runs and nothing is audited. Does nothing without a session; a failure is the next call's to say.
+   */
+  async ping(): Promise<void> {
+    if (this.lost || !this.session) return;
+    await this.send("POST", { jsonrpc: "2.0", id: ++this.nextId, method: "ping" }).catch(() => undefined);
   }
 
   /** The session is gone and the tab has shown what it said: nothing more runs until a reload. */

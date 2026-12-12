@@ -52,6 +52,10 @@ supersedes: [rb-deploy-legacy] # optional: ids this page replaces
 applies_to: [service:payments] # optional: free-form tags, matched exactly by search filters
 acl: internal                 # optional, default internal; or a team slug
 description: One sentence.    # optional; used in search and compiled skills
+sources:                      # optional: the files the page describes (see Sources)
+  - repo: acme/payments
+    path: docs/deploy.md
+    commit: 3de4f7e9c0a1b2c3d4e5f60718293a4b5c6d7e8f
 ---
 ```
 
@@ -129,6 +133,76 @@ The gate is fixed by this spec; configuration cannot widen it.
   `content`, with a `note` saying its text was left out and to name the owning team
   instead, unless the agent passes `include_stale: true`, which is for updating the page.
   `policy.include_stale: denied` leaves the text out even then.
+
+## Sources
+
+`sources` names the files a page describes, in other GitHub repositories, each with the
+commit the page was last verified against:
+
+```yaml
+sources:
+  - repo: acme/payments          # owner/name, on the GitHub the config names
+    path: docs/deploy.md         # a regular file, from the repository's top
+    commit: 3de4f7e9c0a1b2c3…    # the full commit id: 40 or 64 lowercase hex characters
+```
+
+- **The rules.** At most 20 entries, and no file twice. `path` is `/`-separated, with no
+  empty, `.` or `..` segment, and no backslash or control character. A commit YAML would
+  read as a number is quoted.
+- **Not the knowledge repo itself.** A page naming its own file would be changed by every
+  verify, and one naming another page could show that page to someone who can't see it.
+  It's refused by name, and, where GitHub is read, by the repository's id, which a rename
+  keeps.
+- **A malformed `sources` is a lint error** (`sources`). The page is still served: sources
+  never decide what is served or cited.
+
+**`docsworth stale`** reads each source on GitHub with your token (`GITHUB_TOKEN`,
+`GH_TOKEN` or `gh auth login`), and lists a page whose source changed since its commit,
+with a link to the change. A source has changed when the file on the repository's default
+branch:
+- has other content (a change of mode alone isn't a change);
+- is gone;
+- or is no longer a regular file.
+
+A source it can't read is reported on stderr as not checked, with why, never as unchanged:
+- a repository the token can't see;
+- a commit or file that isn't there;
+- a symbolic link or directory at the commit;
+- GitHub not answering;
+- the run's request budget (1,000) spent.
+
+Deprecated pages are left out, as from the rest of `stale`. Sources are read as GitHub has
+them now, whatever `--as-of` says.
+
+**`docsworth drafts`** reads a draft's sources as `stale` does, and marks a draft whose source
+changed since it was copied `re-sync`, with the change: copy it again before verifying it.
+
+**`docsworth adopt --dates-from`** writes `sources` for each page it copies byte for byte from
+a file in a `--dates-from` repository (unless `--no-sources`):
+- `repo`: the repository's remote (`origin`, else its only remote), as its URL names it on the
+  GitHub the config names, or through an SSH host alias. Another host, or a remote that's a
+  path, names none.
+- `path`: the one file on the remote's default branch (`refs/remotes/<remote>/HEAD`, as last
+  fetched) that holds the page's content now; else the one file that held it before.
+- `commit`: the newest commit on that branch that gave the file this content (the branch's head
+  where only a merge put it there).
+- Content in several files, or not on the default branch, or at a path `sources` can't hold,
+  gets no entry, and adopt says why. A page's own `sources` is left as it is.
+
+**Verifying** a page, with `docsworth verify` or the MCP `verify` tool, moves each source's
+commit to its repository's default branch head.
+- For each commit it moves, verify says whether the file changed since the old commit, with a
+  link to the change, or why it couldn't tell. Once the commit moves, `stale` no longer
+  reports the change, so check the page against it first. The MCP tool says so in the PR.
+- A source that's gone, or isn't a regular file there, or can't be read, keeps its commit,
+  and verify says so. Remove or replace it.
+- Sources never stop a page being verified.
+- The MCP tool names a source's repository and path only once its repository is
+  confirmed as another one than the knowledge repo.
+
+**Sources are reported, not gated.** A page whose source changed stays citable until its
+review date. Whether the gate should refuse such a page is open, until the alarms on real
+repositories have been counted true and false.
 
 ## ACL
 
@@ -314,6 +388,30 @@ moved across headings that were reworded in the same polish, a negation moved to
 another clause, or a reworded sentence that now means something else. That's why the PR goes to the owner team like any other, titled
 `polish(<id>): <title>`, with a body that lists what the guard compared and asks for
 the diff to be read.
+
+## Attachments and moves
+
+A page's attachments (images, PDFs) live beside it, in a directory named after its file:
+`runbooks/deploy-production.md` keeps them in `runbooks/deploy-production.assets/`, and
+`services/payments/index.md` in `services/payments/index.assets/`. Link them relatively, as
+`![The pipeline](deploy-production.assets/pipeline.png)`. A `.md` file in an `.assets/`
+directory is still a page. A file belongs to the page whose `.assets/` is the nearest around it:
+`deploy-production.assets/n.assets/x.png` is `deploy-production.assets/n.md`'s, not
+`deploy-production.md`'s. Every part of Docsworth goes by that one rule.
+
+- **Who may see one through Docsworth.** The web app shows an attachment a page links to only
+  to a reader who can see that page and every page the file sits beside: the pages in its own
+  directory, and the page whose `.assets/` holds it. So a file in a restricted page's `.assets/`
+  is as restricted as the page, whoever links to it. Files outside the knowledge root, in dot
+  directories, or of another type are never shown. Like `acl` itself, this isn't
+  confidentiality: anyone who can clone the repo can read the files.
+- **What `propose_edit` uploads.** PNG, JPEG, GIF, WebP and PDF, told apart by their bytes and
+  matching their extension; at most 5 MiB each. Never SVG. A PNG's text chunks are dropped, and
+  a JPEG or WebP carrying EXIF, XMP or IPTC metadata (a photo's location) is refused.
+- **Moving a page** (`propose_edit` with `move_to`) keeps its `id`, moves its `.assets/` with
+  it (refused when that holds a page, another `.assets/` directory, a link or a submodule), and rewrites relative and root-relative Markdown links to either, in the page and in the
+  pages the caller can see, so each names the same file. Links written as HTML or as docs-site
+  URLs aren't rewritten; `docsworth lint` reports any left broken.
 
 ## Mirror namespace
 

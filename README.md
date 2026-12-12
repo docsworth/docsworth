@@ -38,7 +38,7 @@ Setting it up for a team? [We'll help, free](#using-it-with-a-team).
 npx @docsworth/cli@latest freshness
 ```
 
-It counts the pages no commit has changed in over a year, by folder, and the pages past a review date in their frontmatter. It only reads.
+It counts the pages no commit has changed in over a year, by folder, and the pages past a review date in their frontmatter. It also lists the pages that name a file in the repository that's gone since they were written, with when it went. It only reads.
 
 ## 5-minute quickstart
 
@@ -184,6 +184,12 @@ docsworth adopt --team docs --dates-from ~/src/api --dates-from ~/src/web
   introduced its exact content, whatever the file is called there. Failing that, it gets
   the newest commit here with that content. Failing both, today, and adopt lists it.
 - **What adopt reports:** how many pages each repo dated.
+- **Each copied page names its file there** in `sources`, so `docsworth stale` says once that
+  file changes: the repo as its remote's URL names it on GitHub, the file's path, and the newest
+  commit on its remote's default branch (`refs/remotes/<remote>/HEAD`, as last fetched) that gave
+  the file the page's content.
+  A page whose content is in several files, or isn't on that branch, gets none, and adopt says
+  why. `--no-sources` writes none.
 - **What won't match:** a copy edited before adopt ran, content behind a git filter other
   than line endings (Git LFS, say), and content that appeared only in a merge's conflict
   resolution.
@@ -192,7 +198,8 @@ docsworth adopt --team docs --dates-from ~/src/api --dates-from ~/src/web
 
 Adopted pages are drafts, so agents cite none of them yet. `docsworth drafts` is the queue,
 newest content first: a page changed last week is likelier to be right than one untouched
-for a year. Once a team has read its pages:
+for a year. A draft whose source changed since it was copied is marked `re-sync`: copy it
+again before verifying it. Once a team has read its pages:
 
 ```bash
 docsworth drafts                   # what to read and verify, newest first
@@ -213,11 +220,11 @@ reads `[restricted page]` too: a route can't be told from a hidden page's.
 | --- | --- |
 | `docsworth init [dir]` | Scaffold config, CODEOWNERS, `knowledge/index.md`, a glossary and a writing guide. `--knowledge-root docs` makes an existing folder the knowledge root, and writes no page into one that has pages. In GitHub mode, refuses an org that isn't a GitHub organization. Never overwrites. |
 | `docsworth lint [dir]` | Frontmatter, CODEOWNERS ownership, links and duplicate ids. In GitHub mode, also asks GitHub whether each CODEOWNERS team exists, is visible and can write to the repo, since GitHub ignores one that can't (`--offline` skips it). Exit 1 on errors; overdue pages only warn. |
-| `docsworth adopt [dir] [--team t] [--dates-from repo…]` | Existing pages get the frontmatter they lack, as drafts, and route links become `.md` links; lists what it can't settle. `--dates-from` dates pages copied from other repos by their content's history there. Working tree only; `--dry-run`. |
-| `docsworth verify <paths…>` | The draft or canonical pages under the paths become canonical, verified today. Working tree only; `--dry-run`. |
-| `docsworth drafts [dir]` | The verify queue: draft pages, newest content first, with each one's owner and SLA state. |
-| `docsworth stale [dir]` | Pages past their review SLA or without a team owner. |
-| `docsworth freshness [dir] [--older-than 365d]` | No init needed: in any git repository's docs folder, how many pages no commit has changed in over a year, by folder, and how many are past a review date in their frontmatter (Docsworth's, or the tech-docs gem's `last_reviewed_on`). A page moved without edits keeps its date. Read-only; `--json`. |
+| `docsworth adopt [dir] [--team t] [--dates-from repo…]` | Existing pages get the frontmatter they lack, as drafts, and route links become `.md` links; lists what it can't settle. `--dates-from` dates pages copied from other repos by their content's history there, and names each one's file there in `sources` (`--no-sources` doesn't). Working tree only; `--dry-run`. |
+| `docsworth verify <paths…>` | The draft or canonical pages under the paths become canonical, verified today, and each of their `sources` is pinned to its repository's current commit, saying whether the file changed since its old pin, with a link to the change. Working tree only; `--dry-run`. |
+| `docsworth drafts [dir]` | The verify queue: draft pages, newest content first, with each one's owner and SLA state. A draft whose `sources` changed since it was copied is marked `re-sync`, with a link to the change. `--no-sources` skips GitHub. |
+| `docsworth stale [dir]` | Pages past their review SLA or without a team owner, then drafts past their review date (listed apart: a draft isn't verified yet), then pages whose `sources` (files in other repositories) changed since they were verified, each with a link to the change. `--no-sources` skips GitHub. |
+| `docsworth freshness [dir] [--older-than 365d]` | No init needed: in any git repository's docs folder, how many pages no commit has changed in over a year, by folder, and how many are past a review date in their frontmatter (Docsworth's, or the tech-docs gem's `last_reviewed_on`). A page moved without edits keeps its date. Then the pages that name a file in the repository (a link, or a path in an inline code span) that's gone now, and existed since the line naming it was written, with the commit that removed it; plans and specs apart. Read-only; `--json`. |
 | `docsworth coverage [dir] [--html f]` | Percentage team-owned and percentage verified within SLA, by team; optional static dashboard (`--html`, pro). |
 | `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: due, overdue, most read by agents. Prints unless `--send`. |
 | `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
@@ -354,11 +361,11 @@ See [AGENTS.md](AGENTS.md), and [docs/releasing.md](docs/releasing.md) for relea
 
 ## Status
 
-v0.6. What's in it, and what hasn't been verified against the real thing yet, is in the
+v0.7. What's in it, and what hasn't been verified against the real thing yet, is in the
 release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-notes/v0.3.1.md),
 [0.3.2](docs/release-notes/v0.3.2.md), [0.3.3](docs/release-notes/v0.3.3.md),
-[0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md) and
-[0.6.0](docs/release-notes/v0.6.0.md).
+[0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
+[0.6.0](docs/release-notes/v0.6.0.md) and [0.7.0](docs/release-notes/v0.7.0.md).
 
 ## License
 

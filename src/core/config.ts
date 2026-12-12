@@ -174,7 +174,12 @@ export class ConfigError extends UserError {}
 export function loadConfig(repoRoot: string): Config {
   const abs = join(repoRoot, CONFIG_PATH);
   if (!existsSync(abs)) throw new ConfigError(`no ${CONFIG_PATH} in ${repoRoot} (run \`docsworth init\`)`);
-  const raw = parseYaml(readFileSync(abs, "utf8"), { schema: "core" }) as unknown;
+  return parseConfig(readFileSync(abs, "utf8"));
+}
+
+/** A config file's text, read as `loadConfig` reads it (a git blob of an older one, say). */
+export function parseConfig(text: string): Config {
+  const raw = parseYaml(text, { schema: "core" }) as unknown;
   const result = ConfigSchema.safeParse(raw ?? {});
   if (!result.success) {
     const detail = result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
