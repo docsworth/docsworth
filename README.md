@@ -2,14 +2,24 @@
 
 [![docsworth/docsworth MCP server](https://glama.ai/mcp/servers/docsworth/docsworth/badges/score.svg)](https://glama.ai/mcp/servers/docsworth/docsworth)
 
-**Your runbooks, owned, verified and executable by every agent.**
+**Your coding agent knows the repo it's in. Docsworth gives it what that repo doesn't
+hold.**
 
-Docsworth is a git-native knowledge layer for coding agents. Pages are markdown in your
-own repo. Every page has exactly one owning team in CODEOWNERS and a review date. Agents
-reach the pages through an MCP server that cites only pages a team has verified within
-their review window. Everything else comes back from `search` and `read` without its text,
-as *excluded: past review date, owned by platform*, unless an agent asks for it to update the
-page. So the gap is visible rather than silently stale.
+Another team's runbook, a procedure that spans repositories, the ops knowledge kept outside
+the code: Docsworth keeps it as markdown pages in a git repo of your own. Every page has
+exactly one owning team in CODEOWNERS and a review date. Agents reach the pages through an
+MCP server that cites only pages a team has verified within their review window. Everything
+else comes back from `search` and `read` without its text, as *excluded: past review date,
+owned by platform*, unless an agent asks for it to update the page. So the agent names the
+team to ask, rather than following steps that may have gone stale.
+
+![Claude Code in the checkout service's repo, answering from another team's runbooks](docs/demo.gif)
+
+*Claude Code with the Docsworth plugin, in the repo of a service called checkout; the pages
+are this repo's [example](examples/acme). Asked how to roll back a deploy, it answers from
+platform's runbooks and cites them. Asked how to scale up the cluster, it finds platform's
+runbook past its review date, so it won't give the steps, and names platform as the team to
+ask. A real session, with only the idle time cut.*
 
 - **Customer-owned git.** Plain markdown in your GitHub repo; no lock-in, and it reviews
   like code.
