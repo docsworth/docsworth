@@ -83,6 +83,26 @@ export interface UiReadResponse extends ReadResponse {
   /** How many files its `sources` names, and whether that field is malformed (absent before 0.7). */
   source_count?: number;
   sources_problem?: boolean;
+  /** Which version of the page's file this is (`ui_page`): verify sends it back, and in local mode refuses another. */
+  version?: string;
+  /** Local mode: a change waits on the page, and agents are answered from its verified version till it's verified or discarded. */
+  verified?: WaitingChange;
+}
+
+/**
+ * The change waiting on a page in local mode (`ui_page`'s `verified`): the version agents are
+ * answered from (`before`) and the file (`after`), shown as a history's change shows its sides.
+ * `version` is the verified version's, which Discard sends back with the page's.
+ */
+export interface WaitingChange {
+  last_verified: string;
+  version: string;
+  /** Whether agents cite the verified version now, and why not (past its review date, say). */
+  citable: boolean;
+  gate_reason?: string;
+  change: { before: HistorySide; after: HistorySide };
+  /** A source's pin moved: the sides give their sources as a count, which can stay the same. */
+  sources_changed: boolean;
 }
 
 /**
@@ -158,6 +178,12 @@ export interface Overview {
   recent_others?: number;
   /** Why there are no dates (not a git checkout). */
   recent_why?: string;
+  /** The drafts the caller's teams own, which wait on their verify: internal ones unless asked for all (absent before 0.8). */
+  drafts?: (PageSummary & { changed?: string })[];
+  /** How many there are when the list was limited (list_limit). */
+  drafts_total?: number;
+  /** How many the internal filter left out. */
+  drafts_others?: number;
 }
 
 /** One folder of the visible tree (`ui_tree`). */
@@ -194,6 +220,10 @@ export interface HistoryList {
   commits: { sha: string; date: string; author: string }[];
   more: boolean;
   why?: string;
+  /** The page's attachments a folder's hidden history doesn't keep (over the size limit), by name. */
+  left_out?: string[];
+  /** Why the folder's hidden history is as of an earlier snapshot (a write that didn't finish, say). */
+  note?: string;
 }
 
 export interface HistoryFields {
@@ -262,10 +292,14 @@ export interface Capabilities {
   pro_commands?: string[];
 }
 
-export interface WriteResult {
+/** A write's answer: a pull request opened (GitHub), or the folder changed (local mode). */
+export type WriteResult = PrResult | AppliedResult;
+
+export interface PrResult {
   pr_url: string;
   pr_number: number;
   branch: string;
+  applied?: undefined;
   /** propose_edit with `move_to`: where the page goes, and the pages whose links to it were rewritten. */
   moved?: { from: string; to: string };
   links_updated?: string[];
@@ -275,7 +309,54 @@ export interface WriteResult {
   updated?: boolean;
 }
 
-export interface DraftResult extends WriteResult {
+/** A write in local mode: the folder changed, at once. */
+export interface AppliedResult {
+  applied: true;
   id: string;
   path: string;
+  /** The page's status after the write: a canonical page a change touched is a draft. */
+  status: string | null;
+  /** The folder's history's commit after the write, when it keeps one. */
+  history: string | null;
+  moved?: { from: string; to: string };
+  links_updated?: string[];
+  attached?: string[];
+  pr_url?: undefined;
+  pr_number?: undefined;
+  branch?: undefined;
+  updated?: undefined;
 }
+
+/** A source pin verify moved, and how the file compares with where it was pinned. */
+export interface MovedPin {
+  repo: string;
+  path: string;
+  from: string;
+  to: string;
+  change?: { state: "changed"; compare_url: string } | { state: "unchanged" } | { state: "unchecked"; reason: string };
+}
+
+/** What verify did with a page's `sources`: the pins it moved, and the ones it left, with why. */
+export interface VerifiedSources {
+  repinned: MovedPin[];
+  left: ({ repo: string; path: string; reason: string } | { reason: string })[];
+}
+
+/** verify on a canonical page: a record on the records branch, with no PR. */
+export interface RecordResult {
+  id: string;
+  last_verified: string;
+  recorded: { branch: string; commit: string; url: string };
+  sources?: VerifiedSources;
+}
+
+/** What verify answers: a record for a canonical page, a PR for a draft; in local mode, the folder changed. */
+export type VerifyResult = RecordResult | WriteResult;
+
+/** Discard (local mode): the page is its verified version again, canonical, as last verified then. */
+export type DiscardResult = AppliedResult & { last_verified: string };
+
+export type DraftResult = WriteResult & {
+  id: string;
+  path: string;
+};

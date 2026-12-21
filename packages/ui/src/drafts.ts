@@ -3,7 +3,15 @@
 // of storage that outlasts the tab). One key per screen: an edit's per page, Capture's one.
 // Everything is wrapped: where the browser blocks storage, nothing is kept and nothing breaks.
 
+import { appRepo } from "./base.js";
+
 export const DRAFT_PREFIX = "docsworth-draft:";
+
+/** A screen's draft key, with the repo's name under a repo's base: one tab may edit page `x` in two repos. */
+export function draftKey(screen: string): string {
+  const repo = appRepo();
+  return `${DRAFT_PREFIX}${repo ? `${repo}:` : ""}${screen}`;
+}
 
 export type DraftStore = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 

@@ -62,6 +62,9 @@ afterEach(() => {
 });
 
 const service = (token: string) => new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient(token, { fetch: gh.fetch })), () => NOW);
+/** A write's refusal when the page on main isn't the one the checkout resolved, as moves and verify already said. */
+const STALE = { code: "unavailable", message: "`rb-deploy-prod` on main no longer matches the server's checkout; update the checkout, then try again" };
+
 const failure = (p: Promise<unknown>) => p.then(
   () => {
     throw new Error("expected a refusal");
@@ -138,17 +141,24 @@ describe("propose_edit with frontmatter", () => {
     });
   });
 
-  it("still appends to a page whose frontmatter on the default branch doesn't parse, as before (self-review)", async () => {
-    // An append writes nothing in the frontmatter, so it never checked it.
-    const broken = gh.file(DEPLOY)!.replace("supersedes: [rb-deploy-legacy]", "supersedes: [rb-deploy-legacy");
-    gh.push("main", DEPLOY, broken);
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "One more line.", reason: "r" });
-    expect(gh.file(DEPLOY, r.branch)).toBe(`${broken.trimEnd()}\n\nOne more line.\n`);
+  it("refuses an append to a page whose frontmatter on the default branch doesn't parse", async () => {
+    // Its audience there can't be read, so it can't be told from a page narrowed since the load
+    // (it once appended, as an append writes nothing in the frontmatter). Updated, the checkout
+    // wouldn't load it either.
+    gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace("supersedes: [rb-deploy-legacy]", "supersedes: [rb-deploy-legacy"));
+    expect(await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", append: "One more line.", reason: "r" }))).toEqual(STALE);
+    expect(gh.createdBranches.size).toBe(0);
   });
 
-  it("verify that changes nothing is invalid, as an edit's is, not an internal error (self-review)", async () => {
-    gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace("last_verified: 2026-10-15", "last_verified: 2026-11-02"));
-    expect(await failure(service("alice").verify({ id: "rb-deploy-prod" }))).toEqual({ code: "invalid", message: "the change is empty" });
+  // The PR path's: a draft's verify. A canonical page's is a record, which always says something.
+  // This was an empty change: a draft's verify only renewed the date, and main had today's. Now verify
+  // makes a draft canonical, and refuses unless main's file is the one read, so a draft's verify always
+  // changes something. What it meets here instead, a main that isn't the checkout, is refused as such.
+  it("verify where main isn't the text read is unavailable, not an internal error, and opens nothing (self-review)", async () => {
+    const canonical = gh.file(DEPLOY)!;
+    writeFileSync(join(acme.root, DEPLOY), canonical.replace("status: canonical", "status: draft"));
+    gh.push("main", DEPLOY, canonical.replace("last_verified: 2026-10-15", "last_verified: 2026-11-02"));
+    expect(await failure(service("alice").verify({ id: "rb-deploy-prod" }))).toEqual({ code: "unavailable", message: "`rb-deploy-prod` on main isn't the text you read; update the checkout, read it again, then verify" });
     expect(gh.createdBranches.size).toBe(0);
   });
 
@@ -207,10 +217,11 @@ describe("propose_edit with frontmatter", () => {
     expect(gh.file(DEPLOY, b.branch)).toBe(main.replace("description: Ship a service to production with Shipyard and an Argo canary.\n", ""));
   });
 
-  it("is refused where the default branch's frontmatter can't be changed field by field, saying nothing of its YAML", async () => {
+  it("is refused where the default branch's frontmatter can't be read, saying nothing of its YAML", async () => {
+    // Refused before the fields are set: a page whose YAML doesn't parse isn't the page resolved.
     gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace("supersedes: [rb-deploy-legacy]", "supersedes: [rb-deploy-legacy\nstray: ]"));
     const err = await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", frontmatter: { status: "draft" }, reason: "r" }));
-    expect(err).toEqual({ code: "invalid", message: "this page's frontmatter on the default branch can't be changed field by field; edit the page's text with `edits` instead" });
+    expect(err).toEqual(STALE);
     expect(gh.createdBranches.size).toBe(0);
   });
 });
@@ -299,15 +310,18 @@ describe("propose_edit with frontmatter, and pages the caller can't see", () => 
     expect(await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", content, reason: "r" }))).toEqual(CONTENT_REFUSED);
   });
 
+  // A `supersedes` that isn't a list of ids doesn't load as a page, so it's refused as one that
+  // isn't the page resolved, before its text is read; a field read never shows does load.
   it.each([
-    ["a field read never shows", "review_every: 90d\nsee_also: ../security/rotate-db-credentials.md"],
-    ["one supersedes id, not a list", "supersedes: rb-rotate-db-creds"],
-    ["a supersedes entry that isn't an id", "supersedes: [{ id: rb-rotate-db-creds }]"],
-  ])("refuses a whole new content where the frontmatter names a hidden page in %s", async (_, line) => {
+    ["a field read never shows", "review_every: 90d\nsee_also: ../security/rotate-db-credentials.md", CONTENT_REFUSED],
+    ["one supersedes id, not a list", "supersedes: rb-rotate-db-creds", STALE],
+    ["a supersedes entry that isn't an id", "supersedes: [{ id: rb-rotate-db-creds }]", STALE],
+  ])("refuses a whole new content where the frontmatter names a hidden page in %s", async (_, line, refused) => {
     const key = line.startsWith("supersedes") ? "supersedes: [rb-deploy-legacy]" : "review_every: 90d";
     gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace(key, line));
     const content = gh.file(DEPLOY)!.replace("for at least 30 minutes", "for at least 45 minutes");
-    expect(await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", content, reason: "r" }))).toEqual(CONTENT_REFUSED);
+    expect(await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", content, reason: "r" }))).toEqual(refused);
+    expect(gh.createdBranches.size).toBe(0);
   });
 
   it("reads a frontmatter value that holds itself once, and takes the content (an anchor and its alias)", async () => {
@@ -320,10 +334,8 @@ describe("propose_edit with frontmatter, and pages the caller can't see", () => 
   it("refuses a whole new content where the frontmatter on the default branch can't be read", async () => {
     // Its supersedes could name a page alice can't see, and nothing can tell.
     gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace("supersedes: [rb-deploy-legacy]", "supersedes: [rb-deploy-legacy, rb-rotate-db-creds"));
-    expect(await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", content: "---\ntitle: Deploy\n---\n# Deploy\n", reason: "r" }))).toEqual({
-      code: "invalid",
-      message: "this page's frontmatter on the default branch can't be read, so a whole new `content` can't be checked against it; propose the change with `edits` instead",
-    });
+    // Refused before its text is read, as a page that isn't the one resolved.
+    expect(await failure(service("alice").proposeEdit({ id: "rb-deploy-prod", content: "---\ntitle: Deploy\n---\n# Deploy\n", reason: "r" }))).toEqual(STALE);
     expect(gh.createdBranches.size).toBe(0);
   });
 

@@ -338,6 +338,87 @@ describe("ui_overview: recently changed", () => {
   });
 });
 
+describe("ui_overview: drafts your teams own", () => {
+  // Sam is on security. Security owns two internal drafts, one for its own audience, and one for
+  // platform's, which Sam can't see; platform owns another. Acme's own draft is payments'. The
+  // first two files sort the other way from their titles: ordering by title isn't by path.
+  const DRAFTS = {
+    purge: ["knowledge/security/dlq-purge.md", page({ id: "sec-purge-dlq", title: "Purge a dead-letter queue", owner_team: "security", status: "draft" })],
+    rotate: ["knowledge/security/certs-rotate.md", page({ id: "sec-rotate-tls", title: "Rotate the TLS certificates", owner_team: "security", status: "draft" })],
+    vault: ["knowledge/security/vault-audit.md", page({ id: "sec-vault-audit", title: "Audit the vault", owner_team: "security", acl: "security", status: "draft" })],
+    hidden: ["knowledge/security/hidden-draft.md", page({ id: "sec-hidden-draft", title: "A draft for platform's eyes", owner_team: "security", acl: "platform", status: "draft" })],
+    scale: ["knowledge/runbooks/scale-workers.md", page({ id: "rb-scale-workers", title: "Scale the workers", owner_team: "platform", status: "draft" })],
+  } as const;
+  const all = (...keys: (keyof typeof DRAFTS)[]) => Object.fromEntries(keys.map((k) => DRAFTS[k]));
+  const ids = (o: { drafts?: { id: string }[] }) => o.drafts?.map((p) => p.id);
+
+  /** The drafts committed on their own days: newest last, so the order by date isn't the order by title. */
+  function dated() {
+    const g = gitAt(acme.root);
+    g.commit("2026-09-01");
+    write(acme.root, all("purge", "hidden", "scale"));
+    g.commit("2026-10-05");
+    write(acme.root, all("rotate"));
+    g.commit("2026-10-12");
+    write(acme.root, all("vault"));
+    g.commit("2026-10-20");
+    return g;
+  }
+
+  it("lists the drafts your teams own, newest first, and no other team's", async () => {
+    dated();
+    const o = await as("sam").uiOverview({});
+    expect(o.drafts).toEqual([
+      expect.objectContaining({ id: "sec-rotate-tls", title: "Rotate the TLS certificates", owner_team: "security", status: "draft", changed: "2026-10-12" }),
+      expect.objectContaining({ id: "sec-purge-dlq", changed: "2026-10-05" }),
+    ]);
+    expect(o.drafts_total).toBe(2);
+    expect(ids(await as("alice").uiOverview({}))).toEqual(["rb-scale-workers"]);
+  });
+
+  it("leaves out a draft for its team's eyes, counts it, and lists it on asking", async () => {
+    dated();
+    const o = await as("sam").uiOverview({});
+    expect(ids(o)).not.toContain("sec-vault-audit");
+    // The draft for platform's audience is security's, but Sam can't see it: neither listed nor counted.
+    expect(o.drafts_others).toBe(1);
+    const asked = await as("sam").uiOverview({ drafts_all: true });
+    expect(ids(asked)).toEqual(["sec-vault-audit", "sec-rotate-tls", "sec-purge-dlq"]);
+    expect(asked.drafts_others).toBe(0);
+    expect(JSON.stringify(asked)).not.toContain("sec-hidden-draft");
+  });
+
+  it("leaves the landing page free to draft and edit; drafts_all doesn't", async () => {
+    dated();
+    const s = as("sam");
+    await s.uiOverview({ list_limit: 20 });
+    expect(await rejection(s.draftPage(DRAFT))).toBeUndefined();
+    const t = as("sam");
+    await t.uiOverview({ list_limit: 20, drafts_all: true });
+    expect(await rejection(t.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+
+  it("keeps to list_limit, saying how many there are", async () => {
+    dated();
+    const o = await as("sam").uiOverview({ list_limit: 1 });
+    expect([ids(o), o.drafts_total]).toEqual([["sec-rotate-tls"], 2]);
+  });
+
+  it("orders by title with no dates, outside git", async () => {
+    write(acme.root, all("purge", "rotate", "scale"));
+    const o = await as("sam").uiOverview({});
+    expect(ids(o)).toEqual(["sec-purge-dlq", "sec-rotate-tls"]);
+    expect(o.drafts![0]).not.toHaveProperty("changed");
+  });
+
+  it("in local mode, lists only the teams in the person's own file", async () => {
+    write(acme.root, all("purge", "scale"));
+    expect([ids(await local().uiOverview({})), (await local().uiOverview({})).drafts_others]).toEqual([[], 0]);
+    const mine = new KnowledgeService(acme.root, fixedIdentity({ mode: "local", login: "me", teams: new Set(["security"]), repoAccess: true, canWrite: true }), () => NOW);
+    expect(ids(await mine.uiOverview({}))).toEqual(["sec-purge-dlq"]);
+  });
+});
+
 describe("the editing case end to end", () => {
   it("a tab that opened the overview, then the deploy runbook and its rail, can propose an edit to it", async () => {
     const g = gitAt(acme.root);

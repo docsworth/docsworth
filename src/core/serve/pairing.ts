@@ -1,9 +1,9 @@
 import { createHmac, randomBytes as nodeRandomBytes } from "node:crypto";
-import { type Ask, dialogScript, type DialogOutcome, outcome } from "./dialog.js";
+import { type Ask, dialogScript, type DialogOutcome, outcome, type Requester } from "./dialog.js";
 
-// Pairing the browser extension with `docsworth serve`, without HTTP: the requests, their
-// states and lifetimes, and the limits. The extension asks; serve shows a native dialog;
-// only the person typing the extension's code into it approves, and then the requester,
+// Pairing the browser extension, or a tab of the web app, with `docsworth serve`, without
+// HTTP: the requests, their states and lifetimes, and the limits. The requester asks; serve
+// shows a native dialog; only a person clicking Allow in it approves, and then the requester,
 // and only it, collects the token once. The request id is what only the requester knows.
 
 export const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0, 1, I, L or O
@@ -18,7 +18,7 @@ const UNCLAIMED_MS = 120_000; // an approval nobody collects expires
 const PAUSE_MS = 10 * 60_000;
 const PAUSE_AFTER = 3; // ends without approval, in a row
 
-export type EndState = "declined" | "mismatch" | "cancelled" | "expired" | "failed";
+export type EndState = "declined" | "cancelled" | "expired" | "failed";
 export type PairState = "pending" | "approved" | EndState;
 /** What the audit log records. `requested` and `claimed` are the routes' to record. */
 export type PairStep = EndState | "approved" | "paused";
@@ -32,7 +32,8 @@ export type CreateResult =
 
 export interface PairingOptions {
   token: string;
-  label: string;
+  /** What the dialog names: one repo's label, or (the service) each repo's name. */
+  label: string | (() => readonly string[]);
   /** The port serve is bound to, known only once it listens. */
   port: () => number;
   /** Shows the dialog; absent where there's none (off macOS), and pairing is then refused. */
@@ -47,7 +48,6 @@ export interface PairingOptions {
 
 interface Entry {
   state: PairState;
-  code: string;
   origin: string;
   /** When it reached its current state. */
   at: number;
@@ -87,9 +87,10 @@ export class Pairings {
   /**
    * Starts a request, or says why not. Decided synchronously first; then the slot is
    * reserved while `onRequested` (the audit log) is awaited, so a second request meanwhile
-   * is busy; only then is a replaced request cancelled and the dialog shown.
+   * is busy; only then is a replaced request cancelled and the dialog shown. `requester` is
+   * what the dialog names as asking, from the Origin the request claimed.
    */
-  async create(claimedOrigin: string, replaces: string | undefined, onRequested: () => Promise<void>): Promise<CreateResult> {
+  async create(claimedOrigin: string, requester: Requester, replaces: string | undefined, onRequested: () => Promise<void>): Promise<CreateResult> {
     this.sweep();
     if (!this.opts.ask || this.closed) return { kind: "cannot_open" }; // closed: serve is stopping
     const paused = this.paused();
@@ -122,12 +123,15 @@ export class Pairings {
     if (this.pendingId() !== undefined) return { kind: "busy" };
 
     const request = this.random(16).toString("base64url");
+    // Checked by no one: the dialog has no field. It is still sent so an extension built before
+    // that (which shows it and requires one) still pairs. Drop it once no such build is around.
     const code = this.code();
-    const entry: Entry = { state: "pending", code, origin: claimedOrigin, at: this.clock() };
+    const entry: Entry = { state: "pending", origin: claimedOrigin, at: this.clock() };
     this.entries.set(request, entry);
     let run: ReturnType<Ask>;
     try {
-      run = this.opts.ask(dialogScript(this.opts.label, this.opts.port()));
+      const label = this.opts.label;
+      run = this.opts.ask(dialogScript(typeof label === "function" ? label() : label, this.opts.port(), requester));
     } catch {
       this.end(request, "failed");
       return { kind: "created", request, code };
@@ -135,7 +139,7 @@ export class Pairings {
     entry.kill = run.kill;
     entry.timer = this.setTimer(() => this.end(request, "failed"), KILL_MS);
     run.done.then(
-      (r) => this.settle(request, outcome(r, code)),
+      (r) => this.settle(request, outcome(r)),
       () => this.settle(request, "failed"),
     );
     return { kind: "created", request, code };

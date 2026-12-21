@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { attachmentOwner, ownsAttachment } from "../src/core/attachments.js";
 import { png } from "./image-fixtures.js";
 import { DEPLOY, writePathFixture } from "./write-path-fixture.js";
+import { asPr } from "./helpers.js";
 
 // Which page an attachment belongs to is decided in one place (attachmentOwner), and every part
 // of the write path and the reads that judge it goes by that: a move, check_pr, adding to your own
@@ -50,7 +51,7 @@ describe("one rule for which page an attachment belongs to", () => {
       expect(await outcome(r)).toBe(`refused: invalid ${CANT}`);
       return;
     }
-    const opened = await r;
+    const opened = asPr(await r);
     if (owned) {
       expect(f.gh.file(MOVED_ASSETS(path), opened.branch)).toBe("bytes");
       expect(f.gh.file(path, opened.branch)).toBeUndefined();
@@ -67,7 +68,7 @@ describe("one rule for which page an attachment belongs to", () => {
 
   it.each(CASES)("adding to your own PR takes a PR changing it only when the rule gives it to the page: %s", async (_l, path, owned) => {
     const f = fixture();
-    const mine = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", append: "More.", reason: "r" });
+    const mine = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", append: "More.", reason: "r" }));
     const n = f.gh.rawPull({ head: mine.branch, user: "alice", files: [{ filename: DEPLOY, status: "modified", content: "x" }, { filename: path, status: "added", content: "bytes" }] });
     const r = await outcome(f.service("alice").uiPrPage({ id: "rb-deploy-prod", pr_number: n }));
     expect(r).toBe(owned ? "taken" : `refused: not_found no open Docsworth PR #${n} of yours changes only \`rb-deploy-prod\``);
@@ -83,7 +84,7 @@ describe("one rule for which page an attachment belongs to", () => {
 
   it("an upload writes a file the rule gives the page, in a PR check_pr reads", async () => {
     const f = fixture();
-    const r = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", append: "![a](deploy-production.assets/a.png)", attachments: [{ name: "a.png", data: png().toString("base64") }], reason: "r" });
+    const r = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", append: "![a](deploy-production.assets/a.png)", attachments: [{ name: "a.png", data: png().toString("base64") }], reason: "r" }));
     const added = [...f.gh.branches.get(r.branch)!.keys()].filter((p) => !f.gh.branches.get("main")!.has(p));
     expect(added).toEqual(["knowledge/runbooks/deploy-production.assets/a.png"]);
     expect(added.every((p) => ownsAttachment(DEPLOY, p))).toBe(true);

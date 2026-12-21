@@ -1513,14 +1513,22 @@ describe("redactHiddenLinks: input size, runs of tags", () => {
   it("reads runs of tags to a hidden page in linear time", () => {
     // Each tag's end read by reading every tag in the 4,000 characters after it: 64 KB of
     // `<img src=/pages/900>` took ~450 ms, against ~10 ms for prose (code review, round 11).
-    const N = 64 * 1024;
+    // Held against the same tags naming a visible page, not prose: they're read the same way,
+    // and only a hidden page's tag reaches for its end, so only that work differs. Against
+    // prose, CI's runner measured 21× for this code (151 ms against 7 ms, 2026-12-20) where
+    // this machine measures 7–14×, and a window read with a regex per tag, 23–35×.
+    const N = 128 * 1024;
     const fill = (u: string) => u.repeat(Math.ceil(N / u.length)).slice(0, N);
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE], RESTRICTED);
-    const prose = fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`);
-    // Within 15× of prose (each is about 9× here; read that way, about 33×).
+    // Within 2× of the visible page's (1.0–1.3× here, on Node 25's thread clock and Node 22's
+    // wall clock; that regex window, 3.0–4.3×). At 128 KB each takes the best of three turns.
     for (const unit of ["<img src=/pages/900>\n", "<a href=/pages/900>x\n"]) {
-      const [hostile, benign] = bestInTurns(redact, [fill(unit), prose]);
-      expect(hostile, `${JSON.stringify(unit)}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(150, 15 * benign));
+      const visible = unit.replace("/pages/900", `/pages/${ENG_OTHER.native_id}`);
+      // Read as hidden and as visible: the same, and the two would do the same work.
+      expect(redact(fill(unit))).toContain(RESTRICTED);
+      expect(redact(fill(visible))).not.toContain(RESTRICTED);
+      const [hostile, benign] = bestInTurns(redact, [fill(unit), fill(visible)]);
+      expect(hostile, `${JSON.stringify(unit)}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(2 * benign);
     }
   });
 });

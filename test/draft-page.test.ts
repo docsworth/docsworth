@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AuditEvent, AuditLog, type AuditSink } from "../src/core/audit-log.js";
 import { loadConfig } from "../src/core/config.js";
 import { GitHubClient } from "../src/core/github.js";
@@ -41,10 +41,12 @@ afterEach(() => {
 
 const service = (token: string, fetch = gh.fetch) =>
   new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient(token, { fetch })), () => NOW);
-const suffixes = (s: KnowledgeService, ...xs: string[]) => {
-  let i = 0;
-  Object.assign(s, { draftSuffix: () => xs[Math.min(i++, xs.length - 1)]! });
-  return s;
+/** A runbook's text (acme's flush-cdn-cache) under another id, and, given them, another audience and title. */
+const page = (id: string, o: { acl?: string; title?: string } = {}) => {
+  let text = readFileSync(join(acme.root, "knowledge/runbooks/flush-cdn-cache.md"), "utf8").replace("id: rb-flush-cdn", `id: ${id}`);
+  if (o.acl) text = text.replace(`id: ${id}\n`, `id: ${id}\nacl: ${o.acl}\n`);
+  if (o.title) text = text.replace(/^title: .*$/m, `title: ${o.title}`);
+  return text;
 };
 const DRAFT = { type: "runbook", title: "Drain a Kafka partition", owner_team: "platform", body: "# Drain a Kafka partition\n\n## Steps\n\n1. Pause the consumer.\n", reason: "From the INC-412 thread." } as const;
 const rejection = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as ToolError);
@@ -52,27 +54,43 @@ const rejection = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) 
 describe("draft_page: a new page as a draft PR (R8)", () => {
   it("names the page itself, opens a draft PR from a docsworth/draft/ branch, and leaves main untouched", async () => {
     const r = await service("alice").draftPage(DRAFT);
-    expect(r.id).toMatch(/^rb-drain-a-kafka-partition-[0-9a-f]{12}$/);
-    expect(r.path).toBe(`knowledge/runbooks/${r.id.slice(3)}.md`);
-    expect(r.branch).toMatch(new RegExp(`^docsworth/draft/${r.id}-\\d{8}T\\d{6}-[0-9a-f]{6}$`));
+    // Readable: the title's words, no random end (finding 27).
+    expect(r.id).toBe("rb-drain-a-kafka-partition");
+    expect(r.path).toBe("knowledge/runbooks/drain-a-kafka-partition.md");
+    expect(r.branch).toMatch(/^docsworth\/draft\/rb-drain-a-kafka-partition-\d{8}T\d{6}-[0-9a-f]{6}$/);
     expect(gh.file(r.path)).toBeUndefined();
     const page = parsePage(r.path, gh.file(r.path, r.branch)!);
     expect(isPage(page) && page).toMatchObject({ id: r.id, title: DRAFT.title, type: "runbook", status: "draft", owner_team: "platform", last_verified: "2026-11-02", review_every: "90d", acl: "internal" });
     expect(gh.pulls[0]).toMatchObject({ head: r.branch, base: "main", title: "Draft: Drain a Kafka partition", draft: true });
     expect(gh.pulls[0]?.body).toMatch(/From the INC-412 thread[\s\S]*on behalf of @alice/);
     expect(gh.pulls[0]?.body).toContain("\n**Reason given:**\n\nFrom the INC-412 thread.\n");
+    // Who makes it citable, and where: verifying a draft is the step its owners can't see from the PR.
+    expect(gh.pulls[0]?.body).toContain(
+      "so agents can't cite it until, once this is merged, a member of @acme/platform verifies it (in the web app, the overview lists the drafts their teams own, and Verify is under the page's notice that it's a draft) and that verify PR is merged, which makes it canonical.",
+    );
   });
 
-  it("gives two drafts with the same title different, unguessable names", async () => {
+  it("gives a second draft of the same title, while the first is open, the next number", async () => {
     const a = await service("alice").draftPage(DRAFT);
     const b = await service("alice").draftPage(DRAFT);
-    expect(a.id).not.toBe(b.id);
-    expect(a.path).not.toBe(b.path);
+    expect([a.id, b.id]).toEqual(["rb-drain-a-kafka-partition", "rb-drain-a-kafka-partition-2"]);
+    expect(b.path).toBe("knowledge/runbooks/drain-a-kafka-partition-2.md");
+  });
+
+  it("numbers a title that ends in a number past the drafts that took it: Foo, Foo, Foo 2", async () => {
+    const ids = [];
+    for (const title of ["Foo", "Foo", "Foo 2"]) ids.push((await service("alice").draftPage({ ...DRAFT, title })).id);
+    expect(ids).toEqual(["rb-foo", "rb-foo-2", "rb-foo-2-2"]);
+  });
+
+  it("cuts a long title at a word boundary, never mid-word", async () => {
+    const r = await service("alice").draftPage({ ...DRAFT, title: "Deploy a commit Railway skipped and check its status afterwards" });
+    expect(r.id).toBe("rb-deploy-a-commit-railway-skipped");
   });
 
   it("follows CODEOWNERS rules on file names: a payments runbook lands where payments owns", async () => {
     const r = await service("pat").draftPage({ ...DRAFT, title: "Payments refund delay", owner_team: "payments" });
-    expect(r.path).toMatch(/^knowledge\/runbooks\/payments-refund-delay-[0-9a-f]{12}\.md$/);
+    expect(r.path).toBe("knowledge/runbooks/payments-refund-delay.md");
   });
 
   describe("CODEOWNERS prefix routing: a `<team>-` name where the directory is another team's", () => {
@@ -81,7 +99,7 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
       ["riley", "sre"],
     ])("%s drafts a %s runbook into runbooks/, named so CODEOWNERS gives it to that team, and it lints there", async (token, team) => {
       const r = await service(token).draftPage({ ...DRAFT, owner_team: team });
-      expect(r.id).toMatch(new RegExp(`^rb-${team}-drain-a-kafka-partition-[0-9a-f]{12}$`));
+      expect(r.id).toBe(`rb-${team}-drain-a-kafka-partition`);
       expect(r.path).toBe(`knowledge/runbooks/${r.id.slice(3)}.md`);
       expect(gh.file(r.path)).toBeUndefined();
       expect(gh.pulls[0]).toMatchObject({ head: r.branch, base: "main", draft: true });
@@ -93,15 +111,15 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
     });
 
     it("keeps the plain name where it already works: no prefix for the directory's own team or a title that starts with the team", async () => {
-      expect((await service("alice").draftPage(DRAFT)).path).toMatch(/^knowledge\/runbooks\/drain-a-kafka-partition-[0-9a-f]{12}\.md$/);
-      expect((await service("pat").draftPage({ ...DRAFT, title: "Payments: drain a partition", owner_team: "payments" })).path).toMatch(/^knowledge\/runbooks\/payments-drain-a-partition-[0-9a-f]{12}\.md$/);
+      expect((await service("alice").draftPage(DRAFT)).path).toBe("knowledge/runbooks/drain-a-kafka-partition.md");
+      expect((await service("pat").draftPage({ ...DRAFT, title: "Payments: drain a partition", owner_team: "payments" })).path).toBe("knowledge/runbooks/payments-drain-a-partition.md");
     });
 
-    it("retries a taken `<team>-` name with a fresh one, and never names it", async () => {
-      writeFileSync(join(acme.root, "knowledge/runbooks/payments-drain-a-kafka-partition-aaaaaaaaaaaa.md"), readFileSync(join(acme.root, "knowledge/runbooks/flush-cdn-cache.md"), "utf8").replace("id: rb-flush-cdn", "id: rb-other"));
-      const s = suffixes(service("pat"), "aaaaaaaaaaaa", "bbbbbbbbbbbb");
-      const r = await s.draftPage({ ...DRAFT, owner_team: "payments" });
-      expect(r.id).toBe("rb-payments-drain-a-kafka-partition-bbbbbbbbbbbb");
+    it("numbers a taken `<team>-` name", async () => {
+      writeFileSync(join(acme.root, "knowledge/runbooks/payments-drain-a-kafka-partition.md"), page("rb-other"));
+      const r = await service("pat").draftPage({ ...DRAFT, owner_team: "payments" });
+      expect(r.id).toBe("rb-payments-drain-a-kafka-partition-2");
+      expect(r.path).toBe("knowledge/runbooks/payments-drain-a-kafka-partition-2.md");
     });
   });
 
@@ -198,40 +216,161 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
     });
   });
 
-  describe("name collisions: retried with a fresh name, never named", () => {
-    it("retries when the id is taken in the repo, then succeeds", async () => {
-      // A page already holds the first name (written before the service loads the repo).
-      const taken = join(acme.root, "knowledge/runbooks/drain-a-kafka-partition-old.md");
-      writeFileSync(taken, readFileSync(join(acme.root, "knowledge/runbooks/flush-cdn-cache.md"), "utf8").replace("id: rb-flush-cdn", "id: rb-drain-a-kafka-partition-aaaaaaaaaaaa"));
-      const s = suffixes(service("alice"), "aaaaaaaaaaaa", "bbbbbbbbbbbb");
+  describe("name collisions: numbered past every page and open draft, never named", () => {
+    const at = (path: string, text: string) => writeFileSync(join(acme.root, path), text);
+    const OLD = "knowledge/runbooks/drain-old.md";
+    const blobReads = () => gh.requests.filter((q) => q.path.includes("/git/blobs/"));
+
+    it("numbers past a page in the checkout that holds the id at another path", async () => {
+      at(OLD, page("rb-drain-a-kafka-partition"));
+      expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-2");
+    });
+
+    it("numbers past a page the caller can't see, and says nothing of it", async () => {
+      at(OLD, page("rb-drain-a-kafka-partition", { acl: "security", title: "Quarterly layoffs plan" }));
+      const s = service("alice");
+      expect(await rejection(s.read({ id: "rb-drain-a-kafka-partition" }))).toMatchObject({ code: "not_found" });
       const r = await s.draftPage(DRAFT);
-      expect(r.id).toBe("rb-drain-a-kafka-partition-bbbbbbbbbbbb");
+      expect(r.id).toBe("rb-drain-a-kafka-partition-2");
+      expect(JSON.stringify(r)).not.toMatch(/drain-old|layoffs/i);
+      expect(gh.pulls[0]?.body).not.toMatch(/drain-old|layoffs/i);
     });
 
-    it("gives up after three taken names with an error that names none of them", async () => {
-      // This time the path is taken (by a page with another id).
-      writeFileSync(join(acme.root, "knowledge/runbooks/drain-a-kafka-partition-aaaaaaaaaaaa.md"), readFileSync(join(acme.root, "knowledge/runbooks/flush-cdn-cache.md"), "utf8").replace("id: rb-flush-cdn", "id: rb-other"));
-      const s = suffixes(service("alice"), "aaaaaaaaaaaa");
-      const e = await rejection(s.draftPage(DRAFT));
-      expect(JSON.stringify(e)).not.toContain("aaaaaaaaaaaa");
-      expect(e).toMatchObject({ code: "unavailable", message: "couldn't find a free name for the new page; try again" });
+    it("numbers past a page whose frontmatter doesn't validate but still names the id, as lint counts it", async () => {
+      at(OLD, page("rb-drain-a-kafka-partition").replace("type: runbook", "type: nonsense"));
+      const repo = loadRepo(acme.root);
+      expect(repo.byId.has("rb-drain-a-kafka-partition")).toBe(false);
+      expect(repo.invalid.map((p) => p.id)).toContain("rb-drain-a-kafka-partition");
+      expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-2");
     });
 
-    it("retries when GitHub already has the path on the default branch", async () => {
+    it("numbers past a path a page with another id holds", async () => {
+      at("knowledge/runbooks/drain-a-kafka-partition.md", page("rb-other"));
+      const r = await service("alice").draftPage(DRAFT);
+      expect([r.id, r.path]).toEqual(["rb-drain-a-kafka-partition-2", "knowledge/runbooks/drain-a-kafka-partition-2.md"]);
+    });
+
+    it("numbers past a page main has and the checkout doesn't (a stale pull), reading only that page", async () => {
+      gh.push("main", "knowledge/runbooks/ops/drain-old.md", page("rb-drain-a-kafka-partition", { acl: "security" }));
+      const r = await service("alice").draftPage(DRAFT);
+      expect(r.id).toBe("rb-drain-a-kafka-partition-2");
+      // The pages the checkout has as main has them are known: only the new one is read.
+      expect(blobReads()).toHaveLength(1);
+    });
+
+    it("numbers past paths main has and the checkout doesn't, before writing: no race refusal spent on them", async () => {
+      // Three would use up the three refusals a race at the write is allowed.
+      for (const n of ["", "-2", "-3"]) gh.push("main", `knowledge/runbooks/drain-a-kafka-partition${n}.md`, page(`rb-other${n}`));
+      expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-4");
+    });
+
+    it("writes nothing of a hidden page it reads to stderr: YAML's warnings quote the line", async () => {
+      gh.push("main", "knowledge/runbooks/ops/drain-old.md", page("rb-drain-a-kafka-partition", { acl: "security", title: "!private SECRET-HIDDEN-TITLE" }));
+      const said: string[] = [];
+      const spies = [
+        vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => (said.push(String(chunk)), true)),
+        vi.spyOn(process, "emitWarning").mockImplementation((w: string | Error) => void said.push(String(w))),
+        vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) => void said.push(a.join(" "))),
+        vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void said.push(a.join(" "))),
+      ];
+      try {
+        const r = await service("alice").draftPage(DRAFT);
+        expect(r.id).toBe("rb-drain-a-kafka-partition-2");
+        expect(JSON.stringify(r)).not.toContain("SECRET-HIDDEN-TITLE");
+      } finally {
+        spies.forEach((x) => x.mockRestore());
+      }
+      expect(said.join("\n")).not.toContain("SECRET-HIDDEN-TITLE");
+    });
+
+    it.each([
+      ["main's tree is too big to list whole", () => void (gh.hideFromTrees = "deploy-production.md")],
+      ["main has more pages the checkout lacks than it reads", () => {
+        for (let i = 0; i <= 200; i++) gh.push("main", `knowledge/runbooks/bulk/p${i}.md`, page(`rb-bulk-${i}`));
+      }],
+    ])("refuses, naming nothing and opening nothing, when %s", async (_, arrange) => {
+      arrange();
+      const e = await rejection(service("alice").draftPage(DRAFT));
+      expect(e).toMatchObject({ code: "unavailable", message: "couldn't read every page on main to name the new page; pull the knowledge repository and try again" });
+      expect(gh.createdBranches.size).toBe(0);
+      expect(gh.pulls).toHaveLength(0);
+    });
+
+    describe("open drafts claim their names", () => {
+      const open = (id: string) => gh.rawPull({ head: `docsworth/draft/${id}-20261101T000000-abcdef`, files: [] });
+
+      it("numbers past an open draft of the id", async () => {
+        open("rb-drain-a-kafka-partition");
+        expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-2");
+      });
+
+      it("numbers past an open draft of another type with the same stem, which could be at the same path", async () => {
+        open("guide-drain-a-kafka-partition");
+        expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-2");
+      });
+
+      it("isn't claimed by a numbered draft's branch, nor by a closed draft's branch left behind", async () => {
+        open("rb-drain-a-kafka-partition-2");
+        gh.closePull(open("rb-drain-a-kafka-partition"));
+        expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition");
+      });
+
+      it("reads every page of the open PRs", async () => {
+        open("rb-drain-a-kafka-partition");
+        // Newest first: the claim is on the second page of a hundred.
+        for (let i = 0; i < 120; i++) gh.rawPull({ head: `docsworth/propose/rb-deploy-prod-20261101T0000${String(i).padStart(2, "0")}-abcdef`, files: [] });
+        expect((await service("alice").draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-2");
+      });
+
+      const SERVICE = { ...DRAFT, type: "service", owner_team: "payments", title: "Foo" } as const;
+      // A page titled Index given a service's directory is in the flat layout: never its index.md.
+      it.each([
+        ["guide", "the service first"],
+        ["guide", "the Index page first"],
+        ["service", "the service first"],
+        ["service", "the Index page first"],
+      ] as const)("keeps a service's index.md and a %s titled Index in its directory apart, %s", async (type, order) => {
+        const index = { ...DRAFT, type, owner_team: "payments", title: "Index", dir: "services/foo" } as const;
+        const [a, b] = order === "the service first" ? [SERVICE, index] : [index, SERVICE];
+        const first = await service("pat").draftPage(a);
+        const second = await service("pat").draftPage(b);
+        const byPath = Object.fromEntries([first, second].map((r) => [r.path, r.id]));
+        expect(byPath).toEqual({ "knowledge/services/foo/index.md": "svc-foo", "knowledge/services/foo/index-2.md": `${type === "guide" ? "guide" : "svc"}-index-2` });
+      });
+
+      it("claims a service's index.md only by its directory's name", async () => {
+        open("guide-index");
+        open("rb-bar-baz");
+        expect((await service("pat").draftPage({ ...SERVICE, title: "Bar" })).id).toBe("svc-bar");
+      });
+    });
+
+    it("numbers past a path GitHub reports at the write (a race), then gives up after three, naming none", async () => {
       let claimed = 0;
+      let refuseAll = false;
       const fetch: typeof gh.fetch = async (url, init) => {
-        const u = String(url);
-        // The first two names "exist" on main.
-        if ((init?.method ?? "GET") === "GET" && /\/contents\/knowledge\/runbooks\/drain-a-kafka-partition-/.test(u) && claimed < 2) {
+        // The names "exist" on main by the time openPagePr asks.
+        if ((init?.method ?? "GET") === "GET" && /\/contents\/knowledge\/runbooks\/drain-a-kafka-partition(-\d+)?\.md/.test(String(url)) && (refuseAll || claimed < 2)) {
           claimed++;
           return new Response(JSON.stringify({ path: "x", sha: "s", encoding: "base64", content: "" }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return gh.fetch(url, init);
       };
-      const s = suffixes(service("alice", fetch), "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc");
-      const r = await s.draftPage(DRAFT);
-      expect(r.id).toBe("rb-drain-a-kafka-partition-cccccccccccc");
+      expect((await service("alice", fetch).draftPage(DRAFT)).id).toBe("rb-drain-a-kafka-partition-3");
       expect(claimed).toBe(2);
+      refuseAll = true;
+      claimed = 0;
+      const e = await rejection(service("alice", fetch).draftPage({ ...DRAFT, title: "Drain a Kafka partition" }));
+      expect(claimed).toBe(3);
+      expect(e).toMatchObject({ code: "unavailable", message: "couldn't find a free name for the new page; give it a more specific title, or try again" });
+      expect(JSON.stringify(e)).not.toContain("drain-a-kafka");
+    });
+
+    it("gives up after twenty numbered names, naming none", async () => {
+      for (let n = 1; n <= 20; n++) at(`knowledge/runbooks/drain-${n}.md`, page(n === 1 ? "rb-drain-a-kafka-partition" : `rb-drain-a-kafka-partition-${n}`));
+      const e = await rejection(service("alice").draftPage(DRAFT));
+      expect(e).toMatchObject({ code: "unavailable", message: "couldn't find a free name for the new page; give it a more specific title, or try again" });
+      expect(gh.pulls).toHaveLength(0);
     });
   });
 

@@ -4,16 +4,24 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { Identity } from "../acl.js";
-import { type AuditLog, actorOf } from "../audit-log.js";
+import { type AuditLog, actorOf, personActor } from "../audit-log.js";
 import { auditTransport } from "../mcp/audit-transport.js";
 import { createMcpServer } from "../mcp/server.js";
 import { type IdentitySource, KnowledgeService, RepoLoader } from "../service.js";
+import { settled, snapshotIfKept } from "../store.js";
+import type { Person } from "../team/people.js";
+import type { TeamWrites } from "../team/writes.js";
 
 // One MCP session per browser tab or extension: its own Streamable HTTP transport, wrapped
 // by the audit transport, serving its own McpServer over its own KnowledgeService. The
 // service holds the session's taint set (what team-only pages it has seen), so taint is
 // per tab, not per server. All sessions share the identity (one user per server), the
 // audit log, and one load of the repo with its file watcher (RepoLoader).
+//
+// In team mode each request comes with the person whose token it carries. A session is then
+// that token's: only it finds the session again. It answers by the person's identity, never
+// the server's, and its calls are recorded as theirs. Each person has a cap of their own, and
+// makes room only by closing their own idlest session; the repo's cap is never made room in.
 
 export interface SessionOptions {
   root: string;
@@ -28,6 +36,17 @@ export interface SessionOptions {
   log?: (msg: string) => void;
   /** Docsworth pro's commands when pro is installed and loads, for `ui_capabilities` (none otherwise). */
   proCommands?: readonly string[];
+  /**
+   * Team mode: the identity a person's sessions answer by. A table with it serves only people,
+   * each by their token; one without it refuses them, and never serves one as the server.
+   */
+  personIdentity?: (person: Person) => IdentitySource;
+  /** Team mode: the writes hook of a person's session, which credits them and keeps the ledger. */
+  teamWrites?: (person: Person) => TeamWrites;
+  /** Team mode: the repository and org people are checked against; a config naming others is never loaded. */
+  pin?: { repo: string; org: string };
+  /** Team mode: the sessions one person may hold at once (MAX_PER_PERSON). */
+  maxPerPerson?: number;
 }
 
 interface Session {
@@ -37,9 +56,17 @@ interface Session {
   lastUsed: number;
   /** Requests in flight: a session busy answering is never idle. */
   active: number;
+  /** In team mode, the id of the personal token that opened it: no other token finds it. */
+  owner?: string;
+  /** In team mode, its person, whose cap it counts against. */
+  userId?: number;
 }
 
+/** A server's sessions in local mode, one person's in team mode. */
 export const MAX_SESSIONS = 16;
+export const MAX_PER_PERSON = MAX_SESSIONS;
+/** A repo's sessions in team mode, everyone's together. */
+export const MAX_TEAM_SESSIONS = 256;
 /** An initialize request is a few hundred bytes; a first request bigger than this isn't one. */
 const MAX_START_BYTES = 64 * 1024;
 /** The largest `/mcp` request: 10 MiB of attachments is about 13.4 MB of base64, and the rest of the call. */
@@ -83,14 +110,18 @@ export class SessionTable {
   private readonly sessions = new Map<string, Session>();
   /** Sessions being set up: counted against the cap before they have an id. */
   private starting = 0;
+  /** Team mode: each person's sessions being set up, counted against their own cap. */
+  private readonly startingBy = new Map<number, number>();
   /** One load of the repo for every session; its watcher marks it stale on any change. */
   readonly loader: RepoLoader;
   private readonly sweeper: NodeJS.Timeout;
   private readonly max: number;
+  private readonly perPerson: number;
   private readonly idleMs: number;
 
   constructor(private readonly opts: SessionOptions) {
-    this.max = opts.maxSessions ?? MAX_SESSIONS;
+    this.max = opts.maxSessions ?? (opts.personIdentity ? MAX_TEAM_SESSIONS : MAX_SESSIONS);
+    this.perPerson = opts.maxPerPerson ?? MAX_PER_PERSON;
     this.idleMs = opts.idleMs ?? SESSION_IDLE_MS;
     // One load and one watcher for every session: a change marks the load stale, and the
     // next call from any session builds a new one, never in the middle of a write that is
@@ -99,12 +130,17 @@ export class SessionTable {
     // tightened policy applies to an open session's next call (test/serve.test.ts,
     // "applies a tightened policy"). Its index keeps each page's words in order, for the web
     // app's quoted phrases (`ui_search`).
-    this.loader = new RepoLoader(opts.root, { positions: true });
+    // Records are judged by the clock the sessions answer by (`--as-of` included).
+    this.loader = new RepoLoader(opts.root, { positions: true, now: opts.now, ...(opts.pin ? { pin: opts.pin } : {}) });
     // A new load is built inside one session's call; every session with nothing in flight
     // moves onto it now, and a busy one when its last request ends (handle). So however
     // the repo changes, the sessions hold one load between them, not one each.
     this.loader.onLoad = () => {
       for (const s of this.sessions.values()) if (s.active === 0) s.service.release();
+      // In local mode outside git, a change the watcher saw becomes a version of the folder's
+      // hidden history, if it keeps one: never waiting on a write, only logging a failure.
+      const loaded = this.loader.latest();
+      if (loaded) void snapshotIfKept(opts.root, loaded.repo.config);
     };
     this.loader.watch();
     this.sweeper = setInterval(() => void this.sweep(), Math.min(60_000, this.idleMs));
@@ -120,10 +156,18 @@ export class SessionTable {
     return [...this.sessions.values()].map((s) => s.service);
   }
 
-  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  /** A request to the repo's MCP route; in team mode, `person` is whose token it carries. */
+  async handle(req: IncomingMessage, res: ServerResponse, person?: Person): Promise<void> {
+    // A table serves people or it doesn't: a person is never served as the server, nor the
+    // server's token where each person has their own.
+    if (person && !this.opts.personIdentity) return json(res, 503, { error: { code: "unavailable", message: "this repository can't serve people's sessions yet" } });
+    if (!person && this.opts.personIdentity)
+      return json(res, 503, { error: { code: "unavailable", message: "this repository's sessions are for people, each with their own token" } });
     const sid = req.headers["mcp-session-id"];
     if (sid !== undefined) {
-      const session = typeof sid === "string" ? this.sessions.get(sid) : undefined;
+      const found = typeof sid === "string" ? this.sessions.get(sid) : undefined;
+      // Only the token that opened a session finds it: any other gets what an unknown id gets.
+      const session = found && found.owner === person?.tokenId ? found : undefined;
       if (!session) return json(res, 404, { error: { code: "not_found", message: "no such session; it may have expired: start a new one" } });
       session.active++;
       try {
@@ -140,25 +184,43 @@ export class SessionTable {
     // Checked and counted with no await in between, so concurrent starts can't pass the cap.
     // A full server makes room by closing the session idle longest: a closed tab never
     // tells the server, so refusing would lock the user out until it expired. Only when
-    // every slot is busy (answering, or still starting) is a new one refused.
+    // every slot is busy (answering, or still starting) is a new one refused. In team mode a
+    // person at their own cap makes room among their own sessions; at the repo's cap with
+    // room of their own, nobody else's session is closed for them.
     let reclaimed: Session | undefined;
-    if (this.sessions.size + this.starting >= this.max) {
+    const full = this.sessions.size + this.starting >= this.max;
+    if (person) {
+      const mine = [...this.sessions.values()].filter((s) => s.userId === person.userId).length + (this.startingBy.get(person.userId) ?? 0);
+      if (mine >= this.perPerson) {
+        reclaimed = this.idlest((s) => s.userId === person.userId);
+        if (!reclaimed)
+          return json(res, 503, { error: { code: "unavailable", message: `you have ${this.perPerson} sessions open on this repository, all busy; try again in a moment` } });
+      } else if (full) return json(res, 503, { error: { code: "unavailable", message: `this repository is answering ${this.max} sessions at once; try again in a moment` } });
+    } else if (full) {
       reclaimed = this.idlest();
       if (!reclaimed)
         return json(res, 503, { error: { code: "unavailable", message: `this server is answering ${this.max} sessions at once; try again in a moment` } });
-      this.sessions.delete(reclaimed.http.sessionId!); // out of the table before any await
     }
+    if (reclaimed) this.sessions.delete(reclaimed.http.sessionId!); // out of the table before any await
     // This start's slot: counted in `starting` until its session joins the table, then
     // there instead (never in both, or a start beside a slow first answer finds no room).
     this.starting++;
+    if (person) this.startingBy.set(person.userId, (this.startingBy.get(person.userId) ?? 0) + 1);
     let reserved = true;
     const joined = () => {
-      if (reserved) this.starting--;
+      if (reserved) {
+        this.starting--;
+        if (person) {
+          const n = this.startingBy.get(person.userId)! - 1;
+          if (n) this.startingBy.set(person.userId, n);
+          else this.startingBy.delete(person.userId);
+        }
+      }
       reserved = false;
     };
     try {
       if (reclaimed) await reclaimed.server.close().catch((err: unknown) => this.opts.log?.(`closing an idle session failed: ${(err as Error).message}`));
-      const session = await this.open(joined);
+      const session = await this.open(joined, person);
       try {
         await session.http.handleRequest(req, res, first.body); // the body is read: hand it over
       } finally {
@@ -175,9 +237,15 @@ export class SessionTable {
     }
   }
 
-  private async open(joined: () => void): Promise<Session> {
+  private async open(joined: () => void, person?: Person): Promise<Session> {
     const o = this.opts;
-    const service = new KnowledgeService(o.root, o.identity, o.now, this.loader);
+    // A person's session answers by their identity, resolved now for its first tool list
+    // (the server's would list what the server may call); if that fails, every call still
+    // resolves it, and is checked against it.
+    const identity = person ? o.personIdentity!(person) : o.identity;
+    const who = person ? await identity.get().catch(() => undefined) : o.who;
+    const actor = person ? (id: Identity) => ({ ...actorOf(id), token: person.tokenId, via: "team" as const }) : actorOf;
+    const service = new KnowledgeService(o.root, identity, o.now, this.loader, person && o.teamWrites ? o.teamWrites(person) : undefined);
     const http = new StreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       enableJsonResponse: true,
@@ -189,9 +257,10 @@ export class SessionTable {
       },
     });
     const transport = o.audit
-      ? auditTransport(http, o.audit, () => o.identity.get(), {
+      ? auditTransport(http, o.audit, () => identity.get(), {
           includeQueries: o.includeQueries,
-          initialActor: actorOf(o.who),
+          initialActor: who ? actor(who) : personActor({ login: person!.login, tokenId: person!.tokenId }),
+          actorOf: actor,
           known: () => service.knownValues(),
           snapshot: () => service.snapshot(),
           log: o.log,
@@ -203,17 +272,25 @@ export class SessionTable {
       if (http.sessionId) this.sessions.delete(http.sessionId);
       service.close();
     };
-    const server = createMcpServer(service, { who: o.who, whoami: () => o.identity.get(), surface: "http", proCommands: o.proCommands });
-    const session: Session = { http, server, service, lastUsed: Date.now(), active: 1 };
+    const server = createMcpServer(service, { who, whoami: () => identity.get(), surface: "http", proCommands: o.proCommands });
+    const session: Session = { http, server, service, lastUsed: Date.now(), active: 1, ...(person ? { owner: person.tokenId, userId: person.userId } : {}) };
     await server.connect(transport);
     return session;
   }
 
-  /** The session that has had no request in flight for longest, if any. */
-  private idlest(): Session | undefined {
+  /** The session that has had no request in flight for longest, if any, of those `which` takes. */
+  private idlest(which: (s: Session) => boolean = () => true): Session | undefined {
     let found: Session | undefined;
-    for (const s of this.sessions.values()) if (s.active === 0 && (!found || s.lastUsed < found.lastUsed)) found = s;
+    for (const s of this.sessions.values()) if (which(s) && s.active === 0 && (!found || s.lastUsed < found.lastUsed)) found = s;
     return found;
+  }
+
+  /** Closes the sessions opened with any of these tokens (team mode's revoke). */
+  async closeTokens(ids: readonly string[]): Promise<void> {
+    if (!ids.length) return;
+    const gone = [...this.sessions.values()].filter((s) => s.owner !== undefined && ids.includes(s.owner));
+    for (const s of gone) this.sessions.delete(s.http.sessionId!);
+    await Promise.all(gone.map((s) => s.server.close()));
   }
 
   /** Close sessions idle longer than the limit, never one with a request in flight. */
@@ -228,5 +305,8 @@ export class SessionTable {
     clearInterval(this.sweeper);
     this.loader.close();
     await Promise.all([...this.sessions.values()].map((s) => s.server.close()));
+    // A snapshot still running (a reload's, or a read whose client left) finishes first: its git
+    // would go on writing the folder's history after this process exits.
+    await settled(this.opts.root);
   }
 }

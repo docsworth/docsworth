@@ -142,7 +142,8 @@ export function DetailsForm(props: {
         <label>
           <span>Status</span>
           <select name="status" value={value.status} onChange={(e) => set({ status: e.currentTarget.value as PageStatus })}>
-            {STATUSES.map(([v, label]) => (
+            {/* Only verify makes a page canonical (its owner check is live), on GitHub as in a folder. */}
+            {STATUSES.filter(([v]) => v !== "canonical" || loaded.status === "canonical").map(([v, label]) => (
               <option value={v}>{label}</option>
             ))}
           </select>
@@ -170,6 +171,8 @@ export function DetailsForm(props: {
       {props.descriptionLocked && <div class="dw-note">It links to a page you can't see, so only its owners can change it.</div>}
       {!props.descriptionLocked && loaded.description.trim() !== "" && value.description.trim() === "" && <div class="dw-note">Left empty, the description is removed.</div>}
       {retiring && <div class="dw-note">Retired: agents never cite it, search lists it as excluded, and stale stops listing it.</div>}
+      {loaded.status === "draft" && <div class="dw-note">To make it canonical, someone on {props.page.owner_team} verifies it: Verify is under the page's notice that it's a draft.</div>}
+      {loaded.status === "deprecated" && <div class="dw-note">To make it canonical again, make it a draft, then someone on {props.page.owner_team} verifies it.</div>}
       {value.type !== loaded.type && (
         <div class="dw-note">Lint warns when a page's type doesn't match its folder: runbooks/ holds runbooks, decisions/ ADRs and services/ services.</div>
       )}
@@ -195,7 +198,7 @@ export function DetailsForm(props: {
           <dd>{props.page.last_verified}</dd>
         </div>
       </dl>
-      <p class="dw-muted">Verify sets the last-verified date. The owners change the owner and audience in a PR of their own.</p>
+      <p class="dw-muted">Verify sets the last-verified date. The owners change the owner and audience in a change of their own.</p>
     </fieldset>
   );
 }

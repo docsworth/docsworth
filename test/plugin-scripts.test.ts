@@ -253,9 +253,12 @@ describe("the MCP launcher", () => {
   // later, takes the CLI's own handler, the same in this process as in a spawned one; under a
   // machine's heavy load that stop is slow, launcher or not.)
   it("with the real CLI in its process: answers initialize, then stops when stdin ends, with exit 0", async () => {
-    const { env } = sandbox();
+    const { env, home } = sandbox();
     const acme = copyAcme();
     dirs.push(acme.root);
+    // In local mode the server is the local person's, named by their own local.yaml.
+    mkdirSync(join(home, ".config", "docsworth"), { recursive: true });
+    writeFileSync(join(home, ".config", "docsworth", "local.yaml"), "name: Sam\n");
     // Imported as main: src/cli.ts reads `process.argv[1]`, the stand-in's dist/cli.js.
     const cli = stubCli(fresh(), `import ${JSON.stringify(resolve("src/cli.ts"))};\n`);
     const child = spawn(process.execPath, ["--import", "tsx", LAUNCHER], { env: { ...env, DOCSWORTH_BIN: cli, DOCSWORTH_KNOWLEDGE_DIR: acme.root }, cwd: process.cwd(), stdio: ["pipe", "pipe", "pipe"] });
@@ -267,7 +270,7 @@ describe("the MCP launcher", () => {
     const deadline = Date.now() + 45_000;
     while (!out.includes('"id":1') && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
     expect(JSON.parse(out.split("\n")[0]!)).toMatchObject({ id: 1, result: { serverInfo: { name: expect.any(String) } } });
-    expect(err).toContain(`docsworth: serving ${acme.root} (local) over stdio`);
+    expect(err).toContain(`docsworth: serving ${acme.root} (local as Sam) over stdio`);
     child.stdin.end();
     expect(await exitOf(child)).toEqual({ code: 0, signal: null });
   }, 120_000);

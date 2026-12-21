@@ -3,7 +3,7 @@ import { dirname, join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { KnowledgeService } from "../src/core/service.js";
 import type { FakeGitHub } from "./fake-github.js";
-import { page } from "./helpers.js";
+import { asPr, page } from "./helpers.js";
 import { png } from "./image-fixtures.js";
 import { DEPLOY, writePathFixture } from "./write-path-fixture.js";
 
@@ -52,7 +52,7 @@ async function throughItsLife(n: number) {
 describe("check_pr reads a move (R23)", () => {
   it("renamed in place, as GitHub lists an unchanged file moved", async () => {
     setup();
-    const r = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/ship-to-production.md", reason: "r" });
+    const r = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/ship-to-production.md", reason: "r" }));
     const listed = await f.gh.fetch(`https://api.github.com/repos/acme/knowledge/pulls/${r.pr_number}/files`, { headers: { authorization: "Bearer alice" } }).then((x) => x.json());
     expect(listed).toContainEqual(expect.objectContaining({ status: "renamed", filename: "knowledge/runbooks/ship-to-production.md", previous_filename: DEPLOY }));
     const life = await throughItsLife(r.pr_number);
@@ -65,7 +65,7 @@ describe("check_pr reads a move (R23)", () => {
 
   it("moved elsewhere, as GitHub lists a file changed while moved: removed plus added", async () => {
     setup();
-    const r = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     const listed = (await f.gh.fetch(`https://api.github.com/repos/acme/knowledge/pulls/${r.pr_number}/files`, { headers: { authorization: "Bearer alice" } }).then((x) => x.json())) as { status: string }[];
     expect(listed.map((x) => x.status)).toEqual(expect.arrayContaining(["removed", "added"]));
     for (const [when, c] of Object.entries(await throughItsLife(r.pr_number)))
@@ -76,7 +76,7 @@ describe("check_pr reads a move (R23)", () => {
     for (const moveTo of ["runbooks/ship-to-production.md", "runbooks/deploy/production.md"]) {
       setup();
       gh.push("main", "knowledge/runbooks/deploy-production.assets/flow.png", png());
-      const r = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: moveTo, reason: "r" });
+      const r = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: moveTo, reason: "r" }));
       for (const [when, c] of Object.entries(await throughItsLife(r.pr_number)))
         expect(c.pages.find((p) => p.id === "rb-deploy-prod"), `${moveTo} ${when}`).toMatchObject({ change: "moved" });
       cleanups.splice(0).forEach((c) => c());
@@ -87,7 +87,7 @@ describe("check_pr reads a move (R23)", () => {
   it("an attachment added to a page, which changes nothing else of it", async () => {
     setup();
     f.both(DEPLOY, `${gh.file(DEPLOY)!}\n![x](deploy-production.assets/x.png)\n`);
-    const r = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", attachments: [{ name: "x.png", data: png().toString("base64") }], reason: "r" });
+    const r = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", attachments: [{ name: "x.png", data: png().toString("base64") }], reason: "r" }));
     for (const [when, c] of Object.entries(await throughItsLife(r.pr_number))) expect(c.pages, when).toEqual([expect.objectContaining({ id: "rb-deploy-prod", change: "attached" })]);
   });
 });

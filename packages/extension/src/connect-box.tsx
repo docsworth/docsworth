@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ConnectView, Connector } from "./connect.js";
 
-// The Connect button, the code to type into Docsworth's dialog, and what happened. Shared by
-// the options page and the side panel. It shows only what serve sent (a code that matched
-// serve's alphabet) and its own words: never anything from a page.
+// The Connect button, the wait for the browser's connection or for Allow in Docsworth's dialog,
+// and what happened. Shared by the
+// options page and the side panel. It shows only its own words, and the port it talks to: never
+// anything from a page.
 
 export function useConnector(make: (onView: (v: ConnectView) => void) => Connector, onConnected?: () => void) {
   const [view, setView] = useState<ConnectView>({ kind: "idle" });
@@ -57,10 +58,10 @@ export function ConnectBox({ view, connect, cancel }: { view: ConnectView; conne
   if (view.kind === "waiting")
     return (
       <div class="dw-connect">
-        <p class="dw-pair-code" role="status" data-pair-code>
-          Type <strong>{view.code}</strong> in the Docsworth dialog for port {view.port}. Then click Allow. If you don't see it, it may be behind a full-screen window or on another desktop.
+        <p class="dw-pair-waiting" role="status" data-pair-waiting>
+          Click <strong>Allow</strong> in the Docsworth dialog for port {view.port}. If you don't see it, it may be behind a full-screen window or on another desktop.
         </p>
-        {/* Connect again closes that dialog and shows a new one, with a new code. */}
+        {/* Connect again closes that dialog and shows a new one. */}
         <button type="button" onClick={connect}>
           Connect again
         </button>{" "}
@@ -77,9 +78,19 @@ export function ConnectBox({ view, connect, cancel }: { view: ConnectView; conne
     );
   return (
     <div class="dw-connect">
+      <p class="dw-muted">Connect uses this browser's Docsworth connection when it has one; otherwise click Allow in the dialog that opens.</p>
       <button type="button" onClick={connect} disabled={view.kind === "starting"}>
         {view.kind === "starting" ? "Connecting…" : "Connect"}
       </button>
+      {/* While it asks the browser, which can take seconds: Cancel ends that, keeping nothing. */}
+      {view.kind === "starting" && (
+        <>
+          {" "}
+          <button type="button" class="secondary" onClick={cancel}>
+            Cancel
+          </button>
+        </>
+      )}
       {view.kind === "error" && (
         <p class="dw-error" role="alert">
           {view.message}

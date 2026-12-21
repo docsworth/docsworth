@@ -42,7 +42,9 @@ const INTERNAL = "rb-deploy-prod";
 const SECURITY = "rb-rotate-db-creds";
 
 describe("ui_link_targets: which pages, for whom", () => {
-  it("never names a page the viewer can't see, for any viewer, editing any page they can see", async () => {
+  // About 4 s on an idle machine, for 90 service calls: its own timeout, so a loaded machine
+  // or a CI runner (4–8× slower) doesn't fail it on vitest's default 20 s.
+  it("never names a page the viewer can't see, for any viewer, editing any page they can see", { timeout: 60_000 }, async () => {
     const repo = loadRepo(acme.root);
     let checked = 0;
     for (const user of Object.keys(USERS) as User[]) {

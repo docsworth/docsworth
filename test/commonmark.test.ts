@@ -416,12 +416,15 @@ describe("core's commonmark.js parser", () => {
     });
 
     it.each([
-      ["`- ` repeated on one line", `${fill("- ", 8 * 1024)}x`, `${fill("- * ", 8 * 1024)}x`],
-      ["`- ` repeated, then text and a break", `${fill("- ", 8 * 1024)}x - - -`, `${fill("- * ", 8 * 1024)}x - - -`],
-      ["`1. ` repeated, then blank lines", `${deep("1. ", 4 * 1024)}x${"\n".repeat(4 * 1024)}`, `${deep("1. ", 4 * 1024)}x${"\nx".repeat(2 * 1024)}`],
-    ])("commonmark.js's own parser is the slow one: %s, at 8 KB, past 10× of the same depth read linearly", (_, text, linear) => {
+      ["`- ` repeated on one line", 16, `${fill("- ", 16 * 1024)}x`, `${fill("- * ", 16 * 1024)}x`],
+      ["`- ` repeated, then text and a break", 16, `${fill("- ", 16 * 1024)}x - - -`, `${fill("- * ", 16 * 1024)}x - - -`],
+      ["`1. ` repeated, then blank lines", 8, `${deep("1. ", 4 * 1024)}x${"\n".repeat(4 * 1024)}`, `${deep("1. ", 4 * 1024)}x${"\nx".repeat(2 * 1024)}`],
+    ])("commonmark.js's own parser is the slow one: %s, at %i KB, past 10× of the same depth read linearly", (_, _kb, text, linear) => {
       // The premise, so the cases above can't pass for want of a hostile input: at 8 KB
-      // commonmark.js took 115-220 ms on each, and each grows fourfold with each doubling.
+      // commonmark.js took 115-220 ms on each, and each grows fourfold with each doubling, where
+      // the linear read only doubles. The `- ` lines are read at 16 KB, so the margin doubles too:
+      // at 8 KB a CI runner once measured 72 ms against 8 ms, 8.9× (2026-12-12; 25-120× here, on
+      // Node 22.12, CI's).
       const [hostile, benign] = best(() => new CommonMarkParser(), text, linear);
       expect(hostile, `${Math.round(hostile!)} ms against ${Math.round(benign!)} ms`).toBeGreaterThan(10 * Math.max(benign!, 1));
     });

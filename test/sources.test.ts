@@ -12,6 +12,8 @@ import { isPage, loadRepo, parsePage, type Page } from "../src/core/repo.js";
 import { parseSources, type Source } from "../src/core/schema.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { checkSources, codeSpan, HEAD_TTL_MS, type Pin, pinLine, pinResolver, resolvePins, SourceCache } from "../src/core/sources.js";
+import { parseRecord, RECORDS_BRANCH, recordPath, serializeRecord } from "../src/core/verifications.js";
+import { recordVerification } from "../src/core/writes.js";
 import { rewriteFrontmatter, sourcesOf, verifyPages } from "../src/core/verify-pages.js";
 import { FAKE_REPO_ID, FakeGitHub } from "./fake-github.js";
 import { blobSha, FakeSourceRepos } from "./fake-source-repos.js";
@@ -448,7 +450,7 @@ describe("codeSpan: a path in a PR body stays literal", () => {
   });
 });
 
-describe("MCP verify: re-pins through the PR, on the page as the caller may see it", () => {
+describe("MCP verify: re-pins in its record, on the page as the caller may see it", () => {
   let acme: ReturnType<typeof acmeOnGitHub>;
   let gh: FakeGitHub;
   let fake: FakeSourceRepos;
@@ -474,13 +476,12 @@ describe("MCP verify: re-pins through the PR, on the page as the caller may see 
     acme.cleanup();
     expect(gh.violations).toEqual([]);
   });
+  /** The page's record on the records branch, as readers parse it. */
+  const record = () => parseRecord(Buffer.from(gh.file(recordPath("rb-scale-cluster"), RECORDS_BRANCH) ?? "", "utf8"));
   const service = () => new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} })), () => NOW);
 
   it("moves the pin it can confirm, and names no repo or path it couldn't confirm as another repository", async () => {
-    const before = gh.file(PAGE)!;
     const r = await service().verify({ id: "rb-scale-cluster" });
-    const after = gh.file(PAGE, r.branch)!;
-    expect(after).toBe(before.replace("last_verified: 2026-08-01", "last_verified: 2026-11-02").replace(`path: docs/scale.md\n    commit: ${old}`, `path: docs/scale.md\n    commit: ${head}`));
     expect(r.sources).toEqual({
       repinned: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head, change: { state: "changed", compare_url: `https://github.com/acme/infra/compare/${old}..${head}` } }],
       left: [
@@ -488,30 +489,80 @@ describe("MCP verify: re-pins through the PR, on the page as the caller may see 
         { reason: "this is the knowledge repository itself" },
       ],
     });
-    const body = gh.pulls[0]!.body;
-    // The reviewer is told the file changed: once merged, stale no longer reports it.
-    expect(body).toContain(
-      `Moved the pin of ${codeSpan("docs/scale.md")} in ${codeSpan("acme/infra")} from \`${old.slice(0, 7)}\` to \`${head.slice(0, 7)}\`. The file changed in between: check the page against <https://github.com/acme/infra/compare/${old}..${head}>.`,
-    );
-    expect(body).toContain("Left a source's pin: this is the knowledge repository itself.");
-    expect(JSON.stringify(r)).not.toContain("old-name");
-    expect(body).not.toContain("old-name");
-    expect(body).not.toContain("e.org");
+    // The record carries the one pin it moved, from the commit the page's file names.
+    expect(record()?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }]);
+    expect(gh.pulls).toEqual([]);
+    const written = gh.file(recordPath("rb-scale-cluster"), RECORDS_BRANCH)!;
+    for (const text of [JSON.stringify(r), written]) {
+      expect(text).not.toContain("old-name");
+      expect(text).not.toContain("e.org");
+    }
   });
 
-  it("tells the reviewer a file is unchanged, and when whether it changed couldn't be read", async () => {
+  it("says a file is unchanged, and when whether it changed couldn't be read", async () => {
     const same = fake.commit("acme/infra", { "docs/scale.md": "v1" });
     const r = await service().verify({ id: "rb-scale-cluster" });
     expect(r.sources?.repinned).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: same, change: { state: "unchanged" } }]);
-    expect(gh.pulls[0]!.body).toContain(`from \`${old.slice(0, 7)}\` to \`${same.slice(0, 7)}\`. The file is unchanged.\n`);
 
-    // The pinned side unreadable: the pin still moves, and the PR says why the change is unknown.
+    // The pinned side unreadable: the pin still moves, and the answer says why the change is unknown.
     fake.fail = (_m, path) => (path === `/repos/acme/infra/git/commits/${old}` ? { status: 500, json: {} } : null);
     const unread = await service().verify({ id: "rb-scale-cluster" });
     expect(unread.sources?.repinned).toEqual([
       { repo: "acme/infra", path: "docs/scale.md", from: old, to: same, change: { state: "unchecked", reason: "GitHub didn't answer (a rate limit, a server error or the network)" } },
     ]);
-    expect(gh.pulls.at(-1)!.body).toContain(`to \`${same.slice(0, 7)}\`. Whether the file changed couldn't be read: GitHub didn't answer (a rate limit, a server error or the network).\n`);
+    expect(record()?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: same }]);
+  });
+
+  it("a second verify moves the pin on from where the first left it, and keeps it where it can't (Codex finding 1)", async () => {
+    const s = service();
+    await s.verify({ id: "rb-scale-cluster" });
+    // The default branch's file still names `old`: only the record moved the pin.
+    expect(gh.file(PAGE)).toContain(`commit: ${old}`);
+    const next = fake.commit("acme/infra", { "docs/scale.md": "v3" });
+    const second = await s.verify({ id: "rb-scale-cluster" });
+    // Its answer says what it moved: from the pin in effect, the first record's.
+    expect(second.sources?.repinned).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: head, to: next, change: { state: "changed", compare_url: `https://github.com/acme/infra/compare/${head}..${next}` } }]);
+    // Its record says it from the commit the file names, which a reader can match.
+    expect(record()?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: next }]);
+
+    // A third that can't read the source's repository moves nothing, and keeps the second's pin.
+    fake.fail = (_m, path) => (path.startsWith("/repos/acme/infra") ? { status: 500, json: {} } : null);
+    const third = await s.verify({ id: "rb-scale-cluster" });
+    expect(third.sources?.repinned).toEqual([]);
+    // A left source whose repository wasn't confirmed shows no repository or path.
+    expect(third.sources?.left).toContainEqual({ reason: "a source whose repository couldn't be confirmed as another repository" });
+    expect(JSON.stringify(third.sources)).not.toContain("docs/scale.md");
+    expect(record()?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: next }]);
+
+    // A fresh load, as a reader of the clone: the source reads as pinned at `next`, unchanged.
+    fake.fail = null;
+    const repo = loadRepo(acme.root, loadConfig(acme.root), { now: NOW, records: new Map([["rb-scale-cluster", [record()!]]]) });
+    const page = repo.byId.get("rb-scale-cluster")!;
+    expect(page.sources?.find((x) => x.path === "docs/scale.md")?.commit).toBe(next);
+    const [report] = await checkSources([page], new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} }), { knowledgeRepo: "acme/knowledge" });
+    expect(report!.sources.find((x) => x.path === "docs/scale.md")?.outcome).toEqual({ state: "unchanged" });
+  });
+
+  it("carries a pin the branch's own record moved, though this server hasn't fetched it (Codex, branch review)", async () => {
+    // Another server recorded `old → head` for the source; this checkout has no record of it.
+    const client = new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} });
+    const theirs = (team: string) => ({ format: 1 as const, id: "rb-scale-cluster", path: PAGE, verified: "2026-11-01", by: "bob", team, commit: gh.heads.get("main")!, sources: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }] });
+    await recordVerification(client, { repo: "acme/knowledge", defaults: ["main"], id: "rb-scale-cluster", content: serializeRecord(theirs("platform")), message: "theirs" });
+    // This verify can't read the source's repository, so it moves nothing itself.
+    fake.fail = (_m, path) => (path.startsWith("/repos/acme/infra") ? { status: 500, json: {} } : null);
+    const r = await service().verify({ id: "rb-scale-cluster" });
+    expect(r.sources?.repinned).toEqual([]);
+    expect(record()).toMatchObject({ by: "alice", sources: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }] });
+  });
+
+  it("carries no pin from a record on the branch that doesn't count", async () => {
+    const client = new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} });
+    const forged = { format: 1 as const, id: "rb-scale-cluster", path: PAGE, verified: "2026-11-01", by: "mallory", team: "security", commit: gh.heads.get("main")!, sources: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }] };
+    await recordVerification(client, { repo: "acme/knowledge", defaults: ["main"], id: "rb-scale-cluster", content: serializeRecord(forged), message: "forged" });
+    fake.fail = (_m, path) => (path.startsWith("/repos/acme/infra") ? { status: 500, json: {} } : null);
+    await service().verify({ id: "rb-scale-cluster" });
+    expect(record()).toMatchObject({ by: "alice" });
+    expect(record()?.sources).toBeUndefined();
   });
 
   it("taints the session with a restricted page whose sources it reports, as reading it would", async () => {
@@ -540,8 +591,27 @@ describe("MCP verify: re-pins through the PR, on the page as the caller may see 
     expect(gh.createdBranches.size).toBe(0);
   });
 
-  it("refuses, opening nothing, where the frontmatter's values can't be written", async () => {
-    gh.push("main", PAGE, gh.file(PAGE)!.replace("last_verified: 2026-08-01", "last_verified: *d").replace("title:", "x: &d 2026-08-01\ntitle:"));
+  it("a draft's verify PR still tells its reviewer what it did with the sources", async () => {
+    const draft = (t: string) => t.replace("status: canonical", "status: draft");
+    writeFileSync(join(acme.root, PAGE), draft(readFileSync(join(acme.root, PAGE), "utf8")));
+    gh.push("main", PAGE, draft(gh.file(PAGE)!));
+    const r = await service().verify({ id: "rb-scale-cluster" });
+    if (!("pr_number" in r)) throw new Error("a draft's verify opens a PR");
+    const body = gh.pulls[0]!.body;
+    expect(body).toContain(
+      `Moved the pin of ${codeSpan("docs/scale.md")} in ${codeSpan("acme/infra")} from \`${old.slice(0, 7)}\` to \`${head.slice(0, 7)}\`. The file changed in between: check the page against <https://github.com/acme/infra/compare/${old}..${head}>.`,
+    );
+    expect(body).toContain("Left a source's pin: this is the knowledge repository itself.");
+    expect(body).not.toContain("old-name");
+  });
+
+  // The PR path's (a draft's): its frontmatter is what it writes.
+  it("refuses a draft's verify, opening nothing, where the frontmatter's values can't be written", async () => {
+    // The checkout holds main's text: verify refuses a file that isn't the one read before it writes.
+    const aliased = (t: string) => t.replace("status: canonical", "status: draft").replace("last_verified: 2026-08-01", "last_verified: *d").replace("title:", "x: &d 2026-08-01\ntitle:");
+    writeFileSync(join(acme.root, PAGE), aliased(readFileSync(join(acme.root, PAGE), "utf8")));
+    gh.push("main", PAGE, aliased(gh.file(PAGE)!));
+    expect(gh.file(PAGE)).toBe(readFileSync(join(acme.root, PAGE), "utf8"));
     const err = await service().verify({ id: "rb-scale-cluster" }).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "invalid", message: "can't verify `rb-scale-cluster`: its `last_verified` isn't a plain value verify can write over: set it by hand" });
     expect(gh.createdBranches.size).toBe(0);

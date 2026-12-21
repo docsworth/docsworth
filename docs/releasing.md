@@ -1,8 +1,8 @@
 # Releasing
 
 A release is a `v<major>.<minor>.<patch>` tag on `main`. `.github/workflows/release.yml`
-publishes `@docsworth/cli` to npm with provenance, and attaches the tarball and its SBOM
-to a GitHub release.
+publishes `@docsworth/cli` to npm with provenance, attaches the tarball and its SBOM to a
+GitHub release, and lists the release on the MCP registry.
 
 ## Before tagging
 
@@ -35,10 +35,11 @@ to a GitHub release.
   a customer would.
 - **`publish`** holds the release rights and the npm token, and runs no install or
   project code. It re-checks that the tarball is the bytes `verify` checked, then runs
-  `npm publish --ignore-scripts --provenance`.
+  `npm publish --ignore-scripts --provenance`. Last, it lists the release on the MCP
+  registry, signed in through GitHub Actions' OIDC (below).
 - **Both can run again** after a partial release. A version already on npm is left alone
   if it's this very tarball, and refused otherwise. An existing GitHub release has its
-  assets replaced.
+  assets replaced. A version the MCP registry lists already isn't published to it again.
 
 ## The MCP registry listing
 
@@ -49,25 +50,61 @@ version it names has the same name as `mcpName` in its `package.json`, so the gu
 `server.json`'s name and versions to `package.json`'s, in the repository and in the packed
 tarball. 0.3.1 and earlier have no `mcpName`; 0.3.2 is the first version listed.
 
-Publishing it is separate from the npm release, after it, with the registry's
-`mcp-publisher` (`validate`, then `publish`). Only an owner of the `docsworth` GitHub org
-may publish under `io.github.docsworth/`, and the registry's device-flow GitHub login can't
-publish under an organization: sign in with a classic token with `read:org`, or from GitHub
-Actions with OIDC (the registry's
-[authentication docs](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx)).
+The workflow lists each release itself, in `publish`'s last two steps, once npm has the
+version and the GitHub release exists. It signs in to the registry with GitHub Actions' OIDC
+(`mcp-publisher login github-oidc`; the registry's
+[authentication docs](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/authentication.mdx)):
+the token GitHub gives the job names the repository's owner, and the registry lets it publish
+under `io.github.<owner>/`, here `io.github.docsworth/`. No person signs in, and no token or
+org role is needed. The two steps:
 
-Each release lists its own version. Once npm serves it, from a checkout of the tag, signed
-in to `gh` as an org owner whose token has `read:org` (`gh auth status` lists the scopes):
+- **Install `mcp-publisher`** from the registry's own GitHub release, pinned by its version
+  and the sha256 of `mcp-publisher_linux_amd64.tar.gz`, checked before it's unpacked. To move
+  the pin, change both: the release page lists each asset's digest, and its
+  `registry_<version>_checksums.txt` gives the same sum.
+- **List the release.** It checks that `server.json` names this release, then runs
+  `login github-oidc`, `validate` and `publish`. The registry takes a version only once npm
+  serves it, which can be minutes after the npm publish, so a refused try is tried again,
+  each wait longer than the last, for about nine minutes in all, and then the job fails. Each
+  try signs in again: the registry's token lasts five minutes. Last, it reads the listing
+  back at
+  `https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions/latest`,
+  and fails unless its `server.version` is the tag's version, it's `server.json` field for
+  field, with nothing added (but a false or empty field, which the registry leaves out), and
+  it's `isLatest`. A listing of this version made some other way, which could install another
+  npm release or start it otherwise, fails here.
+
+A version the registry lists already isn't published again, so a listing that failed is put
+right by re-running the failed `publish` job: the npm and GitHub release steps find their work
+done, and the environment's reviewer approves it again. That works for seven days, while the
+tarball `verify` uploaded is kept: `publish` downloads it first. There's no `workflow_dispatch`
+input to list a tag released already. A re-run does that, for the same tag, commit and
+approval. A dispatch would run from whatever branch it was started on, with that branch's
+`server.json` and workflow, so the checks that hold a tag to `main` would have to be written
+again for it.
+
+### By hand, when the workflow can't
+
+If the registry refuses the workflow's sign-in, or the run is more than seven days old, an
+owner of the `docsworth` GitHub org lists the release. Only an org owner may publish under
+`io.github.docsworth/` this way, and the registry's device-flow GitHub login can't publish
+under an organization. Once npm serves the version, from a checkout of the tag, sign in
+with an org owner's classic token (`ghp_`) with the `read:org` scope; one that expires in a
+week, deleted afterwards, is enough. The registry refuses `gh`'s own token (`gho_`), as it did
+at 0.7.0, and the device flow (`login github` without `--token`) signs in without the org
+role, so it may publish only under the account's own name. Run this in a terminal, which
+prompts for the token without showing it or putting it in the shell's history:
 
 ```bash
-mcp-publisher login github --token "$(gh auth token)"
-mcp-publisher validate
-mcp-publisher publish
-mcp-publisher logout
+( set +ex; trap 'mcp-publisher logout' EXIT; trap 'exit 130' INT TERM HUP; printf 'Classic token (read:org): '; read -rs T && echo && mcp-publisher login github --token "$T" && mcp-publisher validate && mcp-publisher publish )
 ```
 
 `mcp-publisher` takes the token as an argument, so it's in the process list while `login`
-runs. `logout` removes the registry credential `login` saved. The listing reads back at
+runs. The subshell turns off `set -x`, so a trace doesn't print the token, and `set -e`. Its
+exit trap runs `logout` however it ends, a failed step or Ctrl-C included (zsh runs an exit
+trap on an interrupt only through the `exit 130`), which removes the registry credential
+`login` saved in `~/.config/mcp-publisher/`. The token goes with the subshell. The listing
+reads back at
 `https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions/latest`.
 
 ## Repository setup, once
@@ -79,6 +116,12 @@ stop a tag whose workflow was edited. These can:
   as the `NPM_TOKEN` secret of the `release` environment
 - required reviewers on the `release` environment, so a person approves every publish
 - a tag ruleset on `v*`, so only maintainers create release tags
+
+The MCP registry needs nothing set up: it trusts GitHub's OIDC token for its repository's
+owner, whatever the repository, workflow or environment. So a workflow in any repository of
+the `docsworth` org, run with `id-token: write`, can publish under `io.github.docsworth/`, and
+the `release` environment's reviewer gates only this one. Keep write access to the org's
+repositories to the people who may list a release.
 
 npm checks provenance against `package.json`'s `repository`, so it must name this repo.
 

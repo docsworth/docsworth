@@ -5,6 +5,7 @@ import { hiddenDefinitions, inPlace, inPlaceSpans, redactAnchors } from "./acl.j
 import { stateDir } from "./audit-log.js";
 import { splitFrontmatter } from "./frontmatter.js";
 import { decodedUrl, decodeText, type Destination, leafBlocks, linkReadings, linesWhere, markMerged, nonceFor, percentDecoded, replaceLines, tagDestinations, tagReadings, tagsAround, textLine, URL_ATTRIBUTES, withLinked } from "./references.js";
+import { logToStderr } from "./printable.js";
 
 // Reading the mirror cache (v0.2 L2). The connectors that write it are Docsworth pro's;
 // reading it is core, so the MCP server can serve mirrored pages as
@@ -162,7 +163,7 @@ export function stillOwned(page: MirrorPage): boolean {
  * resolve inside the repo, read through the ownership records like every other reader.
  * Anything wrong yields an empty mirror and a warning, never a failed search.
  */
-export function servedMirror(repoRoot: string, outDir: string, warn: (msg: string) => void = (m) => process.stderr.write(`docsworth: ${m}\n`)): MirrorPage[] {
+export function servedMirror(repoRoot: string, outDir: string, warn: (msg: string) => void = logToStderr): MirrorPage[] {
   const root = canonicalDir(repoRoot);
   const dir = resolve(repoRoot, outDir);
   const real = canonicalDir(dir);

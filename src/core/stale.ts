@@ -12,6 +12,8 @@ export interface StaleEntry {
   reason: "overdue" | "unverified" | "unowned";
   due: string | null;
   detail: string;
+  /** Agents' `stale` (local mode): a change waits on the page, and this entry is its verified version's. */
+  pending?: true;
 }
 
 const daysAgo = (n: number) => `${n} ${n === 1 ? "day" : "days"} ago`;

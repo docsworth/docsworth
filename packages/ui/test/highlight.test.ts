@@ -224,7 +224,8 @@ describe("highlightIn", () => {
     expect(await highlight(page(fence("css", "a { color: red }")))).toBe(1);
   });
 
-  it("leaves a block plain when Lezer throws on it, and goes on to the next", async () => {
+  // Mocks a grammar and imports the highlighter again: 1.3 s alone, past 5 s on a loaded machine.
+  it("leaves a block plain when Lezer throws on it, and goes on to the next", { timeout: 60_000 }, async () => {
     vi.doMock("@lezer/css", async () => ({
       ...(await vi.importActual<object>("@lezer/css")),
       parser: {

@@ -1,8 +1,10 @@
-import { hashTarget, type SearchParams, searchParams, type Target } from "@docsworth/ui";
+import { appPath, hashTarget, type SearchParams, searchParams, stripBase, type Target } from "@docsworth/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 // A small history router: the server answers every extensionless path with the app, so
-// /p/<id>, /t/<team> and the rest are real URLs that survive a reload or a new tab.
+// /p/<id>, /t/<team> and the rest are real URLs that survive a reload or a new tab. Under a
+// repo's base (`/r/<name>`, on the login service) they're /r/<name>/p/<id> and so on: routes
+// are read with the base taken off, and every navigation puts it on (appPath).
 
 export type Route =
   | { name: "overview" }
@@ -29,7 +31,7 @@ const decode = (s: string) => {
 };
 
 export function parseRoute(pathname: string, search: string): Route {
-  const parts = pathname.split("/").filter(Boolean);
+  const parts = stripBase(pathname).split("/").filter(Boolean);
   if (parts.length === 0) return { name: "overview" };
   const [head, arg] = parts;
   if (head === "search" && parts.length === 1) return { name: "search", ...searchParams(search) };
@@ -54,6 +56,9 @@ let leaveGuard: (() => boolean) | null = null;
 export function setLeaveGuard(guard: (() => boolean) | null): void {
   leaveGuard = guard;
 }
+
+/** Whether the app may leave for another page altogether (another repo, say): the guard's answer. */
+export const mayLeaveApp = () => !leaveGuard || leaveGuard();
 
 const sameRoute = (a: Route, b: Route) => JSON.stringify(a) === JSON.stringify(b);
 const mayLeave = (from: Route, to: Route) => sameRoute(from, to) || !leaveGuard || leaveGuard();
@@ -107,7 +112,8 @@ export function useRoute(): [Route, RouteNavigate, Scroll, number] {
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  const navigate: RouteNavigate = (href, opts = {}) => {
+  const navigate: RouteNavigate = (to, opts = {}) => {
+    const href = appPath(to);
     const url = new URL(href, location.href);
     // A link to where the app already is does nothing, unless it names a heading to go to again.
     if (url.href === location.href && hashTarget(href) === null) return;

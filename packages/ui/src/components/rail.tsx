@@ -47,7 +47,13 @@ export function Contents({ headings, active, navigate }: { headings: PageHeading
   );
 }
 
-function Details({ page, navigate }: { page: UiReadResponse; navigate: Navigate }) {
+/** The page's file on GitHub, at the default branch's head, each part of its path encoded. */
+const githubFile = (repo: string, path: string) => {
+  const encode = (p: string) => p.split("/").map(encodeURIComponent).join("/");
+  return `https://github.com/${encode(repo)}/blob/HEAD/${encode(path)}`;
+};
+
+function Details({ page, repo, navigate }: { page: UiReadResponse; repo: string | null; navigate: Navigate }) {
   return (
     <Section label="Details">
       <dl class="dw-facts">
@@ -84,6 +90,15 @@ function Details({ page, navigate }: { page: UiReadResponse; navigate: Navigate 
             <dd>the {page.acl} team</dd>
           </>
         )}
+        <dt>File</dt>
+        <dd>
+          <code>{page.path}</code>
+          {repo && (
+            <a href={githubFile(repo, page.path)} target="_blank" rel="noopener noreferrer">
+              on GitHub
+            </a>
+          )}
+        </dd>
       </dl>
     </Section>
   );
@@ -238,6 +253,12 @@ function History({ client, id, onOpen, open }: { client: DocsworthClient; id: st
               All changes
             </button>
           )}
+          {r.note ? <p class="dw-muted">{r.note}</p> : null}
+          {r.left_out?.length ? (
+            <p class="dw-muted">
+              Not kept in this history, being over 5 MiB: {r.left_out.join(", ")}.
+            </p>
+          ) : null}
         </>
       )}
     </Section>
@@ -275,9 +296,17 @@ function Pending({ client, id }: { client: DocsworthClient; id: string }) {
               <span class="dw-muted">
                 {pr.kind}
                 {pr.draft ? ", draft" : ""}
-                {pr.author ? ` by ${pr.author}` : ""}
+                {/* In team mode, the person a PR is for, rather than the server's account that opened it. */}
+                {pr.for ? ` for @${pr.for}` : pr.author ? ` by ${pr.author}` : ""}
                 {pr.opened ? `, ${pr.opened.slice(0, 10)}` : ""}
               </span>
+              {pr.outdated && (
+                <>
+                  {" "}
+                  <span class="dw-badge warn">outdated</span>
+                  <div class="dw-muted">The page changed since it opened, or the PR did: merging it would make citable text nobody verified. Close it, then verify again.</div>
+                </>
+              )}
             </li>
           ))}
         </ul>
@@ -306,7 +335,7 @@ export function PageRail(props: {
   return (
     <aside class="dw-rail" aria-label="About this page">
       <Contents headings={props.headings} active={props.active} navigate={navigate} />
-      <Details page={page} navigate={navigate} />
+      <Details page={page} repo={caps?.repo ?? null} navigate={navigate} />
       {((page.source_count ?? 0) > 0 || page.sources_problem) && <Sources client={client} page={page} />}
       <Gone client={client} id={page.id} />
       <LinkedFrom client={client} id={page.id} navigate={navigate} />

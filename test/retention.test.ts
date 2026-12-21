@@ -26,7 +26,7 @@ describe("local state is never committed by accident", () => {
     const root = tmp("docsworth-git-");
     execFileSync("git", ["init", "-q", root]);
     initRepo(root, { org: "acme", team: "platform", now: NOW });
-    expect(readFileSync(join(root, ".knowledge/.gitignore"), "utf8")).toBe("# Written by Docsworth at runtime; never commit these.\nusage.jsonl\nmirror/\ncache/\naudit/\n");
+    expect(readFileSync(join(root, ".knowledge/.gitignore"), "utf8")).toBe("# Written by Docsworth at runtime; never commit these.\nusage.jsonl\nmirror/\ncache/\naudit/\ngit/\ngit.tmp-*/\nwrite.lock*\n");
     for (const rel of [".knowledge/usage.jsonl", ".knowledge/mirror/confluence/eng/a.md", ".knowledge/audit/audit-2026-11-02.jsonl"])
       expect(spawnSync("git", ["-C", root, "check-ignore", "-q", rel]).status, rel).toBe(0);
     expect(localStateWarnings(root)).toEqual([]);

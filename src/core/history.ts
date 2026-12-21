@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { Identity } from "./acl.js";
 import { canSee } from "./acl.js";
@@ -45,6 +45,8 @@ async function inspect(git: GitRunner, root: string): Promise<Checkout | { why: 
   const [top, prefix, shallow, head] = r.stdout.toString("utf8").split("\n");
   if (!top || !head || !SHA.test(head)) return { why: NOT_A_CHECKOUT };
   if (shallow === "true") return { why: "this is a shallow clone, whose oldest commit would date every page it holds" };
+  // The hidden store is never a partial clone: its config can hold no remote or extension.
+  if (git.store) return { top, prefix: prefix ?? "", head };
   const config = await git.run(root, ["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"]);
   // 1 is "no such key"; any other failure can't say it isn't a partial clone.
   if (config.status !== 0 && config.status !== 1) return { why: "git couldn't read this checkout's config" };
@@ -64,15 +66,26 @@ async function inspect(git: GitRunner, root: string): Promise<Checkout | { why: 
  * (`gitEnv`), so this is the search it makes; asking it spawns a process, and the overview asks
  * on every visit. Found, git is asked; not found, it isn't a checkout.
  */
-function gitAbove(root: string): boolean {
-  for (let dir = resolve(root); ; dir = dirname(dir)) {
+export function gitAbove(root: string): boolean {
+  // From the folder's real path, as git finds it: a folder reached through a link into a checkout is
+  // in that checkout, though no `.git` is above the link's own path.
+  let start = resolve(root);
+  try {
+    start = realpathSync(start);
+  } catch {
+    /* not there: the path as given */
+  }
+  for (let dir = start; ; dir = dirname(dir)) {
     if (existsSync(join(dir, ".git"))) return true;
     if (dirname(dir) === dir) return false;
   }
 }
 
-async function inspectKept(git: GitRunner, root: string): Promise<Checkout | { why: string }> {
-  return gitAbove(root) ? inspect(git, root) : { why: NOT_A_CHECKOUT };
+/** The checkout `root` is in, or why it isn't read: `NOT_A_CHECKOUT` only where there's no checkout at all. */
+export async function inspectKept(git: GitRunner, root: string): Promise<Checkout | { why: string }> {
+  // A runner that can't read history says why; the hidden store's has no `.git` above to find.
+  if (git.why) return { why: git.why };
+  return git.store || gitAbove(root) ? inspect(git, root) : { why: NOT_A_CHECKOUT };
 }
 
 /** The git checkout `root` is in, and its HEAD; null where it isn't read (`noHistory` says why). */
@@ -128,7 +141,9 @@ async function walkFor(git: GitRunner, root: string, at: Checkout, knowledgeRoot
 
 /** The walk, or null where git didn't finish it (a status other than 0, not the stop asked for). */
 async function walkDates(git: GitRunner, root: string, head: string, knowledgeRoot: string): Promise<Map<string, string> | null> {
-  const tracked = await git.run(root, ["ls-files", "-z", "--", knowledgeRoot]);
+  // The files the head holds. The hidden store has no index to list them: they're its head's tree,
+  // which a snapshot just before the read made the disk's.
+  const tracked = await git.run(root, git.store ? ["ls-tree", "-r", "-z", "--name-only", head, "--", knowledgeRoot] : ["ls-files", "-z", "--", knowledgeRoot]);
   if (tracked.status !== 0) return null;
   const want = new Set(tracked.stdout.toString("utf8").split("\0").filter(Boolean));
   const dates = new Map<string, string>();
@@ -247,6 +262,14 @@ export async function listTree(git: GitRunner, root: string, treeish: string, di
  * a commit made meanwhile can't move what it's compared with. Null when git can't say.
  */
 export async function changedPaths(git: GitRunner, root: string, base: string, dir: string): Promise<Set<string> | null> {
+  // The hidden store has no index for `git diff` to read the working tree through. The disk is
+  // read itself, never trusting that a snapshot happened: a page changed since the last one is
+  // what an overlay must know about. Any failure is null, which withholds.
+  if (git.store) {
+    const [now, then] = await Promise.all([git.store.disk(dir), listTree(git, root, base, dir)]);
+    if (!now || !then) return null;
+    return new Set([...now.keys(), ...then.keys()].filter((p) => now.get(p) !== then.get(p)));
+  }
   const diff = await git.run(root, ["diff", "--name-only", "-z", "--no-renames", "--relative", base, "--", dir]);
   if (diff.status !== 0) return null;
   return new Set(diff.stdout.toString("utf8").split("\0").filter(Boolean));

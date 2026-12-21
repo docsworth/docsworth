@@ -27,8 +27,8 @@ ask. A real session, with only the idle time cut.*
   exactly one team, and that team matches the page.
 - **Citation gate.** Only `canonical` pages inside their SLA are citable. The gate is
   fixed and not configurable.
-- **PR-only writes.** Agents propose edits and owners verify pages through pull
-  requests. Nothing writes to the default branch.
+- **Nothing writes the default branch.** Agents propose edits through pull requests. Owners verify a page in
+  one action: a record on its own branch, no PR. Nothing writes to the default branch.
 - **Polish without drift.** Agents can restructure and reword a page as a `polish`
   PR. The server refuses one that changes a code block, inline code, a link, a number
   or a negation word. The check reads pages as CommonMark does, and is fuzzed against
@@ -71,6 +71,9 @@ docsworth lint .                   # 3 pages, 0 errors, once GitHub has the team
 included; in a repo without one yet, add `--org <your-org>`. Add `--ci` for a workflow that
 lints every PR and every push to `main`.
 
+**Just trying it?** Any folder will do, with no GitHub at all: `docsworth init --local --team
+platform` there, then `docsworth lint .`.
+
 - **GitHub mode needs an organization.** Pages are owned by teams, and only a GitHub
   organization has teams. For a repo under your own account, `init` stops and says so: add
   `--local`, and a team is a label Docsworth keeps itself, with no GitHub permissions behind
@@ -102,6 +105,17 @@ Start Claude Code in the knowledge repo, or set `DOCSWORTH_KNOWLEDGE_DIR` to its
 
 The server uses your own GitHub identity (`GITHUB_TOKEN`, `GH_TOKEN` or `gh auth
 token`), so your repo and team permissions decide what you see.
+
+If `gh` is signed in to more than one account, it gives the token of whichever is active, and
+another tool can switch that. To fix the account for a knowledge repo, run this in it:
+
+```bash
+git config docsworth.githubUser <your-login>
+```
+
+Docsworth then asks `gh` for that account's token, and refuses a token in `GITHUB_TOKEN` or
+`GH_TOKEN` that's another account's. `--global` sets it for every repo, and
+`DOCSWORTH_GITHUB_USER` overrides both.
 
 **Codex, or another MCP client.** The server is plain stdio:
 
@@ -238,7 +252,9 @@ reads `[restricted page]` too: a route can't be told from a hidden page's.
 | `docsworth coverage [dir] [--html f]` | Percentage team-owned and percentage verified within SLA, by team; optional static dashboard (`--html`, pro). |
 | `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: due, overdue, most read by agents. Prints unless `--send`. |
 | `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
-| `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). On macOS, started in a terminal, serve opens the web app in your browser already connected (`--no-open` skips it); a tab without the token asks you to paste the printed link. On macOS the extension connects with a click: serve shows a dialog for the code it displays. |
+| `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). On macOS, started in a terminal, serve opens the web app in your browser already connected (`--no-open` skips it); a tab without the token asks you to paste the printed link. The extension connects with a click: from the web app's connection in the same browser, or, on macOS, through a dialog serve shows. |
+| `docsworth service install [dirs…]` | The login service: one server for every registered repo, started at login (launchd on macOS, a systemd user unit on Linux), each repo at `127.0.0.1:4747/r/<name>/`. `service add <dir>` and `remove <name>` change the repos, `status` says how each is (exit 1 when something needs attention), `uninstall` removes it. |
+| `docsworth open [repo]` | Opens the web app connected to the login service: the repo named, the one you're in, or the list of repos. Off macOS it prints a link that works once, within a minute. |
 | `docsworth compile [dir] [--check]` | **Pro.** Canonical runbooks → `skills/<id>/SKILL.md`; `--check` exits 1 on drift. |
 | `docsworth mirror [dir]` | **Pro.** Read-only Confluence and Notion mirror into `.knowledge/mirror`, scored. |
 | `docsworth promote <mirror-id> --owner-team t` | **Pro.** Draft PR copying a mirrored page into `knowledge/`. |
@@ -254,7 +270,7 @@ says so. `--as-of YYYY-MM-DD` evaluates SLAs on a fixed date, for reproducible r
 knowledge/*.md ──lint (CI)──▶ CODEOWNERS: one team per page
       │
       ├─▶ docsworth mcp ──▶ ACL filter (your GitHub teams) ──▶ citation gate ──▶ agent
-      │                                         propose_edit / verify ──▶ PR only
+      │                          propose_edit ──▶ PR only · verify ──▶ docsworth/verifications
       ├─▶ docsworth compile ──▶ skills/<id>/SKILL.md
 Confluence / Notion ──docsworth mirror──▶ .knowledge/mirror (scored, never citable) ──promote──▶ PR
 ```
@@ -290,6 +306,102 @@ npm run mirror-fixture -w @docsworth-pro/pro -- examples/acme
 npm run docsworth -- --as-of 2026-11-02 audit examples/acme --out audit
 ```
 
+## The wiki, always there
+
+`docsworth serve` runs while its terminal does, one repo per port. For the web app and the
+browser extension to be there whenever you want them, install the login service: one server
+for every knowledge repo you register, started at login (launchd on macOS, a systemd user unit
+on Linux).
+
+```bash
+docsworth service install ~/repos/team-knowledge ~/repos/my-notes
+```
+
+It registers the repos, starts the service, says whether each repo is ready, and on macOS opens
+the app. From then on:
+
+```bash
+docsworth open
+```
+
+That opens the app already connected: inside a registered repo, that repo; elsewhere, the list
+of repos. `docsworth open team-knowledge` opens that one. Each repo's app is at
+`http://127.0.0.1:4747/r/<name>/`, and its header switches between them. A browser that isn't
+connected yet shows **Connect**: on macOS, Docsworth shows a dialog, and you click **Allow**.
+After that the browser stays connected, in every tab and after a restart, until you choose
+**Disconnect this browser** in the app's Settings.
+
+- `docsworth service status` says whether the service runs and how each repo is. It exits 1
+  when something needs attention: a repo that can't start (with the reason), or a node or
+  docsworth that moved since install (run `install` again).
+- `docsworth service add <dir>` and `docsworth service remove <name>` change the repos, which
+  are kept in `~/.config/docsworth/service.yaml`, and restart the service.
+- `docsworth service uninstall` removes it from login, and keeps the list of repos and the token.
+
+In GitHub mode the service asks `gh` for each repo's token; it never reads `GITHUB_TOKEN`. If
+`gh` is signed in to more than one account, pin each repo's (`git config docsworth.githubUser
+<login>` in it, as above). A repo that can't start, before the network is up at login say, is
+tried again on its own. macOS keeps background services out of Documents, Desktop, Downloads
+and iCloud Drive, so keep the repos elsewhere.
+
+## Running a team server
+
+The login service can be one server for a team: each person reaches it from their own machine,
+in their browser or the extension, as themselves. It runs on one machine, as a GitHub machine
+account of its own, behind a TLS front; Docsworth itself still listens on `127.0.0.1` only.
+Agents stay as they are, each running `docsworth mcp` against its person's clone.
+
+1. **The machine account.** Make a GitHub account for the server, add it to the org, and give
+   it push access to each knowledge repo. On the server's machine, sign `gh` in as it (`gh`'s
+   login asks for `repo` and `read:org`, which it needs), and pin it in each repo:
+   `git config docsworth.githubUser <its login>`.
+2. **The front.** It gives the server an https address, and forwards to its port.
+   - **With Tailscale** (people on the tailnet only): turn on HTTPS for the tailnet in its
+     admin console, then, on the server's machine:
+
+     ```bash
+     tailscale serve --bg 4747
+     ```
+
+     `tailscale serve status` shows the address, `https://<machine>.<tailnet>.ts.net`.
+   - **With Caddy** (a name in your DNS that points at the machine, ports 80 and 443 open),
+     whose Caddyfile is:
+
+     ```
+     docs.example.com {
+         reverse_proxy 127.0.0.1:4747
+     }
+     ```
+
+     Caddy gets the certificate itself.
+3. **The registry.** Add the address to `~/.config/docsworth/service.yaml`, then restart the
+   service (`docsworth service install`, as when it was installed):
+
+   ```yaml
+   team:
+     origin: https://docs.example.com
+   ```
+
+   `docsworth service status` then checks that the front reaches this server, and that the
+   machine account can read the org's teams. It names any team the account can't list (a
+   secret team it isn't on): until that's fixed, that team's pages are hidden from everyone.
+4. **Invite people.** GitHub must give each person read access to a repo the server serves.
+
+   ```bash
+   docsworth service invite alice
+   ```
+
+   prints a link that works once, until it expires (a day, or `--expires`, at most 7 days).
+   Send it to that person alone. They open it and click **Connect**: their browser stays
+   connected, in every tab and after a restart, until they choose **Disconnect this
+   browser** in Settings, which revokes its token on the server. In Settings, **Make a link**
+   connects another browser, or the extension: in its options, **Use an invite link**.
+
+`docsworth service people` lists who has which clients, and `docsworth service revoke alice`
+ends every one of them at once (`revoke <token id>`, one client). Every PR is opened by the
+machine account, with the person as co-author. What each person can reach, and what team mode
+costs: [docs/security-model.md](docs/security-model.md#team-mode-team-in-the-services-registry).
+
 ## Browser extension
 
 A side panel for Chrome (and other Chromium browsers) over `docsworth serve`. From the panel
@@ -315,20 +427,29 @@ npm run build -w @docsworth/extension
 1. In Chrome, open `chrome://extensions`, turn on **Developer mode**, choose **Load
    unpacked** and pick `packages/extension/dist`. Its id is fixed by the key in its
    manifest, so the server answers it as it is.
-2. Start the server:
+2. Install the login service (above), or start a server for one repo:
 
    ```bash
    docsworth serve
    ```
 
-3. In the side panel (or the extension's options), choose **Connect**. On macOS, Docsworth
-   shows a dialog: type the 4-character code the extension shows, and choose **Allow**. The
-   extension keeps the token, across Chrome restarts, until you choose **Disconnect** in its
-   options.
+3. In the side panel (or the extension's options), choose **Connect**. When the web app is
+   already connected in this Chrome (`docsworth open`, say), that's all: the extension takes
+   the same connection from it, with no dialog. Otherwise, on macOS, Docsworth shows a
+   dialog: choose **Allow**. The extension keeps the token, across Chrome restarts, until you
+   choose **Disconnect** in its options; while it does, its toolbar icon is a blue D, and grey
+   without one. With the login service serving several repos, the panel's header chooses which
+   one it reads.
 
-   Without the dialog (off macOS, or with no display), open **Advanced** in the extension's
-   options and paste the link `serve` printed (`docsworth serve --print-token` shows the
-   token). A development build with another id also needs `--allow-extension <its id>`.
+   Without the dialog (off macOS, or with no display), open the web app with the link `serve`
+   printed, then choose **Connect** in the extension; or open **Advanced** in the extension's
+   options and paste that link (`docsworth serve --print-token` shows the token). A
+   development build with another id also needs `--allow-extension <its id>`.
+
+   For a [team server](#running-a-team-server), choose **Use an invite link** in the
+   extension's options, and paste a link: **Make a link** in the web app's Settings gives you
+   one, or ask its admin. Chrome asks to let the extension reach that server, and then it
+   connects as you. **Disconnect** there revokes its token on the server.
 
 What it can reach and keep, and why the token is safe from pages:
 [docs/security-model.md](docs/security-model.md#the-browser-extension).
@@ -371,11 +492,12 @@ See [AGENTS.md](AGENTS.md), and [docs/releasing.md](docs/releasing.md) for relea
 
 ## Status
 
-v0.7. What's in it, and what hasn't been verified against the real thing yet, is in the
+v0.8. What's in it, and what hasn't been verified against the real thing yet, is in the
 release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-notes/v0.3.1.md),
 [0.3.2](docs/release-notes/v0.3.2.md), [0.3.3](docs/release-notes/v0.3.3.md),
 [0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
-[0.6.0](docs/release-notes/v0.6.0.md) and [0.7.0](docs/release-notes/v0.7.0.md).
+[0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md) and
+[0.8.0](docs/release-notes/v0.8.0.md).
 
 ## License
 

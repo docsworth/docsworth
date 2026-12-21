@@ -53,8 +53,13 @@ const filesAsked = () => gh.requests.filter((r) => /\/pulls\/\d+\/files$/.test(r
 
 describe("ui_page_prs: which PRs", () => {
   it("lists the PRs Docsworth opened on the page, and says exactly that much of each", async () => {
+    // A draft's verify is a PR (a canonical page's is a record, which opens none).
+    const draft = onDisk(DEPLOY).replace("status: canonical", "status: draft");
+    writeFileSync(join(acme.root, DEPLOY), draft);
+    gh.push("main", DEPLOY, draft);
     const edit = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" });
     const verified = await service("alice").verify({ id: "rb-deploy-prod" });
+    if (!("pr_number" in verified)) throw new Error("a draft's verify opens a PR");
     await service("alice").proposeEdit({ id: "rb-rollback-deploy", append: "## Notes\n\nElsewhere.", reason: "r" });
     const r = await service("alice").uiPagePrs({ id: "rb-deploy-prod" });
     expect(Object.keys(r).sort()).toEqual(["checked", "id", "prs", "truncated"]);
@@ -63,8 +68,9 @@ describe("ui_page_prs: which PRs", () => {
       checked: true,
       truncated: false,
       prs: [
-        { number: verified.pr_number, url: verified.pr_url, kind: "verify", author: "alice", opened: expect.stringMatching(/^2026-11-01T/), draft: false },
-        { number: edit.pr_number, url: edit.pr_url, kind: "propose", author: "alice", opened: expect.stringMatching(/^2026-11-01T/), draft: false },
+        // A verify PR says whether merging it now would make citable text nobody read (github-write.test.ts).
+        { number: verified.pr_number, url: verified.pr_url, kind: "verify", author: "alice", opened: expect.stringMatching(/^2026-11-01T/), draft: false, yours: true, outdated: false },
+        { number: edit.pr_number, url: edit.pr_url, kind: "propose", author: "alice", opened: expect.stringMatching(/^2026-11-01T/), draft: false, yours: true },
       ],
     });
     expect(await numbers("alice", "rb-rollback-deploy")).toHaveLength(1);

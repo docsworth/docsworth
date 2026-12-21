@@ -1,7 +1,9 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, linkSync, openSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { writeAll } from "../audit-log.js";
 import { join } from "node:path";
 import { UserError } from "../errors.js";
+import { ensurePrivateDir, type Kept, readPrivateFile } from "./private-file.js";
 
 // The bearer token `docsworth serve` checks on every /mcp request. It persists in this
 // user's state directory (outside the repo, never committable), so a paired browser
@@ -14,50 +16,36 @@ const TOKEN_SHAPE = /^[A-Za-z0-9_-]{43}$/; // 32 random bytes, base64url
 
 export class TokenError extends UserError {}
 
-function ensureDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) throw new TokenError(`${dir} is a symlink or not a directory; refusing to keep the serve token there`);
-  if ((st.mode & 0o077) !== 0) chmodSync(dir, 0o700);
-}
+const KEPT: Kept = { what: "the serve token", fix: "run `docsworth serve --rotate-token` to replace it", error: TokenError };
 
 /** The token in `file`, or null if there is none yet. */
 function readToken(file: string): string | null {
-  let fd: number;
-  try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") return null;
-    if (code === "ELOOP") throw new TokenError(`${file} is a symlink; refusing to read the serve token through it`);
-    throw err;
-  }
-  try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) throw new TokenError(`${file} is not a regular file; refusing to use it as the serve token`);
-    // A token others could read is a token others have: refuse it rather than quietly fix it.
-    if ((st.mode & 0o077) !== 0) throw new TokenError(`${file} can be read by other users; run \`docsworth serve --rotate-token\` to replace it`);
-    const token = readFileSync(fd, "utf8").trim();
-    if (!TOKEN_SHAPE.test(token)) throw new TokenError(`${file} doesn't hold a serve token; run \`docsworth serve --rotate-token\``);
-    return token;
-  } finally {
-    closeSync(fd);
-  }
+  const text = readPrivateFile(file, KEPT);
+  if (text === null) return null;
+  const token = text.trim();
+  if (!TOKEN_SHAPE.test(token)) throw new TokenError(`${file} doesn't hold a serve token; run \`docsworth serve --rotate-token\``);
+  return token;
 }
+
+type Write = (fd: number, buf: Buffer, off: number, len: number) => number;
 
 /**
  * Write a new token to `file` through a fresh 0600 file in the same directory. When the
  * token is first created, the new file is linked into place, so of two servers starting
- * at once only one token wins and both read it; a rotation renames over the old one.
+ * at once only one token wins and both read it; a rotation renames over the old one. The
+ * token is written whole before either, or the temporary file is removed and nothing moves.
  */
-function writeToken(dir: string, file: string, replace: boolean): void {
+function writeToken(dir: string, file: string, replace: boolean, write: Write): void {
   const tmp = join(dir, `.${TOKEN_FILE}.${process.pid}.${randomBytes(4).toString("hex")}`);
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    writeSync(fd, `${randomBytes(32).toString("base64url")}\n`);
-  } finally {
+    writeAll(fd, `${randomBytes(32).toString("base64url")}\n`, write);
+  } catch (err) {
     closeSync(fd);
+    unlinkSync(tmp);
+    throw err;
   }
+  closeSync(fd);
   if (replace) return renameSync(tmp, file); // replaces a symlink itself, never its target
   try {
     linkSync(tmp, file);
@@ -68,12 +56,16 @@ function writeToken(dir: string, file: string, replace: boolean): void {
   }
 }
 
-/** The serve token kept in `dir`, created on first use, or replaced with `rotate`. */
-export function loadToken(dir: string, opts: { rotate?: boolean } = {}): string {
-  ensureDir(dir);
+/**
+ * The serve token kept in `dir`, created on first use, or replaced with `rotate`. `write`
+ * stands in for `writeSync` in tests.
+ */
+export function loadToken(dir: string, opts: { rotate?: boolean; write?: Write } = {}): string {
+  ensurePrivateDir(dir, KEPT);
   const file = join(dir, TOKEN_FILE);
-  if (opts.rotate) writeToken(dir, file, true);
-  else if (readToken(file) === null) writeToken(dir, file, false);
+  const write = opts.write ?? writeSync;
+  if (opts.rotate) writeToken(dir, file, true, write);
+  else if (readToken(file) === null) writeToken(dir, file, false, write);
   return readToken(file)!;
 }
 

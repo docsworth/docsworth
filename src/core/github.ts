@@ -264,6 +264,14 @@ export class GitHubClient {
   getUser(): Promise<{ login: string }> {
     return this.get("/user");
   }
+  /** Any account by its login, with its numeric id; `type` is User or Organization. */
+  getUserByLogin(login: string): Promise<{ login: string; id: number; type: string }> {
+    return this.get(`/users/${encodeURIComponent(login)}`);
+  }
+  /** An account by its numeric id, which a rename keeps: its current login. */
+  getUserById(id: number): Promise<{ login: string; id: number; type: string }> {
+    return this.get(`/user/${id}`);
+  }
   getRepo(repo: string): Promise<RepoInfo> {
     return this.get(`/repos/${repo}`);
   }
@@ -281,6 +289,18 @@ export class GitHubClient {
   /** Logins of a team's members (needs read:org, or members:read on a fine-grained token). */
   async listTeamMembers(org: string, team: string): Promise<string[]> {
     return (await this.paginate<{ login: string }>(`/orgs/${encodeURIComponent(org)}/teams/${encodeURIComponent(team)}/members`)).map((m) => m.login);
+  }
+  /** A team's members by numeric user id, which a rename keeps and a login's next holder doesn't get. */
+  async listTeamMemberIds(org: string, team: string): Promise<number[]> {
+    return (await this.paginate<{ id: number }>(`/orgs/${encodeURIComponent(org)}/teams/${encodeURIComponent(team)}/members`)).map((m) => m.id);
+  }
+  /** The org's teams this token can see, with their ids (needs read:org, or members:read on a fine-grained token). */
+  async listOrgTeams(org: string): Promise<{ id: number; slug: string }[]> {
+    return (await this.paginate<{ id: number; slug: string }>(`/orgs/${encodeURIComponent(org)}/teams`)).map((t) => ({ id: t.id, slug: t.slug }));
+  }
+  /** A user's membership of an org: `role` is admin for an owner, else member. */
+  getOrgMembership(org: string, login: string): Promise<{ state: string; role: string }> {
+    return this.get(`/orgs/${encodeURIComponent(org)}/memberships/${encodeURIComponent(login)}`);
   }
   /**
    * Does a team have write access to a repo? GitHub ignores a CODEOWNERS team without it.
@@ -305,17 +325,25 @@ export class GitHubClient {
   async getUserPermission(repo: string, login: string): Promise<string> {
     return (await this.get<{ permission: string }>(`/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`)).permission;
   }
+  /** A user's permission on a repo, with the id of the user GitHub answered for (null where it names none). */
+  async getUserPermissionFor(repo: string, login: string): Promise<{ permission: string; userId: number | null }> {
+    const r = await this.get<{ permission: string; user?: { id?: number } | null }>(`/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
+    return { permission: r.permission, userId: typeof r.user?.id === "number" ? r.user.id : null };
+  }
   /** Ruleset rules that apply to a branch (readable with read access). */
   getBranchRules(repo: string, branch: string): Promise<{ type: string; parameters?: Record<string, unknown>; ruleset_id?: number }[]> {
     return this.get(`/repos/${repo}/rules/branches/${encodePath(branch)}`);
   }
   /** A ruleset, with `bypass_actors` when this token may see them (admins). */
-  getRuleset(repo: string, id: number): Promise<{ bypass_actors?: { actor_type: string; bypass_mode?: string }[] }> {
+  getRuleset(repo: string, id: number): Promise<{ bypass_actors?: { actor_type: string; actor_id?: number | null; bypass_mode?: string }[] }> {
     return this.get(`/repos/${repo}/rulesets/${id}`);
   }
   /** Classic branch protection (GitHub answers 403/404 to callers without admin). */
   getBranchProtection(repo: string, branch: string): Promise<{
-    required_pull_request_reviews?: { require_code_owner_reviews?: boolean; bypass_pull_request_allowances?: { users?: unknown[]; teams?: unknown[]; apps?: unknown[] } };
+    required_pull_request_reviews?: {
+      require_code_owner_reviews?: boolean;
+      bypass_pull_request_allowances?: { users?: { login?: string }[]; teams?: { slug?: string }[]; apps?: unknown[] };
+    };
     enforce_admins?: { enabled?: boolean };
   }> {
     return this.get(`/repos/${repo}/branches/${encodePath(branch)}/protection`);
@@ -323,8 +351,8 @@ export class GitHubClient {
   getFile(repo: string, path: string, ref: string): Promise<ContentFile> {
     return this.get(`/repos/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`);
   }
-  /** A commit object: its root tree. */
-  getCommit(repo: string, sha: string): Promise<{ sha: string; tree: { sha: string } }> {
+  /** A commit object: its root tree and its message. */
+  getCommit(repo: string, sha: string): Promise<{ sha: string; tree: { sha: string }; message: string }> {
     return this.get(`/repos/${repo}/git/commits/${encodeURIComponent(sha)}`);
   }
   /**
@@ -340,14 +368,17 @@ export class GitHubClient {
   async createBlob(repo: string, bytes: Buffer): Promise<string> {
     return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/blobs`, { content: bytes.toString("base64"), encoding: "base64" })).data.sha;
   }
-  /** A tree on `baseTree`: each entry sets a path to a blob (a plain file unless `mode` says executable), or removes it (`sha: null`). */
-  async createTree(repo: string, baseTree: string, entries: readonly { path: string; sha: string | null; mode?: "100644" | "100755" }[]): Promise<string> {
+  /**
+   * A tree on `baseTree`: each entry sets a path to a blob (a plain file unless `mode` says
+   * executable), or removes it (`sha: null`). With no base, a tree of the entries alone.
+   */
+  async createTree(repo: string, baseTree: string | null, entries: readonly { path: string; sha: string | null; mode?: "100644" | "100755" }[]): Promise<string> {
     const tree = entries.map((e) => ({ path: e.path, mode: e.mode ?? "100644", type: "blob", sha: e.sha }));
-    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/trees`, { base_tree: baseTree, tree })).data.sha;
+    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/trees`, { ...(baseTree === null ? {} : { base_tree: baseTree }), tree })).data.sha;
   }
-  /** A commit of `tree` with one parent. */
-  async createCommit(repo: string, message: string, tree: string, parent: string): Promise<string> {
-    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/commits`, { message, tree, parents: [parent] })).data.sha;
+  /** A commit of `tree` with one parent, or none (a root commit, which shares no history with any branch). */
+  async createCommit(repo: string, message: string, tree: string, parent: string | null): Promise<string> {
+    return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/commits`, { message, tree, parents: parent === null ? [] : [parent] })).data.sha;
   }
   /**
    * Move branch `branch` to commit `sha`, fast-forward only: `force: false` is always sent, so
@@ -389,6 +420,10 @@ export class GitHubClient {
     const q = `state=open&base=${encodeURIComponent(base)}&sort=created&direction=desc&per_page=${perPage}`;
     const { data, headers } = await this.request<PullListed[]>("GET", `/repos/${repo}/pulls?${q}`);
     return { pulls: data, more: /rel="next"/.test(headers.get("link") ?? "") };
+  }
+  /** Every open PR against `base`, all pages of them (draft_page's claims). */
+  listAllOpenPulls(repo: string, base: string): Promise<PullListed[]> {
+    return this.paginate<PullListed>(`/repos/${repo}/pulls?state=open&base=${encodeURIComponent(base)}`);
   }
   getPull(repo: string, n: number): Promise<PullDetail> {
     return this.get(`/repos/${repo}/pulls/${n}`);

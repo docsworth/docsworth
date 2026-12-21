@@ -13,12 +13,14 @@ import { EDITABLE_FIELDS, PAGE_TYPES } from "./schema.js";
 export type PolicyName = (typeof POLICY_TOOLS)[number];
 
 type Structured = Record<string, any>;
-type Returned = Pick<AuditEvent, "returned" | "excluded" | "pr_url">;
+type Returned = Pick<AuditEvent, "returned" | "excluded" | "pr_url" | "applied_path" | "record_commit">;
 
 export interface ToolSpec {
   readonly name: string;
   /** `all`: every server (stdio and HTTP). `http`: only `docsworth serve` sessions. */
   readonly surface: "all" | "http";
+  /** Only in local mode (no `github.repo`): registered and listed there alone, so GitHub mode's tools are as they were. */
+  readonly local?: true;
   /** Has side effects: its intent is audited before it runs, and `policy.writes` turns it off. */
   readonly write: boolean;
   /** The `policy.tools` entry this tool answers to. */
@@ -45,6 +47,7 @@ export const FIELD_CHECKS: Readonly<Record<string, (v: unknown) => boolean>> = {
   path: (v) => typeof v === "string" && /^[a-z0-9_./-]{0,200}$/i.test(v) && !v.includes(".."),
   include_stale: (v) => typeof v === "boolean",
   draft: (v) => typeof v === "boolean",
+  verified: (v) => typeof v === "boolean",
   acl: (v) => typeof v === "string" && SLUGISH.test(v),
   polish: (v) => typeof v === "boolean",
   limit: (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 1000,
@@ -59,6 +62,7 @@ export const FIELD_CHECKS: Readonly<Record<string, (v: unknown) => boolean>> = {
   with_acl: (v) => typeof v === "string" && SLUGISH.test(v),
   all: (v) => typeof v === "boolean",
   recent_all: (v) => typeof v === "boolean",
+  drafts_all: (v) => typeof v === "boolean",
   commit: (v) => typeof v === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(v),
   status: (v) => typeof v === "string" && ["canonical", "draft", "deprecated", "overdue", "due_soon"].includes(v),
   sort: (v) => typeof v === "string" && ["title", "changed", "due"].includes(v),
@@ -85,8 +89,19 @@ export function auditValue(v: unknown): string | number | boolean {
   return v && typeof v === "object" ? Object.keys(v).sort().join(",") : (v as string | number | boolean);
 }
 
+/** The pages a change's two sides name in their `supersedes` (ui_history's, and ui_page's waiting change). */
+const sidesNamed = (change: Structured | undefined): string[] => [
+  ...new Set([change?.before, change?.after].flatMap((side: Structured | undefined) => (Array.isArray(side?.fields?.supersedes) ? side.fields.supersedes.map(String) : []))),
+];
 const ids = (xs: unknown) => (Array.isArray(xs) ? xs.map((x: Structured) => String(x?.id)) : []);
-const prUrl = (sc: Structured): Returned => (typeof sc.pr_url === "string" ? { pr_url: sc.pr_url } : {});
+/** Where a write landed: the PR it opened, or, in local mode, the file it changed in the folder. */
+const landed = (sc: Structured): Returned =>
+  typeof sc.pr_url === "string" ? { pr_url: sc.pr_url } : sc.applied === true && typeof sc.path === "string" ? { applied_path: sc.path } : {};
+/** A verify of a canonical page writes a record, not a PR: the commit it made on the records branch. */
+const recordCommit = (sc: Structured): Returned => {
+  const commit = (sc.recorded as Structured | undefined)?.commit;
+  return typeof commit === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(commit) ? { record_commit: commit } : {};
+};
 
 export const TOOLS: readonly ToolSpec[] = [
   {
@@ -123,9 +138,9 @@ export const TOOLS: readonly ToolSpec[] = [
     write: true,
     policy: "propose_edit",
     auditFields: ["id", "draft", "polish", "frontmatter", "move_to", "pr_number", "attachments"],
-    returned: (sc) => ({ ...prUrl(sc), ...(Array.isArray(sc.links_updated) && sc.links_updated.length ? { returned: sc.links_updated.map(String) } : {}) }),
+    returned: (sc) => ({ ...landed(sc), ...(Array.isArray(sc.links_updated) && sc.links_updated.length ? { returned: sc.links_updated.map(String) } : {}) }),
   },
-  { name: "verify", surface: "all", write: true, policy: "verify", auditFields: ["id"], returned: prUrl },
+  { name: "verify", surface: "all", write: true, policy: "verify", auditFields: ["id"], returned: (sc) => ({ ...landed(sc), ...recordCommit(sc) }) },
   // The new page's id is the server's (random), so the intent can't name it: it is
   // recorded from the successful response only.
   {
@@ -133,8 +148,8 @@ export const TOOLS: readonly ToolSpec[] = [
     surface: "all",
     write: true,
     policy: "draft_page",
-    auditFields: ["type", "owner_team", "acl", "draft"],
-    returned: (sc) => ({ ...(typeof sc.id === "string" ? { returned: [sc.id] } : {}), ...prUrl(sc) }),
+    auditFields: ["type", "owner_team", "acl", "draft", "verified", "pr_number"],
+    returned: (sc) => ({ ...(typeof sc.id === "string" ? { returned: [sc.id] } : {}), ...landed(sc) }),
   },
   // Reads a PR back, so it answers to `read`. Only pages whose id came from the default
   // branch are recorded: a head can claim any id, a hidden page's included. No pr_url,
@@ -150,7 +165,7 @@ export const TOOLS: readonly ToolSpec[] = [
   // The web app's views, on `docsworth serve` sessions only. They show page lists, so they
   // answer to `list`: a policy that refuses `list` refuses them too.
   { name: "ui_capabilities", surface: "http", write: false, policy: "list", auditFields: [], returned: () => ({}) },
-  { name: "ui_overview", surface: "http", write: false, policy: "list", auditFields: ["list_limit", "recent_all"], returned: (sc) => ({ returned: [...ids(sc.due_soon), ...ids(sc.stale), ...ids(sc.recent)] }) },
+  { name: "ui_overview", surface: "http", write: false, policy: "list", auditFields: ["list_limit", "recent_all", "drafts_all"], returned: (sc) => ({ returned: [...ids(sc.due_soon), ...ids(sc.stale), ...ids(sc.recent), ...ids(sc.drafts)] }) },
   { name: "ui_graph", surface: "http", write: false, policy: "list", auditFields: ["owner_team", "max_nodes", "around"], returned: (sc) => ({ returned: ids(sc.nodes) }) },
   // The sidebar's folders, the index of pages, and a page's backlinks: page lists.
   { name: "ui_tree", surface: "http", write: false, policy: "list", auditFields: ["path", "with_acl", "current"], returned: (sc) => ({ returned: [...(sc.index ? [String(sc.index.id)] : []), ...ids(sc.pages)] }) },
@@ -166,8 +181,8 @@ export const TOOLS: readonly ToolSpec[] = [
     policy: "read",
     auditFields: ["id", "commit", "limit"],
     returned: (sc) => {
-      const named = [sc.before, sc.after].flatMap((side: Structured | undefined) => (Array.isArray(side?.fields?.supersedes) ? side.fields.supersedes.map(String) : []));
-      return named.length ? { returned: [...new Set(named)] } : {};
+      const named = sidesNamed(sc);
+      return named.length ? { returned: named } : {};
     },
   },
   { name: "ui_gone", surface: "http", write: false, policy: "read", auditFields: ["id"], returned: () => ({}) },
@@ -183,19 +198,26 @@ export const TOOLS: readonly ToolSpec[] = [
     auditFields: ["type", "owner_team", "include_stale", "limit", "offset"],
     returned: (sc) => ({ returned: ids(sc.results), excluded: ids(sc.excluded) }),
   },
-  // A page for the app: `read`'s view plus the ids of the visible pages it links to.
+  // A page for the app: `read`'s view plus the ids of the visible pages it links to; where a change
+  // waits on it (local mode), its verified version's and the file's sides name pages as a history's do.
   {
     name: "ui_page",
     surface: "http",
     write: false,
     policy: "read",
     auditFields: ["id"],
-    returned: (sc) => ({ returned: [String(sc.id), ...Object.values((sc.links ?? {}) as Record<string, string>)] }),
+    returned: (sc) => {
+      const shown = [String(sc.id), ...Object.values((sc.links ?? {}) as Record<string, string>)];
+      return { returned: [...shown, ...sidesNamed(sc.verified?.change).filter((id) => !shown.includes(id))] };
+    },
   },
   // The web editor's `[[`: pages it may link to from page `id`, by title. Only what's returned taints.
   { name: "ui_link_targets", surface: "http", write: false, policy: "list", auditFields: ["id"], returned: (sc) => ({ returned: ids(sc.pages) }) },
   // The open Docsworth PRs that change page `id`: reads PRs back, so it answers to `read`, as check_pr does.
   { name: "ui_page_prs", surface: "http", write: false, policy: "read", auditFields: ["id"], returned: (sc) => ({ returned: typeof sc.id === "string" ? [sc.id] : [] }) },
+  // Local mode, a person's: a page's waiting change discarded, its verified copy made the page
+  // again. It decides what agents cite, as verify does, so it answers to `verify`.
+  { name: "ui_discard", surface: "http", local: true, write: true, policy: "verify", auditFields: ["id"], returned: (sc) => landed(sc) },
   // An image or PDF a page links to: as much the page's as its text, so it answers to `read`.
   { name: "ui_attachment", surface: "http", write: false, policy: "read", auditFields: ["id", "src", "pr_number"], returned: (sc) => ({ returned: [String(sc.id)] }) },
   // A page as the caller's own open PR has it, for the editor: ui_page's view of that version.

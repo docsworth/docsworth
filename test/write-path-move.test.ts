@@ -7,7 +7,7 @@ import { IdentityProvider } from "../src/core/identity.js";
 import { MOVE_TO_SHAPE } from "../src/core/move.js";
 import { KnowledgeService, ToolError } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, NOW, page } from "./helpers.js";
+import { acmeOnGitHub, asPr, NOW, page } from "./helpers.js";
 import { png } from "./image-fixtures.js";
 
 // Moving a page through propose_edit's `move_to` (R1–R6, R24): one PR, one commit, the page's
@@ -51,11 +51,30 @@ const nothingWritten = () => {
   expect(gh.requests.filter((q) => q.method !== "GET")).toEqual([]);
 };
 
+describe("propose_edit move_to: a page that links to it since the server loaded", () => {
+  // The linking pages are read from the load; where main has a page another way, that page is read
+  // at the move's commit. "Another way" is against the bytes the load parsed: read from disk again,
+  // a page that gained the link on main and in the checkout, after the load, matched itself and was
+  // left out, keeping a link that the move broke.
+  it("rewrites a link a page gained after the load, there and in the checkout", async () => {
+    const { root, service } = setup();
+    const s = service("alice");
+    await s.read({ id: "rb-hotfix" }); // loaded, without the link
+    const HOTFIX = "knowledge/runbooks/hotfix-branch.md";
+    const linked = `${gh.file(HOTFIX)!.trimEnd()}\n\nThen [deploy it](deploy-production.md).\n`;
+    gh.push("main", HOTFIX, linked);
+    writeFileSync(join(root, HOTFIX), linked);
+    const r = asPr(await s.proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
+    expect((r as { links_updated: string[] }).links_updated).toContain("rb-hotfix");
+    expect(gh.file(HOTFIX, r.branch)).toContain("[deploy it](deploy/production.md)");
+  });
+});
+
 describe("propose_edit move_to: one PR moves the page (R1, R2)", () => {
   it("moves the file, keeps the id and frontmatter, and rewrites its links and the links to it", async () => {
     const { service } = setup();
     const before = gh.file(DEPLOY)!;
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "Group the deploy runbooks." });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "Group the deploy runbooks." }));
     expect(r).toMatchObject({ pr_url: "https://github.com/acme/knowledge/pull/1", moved: { from: DEPLOY, to: MOVED } });
     expect((r as { links_updated: string[] }).links_updated.sort()).toEqual(["adr-0002", "index", "onb-backend", "rb-deploy-legacy", "rb-rollback-deploy"].sort());
     const head = r.branch;
@@ -84,7 +103,7 @@ describe("propose_edit move_to: one PR moves the page (R1, R2)", () => {
     const { service } = setup();
     gh.push("main", "knowledge/runbooks/deploy-production.assets/diagram.png", PNG);
     gh.push("main", "knowledge/runbooks/deploy-production.assets/sub/flow.pdf", "%PDF-1.4\n%%EOF\n");
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     expect(gh.fileBytes("knowledge/runbooks/deploy/production.assets/diagram.png", r.branch)).toEqual(PNG);
     expect(gh.file("knowledge/runbooks/deploy/production.assets/sub/flow.pdf", r.branch)).toBe("%PDF-1.4\n%%EOF\n");
     expect(gh.file("knowledge/runbooks/deploy-production.assets/diagram.png", r.branch)).toBeUndefined();
@@ -100,26 +119,26 @@ describe("propose_edit move_to: one PR moves the page (R1, R2)", () => {
     const err = await service("alice").proposeEdit({ ...upload, append: "No link yet." }).catch((e: Error) => e);
     expect(err).toMatchObject({ code: "invalid", message: "attachment `pipeline.png` isn't linked from the page: add `![…](deploy-production.assets/pipeline.png)`" });
     const hinted = /`(!\[…\]\([^`]+\))`/.exec((err as Error).message)![1]!;
-    const r = await service("alice").proposeEdit({ ...upload, append: hinted });
+    const r = asPr(await service("alice").proposeEdit({ ...upload, append: hinted }));
     expect(gh.fileBytes("knowledge/runbooks/deploy/production.assets/pipeline.png", r.branch)).toEqual(PNG);
   });
 
   it("keeps a moved attachment's executable bit (the self-review's nit)", async () => {
     const { service } = setup();
     gh.push("main", "knowledge/runbooks/deploy-production.assets/rollout.sh", "#!/bin/sh\n", "100755");
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     expect(gh.branches.get(r.branch)!.get("knowledge/runbooks/deploy/production.assets/rollout.sh")?.mode).toBe("100755");
   });
 
   it("moves with an edit and an upload: the upload's link, written beside the page where it was, follows it (R7)", async () => {
     const { service } = setup();
-    const r = await service("alice").proposeEdit({
+    const r = asPr(await service("alice").proposeEdit({
       id: "rb-deploy-prod",
       move_to: "runbooks/release/ship-it.md",
       edits: [{ old: "Never `kubectl apply` by hand.", new: "Never `kubectl apply` by hand.\n\n![The pipeline](deploy-production.assets/pipeline.png)" }],
       attachments: [{ name: "pipeline.png", data: PNG.toString("base64") }],
       reason: "r",
-    });
+    }));
     expect(gh.file("knowledge/runbooks/release/ship-it.md", r.branch)).toContain("![The pipeline](ship-it.assets/pipeline.png)");
     expect(gh.fileBytes("knowledge/runbooks/release/ship-it.assets/pipeline.png", r.branch)).toEqual(PNG);
     expect(gh.file("knowledge/runbooks/deploy-production.assets/pipeline.png", r.branch)).toBeUndefined();
@@ -129,7 +148,7 @@ describe("propose_edit move_to: one PR moves the page (R1, R2)", () => {
 
   it("renames in place: links to it change, its own relative links don't", async () => {
     const { service } = setup();
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/ship-to-production.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/ship-to-production.md", reason: "r" }));
     const moved = gh.file("knowledge/runbooks/ship-to-production.md", r.branch)!;
     expect(moved).toContain("[ADR-0002](../decisions/ADR-0002-argo-rollouts.md)");
     expect(gh.file("knowledge/runbooks/deploy-legacy.md", r.branch)).toContain("[Deploy to production](ship-to-production.md)");
@@ -143,7 +162,7 @@ describe("pages the caller can't see (R3)", () => {
   /** A move's answer, PR title, body and files, with what differs run to run (PR number, branch) taken out. */
   async function moveIn(extra: Record<string, string>) {
     const { service } = setup(extra);
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     const pr = gh.pulls[0]!;
     const files = [...gh.branches.get(r.branch)!].filter(([path, rec]) => gh.branches.get("main")!.get(path)?.sha !== rec.sha).map(([path]) => path).sort();
     const { branch: _b, pr_url: _u, pr_number: _n, ...rest } = r as Record<string, unknown>;
@@ -161,7 +180,7 @@ describe("pages the caller can't see (R3)", () => {
   it("someone on that team gets it rewritten too", async () => {
     const { service } = setup({ ...HIDDEN, "knowledge/security/x.md": page({ id: "sec-x", owner_team: "security", acl: "security" }) });
     gh.users.both = { login: "both", teams: ["platform", "security"], push: true };
-    const r = await service("both").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await service("both").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     expect((r as { links_updated: string[] }).links_updated).toContain("rb-deploy-notes");
   });
 });
@@ -174,7 +193,7 @@ describe("pages that changed on GitHub since the checkout", () => {
   it("rewrites a visible page that gained a link on GitHub, which the checkout doesn't show yet", async () => {
     const { service } = setup();
     gh.push("main", HOTFIX, `${gh.file(HOTFIX)!}\nSee [Deploy to production](deploy-production.md).\n`);
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     expect((r as { links_updated: string[] }).links_updated).toContain("rb-hotfix");
     expect(gh.file(HOTFIX, r.branch)).toContain("See [Deploy to production](deploy/production.md).");
   });
@@ -192,7 +211,7 @@ describe("pages that changed on GitHub since the checkout", () => {
     const NOTES = "knowledge/security/deploy-notes.md";
     const { service } = setup({ [NOTES]: page({ id: "rb-deploy-notes", owner_team: "security", acl: "security" }, "# Deploy notes\n") });
     gh.push("main", NOTES, page({ id: "rb-deploy-notes", owner_team: "security", acl: "security" }, "# Deploy notes\n\n[d](../runbooks/deploy-production.md)\n"));
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "runbooks/deploy/production.md", reason: "r" }));
     expect((r as { links_updated: string[] }).links_updated).not.toContain("rb-deploy-notes");
     expect(gh.requests.some((q) => q.path.includes("/contents/knowledge/security/deploy-notes.md"))).toBe(false);
   });
@@ -205,7 +224,7 @@ describe("pages that changed on GitHub since the checkout", () => {
       ".docs/runbooks/x.md": page({ id: "rb-x", title: "X", owner_team: "platform" }, "# X\n"),
       "docs/notes.md": "# Notes beside the root, not pages\n",
     });
-    const r = await service("alice").proposeEdit({ id: "rb-x", move_to: "runbooks/y.md", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-x", move_to: "runbooks/y.md", reason: "r" }));
     expect(r).toMatchObject({ moved: { from: ".docs/runbooks/x.md", to: ".docs/runbooks/y.md" } });
   });
 
@@ -376,7 +395,7 @@ describe("taint (R6)", () => {
     const { service } = setup(FIXTURES);
     const sam = service("sam");
     await sam.read({ id: "sec-vault" });
-    const r = await sam.proposeEdit({ id: "sec-vault", move_to: "security/vault-v2.md", reason: "r" });
+    const r = asPr(await sam.proposeEdit({ id: "sec-vault", move_to: "security/vault-v2.md", reason: "r" }));
     expect((r as { links_updated: string[] }).links_updated).toEqual(["sec-overview"]);
     expect(gh.file("knowledge/security/overview.md", r.branch)).toContain("[the vault](vault-v2.md)");
   });

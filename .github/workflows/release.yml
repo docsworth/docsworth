@@ -7,8 +7,10 @@
 # that isn't on main or can't be ours, then it installs, tests, packs exactly one
 # tarball, checks that tarball's own manifest, and installs it as a customer would.
 # `publish` holds the release rights and the npm token, runs no install or project
-# code, and publishes that exact tarball. Both of its steps can run again: a tarball
-# already on npm is checked, not published twice, and an existing release is updated.
+# code, and publishes that exact tarball. Then it lists the release on the MCP registry,
+# signed in through GitHub's OIDC. Each of its steps can run again: a tarball already on
+# npm is checked, not published twice, an existing release is updated, and a version
+# the registry lists already isn't published to it again.
 #
 # A tag runs the workflow file of the commit it points at, so a check in this file can't
 # stop a tag on a branch whose workflow was edited. What can, and the owner sets up
@@ -104,13 +106,16 @@ jobs:
   publish:
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     environment: release
     permissions:
       contents: write # the GitHub release
-      id-token: write # npm provenance
+      id-token: write # npm provenance, and the MCP registry's sign-in
     steps:
+      # No git credential left on disk: nothing here pushes, and mcp-publisher runs later.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22.12"
@@ -171,3 +176,76 @@ jobs:
         env:
           TARBALL: ${{ needs.verify.outputs.tarball }}
           GH_TOKEN: ${{ github.token }}
+      # The MCP registry's listing (docs/releasing.md). mcp-publisher is the registry's own
+      # release, pinned by its version and the sha256 GitHub gives for the asset, and
+      # checked before it's unpacked.
+      - name: Install mcp-publisher, pinned and checked
+        env:
+          VERSION: "1.8.26"
+          SHA256: 0236fbded8db89b856ac1497158895350e29343e57d6106647ee30cd570af2e6 # mcp-publisher_linux_amd64.tar.gz
+        run: |
+          dir="$RUNNER_TEMP/mcp-publisher"
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$dir/archive.tar.gz" "https://github.com/modelcontextprotocol/registry/releases/download/v$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$SHA256  $dir/archive.tar.gz" | sha256sum --check --strict -
+          tar -xzf "$dir/archive.tar.gz" -C "$dir" mcp-publisher
+          "$dir/mcp-publisher" --version 2>&1
+      # GitHub's OIDC token names this repository's owner, and the registry lets it publish
+      # under io.github.<owner>/; its own token lasts five minutes, so each try signs in
+      # again (validate asks the registry too). It takes a version only once npm serves it,
+      # which can be minutes after the publish above: each try waits longer, about nine
+      # minutes in all, and the job fails when that runs out. A version it lists already
+      # (a re-run) isn't published twice. Then the listing is read back.
+      - name: List the release on the MCP registry, signed in through GitHub's OIDC
+        run: |
+          publisher="$RUNNER_TEMP/mcp-publisher/mcp-publisher"
+          api="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions"
+          export VERSION="${GITHUB_REF_NAME#v}"
+          trap '"$publisher" logout > /dev/null 2>&1 || true' EXIT
+          node -e '
+            const s = JSON.parse(require("fs").readFileSync("server.json", "utf8"));
+            const v = process.env.VERSION;
+            const npm = (s.packages ?? []).find((p) => p.registryType === "npm");
+            if (s.name !== "io.github.docsworth/docsworth" || s.version !== v || npm?.identifier !== "@docsworth/cli" || npm?.version !== v) {
+              console.error(`server.json lists ${s.name} ${s.version} (npm: ${npm?.identifier} ${npm?.version}), not io.github.docsworth/docsworth ${v}`);
+              process.exit(1);
+            }'
+          listed() { curl -fsS -o /dev/null "$api/$VERSION" 2> /dev/null; }
+          if listed; then
+            echo "the registry lists $VERSION already"
+          else
+            ok=
+            for wait in 0 15 30 60 90 120 120 120; do
+              sleep "$wait"
+              if "$publisher" login github-oidc && "$publisher" validate && "$publisher" publish; then ok=1; break; fi
+              # A publish the registry took, whose answer was lost, isn't tried again.
+              if listed; then ok=1; break; fi
+            done
+            [ -n "$ok" ] || { echo "the registry didn't take $VERSION in about nine minutes; re-run this job"; exit 1; }
+          fi
+          for wait in 0 5 10 20; do
+            sleep "$wait"
+            if curl -fsS "$api/latest" | node -e '
+              let r = {};
+              try { r = JSON.parse(require("fs").readFileSync(0, "utf8")); } catch {}
+              const v = process.env.VERSION;
+              const latest = r._meta?.["io.modelcontextprotocol.registry/official"]?.isLatest;
+              // The listing is server.json as sent (checked above to be this release), field
+              // for field both ways: a listing of this version made some other way could
+              // install another npm release, or start it otherwise. The registry leaves out a
+              // field that is false or empty (Go omitempty), so either side may.
+              const zero = (x) => x === false || x === 0 || x === "" || x === null || (typeof x === "object" && Object.keys(x).length === 0);
+              const differs = (a, b, at) => {
+                if (a === undefined || b === undefined) return a === b || zero(a === undefined ? b : a) ? undefined : at;
+                if (Array.isArray(a)) return !Array.isArray(b) || b.length !== a.length ? at : a.map((x, i) => differs(x, b[i], `${at}[${i}]`)).find(Boolean);
+                if (a !== null && typeof a === "object") return b === null || typeof b !== "object" || Array.isArray(b) ? at : [...new Set([...Object.keys(a), ...Object.keys(b)])].map((k) => differs(a[k], b[k], `${at}.${k}`)).find(Boolean);
+                return a === b ? undefined : at;
+              };
+              const at = r.server?.version !== v ? "server.version" : differs(JSON.parse(require("fs").readFileSync("server.json", "utf8")), r.server, "server");
+              if (at || latest !== true) {
+                console.error(at ? `the registry has ${r.server?.name} ${r.server?.version} as its latest, unlike server.json at ${at}` : `the registry lists ${v}, but not as its latest (isLatest: ${latest})`);
+                process.exit(1);
+              }
+              console.log(`the registry lists io.github.docsworth/docsworth ${process.env.VERSION} as its latest`);'; then exit 0; fi
+          done
+          exit 1

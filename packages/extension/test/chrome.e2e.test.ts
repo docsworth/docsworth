@@ -1,28 +1,33 @@
 // @vitest-environment node
 import { spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "vite";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { LOCAL_IDENTITY } from "../../../src/core/identity.js";
 import { DOCSWORTH_EXTENSION_ID } from "../../../src/core/serve/auth.js";
 import type { Ask, DialogResult } from "../../../src/core/serve/dialog.js";
 import { type Serving, startServer } from "../../../src/core/serve/server.js";
 import { copyAcme, fixedIdentity, NOW } from "../../../test/helpers.js";
+import { type TeamFixture, teamFixture } from "../../../test/team-fixture.js";
 import { PENDING_TTL_MS } from "../src/contract.js";
 import { Chrome, findChrome, until } from "./cdp.js";
 
 // R15 and the handoff, in a real Chrome: the built extension, a fresh profile, and the real
-// `docsworth serve` (in-process, with its dialog answered by this test, which reads the code
-// from the options page as a person would). The extension connects by its Connect button. A Gmail-shaped fixture is served at
+// `docsworth serve` (in-process, with its dialog answered by this test, which clicks Allow once
+// the options page says to, as a person would). The extension connects by its Connect button. A Gmail-shaped fixture is served at
 // https://mail.google.com by request interception, so this proves the extension's mechanics
 // against Gmail's origin, not that live Gmail still has the fixture's markup (README.md's
 // Gmail checklist is for that). A nonce made here reaches the panel only by the real path:
 // the page, the content script, the worker, storage.session, the panel.
 
 const EXT = process.env.DOCSWORTH_EXTENSION_ROOT!;
+const WEB = fileURLToPath(new URL("../../web", import.meta.url));
 const CHROME = findChrome();
-if (!CHROME && process.env.CI) throw new Error("CI needs a Chrome for the extension's end-to-end test: set CHROME_PATH");
+if (!CHROME && process.env.CI) throw new Error("CI needs a Chrome for the extension's end-to-end test, and the web app's restart test: set CHROME_PATH");
 if (!CHROME) console.warn("chrome.e2e.test.ts: skipped, no Chrome found (set CHROME_PATH)");
 
 const NONCE = `nonce-${randomUUID().slice(0, 8)}`;
@@ -32,6 +37,14 @@ const FIXTURE = readFileSync(join(EXT, "test/fixtures/gmail-thread.html"), "utf8
 // A docs page at another origin, for saving a page and a selection (R2–R7 of capture-to-kb).
 const ARTICLE_URL = "https://docs.example.com/guides/tls?utm_source=newsletter&lang=en";
 const ARTICLE = readFileSync(join(EXT, "test/fixtures/article.html"), "utf8").replaceAll("NONCE", NONCE);
+
+/** Builds the extension once for this file: whichever of its Chromes starts first builds it. */
+let built: Promise<void> | null = null;
+const buildOnce = () =>
+  (built ??= (async () => {
+    const r = spawnSync("npm", ["run", "build"], { cwd: EXT, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(`the extension didn't build:\n${r.stdout}${r.stderr}`);
+  })());
 
 describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
   let chrome: Chrome;
@@ -52,8 +65,7 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
   let isolated = 0;
 
   beforeAll(async () => {
-    const built = spawnSync("npm", ["run", "build"], { cwd: EXT, encoding: "utf8" });
-    if (built.status !== 0) throw new Error(`the extension didn't build:\n${built.stdout}${built.stderr}`);
+    await buildOnce();
 
     chrome = Chrome.launch(CHROME!);
     // A cold Chrome on a CI runner took more than the default 20 s to answer this once.
@@ -84,10 +96,10 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     const options = await openPage("options.html");
     await until("the Connect button", async () => ((await chrome.eval<boolean>(options, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Connect')")) ? true : undefined));
     await chrome.eval(options, "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Connect').click()");
-    const code = await until("the code", async () => (await chrome.eval<string | null>(options, "document.querySelector('[data-pair-code] strong')?.textContent ?? null")) ?? undefined);
-    expect(code).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/);
+    const waiting = await until("the wait for Allow", async () => (await chrome.eval<string | null>(options, "document.querySelector('[data-pair-waiting]')?.textContent ?? null")) ?? undefined);
+    expect(waiting).toContain(`Click Allow in the Docsworth dialog for port ${serve.port}.`);
     expect(dialogs).toHaveLength(1);
-    dialogs[0]!({ exitCode: 0, stdout: `Allow\nfalse\n${code}\n`, stderr: "" }); // the person types it and clicks Allow
+    dialogs[0]!({ exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" }); // the person clicks Allow
     await until("connected", async () => ((await chrome.eval<string>(options, "document.body.innerText")).includes("Connected.") ? true : undefined), 15_000);
     await chrome.send("Target.closeTarget", { targetId: optionsTarget });
 
@@ -421,4 +433,398 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     const panel = await openPage("sidepanel.html");
     await until("the panel, not connected", async () => ((await chrome.eval<string>(panel, "document.body.innerText").catch(() => "")).includes("Not connected to Docsworth yet.") ? true : undefined), 15_000);
   });
+});
+
+// The extension on a team's server (R30), in a real Chrome, with the shipped manifest: a team
+// server in-process behind an HTTPS front whose test certificate Chrome trusts by its key
+// (--ignore-certificate-errors-spki-list). Connect takes a pasted invite in the options page; the
+// claim and the panel's MCP calls go through the manifest's CSP and the server's CORS as they
+// would for anyone. One thing stands in for the person: Chrome's permission prompt can't be
+// answered headless, and no protocol command or switch grants an optional host permission (Chrome
+// 158: developerPrivate.addHostPermission grants none, nor do the auto-confirm switches), so the
+// test replaces chrome.permissions.request in the options page with one that allows, and records
+// what it was asked and whether the click's gesture was live. The real grant is the real run's.
+describe.skipIf(!CHROME)("the extension on a team's server (R30)", () => {
+  let chrome: Chrome;
+  let team: TeamFixture;
+  let extId = "";
+  let worker = "";
+
+  beforeAll(async () => {
+    await buildOnce();
+    team = await teamFixture();
+    const spki = createHash("sha256").update(new X509Certificate(team.cert).publicKey.export({ type: "spki", format: "der" })).digest("base64");
+    chrome = Chrome.launch(CHROME!, { args: [`--ignore-certificate-errors-spki-list=${spki}`] });
+    extId = (await chrome.send("Extensions.loadUnpacked", { path: join(EXT, "dist") }, undefined, 60_000)).id;
+    expect(extId).toBe(DOCSWORTH_EXTENSION_ID);
+    const sw = await until("the extension's worker", async () => (await chrome.targets()).find((t) => t.type === "service_worker" && t.url === `chrome-extension://${extId}/background.js`));
+    worker = await chrome.attach(sw.targetId);
+    await until("the worker's chrome.storage", async () => ((await chrome.eval<boolean>(worker, "typeof chrome !== 'undefined' && !!chrome.storage")) ? true : undefined));
+  }, 90_000);
+
+  afterAll(async () => {
+    await chrome?.close();
+    await team?.close();
+  });
+
+  async function openPage(file: string) {
+    const { targetId } = await chrome.send("Target.createTarget", { url: `chrome-extension://${extId}/${file}` });
+    const session = await chrome.attach(targetId);
+    await until(`${file} loaded`, async () => ((await chrome.eval<string>(session, "document.readyState").catch(() => "")) === "complete" ? true : undefined));
+    return session;
+  }
+  const text = (session: string) => chrome.eval<string>(session, "document.body.innerText").catch(() => "");
+  const click = async (session: string, label: string) => {
+    // A trusted click, as a person's: the permission request must come while its gesture lasts.
+    const box = await chrome.eval<{ x: number; y: number }>(session, `(() => { const r = [...document.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(label)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) await chrome.send("Input.dispatchMouseEvent", { type, x: box.x, y: box.y, button: "left", clickCount: 1 }, session);
+  };
+
+  it("joins with a pasted invite: Chrome is asked for the origin in the click, the claim and the panel's MCP calls succeed, and Disconnect revokes", async () => {
+    const options = await openPage("options.html");
+    const asked: { origins: string[]; gesture: boolean }[] = [];
+    chrome.on("Runtime.consoleAPICalled", (p, sessionId) => {
+      const m = sessionId === options && /^docsworth-test-asked (.+)$/.exec(String(p.args?.[0]?.value ?? ""));
+      if (m) asked.push(JSON.parse(m[1]!));
+    });
+    await chrome.send("Runtime.enable", {}, options);
+    await chrome.eval(
+      options,
+      `chrome.permissions.request = (p) => (console.log("docsworth-test-asked " + JSON.stringify({ origins: p.origins, gesture: navigator.userActivation.isActive })), Promise.resolve(true)), true`,
+    );
+    await until("the invite button", async () => ((await text(options)).includes("Use an invite link") ? true : undefined));
+    await click(options, "Use an invite link");
+    await until("the invite field", async () => ((await chrome.eval<boolean>(options, "!!document.querySelector('input[placeholder^=\"https://docs.example.com\"]')")) ? true : undefined));
+    const before = team.tokens();
+    await chrome.eval(
+      options,
+      `(() => { const f = document.querySelector('input[placeholder^="https://docs.example.com"]'); f.value = ${JSON.stringify(team.invite("alice"))}; f.dispatchEvent(new Event("input", { bubbles: true })); })()`,
+    );
+    await until("Connect with this invite", async () => ((await chrome.eval<boolean>(options, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Connect with this invite' && !b.disabled)")) ? true : undefined));
+    await click(options, "Connect with this invite");
+    // The page reloads for its new server, and says who it's connected as there (GET /me).
+    const host = new URL(team.origin).host;
+    await until("connected", async () => ((await text(options)).includes(`Connected to ${host} as @alice.`) ? true : undefined), 15_000);
+    expect(asked).toEqual([{ origins: ["https://127.0.0.1/*"], gesture: true }]);
+    const made = team.tokens().filter((t) => !before.some((b) => b.id === t.id));
+    expect(made).toEqual([{ id: made[0]!.id, login: "alice", client: "extension", label: "Chrome extension" }]);
+    // The address in storage.local; the token in IndexedDB, as a local server's is.
+    expect(await chrome.eval(worker, "chrome.storage.local.get(null)")).toEqual({ server: team.origin });
+    expect(JSON.stringify(await chrome.eval(worker, "chrome.storage.session.get(null)"))).not.toContain("dwp_");
+
+    // The panel reads alpha, the one repo alice can access, as her, over /r/alpha/mcp.
+    const panel = await openPage("sidepanel.html");
+    await until("the panel, as alice", async () => ((await text(panel)).includes("@alice") ? true : undefined), 15_000);
+    const keys = Object.keys(await chrome.eval<Record<string, unknown>>(worker, "chrome.storage.session.get(null)"));
+    expect(keys.filter((k) => k.startsWith("session:"))).toEqual([expect.stringMatching(/^session:\d+:alpha$/)]);
+
+    // Disconnect revokes the token on the server, then goes back to Docsworth on this computer.
+    await until("Disconnect", async () => ((await text(options)).includes("Disconnect") ? true : undefined));
+    await chrome.eval(options, "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Disconnect').click()");
+    await until("revoked", async () => (team.tokens().some((t) => t.id === made[0]!.id) ? undefined : true), 15_000);
+    await until("back to this computer's", async () => ((await chrome.eval<Record<string, unknown>>(worker, "chrome.storage.local.get(null)")).server === "http://127.0.0.1:4747" ? true : undefined));
+  }, 90_000);
+});
+
+// The web app connects once per browser (connect-once, R1, R2, R4, R6), in a real Chrome: the
+// app built from this checkout's source (never a dist left from before), served by the real
+// `docsworth serve` on one port for the whole test, and a Chrome that is closed and launched again
+// on the same profile. In this file for its Chrome harness, and so its Chrome runs after the
+// extension's, never beside it: two Chromes and a build at once timed the other's cleanup out.
+describe.skipIf(!CHROME)("the web app across a Chrome restart", () => {
+  let chrome: Chrome | null = null;
+  let serve: Serving;
+  let acme: ReturnType<typeof copyAcme>;
+  let webRoot = "";
+  let origin = "";
+  let token = "";
+
+  beforeAll(async () => {
+    webRoot = mkdtempSync(join(tmpdir(), "docsworth-web-restart-"));
+    await build({ root: WEB, configFile: join(WEB, "vite.config.ts"), logLevel: "silent", build: { outDir: webRoot, emptyOutDir: true } });
+    acme = copyAcme();
+    token = randomBytes(32).toString("base64url");
+    serve = await startServer({
+      root: acme.root,
+      identity: fixedIdentity(LOCAL_IDENTITY),
+      who: LOCAL_IDENTITY,
+      audit: null,
+      includeQueries: false,
+      now: () => NOW,
+      port: 0,
+      token,
+      extensions: new Set(),
+      webRoot,
+      log: () => {},
+    });
+    origin = `http://127.0.0.1:${serve.port}`;
+  }, 120_000);
+
+  afterAll(async () => {
+    await chrome?.close();
+    await serve?.close();
+    acme?.cleanup();
+    if (webRoot) rmSync(webRoot, { recursive: true, force: true });
+  });
+
+  /** A new tab at `url`, and what it says once it says `want` (or the connect screen). */
+  async function tab(url: string, want: string): Promise<{ session: string; text: () => Promise<string> }> {
+    const { targetId } = await chrome!.send("Target.createTarget", { url });
+    const session = await chrome!.attach(targetId);
+    const text = () => chrome!.eval<string>(session, "document.body ? document.body.innerText : ''");
+    await until(`"${want}" at ${url}`, async () => ((await text().catch(() => "")).includes(want) ? true : undefined), 15_000);
+    return { session, text };
+  }
+
+  const CONNECTED = "local mode"; // the header's badge, shown only with a working token
+  const CONNECT = "Connect this browser to Docsworth.";
+
+  it("connects once: a new tab, and Chrome launched again, open connected; Disconnect ends it for the browser", async () => {
+    chrome = Chrome.launch(CHROME!);
+    // The printed link connects a tab, and takes the token out of the address bar.
+    const first = await tab(`${origin}/#t=${token}`, CONNECTED);
+    expect(await chrome.eval<string>(first.session, "location.href")).toBe(`${origin}/`);
+    // A second tab on the bare address: connected, with no connect screen.
+    const second = await tab(`${origin}/`, CONNECTED);
+    expect(await second.text()).not.toContain(CONNECT);
+
+    // Chrome closes and is launched again on the same profile: still connected.
+    const profile = chrome.profile;
+    await chrome.close({ keepProfile: true });
+    chrome = Chrome.launch(CHROME!, { profile });
+    const after = await tab(`${origin}/`, CONNECTED);
+    expect(await after.text()).not.toContain(CONNECT);
+
+    // Disconnect in Settings: this tab shows the connect screen, and so does a new one.
+    const other = await tab(`${origin}/`, CONNECTED);
+    const settings = await tab(`${origin}/settings`, "Disconnect this browser");
+    await chrome.eval(settings.session, "[...document.querySelectorAll('button')].find((b) => b.textContent === 'Disconnect this browser').click()");
+    await until("the connect screen after Disconnect", async () => ((await settings.text()).includes(CONNECT) ? true : undefined));
+    // The other open tab follows, through the storage event.
+    await until("the other tab following", async () => ((await other.text()).includes(CONNECT) ? true : undefined));
+    await tab(`${origin}/`, CONNECT);
+    expect(await chrome.eval<string | null>(settings.session, "localStorage.getItem('docsworth-token')")).toBeNull();
+  }, 90_000);
+});
+
+// The extension's Connect takes the browser's connection (extension-from-browser, R1–R5), in a
+// real Chrome: the built extension, the web app built from this checkout's source, and the real
+// `docsworth serve` serving it, with its dialog answered by this test and counted. Its own
+// Chrome, after the others in this file, one at a time.
+describe.skipIf(!CHROME)("the extension's Connect, from the browser's connection", () => {
+  let chrome: Chrome;
+  let serve: Serving;
+  let acme: ReturnType<typeof copyAcme>;
+  let webRoot = "";
+  let origin = "";
+  let token = "";
+  let worker = "";
+  const dialogs: ((r: DialogResult) => void)[] = [];
+  const ask: Ask = () => {
+    let answer!: (r: DialogResult) => void;
+    const done = new Promise<DialogResult>((r) => (answer = r));
+    dialogs.push(answer);
+    return { done, kill: () => undefined };
+  };
+
+  beforeAll(async () => {
+    await buildOnce();
+    webRoot = mkdtempSync(join(tmpdir(), "docsworth-web-handoff-"));
+    await build({ root: WEB, configFile: join(WEB, "vite.config.ts"), logLevel: "silent", build: { outDir: webRoot, emptyOutDir: true } });
+    acme = copyAcme();
+    token = randomBytes(32).toString("base64url");
+    serve = await startServer({
+      root: acme.root,
+      identity: fixedIdentity(LOCAL_IDENTITY),
+      who: LOCAL_IDENTITY,
+      audit: null,
+      includeQueries: false,
+      now: () => NOW,
+      port: 0,
+      token,
+      extensions: new Set(),
+      webRoot,
+      log: () => {},
+      pairing: { ask, label: "acme" },
+    });
+    origin = `http://127.0.0.1:${serve.port}`;
+    chrome = Chrome.launch(CHROME!);
+    expect((await chrome.send("Extensions.loadUnpacked", { path: join(EXT, "dist") }, undefined, 60_000)).id).toBe(DOCSWORTH_EXTENSION_ID);
+    const sw = await until("the extension's worker", async () => (await chrome.targets()).find((t) => t.type === "service_worker" && t.url === `chrome-extension://${DOCSWORTH_EXTENSION_ID}/background.js`));
+    worker = await chrome.attach(sw.targetId);
+    await until("the worker's chrome.storage", async () => ((await chrome.eval<boolean>(worker, "typeof chrome !== 'undefined' && !!chrome.storage")) ? true : undefined));
+    await chrome.eval(worker, `chrome.storage.local.set({ server: ${JSON.stringify(origin)} })`);
+  }, 180_000);
+
+  // Chrome's close takes up to 5 s and then a kill: on a loaded machine (a load of 188, 2026-12-19)
+  // that ran 11 s, past the default hook timeout.
+  afterAll(async () => {
+    await chrome?.close();
+    await serve?.close();
+    acme?.cleanup();
+    if (webRoot) rmSync(webRoot, { recursive: true, force: true });
+  }, 30_000);
+
+  /** A new tab at `url`, once its text includes `want`. */
+  async function open(url: string, want: string) {
+    const { targetId } = await chrome.send("Target.createTarget", { url });
+    const session = await chrome.attach(targetId);
+    const text = () => chrome.eval<string>(session, "document.body ? document.body.innerText : ''").catch(() => "");
+    await until(`"${want}" at ${url}`, async () => ((await text()).includes(want) ? true : undefined), 15_000);
+    return { targetId, session, text, close: () => chrome.send("Target.closeTarget", { targetId }) };
+  }
+  const page = (file: string, want: string) => open(`chrome-extension://${DOCSWORTH_EXTENSION_ID}/${file}`, want);
+  const click = (session: string, label: string) => chrome.eval(session, `[...document.querySelectorAll('button')].find((b) => b.textContent === ${JSON.stringify(label)}).click()`);
+  /** The tabs open at the server's address: the hand-off's tab is closed once it's done. */
+  const atServer = async () => (await chrome.targets()).filter((t) => t.type === "page" && t.url.startsWith(`${origin}/`)).map((t) => t.url);
+  /** Which a Connect ended in first: connected (the page says `connected`), or the wait for Allow. */
+  const outcome = (text: () => Promise<string>, connected: string) =>
+    until("Connect's outcome", async () => {
+      const t = await text();
+      return t.includes(connected) ? "connected" : t.includes("Click Allow in the Docsworth dialog") ? "dialog" : undefined;
+    }, 20_000);
+  const NOT_CONNECTED = "Not connected to Docsworth yet.";
+  const CONNECTED = "local mode"; // the panel's badge, shown only once the server answered
+  /**
+   * The toolbar once it says `want`: the worker sets the title only after Chrome took the icon
+   * that goes with it (worker.ts's iconUpdater), so the title stands for both.
+   */
+  const toolbar = (session: string, want: string) =>
+    until(`the toolbar saying "${want}"`, async () => ((await chrome.eval<string>(session, "chrome.action.getTitle({})")) === want ? want : undefined), 10_000);
+
+  it("keeps a clear and a conditional save apart on Chrome's own IndexedDB: a Disconnect always wins", async () => {
+    // token-store.ts as the extension's pages run it, bundled for this page.
+    const out = await build({ logLevel: "silent", configFile: false, build: { write: false, minify: false, lib: { entry: join(EXT, "src/token-store.ts"), formats: ["iife"], name: "dwTokenStore" } } });
+    const code = (Array.isArray(out) ? out[0]! : (out as { output: { code: string }[] })).output[0]!.code;
+    const options = await page("options.html", "Connect Docsworth");
+    const runs = await chrome.eval<{ saved: boolean; after: string | null }[]>(
+      options.session,
+      `(async () => {
+        ${code};
+        const s = dwTokenStore.indexedDbTokenStore();
+        const T = "t".repeat(43);
+        const runs = [];
+        for (let i = 0; i < 20; i++) {
+          const { generation } = await s.snapshot();
+          // Started together, in both orders: the clear first, then the save first.
+          const [saved] = i % 2 ? await Promise.all([s.setIf(generation, T), s.clear()]) : [(await Promise.all([s.clear(), s.setIf(generation, T)]))[1]];
+          runs.push({ saved, after: await s.get() });
+        }
+        await s.clear();
+        return runs;
+      })()`,
+    );
+    // Whichever committed first, nothing is left after the clear: the save either came first
+    // and was cleared, or found the generation moved on and saved nothing. Both orders happened.
+    expect(runs.every((r) => r.after === null)).toBe(true);
+    expect(new Set(runs.map((r) => r.saved))).toEqual(new Set([true, false]));
+    await options.close();
+  }, 60_000);
+
+  it("connects with one click when the browser is connected: no dialog, and the tab it opened is gone", async () => {
+    const app = await open(`${origin}/#t=${token}`, "Docsworth"); // the web app, connected by its printed link
+    await until("the web app connected", async () => ((await app.text()).includes(CONNECTED) ? true : undefined), 15_000);
+    expect(await atServer()).toEqual([`${origin}/`]);
+    const options = await page("options.html", "Connect");
+    await until("the Connect button", async () => ((await chrome.eval<boolean>(options.session, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Connect')")) ? true : undefined));
+    expect(await chrome.eval<string>(options.session, "chrome.action.getTitle({})")).toBe("Docsworth (not connected)");
+    await click(options.session, "Connect");
+    expect(await outcome(options.text, "Connected.")).toBe("connected");
+    expect(dialogs).toHaveLength(0);
+    await until("the hand-off's tab closed", async () => ((await atServer()).length === 1 ? true : undefined));
+    await toolbar(options.session, "Docsworth (connected)"); // the icon in colour
+    const panel = await page("sidepanel.html", CONNECTED); // and it works: the panel answers
+    await panel.close();
+    await options.close();
+  }, 60_000);
+
+  it("connects the panel the same way, after a Disconnect", async () => {
+    const options = await page("options.html", "Connected.");
+    await chrome.eval(options.session, "document.querySelector('details.dw-advanced').open = true");
+    await click(options.session, "Disconnect");
+    await until("disconnected", async () => ((await options.text()).includes("Connected.") ? undefined : true));
+    await toolbar(options.session, "Docsworth (not connected)"); // grey again
+    await options.close();
+    const panel = await page("sidepanel.html", NOT_CONNECTED);
+    await click(panel.session, "Connect");
+    // The token kept, the marker set, the panel starts over, connected.
+    expect(await outcome(panel.text, CONNECTED)).toBe("connected");
+    expect(dialogs).toHaveLength(0);
+    await toolbar(panel.session, "Docsworth (connected)");
+    await until("the hand-off's tab closed", async () => ((await atServer()).length === 1 ? true : undefined));
+    await panel.close();
+  }, 60_000);
+
+  it("shows a kept token on the toolbar again whenever the worker starts", async () => {
+    // After a restart Chrome shows the manifest's grey icon until the worker starts (onStartup).
+    // A Chrome launched again doesn't keep an extension loaded over the protocol, so this stops
+    // the worker instead, over a stale look, and wakes it with a message it refuses.
+    const options = await page("options.html", "Connected.");
+    await chrome.eval(options.session, "chrome.action.setTitle({ title: 'stale' })");
+    await chrome.send("ServiceWorker.enable", {}, options.session);
+    await chrome.send("ServiceWorker.stopAllWorkers", {}, options.session);
+    const ours = `chrome-extension://${DOCSWORTH_EXTENSION_ID}/background.js`;
+    await until("the worker stopped", async () => ((await chrome.targets()).some((t) => t.type === "service_worker" && t.url === ours) ? undefined : true));
+    expect(await chrome.eval<string>(options.session, "chrome.action.getTitle({})")).toBe("stale");
+    await chrome.eval(options.session, "chrome.runtime.sendMessage({ kind: 'wake' }).catch(() => null)");
+    await toolbar(options.session, "Docsworth (connected)");
+    await options.close();
+  }, 60_000);
+
+  it("connects nothing after a Disconnect when a tab opens at #extension unasked", async () => {
+    const options = await page("options.html", "Connected.");
+    await chrome.eval(options.session, "document.querySelector('details.dw-advanced').open = true");
+    await click(options.session, "Disconnect");
+    await until("disconnected", async () => ((await options.text()).includes("Connected.") ? undefined : true));
+    const unasked = await open(`${origin}/#extension`, "This tab is connecting the Docsworth extension.");
+    await new Promise((r) => setTimeout(r, 1000)); // what it sent has had time to arrive
+    await unasked.close();
+    const panel = await page("sidepanel.html", NOT_CONNECTED);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(await panel.text()).toContain(NOT_CONNECTED);
+    await panel.close();
+    await options.close();
+  }, 60_000);
+
+  it("closes the tab it opened when its page is closed mid-wait", async () => {
+    // A stand-in at another port whose app never answers, so the wait holds: it answers the
+    // check that something is running, and serves a page with no script.
+    const { createServer } = await import("node:http");
+    const held = createServer((req, res) => {
+      if (req.url === "/pair/prove") return void res.writeHead(400, { "content-type": "application/json" }).end("{}");
+      res.writeHead(200, { "content-type": "text/html" }).end("<!doctype html><p>held</p>");
+    });
+    await new Promise<void>((r) => held.listen(0, "127.0.0.1", () => r()));
+    const heldOrigin = `http://127.0.0.1:${(held.address() as { port: number }).port}`;
+    const heldTabs = async () => (await chrome.targets()).filter((t) => t.type === "page" && t.url.startsWith(`${heldOrigin}/`));
+    try {
+      await chrome.eval(worker, `chrome.storage.local.set({ server: ${JSON.stringify(heldOrigin)} })`);
+      const options = await page("options.html", "Connect");
+      await until("the Connect button", async () => ((await chrome.eval<boolean>(options.session, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Connect')")) ? true : undefined));
+      await click(options.session, "Connect");
+      await until("the hand-off's tab", async () => ((await heldTabs()).length === 1 ? true : undefined));
+      await options.close();
+      await until("the hand-off's tab closed with its page", async () => ((await heldTabs()).length === 0 ? true : undefined), 5000);
+    } finally {
+      await chrome.eval(worker, `chrome.storage.local.set({ server: ${JSON.stringify(origin)} })`);
+      held.closeAllConnections(); // Chrome keeps its connections alive: close() alone would wait on them
+      await new Promise((r) => held.close(() => r(undefined)));
+    }
+  }, 60_000);
+
+  it("falls through to serve's dialog when the browser keeps no token", async () => {
+    // The web app's tab forgets the browser's token, as its Settings' Disconnect does.
+    const app = (await chrome.targets()).find((t) => t.type === "page" && t.url.startsWith(`${origin}/`))!;
+    const appSession = await chrome.attach(app.targetId);
+    await chrome.eval(appSession, "localStorage.removeItem('docsworth-token')");
+    const options = await page("options.html", "Connect");
+    await until("the Connect button", async () => ((await chrome.eval<boolean>(options.session, "[...document.querySelectorAll('button')].some((b) => b.textContent === 'Connect')")) ? true : undefined));
+    await click(options.session, "Connect");
+    await until("the wait for Allow", async () => ((await options.text()).includes("Click Allow in the Docsworth dialog") ? true : undefined), 20_000);
+    expect(dialogs).toHaveLength(1);
+    expect(await atServer()).toEqual([`${origin}/`]); // the hand-off's tab, closed before the dialog
+    dialogs[0]!({ exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" });
+    await until("connected", async () => ((await options.text()).includes("Connected.") ? true : undefined), 15_000);
+    await options.close();
+  }, 60_000);
 });

@@ -1,10 +1,11 @@
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
 
-// The native dialog that approves pairing a browser extension with `docsworth serve`. Only
-// a person at this machine can answer it: a browser extension can forge an `Origin` and
-// script any 127.0.0.1 page, but it can't click a native dialog, and neither can a program
-// running under another account. So the dialog asks for the code the extension shows and
-// never shows it, and approval is read only from osascript's own output.
+// The native dialog that approves pairing the browser extension, or a tab of the web app, with
+// `docsworth serve`. Only a person at this machine can answer it: a browser extension can forge
+// an `Origin` and script any 127.0.0.1 page, but it can't click a native dialog, and neither can
+// a program running under another account. It has Allow and Not now, and nothing to type (the
+// owner's choice, 2026-12-13): it says what asked, by the Origin it claims, and approval is read
+// only from osascript's own output.
 
 /** What osascript printed and how it exited. `exitCode` is null when a signal ended it. */
 export interface DialogResult {
@@ -16,7 +17,12 @@ export interface DialogResult {
 /** Shows a dialog script. `kill()` closes the dialog; `done` then settles as a failure. */
 export type Ask = (script: string) => { done: Promise<DialogResult>; kill(): void };
 
-export type DialogOutcome = "approved" | "mismatch" | "declined" | "expired" | "failed";
+export type DialogOutcome = "approved" | "declined" | "expired" | "failed";
+
+/** What asked, by the Origin it claimed: this server's own page, or an extension the Origin check let in. */
+export type Requester = "page" | "extension";
+
+const ASKS: Record<Requester, string> = { page: "Docsworth in your browser", extension: "The Docsworth browser extension" };
 
 /** The dialog gives up on its own after this long. */
 export const DIALOG_GIVE_UP_S = 120;
@@ -41,40 +47,53 @@ export function sanitizeLabel(s: string): string {
 export const str = (s: string) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
 /**
- * The script osascript runs, on its stdin. Not now is both the default and the cancel
- * button, so Return and Escape decline, and Allow takes a click (or, with macOS keyboard
- * navigation on, Tab to it and Space). Recorded on macOS 27: with no default button, Return
- * after typing the code pressed the cancel button anyway, so the default is made explicit and
- * the text says to click Allow. It returns the button, whether it gave up, and the typed
- * text, one per line. The code is never in it.
+ * What the dialog says asked: one repo by its name, as `serve <dir>` has; several (the login
+ * service) as Docsworth and how many, naming three. Every name goes through sanitizeLabel.
  */
-export function dialogScript(label: string, port: number): string {
+export function dialogSubject(labels: string | readonly string[]): string {
+  const names = (typeof labels === "string" ? [labels] : labels).map(sanitizeLabel);
+  if (names.length === 1) return `"${names[0]}"`;
+  if (names.length === 0) return "Docsworth";
+  const shown = names.slice(0, 3).map((n) => `"${n}"`).join(", ");
+  return `Docsworth (${names.length} repositories: ${shown}${names.length > 3 ? ` and ${names.length - 3} more` : ""})`;
+}
+
+/**
+ * The script osascript runs, on its stdin. Not now is both the default and the cancel button,
+ * so Return and Escape decline, and Allow takes a click (or, with macOS keyboard navigation on,
+ * Tab to it and Space). Recorded on macOS 27: with no default button, Return pressed the cancel
+ * button anyway, so the default is made explicit. It returns the button and whether it gave up,
+ * one per line. Nothing from the request reaches it but the choice between two fixed names for
+ * what asked; the label goes through sanitizeLabel.
+ */
+export function dialogScript(label: string | readonly string[], port: number, requester: Requester): string {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`not a port: ${port}`);
   const text = [
-    str(`Something asked to connect to "${sanitizeLabel(label)}" on port ${port}.`),
+    str(`${ASKS[requester]} asks to connect to ${dialogSubject(label)} on port ${port}.`),
     "return",
     "return",
-    str("If you just clicked Connect in the Docsworth extension yourself, type the code it shows, then click Allow. If you didn't, click Not now."),
+    str("Click Allow only if you just clicked Connect. If you didn't, click Not now."),
   ].join(" & ");
   return [
     "activate",
-    `set r to display dialog (${text}) with title "Docsworth" default answer "" buttons {"Not now", "Allow"} default button "Not now" cancel button "Not now" giving up after ${DIALOG_GIVE_UP_S}`,
-    "return (button returned of r) & linefeed & ((gave up of r) as text) & linefeed & (text returned of r)",
+    `set r to display dialog (${text}) with title "Docsworth" buttons {"Not now", "Allow"} default button "Not now" cancel button "Not now" giving up after ${DIALOG_GIVE_UP_S}`,
+    "return (button returned of r) & linefeed & ((gave up of r) as text)",
   ].join("\n");
 }
 
 /**
- * What the person did, from osascript's result alone. Approved only when osascript exited 0,
- * the button was Allow, the dialog didn't give up, and the typed text is the code. Anything
- * this doesn't recognise is a failure, never an approval.
+ * What the person did, from osascript's result alone. Approved only when osascript exited 0
+ * and answered exactly two lines: Allow, and that the dialog didn't give up. Anything this
+ * doesn't recognise, an answer in another shape included, is a failure, never an approval.
  */
-export function outcome(r: DialogResult, code: string): DialogOutcome {
+export function outcome(r: DialogResult): DialogOutcome {
   if (r.exitCode === 1 && r.stderr.includes("(-128)")) return "declined"; // Not now, or Escape
   if (r.exitCode !== 0) return "failed";
-  const [button, gaveUp, ...typed] = r.stdout.split("\n");
+  const lines = r.stdout.replace(/\n$/, "").split("\n");
+  if (lines.length !== 2) return "failed";
+  const [button, gaveUp] = lines;
   if (gaveUp === "true") return "expired";
-  if (button !== "Allow" || gaveUp !== "false") return "failed";
-  return typed.join("\n").trim().toUpperCase() === code ? "approved" : "mismatch";
+  return button === "Allow" && gaveUp === "false" ? "approved" : "failed";
 }
 
 /** Runs dialog scripts through osascript, the script on stdin so it is never in a command line. */

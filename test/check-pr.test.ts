@@ -10,7 +10,7 @@ import { KnowledgeService, ToolError } from "../src/core/service.js";
 import { toolSpec } from "../src/core/tool-registry.js";
 import { branchName, DOCSWORTH_BRANCH } from "../src/core/writes.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, NOW } from "./helpers.js";
+import { acmeOnGitHub, asPr, NOW } from "./helpers.js";
 
 let acme: ReturnType<typeof acmeOnGitHub>;
 let gh: FakeGitHub;
@@ -67,7 +67,7 @@ const SAM_DRAFT = {
 
 describe("check_pr: a PR Docsworth opened, as the caller may see it", () => {
   it("reports an open propose_edit PR with its page, then the reviews, then the merge", async () => {
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "for at least 30 minutes", new: "for at least 45 minutes" }], reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "for at least 30 minutes", new: "for at least 45 minutes" }], reason: "r" }));
     const s = service("alice");
     const open = await s.checkPr({ pr_number: r.pr_number });
     expect(open).toMatchObject({
@@ -101,7 +101,7 @@ describe("check_pr: a PR Docsworth opened, as the caller may see it", () => {
   });
 
   it("reports a closed PR as closed, not merged", async () => {
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" }));
     gh.closePull(r.pr_number);
     const closed = await service("alice").checkPr({ pr_number: r.pr_number });
     expect(closed).toMatchObject({ state: "closed", merged_at: null, closed_at: "2026-11-02T12:00:00Z" });
@@ -109,8 +109,13 @@ describe("check_pr: a PR Docsworth opened, as the caller may see it", () => {
   });
 
   it("names the kind of each Docsworth write, from PRs opened through the real tools", async () => {
-    const v = await service("alice").verify({ id: "rb-deploy-prod" });
-    const d = await service("alice").draftPage({ type: "runbook", title: "Drain a Kafka partition", owner_team: "platform", body: "# Drain\n\n## Steps\n\n1. Pause.\n", reason: "r" });
+    // A draft's verify is a PR (a canonical page's is a record, which opens none).
+    const asDraft = onDisk(DEPLOY).replace("status: canonical", "status: draft");
+    writeFileSync(join(acme.root, DEPLOY), asDraft);
+    gh.push("main", DEPLOY, asDraft);
+    const v = asPr(await service("alice").verify({ id: "rb-deploy-prod" }));
+    if (!("pr_number" in v)) throw new Error("a draft's verify opens a PR");
+    const d = asPr(await service("alice").draftPage({ type: "runbook", title: "Drain a Kafka partition", owner_team: "platform", body: "# Drain\n\n## Steps\n\n1. Pause.\n", reason: "r" }));
     const s = service("alice");
     expect(await s.checkPr({ pr_number: v.pr_number })).toMatchObject({ kind: "verify", pages: [{ id: "rb-deploy-prod", change: "modified", on_default: true }] });
     const draft = await s.checkPr({ pr_number: d.pr_number });
@@ -119,7 +124,7 @@ describe("check_pr: a PR Docsworth opened, as the caller may see it", () => {
   });
 
   it("works for a caller without push access", async () => {
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" }));
     expect(await service("viewer").checkPr({ pr_number: r.pr_number })).toMatchObject({ state: "open", pages: [{ id: "rb-deploy-prod" }] });
   });
 
@@ -190,7 +195,7 @@ describe("check_pr: hidden and unknown give one not_found", () => {
   });
 
   it("for a restricted page Docsworth itself proposed an edit to", async () => {
-    const r = await service("sam").proposeEdit({ id: "rb-rotate-db-creds", append: "## Notes\n\nMore.", reason: "r" });
+    const r = asPr(await service("sam").proposeEdit({ id: "rb-rotate-db-creds", append: "## Notes\n\nMore.", reason: "r" }));
     await expectNotFound(service("alice").checkPr({ pr_number: r.pr_number }), r.pr_number);
     expect(await service("sam").checkPr({ pr_number: r.pr_number })).toMatchObject({ pages: [{ id: "rb-rotate-db-creds" }] });
   });
@@ -202,7 +207,7 @@ describe("check_pr: hidden and unknown give one not_found", () => {
   });
 
   it("for a restricted draft_page, which exists only on its branch", async () => {
-    const d = await service("sam").draftPage(SAM_DRAFT);
+    const d = asPr(await service("sam").draftPage(SAM_DRAFT));
     await expectNotFound(service("alice").checkPr({ pr_number: d.pr_number }), d.pr_number);
     expect(await service("sam").checkPr({ pr_number: d.pr_number })).toMatchObject({ pages: [{ id: d.id, change: "added", on_default: false }] });
   });
@@ -247,8 +252,8 @@ describe("check_pr: hidden and unknown give one not_found", () => {
   });
 
   it("for a token that can read PRs but not contents, on a restricted draft and on a visible one alike", async () => {
-    const d = await service("sam").draftPage(SAM_DRAFT);
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" });
+    const d = asPr(await service("sam").draftPage(SAM_DRAFT));
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" }));
     await expectNotFound(service("prreader").checkPr({ pr_number: d.pr_number }), d.pr_number);
     await expectNotFound(service("prreader").checkPr({ pr_number: r.pr_number }), r.pr_number);
   });
@@ -268,7 +273,7 @@ describe("check_pr: hidden and unknown give one not_found", () => {
   });
 
   it("leaves the session untainted, so a later write can't tell", async () => {
-    const d = await service("sam").draftPage(SAM_DRAFT);
+    const d = asPr(await service("sam").draftPage(SAM_DRAFT));
     const alice = service("alice");
     await expectNotFound(alice.checkPr({ pr_number: d.pr_number }), d.pr_number);
     await expect(alice.proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" })).resolves.toMatchObject({ pr_number: expect.any(Number) });
@@ -277,7 +282,7 @@ describe("check_pr: hidden and unknown give one not_found", () => {
 
 describe("check_pr: what it costs and what it records", () => {
   it("taints the session with a restricted page it showed", async () => {
-    const d = await service("sam").draftPage(SAM_DRAFT);
+    const d = asPr(await service("sam").draftPage(SAM_DRAFT));
     const sam = service("sam");
     await sam.checkPr({ pr_number: d.pr_number });
     await expect(sam.draftPage({ ...SAM_DRAFT, title: "Something internal", acl: "internal" })).rejects.toMatchObject({
@@ -287,7 +292,7 @@ describe("check_pr: what it costs and what it records", () => {
   });
 
   it("records only page ids that came from the default branch, never a head's claim, and no pr_url", async () => {
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" }));
     const spec = toolSpec("check_pr")!;
     expect(spec.returned((await service("alice").checkPr({ pr_number: r.pr_number })) as never)).toEqual({ returned: ["rb-deploy-prod"] });
 
@@ -324,7 +329,7 @@ describe("check_pr: errors", () => {
     ["a rate limit", { status: 403, json: { message: "API rate limit exceeded" }, headers: { "x-ratelimit-remaining": "0" } }],
     ["a 5xx", { status: 502, json: { message: "Bad Gateway" } }],
   ])("answers %s after the PR with a fixed message that names no path or sha", async (_, error) => {
-    const d = await service("sam").draftPage(SAM_DRAFT);
+    const d = asPr(await service("sam").draftPage(SAM_DRAFT));
     gh.blobError = error;
     const e = (await rejection(service("alice").checkPr({ pr_number: d.pr_number }))) as ToolError;
     expect(e).toBeInstanceOf(ToolError);
@@ -342,7 +347,7 @@ describe("check_pr: errors", () => {
 
 describe("retiring a page through propose_edit", () => {
   it("edits the status line to deprecated: it lints clean, isn't citable, search excludes it, stale drops it", async () => {
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "status: canonical", new: "status: deprecated" }], reason: "Replaced by the new pipeline." });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "status: canonical", new: "status: deprecated" }], reason: "Replaced by the new pipeline." }));
     const text = gh.file(DEPLOY, r.branch)!;
     const page = parsePage(DEPLOY, text);
     expect(isPage(page) && page.status).toBe("deprecated");

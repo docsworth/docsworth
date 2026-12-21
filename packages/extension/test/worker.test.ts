@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { CAPTURE_FILE } from "../src/capture.js";
 import { CAPTURE_FN, type Extraction, MAX_TEXT_BYTES, PENDING_TTL_MS } from "../src/contract.js";
 import { writePending } from "../src/pending.js";
-import { MENU, MENU_PAGE, MENUS, onAction, onAlarm, onMenuClick, onMessage, type WorkerApi } from "../src/worker.js";
+import { ICONS, iconUpdater, MENU, MENU_PAGE, MENUS, onAction, onAlarm, onMenuClick, onMessage, type WorkerApi } from "../src/worker.js";
 import { FakeArea } from "./fake-chrome.js";
 
 // R15 at the worker's own boundary: a refused message opens no panel and stores nothing; an
@@ -193,5 +193,80 @@ describe("the time limit", () => {
     w.session.getKeys = () => Promise.reject(new Error("storage busy"));
     await onAlarm(w.api, { name: "pending:x" }, now);
     expect(w.alarm).toHaveBeenCalledWith("pending:x", { when: now + 60_000 });
+  });
+});
+
+describe("the toolbar icon", () => {
+  /** The worker's action, recording each look it sets, and a token store's answer the test gives. */
+  function toolbar() {
+    const looks: string[] = [];
+    const icon = vi.fn(async (d: { path: Record<number, string> }) => void looks.push(`icon ${d.path[16]}`));
+    const title = vi.fn(async (d: { title: string }) => void looks.push(`title ${d.title}`));
+    return { api: { action: { setIcon: icon, setTitle: title } }, looks, icon, title };
+  }
+  /** A read of the store the test answers when it chooses. */
+  function held() {
+    const reads: ((kept: boolean) => void)[] = [];
+    const kept = () => new Promise<boolean>((r) => reads.push(r));
+    return { kept, reads };
+  }
+
+  it("is in colour while a token is kept, grey without one, its title saying which", async () => {
+    let kept = true;
+    const t = toolbar();
+    const show = iconUpdater(t.api, async () => kept);
+    await show();
+    kept = false;
+    await show();
+    expect(t.looks).toEqual([
+      "icon icons/on-16.png",
+      "title Docsworth (connected)",
+      "icon icons/off-16.png",
+      "title Docsworth (not connected)",
+    ]);
+    expect(t.icon).toHaveBeenNthCalledWith(1, { path: ICONS.on.path });
+    expect(t.icon).toHaveBeenNthCalledWith(2, { path: ICONS.off.path });
+  });
+
+  it("takes one update at a time, each reading the store in its turn: the last says what's kept now", async () => {
+    const t = toolbar();
+    const h = held();
+    const show = iconUpdater(t.api, h.kept);
+    const first = show(); // a token is kept when this reads...
+    const second = show(); // ...and forgotten before this one does
+    await vi.waitFor(() => expect(h.reads).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.reads).toHaveLength(1); // the second hasn't read yet: it waits for the first
+    h.reads[0]!(true);
+    await first;
+    await vi.waitFor(() => expect(h.reads).toHaveLength(2));
+    h.reads[1]!(false);
+    await second;
+    expect(t.looks.at(-2)).toBe("icon icons/off-16.png");
+    expect(t.looks.at(-1)).toBe("title Docsworth (not connected)");
+  });
+
+  it("leaves the icon as it was when the store can't be read, and the next update still runs", async () => {
+    const t = toolbar();
+    let fail = true;
+    const show = iconUpdater(t.api, async () => {
+      if (fail) throw new Error("the store is closing");
+      return true;
+    });
+    await expect(show()).resolves.toBeUndefined();
+    expect(t.looks).toEqual([]);
+    fail = false;
+    await show();
+    expect(t.looks).toEqual(["icon icons/on-16.png", "title Docsworth (connected)"]);
+  });
+
+  it("keeps the title as it was when Chrome refuses the icon, so the title never says what the icon doesn't", async () => {
+    const t = toolbar();
+    t.icon.mockRejectedValueOnce(new Error("Could not load action icon 'icons/on-16.png'."));
+    const show = iconUpdater(t.api, async () => true);
+    await show();
+    expect(t.title).not.toHaveBeenCalled();
+    await show();
+    expect(t.looks).toEqual(["icon icons/on-16.png", "title Docsworth (connected)"]);
   });
 });

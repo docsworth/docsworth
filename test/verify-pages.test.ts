@@ -1,12 +1,13 @@
-import { spawnSync } from "node:child_process";
-import { linkSync, rmSync, symlinkSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, linkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { adoptRepo } from "../src/core/adopt.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { KnowledgeService } from "../src/core/service.js";
+import { OUTSIDE } from "../src/core/store.js";
 import { verifyPages } from "../src/core/verify-pages.js";
-import { fixedIdentity, NOW } from "./helpers.js";
+import { DEFAULT_CONFIG, fixedIdentity, NOW } from "./helpers.js";
 import { repoFixtures } from "./repo-fixture.js";
 
 // `docsworth verify <path…>` (R6): a draft or canonical page becomes canonical, verified today.
@@ -167,7 +168,8 @@ describe("the CLI: adopt, then verify", { timeout: 120_000 }, () => {
         "config     frontmatter.extra_fields gains sidebar_position",
         "",
         "Adopted 2 pages (2 unchanged, 1 left); 1 link rewritten, 1 left.",
-        `Nothing is committed. Review the diff, run \`docsworth lint ${root}\`, and open a pull request: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`,
+        // The fixture is a folder outside git: nothing to commit, and no pull request to open from it.
+        `Nothing to commit: the folder isn't in git. Run \`docsworth lint ${root}\`: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`,
         "",
       ].join("\n"),
     );
@@ -175,7 +177,7 @@ describe("the CLI: adopt, then verify", { timeout: 120_000 }, () => {
 
     const verified = cli("verify", join(root, "knowledge/guides"), join(root, "knowledge/ops/deploy.md"), "--dir", root);
     expect(verified.code).toBe(0);
-    expect(verified.out).toBe("\nVerified 2 pages (0 already verified today, 0 left).\nNothing is committed: open a pull request, which the owning team reviews.\n");
+    expect(verified.out).toBe("\nVerified 2 pages (0 already verified today, 0 left).\nNothing to commit: the folder isn't in git, so the change is in its files now.\n");
     expect(read("knowledge/guides/setup.md")).toMatch(/status: canonical\nowner_team: platform\nlast_verified: 2026-11-02\n/);
 
     // A value a page holds is printed with its control characters escaped.
@@ -197,12 +199,14 @@ describe("the CLI: adopt, then verify", { timeout: 120_000 }, () => {
     expect(refused.err).toBe(`docsworth: ${join(root, ".knowledge")} is outside the knowledge root (knowledge); verify changes only pages there\n`);
   });
 
-  it("tells a git repository with no remote to commit, and one with a remote to open a pull request", () => {
-    const { root } = fixture({ "knowledge/a.md": fm("a", "draft", "2026-01-01"), "knowledge/b.md": fm("b", "draft", "2026-01-01"), "knowledge/c.md": "# C\n" });
+  it("tells a folder outside git there's nothing to commit, a git repository with no remote to commit, and one with a remote to open a pull request", () => {
+    const { root } = fixture({ "knowledge/a.md": fm("a", "draft", "2026-01-01"), "knowledge/b.md": fm("b", "draft", "2026-01-01"), "knowledge/c.md": "# C\n", "knowledge/d.md": fm("d", "draft", "2026-01-01") });
     const cli = (...args: string[]) => spawnSync("npx", ["tsx", "src/cli.ts", "--as-of", "2026-11-02", ...args], { encoding: "utf8" }).stdout;
     const git = (...args: string[]) => expect(spawnSync("git", ["-C", root, ...args]).status).toBe(0);
     const pr = "Nothing is committed: open a pull request, which the owning team reviews.";
     const commit = "Nothing is committed: this repository has no remote, so review the diff and commit it.";
+    // Local mode's folder needn't be in git: there's no pull request to open from it.
+    expect(cli("verify", join(root, "knowledge/d.md"), "--dir", root)).toBe("\nVerified 1 page (0 already verified today, 0 left).\nNothing to commit: the folder isn't in git, so the change is in its files now.\n");
     git("init", "-q");
 
     expect(cli("verify", join(root, "knowledge/a.md"), "--dir", root)).toBe(`\nVerified 1 page (0 already verified today, 0 left).\n${commit}\n`);
@@ -216,5 +220,87 @@ describe("the CLI: adopt, then verify", { timeout: 120_000 }, () => {
     expect(cli("adopt", root).trimEnd().split("\n").at(-1)).toBe(
       `Nothing is committed. Review the diff, run \`docsworth lint ${root}\`, and open a pull request: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`,
     );
+  });
+});
+
+describe("the CLI's writes in local mode: under the folder's lock, and in its history as the person", { timeout: 120_000 }, () => {
+  const run = (env: NodeJS.ProcessEnv, ...args: string[]) => {
+    const r = spawnSync("npx", ["tsx", "src/cli.ts", "--as-of", "2026-11-02", ...args], { encoding: "utf8", env: { ...process.env, ...env } });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+  /** Pat's own local.yaml, which names the person (local mode's identity). */
+  const asPat = () => {
+    const cfg = tempDir();
+    writeAll(cfg, { "docsworth/local.yaml": "name: Pat\n" });
+    return { XDG_CONFIG_HOME: cfg };
+  };
+
+  it("refuses verify and adopt while another write holds the lock, and writes nothing; a dry run still reads", () => {
+    const { root } = fixture({ "knowledge/a.md": fm("a", "draft", "2026-01-01"), "knowledge/b.md": "# B\n" });
+    // Held from another computer: refused at once, as serve's writes are.
+    writeFileSync(join(root, ".knowledge", "write.lock"), JSON.stringify({ pid: 1, host: "elsewhere.example", at: "2026-12-13T00:00:00Z", token: "t" }));
+    const before = snapshot(root);
+    const held = `docsworth: this folder's lock is held from another computer (elsewhere.example, pid 1); try again, or run \`docsworth unlock ${root} --force\` if nothing there is writing\n`;
+    expect(run(asPat(), "verify", join(root, "knowledge/a.md"), "--dir", root)).toEqual({ code: 2, out: "", err: held });
+    expect(run(asPat(), "adopt", root, "--team", "docs")).toEqual({ code: 2, out: "", err: held });
+    expect(snapshot(root)).toEqual(before);
+    // Reading takes no lock.
+    expect(run(asPat(), "verify", join(root, "knowledge/a.md"), "--dir", root, "--dry-run").out).toBe("\nWould verify 1 page (0 already verified today, 0 left).\nDry run: nothing written.\n");
+    expect(run(asPat(), "adopt", root, "--dry-run").out.trimEnd().split("\n").at(-1)).toBe("Dry run: nothing written.");
+    expect(snapshot(root)).toEqual(before);
+
+    // A folder the command refuses is refused first: nothing in it locked, snapshotted or written.
+    const parent = tempDir();
+    writeAll(parent, { "shared/config.yaml": DEFAULT_CONFIG });
+    const out = fixture({ "knowledge/a.md": fm("a", "draft", "2026-01-01") }, { root: join(parent, "repo"), config: "unused" });
+    rmSync(join(out.root, ".knowledge/config.yaml"));
+    symlinkSync(join(parent, "shared/config.yaml"), join(out.root, ".knowledge/config.yaml"));
+    const kept = snapshot(out.root);
+    const outside = (verb: string) => new RegExp(`^docsworth: \\.knowledge/config\\.yaml leads outside the repo \\(to .*shared/config\\.yaml\\); ${verb} writes only inside it\\n$`);
+    expect(run(asPat(), "verify", join(out.root, "knowledge/a.md"), "--dir", out.root)).toMatchObject({ code: 2, out: "", err: expect.stringMatching(outside("verify")) });
+    expect(run(asPat(), "adopt", out.root)).toMatchObject({ code: 2, out: "", err: expect.stringMatching(outside("adopt")) });
+    expect(snapshot(out.root)).toEqual(kept);
+    expect(existsSync(join(out.root, ".knowledge", "git"))).toBe(false);
+
+    // In GitHub mode the folder is a checkout that serve never writes: no lock is read.
+    writeAll(root, { ".knowledge/config.yaml": "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n  repo: acme/kb\n" });
+    expect(run(asPat(), "verify", join(root, "knowledge/a.md"), "--dir", root).code).toBe(0);
+  });
+
+  it("says why a history snapshot was skipped with what it quotes escaped, and writes the page anyway", () => {
+    const { root, read } = fixture({ "knowledge/a.md": fm("a", "draft", "2026-01-01"), "knowledge/b.md": "# B\n" });
+    expect(run(asPat(), "adopt", root, "--team", "docs").code).toBe(0);
+    // A ref the store didn't make, named to clear the screen: the snapshot refuses it, naming it.
+    const ref = `x${String.fromCharCode(0x1b)}[2J`;
+    writeFileSync(join(root, ".knowledge", "git", "refs", "heads", ref), "0".repeat(40) + "\n");
+    const r = run(asPat(), "verify", join(root, "knowledge/a.md"), "--dir", root);
+    const why = "`.knowledge/git/refs/heads/x\\x1b[2J` isn't a ref Docsworth made: remove it";
+    expect(r).toEqual({ code: 0, out: "\nVerified 1 page (0 already verified today, 0 left).\nNothing to commit: the folder isn't in git, so the change is in its files now.\n", err: `docsworth: history snapshot before the write skipped: ${why}\ndocsworth: history snapshot of the write skipped: ${why}\n` });
+    expect(read("knowledge/a.md")).toContain("status: canonical\n");
+  });
+
+  it("records each change in the folder's history as the person, and an edit by hand before it as outside", () => {
+    const { root, read } = fixture({ "knowledge/a.md": fm("a", "canonical", "2026-01-01"), "knowledge/b.md": "# B\n" });
+    const store = (...args: string[]) => execFileSync("git", ["-C", root, `--git-dir=${join(root, ".knowledge", "git")}`, ...args], { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
+    const authors = () => (existsSync(join(root, ".knowledge", "git")) ? store("log", "--format=%an", "main").trim().split("\n") : []);
+    const env = asPat();
+
+    expect(run(env, "adopt", root, "--team", "docs").code).toBe(0);
+    // The folder as it was, then adopt's change, as Pat's.
+    expect(authors()).toEqual(["Pat", OUTSIDE]);
+    expect(store("show", "main:knowledge/b.md")).toBe(read("knowledge/b.md"));
+
+    writeAll(root, { "knowledge/b.md": read("knowledge/b.md").replace("# B\n", "# B\n\nEdited by hand.\n") });
+    expect(run(env, "verify", join(root, "knowledge/b.md"), "--dir", root).code).toBe(0);
+    expect(authors()).toEqual(["Pat", OUTSIDE, "Pat", OUTSIDE]);
+    expect(store("show", "main:knowledge/b.md")).toMatch(/status: canonical\n[^]*Edited by hand\.\n$/);
+    // A run that changes nothing adds nothing.
+    expect(run(env, "verify", join(root, "knowledge/b.md"), "--dir", root).code).toBe(0);
+    expect(authors()).toEqual(["Pat", OUTSIDE, "Pat", OUTSIDE]);
+
+    // A local.yaml that doesn't read names no one, and stops no verify: it never needed a team.
+    writeAll(env.XDG_CONFIG_HOME, { "docsworth/local.yaml": "name: Pat\nname: Sam\n" });
+    expect(run(env, "verify", join(root, "knowledge/a.md"), "--dir", root).code).toBe(0);
+    expect(authors()).toEqual(["the local person", "Pat", OUTSIDE, "Pat", OUTSIDE]);
   });
 });

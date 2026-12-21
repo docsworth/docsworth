@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { GitHubError } from "../github.js";
+import { NoAccess } from "../errors.js";
 import { IdentityError } from "../identity.js";
 import type { Identity } from "../acl.js";
 import { toolRefusal } from "../policy.js";
@@ -9,7 +10,7 @@ import { PAGE_TYPES, STATUSES } from "../schema.js";
 import { WRITE_TOOLS } from "../tool-registry.js";
 import { type KnowledgeService, ToolError } from "../service.js";
 import { PACKAGE_VERSION } from "../version.js";
-import { INSTRUCTIONS, polishPrompt, readDescription, searchDescription } from "./text.js";
+import { INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, polishPrompt, readDescription, searchDescription } from "./text.js";
 
 const idArg = z.string().min(1).describe("Stable page id, e.g. `rb-deploy-prod`");
 
@@ -21,6 +22,7 @@ function fail(err: unknown): CallToolResult {
   let code = "internal";
   let message = "internal error";
   if (err instanceof ToolError) [code, message] = [err.code, err.message];
+  else if (err instanceof NoAccess) [code, message] = ["forbidden", err.message];
   else if (err instanceof IdentityError) [code, message] = ["unavailable", err.message];
   else if (err instanceof GitHubError) [code, message] = ["upstream", err.message];
   else process.stderr.write(`docsworth: ${(err as Error)?.stack ?? String(err)}\n`);
@@ -54,7 +56,12 @@ export function createMcpServer(
     proCommands?: readonly string[];
   } = {},
 ): McpServer {
-  const server = new McpServer({ name: "docsworth", version: PACKAGE_VERSION }, { instructions: INSTRUCTIONS });
+  // Where the service is reached: in local mode, verify is a person's (the web app's), never an agent's.
+  service.surface = opts.surface ?? "stdio";
+  // In local mode the write tools say where a write lands (the folder) and who verifies (a person).
+  const local = service.localMode();
+  const writeText = <T extends { title: string; description: string }>(tool: keyof typeof LOCAL_WRITE_TOOLS, github: T): T => (local ? { ...github, ...LOCAL_WRITE_TOOLS[tool] } : github);
+  const server = new McpServer({ name: "docsworth", version: PACKAGE_VERSION }, { instructions: local ? LOCAL_INSTRUCTIONS : INSTRUCTIONS });
   const writeMeta = service.policy().require_human_approval ? { _meta: { [REQUIRES_USER_INTERACTION]: true } } : {};
   const registered = new Map<string, ReturnType<McpServer["registerTool"]>>();
   // Every tool is registered; the ones the policy refuses this identity are disabled, and
@@ -153,10 +160,10 @@ export function createMcpServer(
 
   registered.set("propose_edit", server.registerTool(
     "propose_edit",
-    {
+    writeText("propose_edit", {
       title: "Propose an edit (opens a PR)",
       description:
-        "Propose a change to a page by opening a pull request against the knowledge repo for the owning team to review. Never writes to the default branch. Give one of: `edits` (exact old→new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`; every other byte of the frontmatter is kept. id, owner_team, acl and last_verified cannot be changed here. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it. To rename or move the page, give `move_to`; to add images or PDFs, `attachments`; to add the change to an open PR you opened for this page, its `pr_number`.",
+        "Propose a change to a page by opening a pull request against the knowledge repo for the owning team to review. Never writes to the default branch. Give one of: `edits` (exact old→new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`; every other byte of the frontmatter is kept. id, owner_team, acl and last_verified cannot be changed here, and a page that isn't canonical can't be made canonical: only `verify`, by a member of its owning team, does that. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it. To rename or move the page, give `move_to`; to add images or PDFs, `attachments`; to add the change to an open PR you opened for this page, its `pr_number`.",
       inputSchema: {
         id: idArg,
         edits: z
@@ -204,29 +211,32 @@ export function createMcpServer(
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       ...writeMeta,
-    },
+    }),
     (args) => after(run(() => service.proposeEdit(args))),
   ));
 
   registered.set("verify", server.registerTool(
     "verify",
-    {
-      title: "Verify a page (owner only, opens a PR)",
+    writeText("verify", {
+      title: "Verify a page (owner only)",
       description:
-        "For members of the page's owning team: confirm the page is still true, as it stands, by opening a PR that sets last_verified to today, and moves each of its `sources` (the files it describes in other repositories) to the commit its repository's default branch is at now. Nothing else on the page changes. Use it once someone on the team has checked the page against what it describes. If anything in it is wrong, use `propose_edit` instead (it can't set last_verified), and verify once that's merged. Anyone else is refused: `read` and `stale` name the team to ask.",
-      inputSchema: { id: idArg },
+        "For members of the page's owning team: confirm the page is still true, as it stands. For a canonical page it records the verification at once, with no PR, on the `docsworth/verifications` branch (never the default branch): who, today's date and the default branch's commit. The page's review date is renewed from then on, and `recorded` links the record. For a draft it opens a PR that makes it canonical and sets last_verified to today, so agents can cite it once that PR is merged; it looks first for a verify PR open on the page, and where it finds one it opens no other and names that one; a deprecated page is refused. Either way it moves each of the page's `sources` (the files it describes in other repositories) to the commit its repository's default branch is at now, and says whether each file changed since. Nothing else on the page changes. Use it once someone on the team has checked the page against what it describes. If anything in it is wrong, use `propose_edit` instead (it can't set last_verified), and verify once that's merged. Anyone else is refused: `read` and `stale` name the team to ask.",
+      inputSchema: {
+        id: idArg,
+        version: z.string().regex(/^[0-9a-f]{40}$/).optional().describe("The page's version as you read it (`ui_page`'s `version`). Local mode needs it, and refuses another. On GitHub a draft's verify refuses a file that isn't it, the server's checkout when it isn't given"),
+      },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       ...writeMeta,
-    },
+    }),
     (args) => after(run(() => service.verify(args))),
   ));
 
   registered.set("draft_page", server.registerTool(
     "draft_page",
-    {
+    writeText("draft_page", {
       title: "Draft a new page (opens a PR)",
       description:
-        "Create a new knowledge page as a draft pull request for its owning team to review. Never writes to the default branch. The page is `status: draft`, so it can't be cited until its owners make it canonical. The server picks its id and file name from the title. CODEOWNERS must assign `owner_team` where it lands: the type's directory (runbooks/, services/, guides/, policies/) or `dir`, or, where CODEOWNERS routes that directory by file name (`runbooks/payments-*`), a name starting `<owner_team>-`, which the server tries when the plain name is another team's.",
+        "Create a new knowledge page as a draft pull request for its owning team to review. Never writes to the default branch. The page is `status: draft`, so it can't be cited until, once merged, a member of its owning team verifies it and that verify PR is merged, which makes it canonical. With `verified: true`, from a member of the owning team who has read the whole body as sent and said it's true, the page is opened `status: canonical` instead, in a PR titled `New page:` that says so: merging it makes the page citable at once. To put several pages for one team and audience in one PR, give each after the first the `pr_number` the first returned: the page is added to that PR, which must be your own open draft PR of pages with the same `owner_team`, `acl` and `verified` (at most 20 files in a PR). The server picks its id and file name from the title: its whole words, up to 40 characters, numbered `-2`, `-3` when a page or an open draft has the name, so lead the title with the words that name the page. CODEOWNERS must assign `owner_team` where it lands: the type's directory (runbooks/, services/, guides/, policies/) or `dir`, or, where CODEOWNERS routes that directory by file name (`runbooks/payments-*`), a name starting `<owner_team>-`, which the server tries when the plain name is another team's.",
       inputSchema: {
         type: z.enum(["runbook", "service", "guide", "policy"]).describe("The page type; ADRs are written by hand"),
         title: z.string().min(1).describe("One line"),
@@ -237,11 +247,16 @@ export function createMcpServer(
         body: z.string().min(1).describe("The page's markdown, after the frontmatter"),
         source_url: z.string().optional().describe("Where the content came from (an http or https URL)"),
         reason: z.string().min(1).describe("Why this page is needed; goes in the PR description"),
-        draft: z.boolean().optional().describe("Open as a draft PR (the default)"),
+        draft: z.boolean().optional().describe("Open as a draft PR (the default). Not with `pr_number`"),
+        verified: z
+          .boolean()
+          .optional()
+          .describe("Only when the user is on `owner_team`, has read the whole body as you send it, and said it's true: the page opens canonical, so merging its PR makes it citable. Refused for anyone else, and in a folder with no GitHub repository"),
+        pr_number: z.number().int().min(1).max(1e9).optional().describe("Add the page to this open draft PR of yours (the `pr_number` an earlier `draft_page` returned), whose pages have the same `owner_team`, `acl` and `verified`"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       ...writeMeta,
-    },
+    }),
     (args) => after(run(() => service.draftPage(args))),
   ));
 
@@ -250,7 +265,7 @@ export function createMcpServer(
     {
       title: "Check a Docsworth pull request",
       description:
-        "Check a pull request that `propose_edit`, `verify` or `draft_page` opened: whether it's open, merged or closed, its reviews, and the page it touches. Use it to follow up on a proposal before acting on it: before `verify` after an edit, or before proposing the same change again. A PR without a Docsworth PR's shape (its branch, base and files), or one touching a page you can't see, is reported as not found, the same as a number with no PR. The shape isn't proof of who opened it: check the number your own write returned.",
+        "Check a pull request that `propose_edit`, `verify` or `draft_page` opened: whether it's open, merged or closed, its reviews, and the page it touches. Use it to follow up on a proposal before acting on it: before `verify` after an edit, or before proposing the same change again. A PR without a Docsworth PR's shape (its branch, base and files), or one touching a page you can't see, is reported as not found, the same as a number with no PR. The shape isn't proof of who opened it: check the number your own write returned. An open verify PR is `outdated` when merging it now would make citable text its verifier didn't read (the page changed on the default branch since it opened, or the PR did): it should be closed, and the page verified again.",
       inputSchema: { pr_number: z.number().int().min(1).max(1e9).describe("The `pr_number` that `propose_edit`, `verify` or `draft_page` returned") },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -269,10 +284,11 @@ export function createMcpServer(
       "ui_overview",
       {
         title: "Overview",
-        description: "For the Docsworth web app: counts of the caller's visible pages, by team, with what is due soon and what is stale.",
+        description: "For the Docsworth web app: counts of the caller's visible pages, by team, with what is due soon, what is stale, what changed recently, and the drafts the caller's teams own.",
         inputSchema: {
           list_limit: z.number().int().min(1).max(1000).optional().describe("At most this many of each list: the most pressing first"),
           recent_all: z.boolean().optional().describe("Recently changed pages of every audience, not only internal ones"),
+          drafts_all: z.boolean().optional().describe("The drafts the caller's teams own of every audience, not only internal ones"),
         },
         annotations: view,
       },
@@ -433,6 +449,24 @@ export function createMcpServer(
           service.uiAttachment(args).then((v) => ({ ...ok(v), content: [{ type: "text" as const, text: JSON.stringify({ ...v, data: `<${v.size} bytes of base64 in structuredContent>` }) }] }), fail),
         ),
     ));
+    // Local mode alone (the registry's `local`): GitHub mode's tools are as they were.
+    if (local)
+      registered.set("ui_discard", server.registerTool(
+        "ui_discard",
+        {
+          title: "Discard a waiting change (owner only)",
+          description:
+            "For the Docsworth web app, in local mode: for members of the page's owning team, discard the change waiting on a page, so its verified version (`ui_page`'s `verified`) is the page again. Only at the versions shown: `version` is `ui_page`'s, `verified_version` its `verified.version`. Files the change attached stay.",
+          inputSchema: {
+            id: idArg,
+            version: z.string().regex(/^[0-9a-f]{40}$/).describe("The page's version as you read it (`ui_page`'s `version`)"),
+            verified_version: z.string().regex(/^[0-9a-f]{40}$/).describe("Its verified version's, as you read it (`ui_page`'s `verified.version`)"),
+          },
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+          ...writeMeta,
+        },
+        (args) => after(run(() => service.discard(args))),
+      ));
     registered.set("ui_pr_page", server.registerTool(
       "ui_pr_page",
       {
@@ -454,7 +488,7 @@ export function createMcpServer(
       description: "Restructure and tighten a page, keeping its code, links, numbers and negations, and open a PR for its owners",
       argsSchema: { id: idArg },
     },
-    ({ id }) => ({ messages: [{ role: "user", content: { type: "text", text: polishPrompt(id) } }] }),
+    ({ id }) => ({ messages: [{ role: "user", content: { type: "text", text: polishPrompt(id, local) } }] }),
   );
 
   // The first list, before any client can ask for it. Registered tools start enabled.

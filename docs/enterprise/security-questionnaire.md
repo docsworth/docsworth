@@ -143,14 +143,17 @@ customer's.
 Page text is returned only in `content` and `snippet` fields, and the tool descriptions
 and server instructions tell the agent it's data. Docsworth's own write path is limited to opening a pull request, which a human on the
 owning team must approve, after a taint check that blocks copying team-only content into
-a broader page. The agent around it may have other tools (a shell, a browser, other MCP
+a broader page; or to recording an owner's verification of a page, which changes no page's
+text, on a branch of its own. The agent around it may have other tools (a shell, a browser, other MCP
 servers), and a server can't stop a model from following text it reads. So pages should
 be reviewed like code before they merge, and the agent's other tools governed by the
 client's own permissions.
 
 **Can an agent change our documentation?** [both]
 Only by opening a pull request from a `docsworth/` branch. Docsworth never writes to a default
-branch. Merging is a person's decision, routed by CODEOWNERS to the owning team once
+branch. A page's owner can renew its review date without a PR, as a verification record on the
+`docsworth/verifications` branch; that changes no page's text (the security model's
+"Verification records" says what a record can and can't do). Merging is a person's decision, routed by CODEOWNERS to the owning team once
 branch protection requires code-owner review. A `polish` PR is additionally checked by
 the server to keep every command, number, link and negation. That check is structural,
 so the owners still read the diff.

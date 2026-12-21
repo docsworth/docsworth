@@ -1,7 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ import { adoptRepo } from "../src/core/adopt.js";
 import type { FetchLike } from "../src/core/github.js";
 import { checkGithubOrg, githubApiFor, githubRemote, InitError, initRepo, missingOrgMessage } from "../src/core/init.js";
 import { lintRepo } from "../src/core/lint.js";
+import { localIdentity } from "../src/core/local-identity.js";
 import { loadRepo } from "../src/core/repo.js";
 import { NOW } from "./helpers.js";
 
@@ -242,9 +243,72 @@ describe("docsworth init: the GitHub org and repo from the origin remote", () =>
     const root = withOrigin("https://ci-bot:s3cret-token@gitlab.example.com/acme/kb.git");
     expect(githubRemote(root)).toBeNull();
     expect(missingOrgMessage(root)).toBe(
-      "the origin remote (https://gitlab.example.com/acme/kb.git) isn't a GitHub repo, or an SSH alias for one, that init can read; pass --org <org>, and --repo <owner/name> for GitHub mode",
+      "the origin remote (https://gitlab.example.com/acme/kb.git) isn't a GitHub repo, or an SSH alias for one, that init can read; pass --org <org>, and --repo <owner/name> for GitHub mode, or --local, where a team is a label Docsworth keeps itself",
     );
-    expect(missingOrgMessage(fresh())).toBe("no GitHub remote found; pass --org <org>, and --repo <owner/name> for GitHub mode");
+    expect(missingOrgMessage(fresh())).toBe(
+      "no GitHub remote found; pass --org <org>, and --repo <owner/name> for GitHub mode, or --local, where a team is a label Docsworth keeps itself",
+    );
+  });
+
+  it("starts a folder with no remote in local mode, with no org to name: the quickstart from `git init`", () => {
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GITHUB_TOKEN: "", GH_TOKEN: "", DOCSWORTH_GITHUB_API_URL: "" };
+    const cli = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], { env, encoding: "utf8" });
+    const root = fresh();
+    execFileSync("git", ["init", "-q", root]);
+    // Without --local, init still asks which org, and now says --local is the other way in.
+    const github = cli("init", root, "--team", "platform");
+    expect(github.status).toBe(2);
+    expect(github.stderr).toBe(`docsworth: ${missingOrgMessage(root)}\n`);
+    expect(existsSync(join(root, ".knowledge"))).toBe(false);
+    // With it, the org is a label, `local`, as a team is: nothing on GitHub is named.
+    const local = cli("init", root, "--team", "platform", "--local");
+    expect([local.status, local.stderr]).toEqual([0, ""]);
+    expect(parseYaml(readFileSync(join(root, ".knowledge/config.yaml"), "utf8")).github).toEqual({ org: "local" });
+    expect(readFileSync(join(root, "CODEOWNERS"), "utf8")).toContain("\n/knowledge/ @local/platform\n");
+    const lint = cli("lint", root);
+    expect([lint.status, lint.stdout.trim()]).toEqual([0, "3 pages, 0 errors, 0 warnings"]);
+    // --org still names the label when given, and a remote's owner still does without it.
+    const named = fresh();
+    execFileSync("git", ["init", "-q", named]);
+    expect(cli("init", named, "--team", "platform", "--local", "--org", "acme").status).toBe(0);
+    expect(parseYaml(readFileSync(join(named, ".knowledge/config.yaml"), "utf8")).github).toEqual({ org: "acme" });
+  });
+
+  it("in local mode, prints the local.yaml lines that put you on the team, which the web app's verify needs", () => {
+    // Teams come only from the person's own local.yaml, so a first edit in the web app made the page
+    // a draft that its author then couldn't verify, with nothing saying what to write where.
+    const config = fresh();
+    const env = { ...process.env, XDG_CONFIG_HOME: config, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GITHUB_TOKEN: "", GH_TOKEN: "", DOCSWORTH_GITHUB_API_URL: "" };
+    const cli = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], { env, encoding: "utf8" });
+    const root = fresh();
+    const file = join(config, "docsworth", "local.yaml");
+    const lines = `repos:\n  - path: ${realpathSync(root)}\n    teams:\n      - platform\n`;
+    const hint =
+      `\nTo verify its pages in the web app, you need to be on platform here. In local mode your teams come from your own local.yaml, never from the folder: add this to ${file} ` +
+      "(if it lists repos already, add the entry to them), or verify from a terminal with `docsworth verify`.\n\n" +
+      lines;
+    const first = cli("init", root, "--team", "platform", "--local");
+    expect([first.status, first.stderr]).toEqual([0, ""]);
+    expect(first.stdout.endsWith(`then install the Claude Code plugin (see README).\n${hint}`)).toBe(true);
+    // The lines are what the reader takes: written as printed, they put the person on the team.
+    mkdirSync(join(config, "docsworth"));
+    writeFileSync(file, lines);
+    expect([...localIdentity(root, env).teams]).toEqual(["platform"]);
+    const again = cli("init", root, "--team", "platform", "--local");
+    expect([again.status, again.stdout.includes("local.yaml")]).toEqual([0, false]);
+    // Another team here still gets the lines for the one init names.
+    const other = fresh();
+    writeFileSync(file, `repos:\n  - path: ${other}\n    teams: [platform]\n  - path: ${root}\n    teams: [payments]\n`);
+    expect(cli("init", root, "--team", "platform", "--local").stdout.endsWith(hint)).toBe(true);
+    // A file that doesn't read is serve's to name; init still finishes, and says what to add.
+    writeFileSync(file, "name: Luke\nname: Twice\n");
+    const broken = cli("init", root, "--team", "platform", "--local");
+    expect([broken.status, broken.stdout.endsWith(hint)]).toEqual([0, true]);
+    // GitHub mode's teams are GitHub's: no lines.
+    const github = fresh();
+    const githubRun = cli("init", github, "--team", "platform", "--org", "acme", "--repo", "acme/kb");
+    expect([githubRun.status, parseYaml(readFileSync(join(github, ".knowledge/config.yaml"), "utf8")).github]).toEqual([0, { org: "acme", repo: "acme/kb" }]);
+    expect(githubRun.stdout).not.toContain("local.yaml");
   });
 
   it("follows an SSH alias to github.com, as ssh's own config resolves it", () => {

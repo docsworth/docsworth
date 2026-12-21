@@ -1,9 +1,10 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent, TargetedMouseEvent } from "preact";
 import { downloadAttachment, drawAttachments, type LoadAttachment } from "../attachments.js";
+import { appPath, stripBase } from "../base.js";
 import { hashTarget, type Target, titleLine } from "../headings.js";
 import { renderMarkdown } from "../markdown.js";
-import { type AnyPage, isMirror, type ReadResponse, type SearchResponse } from "../types.js";
+import { type AnyPage, isMirror, type SearchResponse, type UiReadResponse } from "../types.js";
 import { Link, type Navigate, PageMeta } from "./basics.js";
 
 /**
@@ -170,7 +171,7 @@ function addTools(root: HTMLElement, sectionEdit: ((id: string) => string | null
     if (!href) continue;
     const a = document.createElement("a");
     a.className = "dw-section-edit";
-    a.href = href;
+    a.href = appPath(href);
     a.setAttribute("aria-label", "Edit this section");
     a.title = "Edit this section";
     h.append(a);
@@ -265,7 +266,9 @@ export function Prose(props: {
     const a = (e.target as Element | null)?.closest?.("a");
     const href = a?.getAttribute("href");
     if (!href || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    if (href.startsWith("/p/")) {
+    // A page's link is under the app's base (`/r/<name>/p/…` on the login service): routed here,
+    // as at the root, rather than loading the app again.
+    if (stripBase(href).startsWith("/p/")) {
       e.preventDefault();
       navigate(href);
     } else if (href.startsWith("#")) {
@@ -281,36 +284,6 @@ export function Prose(props: {
 }
 
 const NO_IDS: ReadonlyMap<string, string> = new Map();
-
-/** Where a page's file is, and when it's reviewed: what a person checks before changing it. */
-export function PageDetails({ page, repo }: { page: Pick<ReadResponse, "path" | "review_every" | "due">; repo: string | null }) {
-  const encode = (p: string) => p.split("/").map(encodeURIComponent).join("/");
-  return (
-    <dl class="dw-details">
-      <div>
-        <dt>File</dt>
-        <dd>
-          <code>{page.path}</code>
-          {repo && (
-            <>
-              {" · "}
-              <a href={`https://github.com/${encode(repo)}/blob/HEAD/${encode(page.path)}`} target="_blank" rel="noopener noreferrer">
-                on GitHub
-              </a>
-            </>
-          )}
-        </dd>
-      </div>
-      <div>
-        <dt>Review</dt>
-        <dd>
-          every {page.review_every}
-          {page.due ? `, next due ${page.due}` : ""}
-        </dd>
-      </div>
-    </dl>
-  );
-}
 
 /**
  * A page as `read` returns it, rendered safely (markdown.ts). Links to other visible pages
@@ -332,11 +305,23 @@ export function PageView(props: {
   onRendered?: (root: HTMLElement) => void;
   /** Shown before the title (the web app's breadcrumbs). */
   above?: ComponentChildren;
+  /** Shown beside the title (the web app's page actions). */
+  tools?: ComponentChildren;
+  /**
+   * Shown under the page's status notice (the web app's Verify, on a draft). In a block of its own,
+   * in the same place whether a notice shows or not, so what it holds isn't remounted when the
+   * notice goes: a verify that makes the page canonical keeps its result.
+   */
+  statusAction?: ComponentChildren;
   /** The page's images and attachments (see Prose): a repo page's only. */
   knowledgeRoot?: string | null;
   loadAttachment?: LoadAttachment;
+  /** Local mode, a change waiting on the page: a host that can show the change says whether it does, and toggles it. */
+  changeShown?: boolean;
+  onToggleChange?: () => void;
 }) {
   const { page, pageIds, navigate, children, target } = props;
+  const waiting = !isMirror(page) && "verified" in page ? (page as UiReadResponse).verified : undefined;
   // Pages usually open with "# <title>", which the view already shows above the meta. Its
   // heading still counts toward the ids after it, as in Docusaurus.
   const line = titleLine(page.content, page.title);
@@ -345,7 +330,14 @@ export function PageView(props: {
   return (
     <article class="dw-page">
       {props.above}
-      <h1>{page.title}</h1>
+      {props.tools ? (
+        <div class="dw-title-row">
+          <h1>{page.title}</h1>
+          {props.tools}
+        </div>
+      ) : (
+        <h1>{page.title}</h1>
+      )}
       {isMirror(page) ? (
         <div class="dw-meta">
           <span class="dw-badge warn">mirrored</span>
@@ -360,7 +352,26 @@ export function PageView(props: {
       ) : (
         <PageMeta page={page} navigate={navigate} />
       )}
-      {page.gate_reason && <div class="dw-note">Agents won't cite this page: {page.gate_reason}.</div>}
+      {waiting ? (
+        // The file is a draft, which agents don't cite; what they cite is the verified version, if they cite any.
+        <div class="dw-note dw-waiting" role="status">
+          Changed since it was verified on {waiting.last_verified}.{" "}
+          {waiting.citable
+            ? `Agents cite the verified version until someone on ${page.owner_team} verifies the change.`
+            : `Agents cite neither version until someone on ${page.owner_team} verifies the change (the verified one: ${waiting.gate_reason}).`}
+          {props.onToggleChange && (
+            <>
+              {" "}
+              <button type="button" class="secondary dw-small" aria-expanded={Boolean(props.changeShown)} onClick={props.onToggleChange}>
+                {props.changeShown ? "Hide the change" : "Show the change"}
+              </button>
+            </>
+          )}
+        </div>
+      ) : (
+        page.gate_reason && <div class="dw-note">Agents won't cite this page: {page.gate_reason}.</div>
+      )}
+      {props.statusAction && <div class="dw-status-action">{props.statusAction}</div>}
       {page.acl !== "internal" && <div class="dw-note">Docsworth shows this page only to the {page.acl} team.</div>}
       {children}
       {/* A mirrored page has no repo path: none of its relative links is an app route. */}

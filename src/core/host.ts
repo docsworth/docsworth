@@ -17,6 +17,15 @@
  * 6: Page gains `sources` and `sourcesProblem`, and KnowledgeService.verify moves each source's
  *    pin and reports where they went (`sources` in its result), each moved pin with whether
  *    its file changed (`change`).
+ * 7: IdentityProvider.fromEnv, resolveToken and sourcesClient take the knowledge repo's root,
+ *    whose git config may pin the GitHub account; pro passes it.
+ * 8: team mode. ProCommands.accessReview takes `serverAccount`, a team server's account to check;
+ *    GitHubClient gains listOrgTeams and getOrgMembership, and getRuleset's bypass actors carry
+ *    their actor_id. AuditEvent's kind gains "team" (each step of a personal token's life), and
+ *    AuditActor gains `token` (a personal token's id) and `via: "team"`.
+ * 9: team mode's people. KnowledgeService takes a person's TeamWrites (team mode's writes, as the
+ *    server's account), and ui_page_prs says of each PR whether it's the caller's (`yours`);
+ *    GitHubClient gains getUserByLogin and getUserById.
  */
 import type { AuditActor, AuditLog, AuditSink } from "./audit-log.js";
 import type { Config } from "./config.js";
@@ -25,7 +34,7 @@ import type { MirrorPage } from "./mirror-view.js";
 import type { Repo } from "./repo.js";
 import type { PageType } from "./schema.js";
 
-export const HOST_API = 6;
+export const HOST_API = 9;
 
 export { canSee, type Identity, visiblePages } from "./acl.js";
 export { type AuditActor, type AuditEvent, type AuditLog, type AuditSink, actorOf, resolveAuditDir, writeAll } from "./audit-log.js";
@@ -107,7 +116,7 @@ export interface ProCommands {
   benchRun(ctx: CommandContext, dir: string, opts: { questions?: string; out?: string; systems?: string; model: string; limit?: number; concurrency: number; label: string }): Promise<void>;
   benchScore(ctx: CommandContext, dir: string): Promise<void>;
   audit(ctx: CommandContext, dir: string, opts: { bench?: string; out: string; title: string }): Promise<void>;
-  accessReview(ctx: CommandContext, dir: string, opts: { members?: boolean; format: string }): Promise<void>;
+  accessReview(ctx: CommandContext, dir: string, opts: { members?: boolean; format: string; serverAccount?: string }): Promise<void>;
   usageReport(ctx: CommandContext, dir: string, opts: { since: string; auditDir?: string }): Promise<void>;
   /** The HTTP audit sink, if `audit_http` is configured (null if it isn't). */
   httpSinkFromRepo(root: string): Promise<AuditSink | null>;

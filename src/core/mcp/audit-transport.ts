@@ -9,6 +9,7 @@ import {
 import type { Identity } from "../acl.js";
 import { type AuditEvent, type AuditInput, type AuditLog, actorOf, AuditUnavailable, redactSecret } from "../audit-log.js";
 import { auditValue, FIELD_CHECKS, toolSpec, WRITE_TOOLS } from "../tool-registry.js";
+import { logToStderr } from "../printable.js";
 
 // Audit at the JSON-RPC boundary rather than in each tool handler, so calls the SDK
 // rejects before any handler runs (unknown tool, malformed arguments, disabled tool) are
@@ -61,7 +62,7 @@ function safeArgs(tool: string, raw: unknown, query: boolean, known: KnownValues
 }
 
 /** Page ids and PR links from a successful response. The service already filtered it by ACL. */
-function idsIn(tool: string, sc: Structured | undefined): Pick<AuditEvent, "returned" | "excluded" | "pr_url"> {
+function idsIn(tool: string, sc: Structured | undefined): Pick<AuditEvent, "returned" | "excluded" | "pr_url" | "applied_path" | "record_commit"> {
   return sc ? (toolSpec(tool)?.returned(sc) ?? {}) : {};
 }
 
@@ -94,11 +95,13 @@ export function auditTransport(
     includeQueries: boolean;
     log?: (msg: string) => void;
     initialActor?: AuditEvent["actor"];
+    /** The actor for an identity: in team mode the person's, with their token's id. */
+    actorOf?: (who: Identity) => NonNullable<AuditEvent["actor"]>;
     known?: () => KnownValues;
     snapshot?: () => NonNullable<AuditEvent["snapshot"]>;
   },
 ): Transport {
-  const log = opts.log ?? ((m: string) => process.stderr.write(`docsworth: ${m}\n`));
+  const log = opts.log ?? logToStderr;
   const pending = new Map<RequestId, { tool: string; args: unknown }>();
   let client: AuditEvent["client"];
 
@@ -110,20 +113,36 @@ export function auditTransport(
   let lastActor: AuditEvent["actor"] = opts.initialActor;
   const actor = async (): Promise<Pick<AuditEvent, "actor" | "detail">> => {
     try {
-      lastActor = actorOf(await whoami());
+      lastActor = (opts.actorOf ?? actorOf)(await whoami());
       return { actor: lastActor };
     } catch {
       return { ...(lastActor ? { actor: lastActor } : {}), detail: { actor_unresolved: true } };
     }
   };
-  const base = async (tool: string, args: unknown): Promise<AuditInput> => ({
-    kind: "tool_call",
-    ...(opts.snapshot ? { snapshot: opts.snapshot() } : {}),
-    ...(await actor()),
-    ...(client ? { client } : {}),
-    tool: toolSpec(tool) ? tool : TOOL_NAME.test(tool) ? "<unknown>" : "<invalid>", // only this server's tool names
-    ...(safeArgs(tool, args, opts.includeQueries, opts.known?.()) ? { args: safeArgs(tool, args, opts.includeQueries, opts.known?.()) } : {}),
-  });
+  // The snapshot and the known values come from the repo as loaded now. A repo that can't be
+  // loaded (a config that no longer parses, or in team mode names another repository) gives
+  // neither, and the event goes without them: the call itself refuses, and that answer must
+  // still go out, recorded, rather than leave the call unanswered.
+  const now = <T>(read: (() => T) | undefined): T | undefined => {
+    try {
+      return read?.();
+    } catch {
+      return undefined;
+    }
+  };
+  const base = async (tool: string, args: unknown): Promise<AuditInput> => {
+    const snapshot = now(opts.snapshot);
+    const known = now(opts.known);
+    const safe = safeArgs(tool, args, opts.includeQueries, known);
+    return {
+      kind: "tool_call",
+      ...(snapshot ? { snapshot } : {}),
+      ...(await actor()),
+      ...(client ? { client } : {}),
+      tool: toolSpec(tool) ? tool : TOOL_NAME.test(tool) ? "<unknown>" : "<invalid>", // only this server's tool names
+      ...(safe ? { args: safe } : {}),
+    };
+  };
 
   /**
    * Tell every sink that recorded event `err.seq` that it never reached the caller, and
@@ -134,7 +153,7 @@ export function auditTransport(
   /** Returns why the log may now be wrong (a correction that didn't land), or null. */
   const correct = async (event: AuditInput, err: unknown): Promise<string | null> => {
     const seq = err instanceof AuditUnavailable ? err.seq : undefined;
-    const { returned: _r, excluded: _x, pr_url: _p, ...rest } = event;
+    const { returned: _r, excluded: _x, pr_url: _p, applied_path: _a, record_commit: _c, ...rest } = event;
     const only = err instanceof AuditUnavailable ? err.accepted : undefined;
     if (!only || only.required.length + only.optional.length === 0) return null; // nothing recorded it
     try {

@@ -91,7 +91,7 @@ function raw(port: number, opts: { method?: string; path?: string; headers?: Rec
 const call = (port: number, path: string, body: unknown = {}, origin: string | null = PINNED) =>
   raw(port, { path, headers: { "content-type": "application/json", ...(origin ? { origin } : {}) }, body: JSON.stringify(body) });
 
-const allow = (code: string): DialogResult => ({ exitCode: 0, stdout: `Allow\nfalse\n${code}\n`, stderr: "" });
+const ALLOW: DialogResult = { exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" };
 const NOT_NOW: DialogResult = { exitCode: 1, stdout: "", stderr: "0:312: execution error: User canceled. (-128)\n" };
 const tick = () => new Promise((r) => setImmediate(r));
 
@@ -116,16 +116,26 @@ describe("the pinned extension id", () => {
 });
 
 describe("who may call /pair*", () => {
-  it("refuses no Origin, serve's own origin and an unlisted extension, with 403 and no-store", async () => {
+  it("refuses no Origin, an unlisted extension and another site, with 403 and no-store", async () => {
     const { s, dialog } = await serve();
     for (const path of ["/pair", "/pair/status", "/pair/cancel", "/pair/prove"])
-      for (const origin of [null, `http://127.0.0.1:${s.port}`, `http://localhost:${s.port}`, UNLISTED, "https://evil.example"]) {
+      for (const origin of [null, UNLISTED, "https://evil.example", `http://127.0.0.1:${s.port + 1}`, `http://[::1]:${s.port}`]) {
         const r = await call(s.port, path, { nonce: "n".repeat(43) }, origin);
         expect([path, origin, r.status]).toEqual([path, origin, 403]);
         expect(r.headers["cache-control"]).toBe("no-store");
         expect(r.headers["access-control-allow-origin"]).toBeUndefined();
       }
     expect(dialog.shown).toHaveLength(0);
+  });
+
+  it("lets in this server's own pages, for the web app's Connect, with no CORS headers", async () => {
+    const { s } = await serve();
+    for (const origin of [`http://127.0.0.1:${s.port}`, `http://localhost:${s.port}`]) {
+      const r = await call(s.port, "/pair/prove", { nonce: "n".repeat(43) }, origin);
+      expect([origin, r.status]).toEqual([origin, 200]);
+      expect(r.headers["cache-control"]).toBe("no-store");
+      expect(r.headers["access-control-allow-origin"]).toBeUndefined();
+    }
   });
 
   it("refuses a foreign Host", async () => {
@@ -144,17 +154,21 @@ describe("who may call /pair*", () => {
 });
 
 describe("pairing over HTTP", () => {
-  it("asks, shows the dialog for this port, and hands the token over once", async () => {
+  it("asks, shows the dialog naming the extension for this port, and hands the token over once, on Allow alone", async () => {
     const { s, dialog } = await serve();
     const r = await call(s.port, "/pair");
     expect(r.status).toBe(201);
+    // The code is still sent, from the alphabet, for an extension built before the dialog lost
+    // its field; nothing checks it.
     const { request: id, code, expires_in } = r.json() as { request: string; code: string; expires_in: number };
+    expect(code).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/);
     expect(expires_in).toBe(120);
     expect(dialog.shown).toHaveLength(1);
+    expect(dialog.shown[0]!.script).toContain(`The Docsworth browser extension asks to connect to`);
     expect(dialog.shown[0]!.script).toContain(`on port ${s.port}.`);
     expect(dialog.shown[0]!.script).not.toContain(code);
     expect((await call(s.port, "/pair/status", { request: id })).json()).toEqual({ state: "pending" });
-    dialog.shown[0]!.answer(allow(code));
+    dialog.shown[0]!.answer(ALLOW);
     await tick();
     expect((await call(s.port, "/pair/status", { request: id })).json()).toEqual({ state: "approved", token: TOKEN });
     expect((await call(s.port, "/pair/status", { request: id })).status).toBe(404);
@@ -162,8 +176,8 @@ describe("pairing over HTTP", () => {
 
   it("gives the token to exactly one of two concurrent status calls", async () => {
     const { s, dialog } = await serve();
-    const { request: id, code } = (await call(s.port, "/pair")).json() as { request: string; code: string };
-    dialog.shown[0]!.answer(allow(code));
+    const { request: id } = (await call(s.port, "/pair")).json() as { request: string };
+    dialog.shown[0]!.answer(ALLOW);
     await tick();
     const [a, b] = await Promise.all([call(s.port, "/pair/status", { request: id }), call(s.port, "/pair/status", { request: id })]);
     expect([a.status, b.status].sort()).toEqual([200, 404]);
@@ -288,7 +302,7 @@ describe("the audit log", () => {
   it("records one event per transition, with the claimed origin", async () => {
     const { s, dialog, sink } = await serve();
     const a = (await call(s.port, "/pair")).json() as { request: string; code: string };
-    dialog.shown[0]!.answer(allow(a.code));
+    dialog.shown[0]!.answer(ALLOW);
     await tick();
     await call(s.port, "/pair/status", { request: a.request });
     const b = (await call(s.port, "/pair")).json() as { request: string };
@@ -318,7 +332,7 @@ describe("the audit log", () => {
     dialog.shown[0]!.answer({ exitCode: 0, stdout: "Allow\nfalse\nTYPED_MARKER_9\nSTDOUT_MARKER_9\n", stderr: "STDERR_MARKER_9" });
     await tick();
     const b = (await call(s.port, "/pair")).json() as { request: string; code: string };
-    dialog.shown[1]!.answer(allow(b.code));
+    dialog.shown[1]!.answer(ALLOW);
     await tick();
     await call(s.port, "/pair/status", { request: b.request });
     const everything = JSON.stringify(sink.events) + logged.join("\n");
@@ -334,7 +348,7 @@ describe("the audit log", () => {
     sink.failOn = "claimed";
     const a = (await call(s.port, "/pair")).json() as { request: string; code: string };
     expect(dialog.shown).toHaveLength(1); // the failed request took no slot
-    dialog.shown[0]!.answer(allow(a.code));
+    dialog.shown[0]!.answer(ALLOW);
     await tick();
     const claim = await call(s.port, "/pair/status", { request: a.request });
     expect(claim.status).toBe(500);

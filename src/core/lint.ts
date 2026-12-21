@@ -9,6 +9,7 @@ import { EXTERNAL, linkFault, linkPath, pageLinks, shownPath, siteRoute } from "
 import { printable } from "./printable.js";
 import type { Repo } from "./repo.js";
 import { tokenApi, urlForError } from "./url.js";
+import { COPIES_DIR } from "./verified-copies.js";
 
 export type Severity = "error" | "warning";
 export interface Diagnostic {
@@ -52,6 +53,11 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
   if (!repo.byPath.has(`${root}/index.md`) && !repo.invalid.some((p) => p.path === `${root}/index.md`))
     err(`${root}/index.md`, "index-missing", "the root map agents read first is missing");
   if (!repo.byPath.has(`${root}/glossary.md`)) warn(`${root}/glossary.md`, "glossary-missing", "no glossary for acronyms and codenames");
+
+  // Local mode: a verified copy no page is answered from (left by a hand edit, a crash, or a page
+  // gone). It's never served; it's said, so a person can remove it or see why it isn't.
+  for (const c of repo.copies ?? [])
+    warn(c.path, "verified-copy-orphan", c.path === COPIES_DIR ? `the verified copies' directory ${c.problem}` : `a verified copy agents aren't answered from: ${c.problem}`);
 
   // policy.admins: the team that must approve changes to the config and to CODEOWNERS
   // itself. Checked against the winning (last matching) rule, as GitHub applies it. It

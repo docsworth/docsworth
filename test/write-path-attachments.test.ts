@@ -3,6 +3,7 @@ import { MAX_ATTACHMENT_BYTES } from "../src/core/attachments.js";
 import type { FakeGitHub } from "./fake-github.js";
 import { otherPng, png, pngChunk } from "./image-fixtures.js";
 import { DEPLOY, writePathFixture } from "./write-path-fixture.js";
+import { asPr } from "./helpers.js";
 
 // Uploads through propose_edit's `attachments` (R7, R8, R9): committed in the page's `.assets/`
 // in the same commit as the text that links them, each checked before GitHub is asked anything.
@@ -27,7 +28,7 @@ const addImage = (name: string) => [{ old: "Never `kubectl apply` by hand.", new
 describe("an upload goes in with the text that links it (R7)", () => {
   it("commits the file beside the page, in the same commit as the edit", async () => {
     const { service } = setup();
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: addImage("shot.png"), attachments: [{ name: "shot.png", data: b64(png()) }], reason: "Add the dashboard." });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: addImage("shot.png"), attachments: [{ name: "shot.png", data: b64(png()) }], reason: "Add the dashboard." }));
     expect(r).toMatchObject({ attached: ["shot.png"] });
     expect(gh.fileBytes(`${ASSETS}/shot.png`, r.branch)).toEqual(png());
     expect(gh.file(DEPLOY, r.branch)).toContain("![A screenshot](deploy-production.assets/shot.png)");
@@ -40,7 +41,7 @@ describe("an upload goes in with the text that links it (R7)", () => {
     const { service, both } = setup();
     both(DEPLOY, `${gh.file(DEPLOY)!}\n![Missing](deploy-production.assets/missing.png)\n`);
     const before = gh.file(DEPLOY);
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", attachments: [{ name: "missing.png", data: b64(png()) }], reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", attachments: [{ name: "missing.png", data: b64(png()) }], reason: "r" }));
     expect(gh.file(DEPLOY, r.branch)).toBe(before);
     expect(gh.fileBytes(`${ASSETS}/missing.png`, r.branch)).toEqual(png());
     expect(gh.pulls[0]!.title).toBe("Attach files: Deploy to production");
@@ -49,7 +50,7 @@ describe("an upload goes in with the text that links it (R7)", () => {
   it("strips a PNG's text chunks before committing it (R9)", async () => {
     const { service } = setup();
     const tagged = png(pngChunk("tEXt", Buffer.from("GPS\0somewhere", "latin1")));
-    const r = await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: addImage("shot.png"), attachments: [{ name: "shot.png", data: b64(tagged) }], reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", edits: addImage("shot.png"), attachments: [{ name: "shot.png", data: b64(tagged) }], reason: "r" }));
     expect(gh.fileBytes(`${ASSETS}/shot.png`, r.branch)).toEqual(png());
   });
 
@@ -87,7 +88,7 @@ describe("a page whose name needs encoding", () => {
     await expect(service("alice").proposeEdit({ id: "rb-on-call", append: "No image yet.", attachments: [{ name: "a.png", data: b64(png()) }], reason: "r" })).rejects.toThrow(
       refusal("attachment `a.png` isn't linked from the page: add `![…](on%20call.assets/a.png)`"),
     );
-    const r = await service("alice").proposeEdit({ id: "rb-on-call", append: "![A](on%20call.assets/a.png)", attachments: [{ name: "a.png", data: b64(png()) }], reason: "r" });
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-on-call", append: "![A](on%20call.assets/a.png)", attachments: [{ name: "a.png", data: b64(png()) }], reason: "r" }));
     expect(gh.fileBytes("knowledge/runbooks/on call.assets/a.png", r.branch)).toEqual(png());
   });
 });

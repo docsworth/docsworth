@@ -19,3 +19,8 @@ export function printable(text: string): string {
 export function printableJson(value: unknown): string {
   return JSON.stringify(value, null, 2).replace(UNPRINTABLE_IN_JSON, (c) => `\\u${hex(c, 4)}`);
 }
+
+/** A log line on stderr, as each default log writes one: escaped, since it can quote a file's name, a page's text or a server's answer. */
+export function logToStderr(msg: string): void {
+  process.stderr.write(`docsworth: ${printable(msg)}\n`);
+}

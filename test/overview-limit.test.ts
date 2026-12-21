@@ -96,11 +96,42 @@ describe("ui_overview with list_limit", () => {
     try {
       const c = new Client({ name: "docsworth-web", version: "0" });
       await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${s.port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
-      const r = (await c.callTool({ name: "ui_overview", arguments: { list_limit: 3 } })).structuredContent as { due_soon: { id: string }[]; stale: { id: string }[] };
-      const ids = [...r.due_soon, ...r.stale].map((x) => x.id);
-      expect(ids).toHaveLength(6);
+      const r = (await c.callTool({ name: "ui_overview", arguments: { list_limit: 3 } })).structuredContent as { due_soon: { id: string }[]; stale: { id: string }[]; recent: { id: string }[] };
+      expect([...r.due_soon, ...r.stale]).toHaveLength(6);
+      // The recently changed too: a folder outside git has its own history now, so its overview
+      // lists them (they were none here before it had one).
+      expect(r.recent.length).toBeGreaterThan(0);
+      const ids = [...r.due_soon, ...r.stale, ...r.recent].map((x) => x.id);
       expect(events.find((e) => e.kind === "tool_call" && e.tool === "ui_overview")).toMatchObject({ outcome: "ok", args: { list_limit: 3 }, returned: ids });
       expect((await c.callTool({ name: "ui_overview", arguments: { list_limit: 0 } })).isError).toBe(true);
+      await c.close();
+    } finally {
+      await s.close();
+    }
+  });
+
+  it("is audited with the drafts it returns, and drafts_all as asked", async () => {
+    // Two platform drafts, one for platform's eyes, served to someone on platform.
+    const r = makeRepo({
+      ...INDEX,
+      "knowledge/draft-open.md": page({ id: "draft-open", title: "Open draft", status: "draft" }),
+      "knowledge/draft-team.md": page({ id: "draft-team", title: "Team draft", status: "draft", acl: "platform" }),
+    });
+    cleanups.push(r.cleanup);
+    const who = { ...LOCAL_IDENTITY, login: "me", teams: new Set(["platform"]) };
+    const events: AuditEvent[] = [];
+    const sink: AuditSink = { name: "memory", required: true, write: async (e) => void events.push(e) };
+    const audit = new AuditLog([sink], { session: "s", server: { version: "test", repo: null, commit: null } }, () => NOW, () => {});
+    const token = "t".repeat(43);
+    const s = await startServer({ root: r.root, identity: fixedIdentity(who), who, audit, includeQueries: false, now: () => NOW, port: 0, token, extensions: new Set(), webRoot: null, log: () => {} });
+    try {
+      const c = new Client({ name: "docsworth-web", version: "0" });
+      await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${s.port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
+      const o = (await c.callTool({ name: "ui_overview", arguments: { drafts_all: true } })).structuredContent as { drafts: { id: string }[] };
+      expect(o.drafts.map((d) => d.id).sort()).toEqual(["draft-open", "draft-team"]);
+      const event = events.find((e) => e.kind === "tool_call" && e.tool === "ui_overview") as AuditEvent & { returned: string[] };
+      expect(event).toMatchObject({ outcome: "ok", args: { drafts_all: true } });
+      expect(event.returned).toEqual(expect.arrayContaining(["draft-open", "draft-team"]));
       await c.close();
     } finally {
       await s.close();

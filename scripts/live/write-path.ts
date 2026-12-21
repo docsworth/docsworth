@@ -2,7 +2,8 @@
 // over HTTP as the web app calls it, against the real GitHub scratch repo that `live:github`
 // seeds. It moves a page (with an attachment and the pages that link to it), adds to its own PR,
 // reads each PR back with check_pr, serves an attachment from the checkout, and proves on real
-// GitHub that an update built on a stale head is refused. Then it closes every PR it opened and
+// GitHub that an update built on a stale head is refused. Then draft_page: `verified` from the
+// scratch account, which is on no team (refused), and a second page added to its own draft PR. Then it closes every PR it opened and
 // deletes their branches: scratch PRs are never merged. main is never written.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -186,6 +187,48 @@ try {
     check("GitHub refuses a commit that doesn't descend from the head (422)", nonFf === "422", nonFf);
     check("the PR's head is where it was", (await gh.getBranchSha(repo, pr.head.ref)) === head);
   }
+
+  // draft_page (finding 28). `verified` is the owning team's: the scratch account is on none, so the
+  // real teams API refuses it, before anything is created; the fake proves the rest of it.
+  const page = (title: string) => ({ type: "runbook", title, owner_team: "platform", body: `# ${title}\n\nlive:write-path.\n`, reason: "live:write-path: a draft PR to add to" });
+  const vouched = await call("draft_page", { ...page("Live verified draft"), verified: true });
+  if (vouched.isError) check("draft_page `verified` is refused off the owning team", vouched.data.error?.code === "forbidden" && /^only members of @[^/]+\/platform can verify a page for it/.test(vouched.data.error?.message ?? ""), JSON.stringify(vouched.data));
+  else {
+    opened.push({ number: vouched.data.pr_number, branch: vouched.data.branch });
+    console.log("        the account is on platform: the verified draft opened");
+    check("its page is canonical on the branch", ((await fileAt(vouched.data.path, vouched.data.branch))?.toString("utf8") ?? "").includes("\nstatus: canonical\n"));
+  }
+  const draft = await call("draft_page", page("Live draft one"));
+  check("draft_page opens a draft PR to add to", !draft.isError, draft.isError ? JSON.stringify(draft.data) : `#${draft.data.pr_number}`);
+  if (!draft.isError) {
+    opened.push({ number: draft.data.pr_number, branch: draft.data.branch });
+    const n = draft.data.pr_number;
+    // At once, as an agent would: no wait for GitHub to list the PR's files.
+    const added = await call("draft_page", { ...page("Live draft two"), pr_number: n });
+    check("pr_number adds the page to the same draft PR", !added.isError && added.data.updated === true && added.data.pr_number === n && added.data.branch === draft.data.branch, added.isError ? JSON.stringify(added.data) : "");
+    if (!added.isError) {
+      let commits = 0;
+      for (let i = 0; i < 20 && (commits = await commitsOf(n)) !== 2; i++) await new Promise((r) => setTimeout(r, 750));
+      check("two commits on one draft PR", commits === 2, `${commits}`);
+      for (const d of [draft.data, added.data]) check(`${d.path} is a draft on the branch`, ((await fileAt(d.path, draft.data.branch))?.toString("utf8") ?? "").includes("\nstatus: draft\n"));
+      let c = await call("check_pr", { pr_number: n });
+      for (let i = 0; i < 20 && !c.isError && c.data.pages.length !== 2; i++) {
+        await new Promise((r) => setTimeout(r, 750));
+        c = await call("check_pr", { pr_number: n });
+      }
+      check("check_pr reads both pages as added", !c.isError && c.data.kind === "draft" && c.data.pages.filter((p: any) => p.change === "added").length === 2, c.isError ? JSON.stringify(c.data) : JSON.stringify(c.data.pages.map((p: any) => p.id)));
+      // A draft PR's head, on real GitHub: an add built on an older head is refused.
+      const pr = await gh.getPull(repo, n);
+      const older = (await gh.request<{ parents: { sha: string }[] }>("GET", `/repos/${repo}/git/commits/${pr.head.sha}`)).data.parents[0]!.sha;
+      const stale = await updatePr(gh, { repo, baseBranch: "main", prNumber: n, branch: pr.head.ref, head: older, pageId: added.data.id, kind: "draft", changes: [{ path: "knowledge/runbooks/live-stale.md", bytes: Buffer.from("stale") }], commitMessage: "live: stale" }).then(
+        () => "applied",
+        (e: unknown) => (e instanceof PrUpdateError ? e.message : String(e)),
+      );
+      check("an add built on an older draft head is refused, as 'changed'", stale === prMoved(n), stale);
+      check("the draft PR's head is where it was", (await gh.getBranchSha(repo, pr.head.ref)) === pr.head.sha);
+    }
+  }
+  check("main is still unchanged", (await gh.getBranchSha(repo, "main")) === mainSha);
   await client.close();
 } finally {
   child?.kill();
