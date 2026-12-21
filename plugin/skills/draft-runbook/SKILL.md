@@ -31,7 +31,8 @@ The owner is a team, never a person. Read the service page with the `read` tool 
 example `svc-<service>`) and use its `owner_team`. If several teams are plausible, ask
 the user. You don't pick the file name: `draft_page` names the page and places it where
 CODEOWNERS gives it to that team, as `<team>-<slug>` where CODEOWNERS routes runbooks by
-prefix.
+prefix. It names it from the title's whole words, up to 40 characters, numbered if that name
+is taken, so lead the title with what the runbook is for.
 
 ## 4. Write the body
 
@@ -68,6 +69,8 @@ PR from its own `docsworth/draft/` branch and never writes to the default branch
 - `source_url`: the incident document's link, if the user gave one
 - `reason`: the incident it comes from, every `TODO(owner):` you left, and the service
   it applies to (`applies_to: [service:<name>]`), which the owners add in review
+- leave out `verified`: a runbook with `TODO(owner):` lines isn't one anyone can vouch for
+  yet. Its owners verify it once they've filled them in
 
 If it refuses because CODEOWNERS gives the directory to another team, tell the user what
 it said and ask which directory the team owns; pass that as `dir` and call it again.

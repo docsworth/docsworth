@@ -2,7 +2,7 @@ import type { TargetedEvent } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { AttachmentResponse } from "../attachments.js";
 import { DocsworthError } from "../client.js";
-import { DRAFT_PREFIX, type DraftStore, DraftKeeper, fingerprint, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
+import { draftKey, type DraftStore, DraftKeeper, fingerprint, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
 import { bodyChanged, EditRefused, matchedTwice, type Proposal, proposePage } from "../edits.js";
 import { firstHeadingText } from "../headings.js";
 import { resolveRelative } from "../markdown.js";
@@ -107,7 +107,14 @@ export interface PagePr {
   author: string | null;
   opened: string;
   draft: boolean;
+  /** A verify PR's: merging it now would make citable text its verifier didn't read (absent before 0.8). */
+  outdated?: boolean;
+  /** The caller's own, to add to: in team mode by the server's ledger, since its account opens every PR. */
+  yours?: boolean;
+  /** Team mode: the person a PR the server's account opened is for, by its ledger; null if it doesn't say. */
+  for?: string | null;
 }
+
 
 /**
  * The open Docsworth PRs that change a page (ui_page_prs), or why they couldn't be checked: no
@@ -116,6 +123,16 @@ export interface PagePr {
 export type PagePrs = { id: string; checked: true; prs: PagePr[]; /** More PRs were open than were checked. */ truncated: boolean } | { id: string; checked: false; why: string };
 
 const KIND: Record<PagePr["kind"], string> = { propose: "a change", verify: "a verification", draft: "a new page" };
+
+/**
+ * The open PRs on the page but the one being added to, while editing it: nothing when there's no
+ * other (whatever the check said), since the screen already names that PR.
+ */
+function othersThan(pending: PagePrs | { error: unknown } | null, number: number): PagePrs | null {
+  if (!pending || "error" in pending || !pending.checked) return null;
+  const prs = pending.prs.filter((p) => p.number !== number);
+  return prs.length ? { ...pending, prs } : null;
+}
 
 /**
  * The open PRs already changing this page, each linked. Nothing when there are none, or when
@@ -140,7 +157,8 @@ function PendingPrs({ pending, blocked }: { pending: PagePrs | { error: unknown 
             `PR #${pr.number}`
           )}{" "}
           ({KIND[pr.kind]}
-          {pr.author ? `, opened by @${pr.author}` : ", opened"} on {pr.opened.slice(0, 10)}
+          {/* In team mode, the person a PR is for, rather than the server's account that opened it. */}
+          {pr.for ? `, for @${pr.for}, opened` : pr.author ? `, opened by @${pr.author}` : ", opened"} on {pr.opened.slice(0, 10)}
           {pr.draft ? ", a draft" : ""})
         </span>
       ))}
@@ -160,7 +178,7 @@ function hintFor(error: unknown): string | null {
 }
 
 export function EditPage(props: {
-  page: ReadResponse & { links: Record<string, string> } & Partial<Pick<UiReadResponse, "description" | "description_redacted" | "title_redacted">>;
+  page: ReadResponse & { links: Record<string, string> } & Partial<Pick<UiReadResponse, "description" | "description_redacted" | "title_redacted" | "verified">>;
   caps: Capabilities | null;
   navigate: Navigate;
   /** Fields already changed when the screen opens (Retire this page sets the status). */
@@ -204,6 +222,8 @@ export function EditPage(props: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const blocked = writeBlocked(props.caps, "propose_edit");
+  // Local mode: a change is saved to the folder at once, with no pull request.
+  const local = props.caps?.mode === "local";
   // Where the page's file is, under the knowledge root: changed, the PR moves it there.
   const root = props.caps?.knowledge_root?.replace(/\/+$/, "") ?? null;
   const [where] = useState(() => (root && page.path.startsWith(`${root}/`) ? page.path.slice(root.length + 1) : null));
@@ -289,7 +309,7 @@ export function EditPage(props: {
   // one holds none of the old one's taint, which would refuse a PR carrying what was pasted then.
   // Changing anything instead of answering the offer declines it: the new change is kept.
   const session = props.session ?? null;
-  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<EditDraft>(props.drafts, `${DRAFT_PREFIX}edit:${page.id}`) : null));
+  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<EditDraft>(props.drafts, draftKey(`edit:${page.id}`)) : null));
   const [baseMark] = useState(() => fingerprint(base));
   const [offer, setOffer] = useState<{ draft: Kept<EditDraft>; fits: boolean } | null>(() => {
     const draft = keeper?.read() ?? null;
@@ -474,12 +494,19 @@ export function EditPage(props: {
   };
 
   const hint = hintFor(error);
+  // Local mode: whether agents cite the version verified before the change while it waits (one past
+  // its review date, say, they don't): the page's verified copy's, or the page's own.
+  const cited = page.verified ? page.verified.citable : page.status === "canonical" && page.citable;
   return (
     <article class="dw-edit-page">
       <h1>Edit “{page.title}”</h1>
       <p class="dw-sub">
-        Your change opens a pull request for {page.owner_team} to review; nothing changes until they merge it. Its owner, audience and last-verified date
-        aren't changed here.
+        {local
+          ? cited
+            ? `Your change is saved to the folder at once. A canonical page becomes a draft until someone on ${page.owner_team} verifies the change; till then agents cite the version verified before it.`
+            : `Your change is saved to the folder at once. A canonical page becomes a draft, which agents don't cite, until someone on ${page.owner_team} verifies it.`
+          : `Your change opens a pull request for ${page.owner_team} to review; nothing changes until they merge it.`}{" "}
+        Its owner, audience and last-verified date aren't changed here.
       </p>
       {blocked && <div class="dw-note">Saving is off here: {blocked}.</div>}
       {props.notice && (
@@ -488,28 +515,33 @@ export function EditPage(props: {
         </div>
       )}
       {props.pr ? (
-        <div class="dw-note dw-your-pr" role="status">
-          You're changing this page as your open{" "}
-          {props.pr.url ? (
-            <a href={props.pr.url} target="_blank" rel="noopener noreferrer">
-              PR #{props.pr.number}
-            </a>
-          ) : (
-            `PR #${props.pr.number}`
-          )}{" "}
-          has it: your change goes into that PR as one more commit.{" "}
-          {props.onNewPr && (
-            <button type="button" class="secondary" disabled={busy} onClick={props.onNewPr}>
-              Open a new PR instead
-            </button>
-          )}
-        </div>
-      ) : (
+        <>
+          <div class="dw-note dw-your-pr" role="status">
+            You're changing this page as your open{" "}
+            {props.pr.url ? (
+              <a href={props.pr.url} target="_blank" rel="noopener noreferrer">
+                PR #{props.pr.number}
+              </a>
+            ) : (
+              `PR #${props.pr.number}`
+            )}{" "}
+            has it: your change goes into that PR as one more commit.{" "}
+            {props.onNewPr && (
+              <button type="button" class="secondary" disabled={busy} onClick={props.onNewPr}>
+                Open a new PR instead
+              </button>
+            )}
+          </div>
+          {/* Another person's open PR on this page can still conflict with yours: on a team's
+              server everyone's PRs are on one page, so they're listed here too. */}
+          <PendingPrs pending={othersThan(pending, props.pr.number)} blocked={false} />
+        </>
+      ) : local ? null : (
         <PendingPrs pending={pending} blocked={Boolean(blocked)} />
       )}
       {offer?.fits && (
         <div class="dw-note dw-draft" role="status">
-          You changed this page in this tab at {keptAt(offer.draft.saved)} and didn't open a PR. Restore those changes, or discard them; changing anything here
+          You changed this page in this tab at {keptAt(offer.draft.saved)} and didn't {local ? "save them" : "open a PR"}. Restore those changes, or discard them; changing anything here
           instead discards them.{" "}
           <button type="button" onClick={() => restore(offer.draft)}>
             Restore those changes
@@ -602,7 +634,7 @@ export function EditPage(props: {
       <form class="dw-form" onSubmit={submit}>
         <label>
           <span>
-            What changed and why<span class="dw-muted"> · goes in the PR</span>
+            What changed and why{!local && <span class="dw-muted"> · goes in the PR</span>}
           </span>
           <input name="reason" autocomplete="off" value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
         </label>
@@ -616,7 +648,7 @@ export function EditPage(props: {
         {hint && <div class="dw-note">{hint}</div>}
         <div class="dw-actions">
           <button type="submit" disabled={!ready}>
-            {busy ? "Opening the PR…" : "Open a PR"}
+            {local ? (busy ? "Saving…" : "Save") : busy ? "Opening the PR…" : "Open a PR"}
           </button>
           <button type="button" class="secondary" onClick={cancel}>
             Cancel

@@ -68,7 +68,8 @@ describe("ui tools: the HTTP surface and its policy (R4)", () => {
     cleanups.push(acme.cleanup);
     const { s } = await serveAt(acme.root, { identity: fixedIdentity(LOCAL_IDENTITY), who: LOCAL_IDENTITY });
     const { client } = await httpClient(s.port);
-    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([...STDIO_TOOLS, ...UI_TOOLS].sort());
+    // The acme copy is a folder in local mode, whose web app also discards a waiting change.
+    expect((await client.listTools()).tools.map((t) => t.name).sort()).toEqual([...STDIO_TOOLS, ...UI_TOOLS, "ui_discard"].sort());
 
     const service = new KnowledgeService(acme.root, fixedIdentity(LOCAL_IDENTITY), () => NOW);
     const [c, sv] = InMemoryTransport.createLinkedPair();

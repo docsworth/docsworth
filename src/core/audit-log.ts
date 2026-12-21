@@ -7,23 +7,28 @@ import type { Identity } from "./acl.js";
 import type { Config } from "./config.js";
 import { UserError } from "./errors.js";
 import { PACKAGE_VERSION } from "./version.js";
+import { logToStderr } from "./printable.js";
 
 // The audit log: one JSON line per event, attributed to a person. What it records, and
 // what it never records, is this contract (docs/enterprise/data-inventory.md lists the stores):
 //   - tool calls at the JSON-RPC boundary (see mcp/audit-transport.ts), write intents,
-//     server start/stop, mirror runs, purges and promotes, and each step of pairing the
-//     browser extension with serve
+//     server start/stop, mirror runs, purges and promotes, each step of pairing the
+//     browser extension with serve, and in team mode each step of a personal token's life
 //   - never tokens, page content, or a hidden page's id/title/path (except an id the
 //     caller typed), and never query text unless `include_queries` is set
 // Tamper resistance comes from shipping events to a SIEM (the pro HTTP sink); the local
 // file only makes deletions within a run visible as gaps in `seq`.
 
-export type AuditKind = "tool_call" | "tool_intent" | "server_start" | "server_stop" | "auth_failure" | "mirror_run" | "mirror_purge" | "promote" | "pairing";
+export type AuditKind = "tool_call" | "tool_intent" | "server_start" | "server_stop" | "auth_failure" | "mirror_run" | "mirror_purge" | "promote" | "pairing" | "team";
 
 export interface AuditActor {
   login: string | null;
   mode: Identity["mode"];
   teams: string[];
+  /** Team mode: the id of the personal token the person called with (never the token). */
+  token?: string;
+  /** Team mode: the person reached the server through it, with their own token. */
+  via?: "team";
 }
 
 export interface AuditEvent {
@@ -34,8 +39,8 @@ export interface AuditEvent {
   kind: AuditKind;
   session: string;
   server: { version: string; repo: string | null; commit: string | null };
-  /** The knowledge actually served for this event (HEAD, local changes, content hash). */
-  snapshot?: { commit: string | null; dirty: boolean | null; content_sha256: string };
+  /** The knowledge actually served for this event (HEAD, local changes, content hash, and the verification records' commit). */
+  snapshot?: { commit: string | null; dirty: boolean | null; content_sha256: string; records?: string | null; records_pending?: string[] };
   actor?: AuditActor;
   client?: { name: string; version: string };
   tool?: string;
@@ -47,6 +52,10 @@ export interface AuditEvent {
   returned?: string[];
   excluded?: string[];
   pr_url?: string;
+  /** Local mode: the file a write changed in the folder (where it applied, with no PR). */
+  applied_path?: string;
+  /** The records-branch commit a `verify` wrote (verification records): what it changed, where no PR was opened. */
+  record_commit?: string;
   detail?: Record<string, unknown>;
 }
 
@@ -96,6 +105,43 @@ export function actorOf(who: Identity): AuditActor {
   return { login: who.login ?? localUser(), mode: who.mode, teams: [...who.teams].sort() };
 }
 
+/**
+ * A person in team mode, as the actor of a step they took with their token. Their teams aren't
+ * resolved for a step (that would ask GitHub), so they're empty here; a call's actor has them.
+ */
+export function personActor(who: { login: string; tokenId: string }): AuditActor {
+  return { login: who.login, mode: "github", teams: [], token: who.tokenId, via: "team" };
+}
+
+/** Team mode's admin: whoever holds the server token, the OS user the server runs as. */
+export function adminActor(): AuditActor {
+  return { login: localUser(), mode: "local", teams: [] };
+}
+
+/** A step in the life of a personal token (team mode). */
+export type TeamStep = "invited" | "self_invited" | "claimed" | "claimed_again" | "revoked" | "expired";
+/** Who a step is about: the person, and the token when there is one. */
+export interface StepSubject {
+  userId: number;
+  login: string;
+  tokenId?: string;
+}
+/** Who took a step: the admin, the person with their token, or no one known (a link used again, a token found expired). */
+export type StepBy = "admin" | "person" | "server";
+/** Steps that issue something: when a required log can't record one, nothing is issued. */
+export const FAILS_CLOSED: ReadonlySet<TeamStep> = new Set<TeamStep>(["invited", "self_invited", "claimed"]);
+
+/**
+ * Records a step of a token's life in each log: every started repo's, since a token reaches
+ * each repo its person can. Rejects when a required sink can't take it; the caller decides
+ * whether that undoes the step (FAILS_CLOSED).
+ */
+export async function recordTeamStep(logs: readonly (AuditLog | null)[], step: TeamStep, who: StepSubject, by: StepBy): Promise<void> {
+  const actor = by === "admin" ? adminActor() : by === "person" && who.tokenId ? personActor({ login: who.login, tokenId: who.tokenId }) : undefined;
+  const detail = { step, user_id: who.userId, login: who.login, ...(who.tokenId ? { token: who.tokenId } : {}) };
+  await Promise.all(logs.map((log) => log?.emit({ kind: "team", ...(actor ? { actor } : {}), detail })));
+}
+
 function localUser(): string | null {
   try {
     return userInfo().username || null;
@@ -115,7 +161,7 @@ export class AuditLog {
     private readonly sinks: AuditSink[],
     readonly base: { session: string; server: AuditEvent["server"] },
     private readonly clock: () => Date = () => new Date(),
-    private readonly log: (msg: string) => void = (m) => process.stderr.write(`docsworth: ${m}\n`),
+    private readonly log: (msg: string) => void = logToStderr,
   ) {}
 
   /**
@@ -335,7 +381,7 @@ export function createAuditLog(
   opts: { now?: () => Date; env?: NodeJS.ProcessEnv; log?: (msg: string) => void } = {},
 ): AuditLog | null {
   const now = opts.now ?? (() => new Date());
-  const log = opts.log ?? ((m: string) => process.stderr.write(`docsworth: ${m}\n`));
+  const log = opts.log ?? logToStderr;
   const sinks: AuditSink[] = [...extraSinks];
   if (config.audit_log.enabled) {
     try {

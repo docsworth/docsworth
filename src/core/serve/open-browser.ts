@@ -5,8 +5,8 @@ import { type Ask, macDialog, str } from "./dialog.js";
 // `open location`, the script on stdin: never in a command line, which another account can
 // read. macOS only, as pairing is; elsewhere serve prints the link, as it always has.
 
-/** Serve's own connect link, and nothing else, is ever opened. */
-const CONNECT_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/#c=[A-Za-z0-9_-]{22}$/;
+/** Serve's own connect link, at the app's root or a repo's (`/r/<name>/`), and nothing else, is ever opened. */
+const CONNECT_LINK = /^http:\/\/127\.0\.0\.1:\d{1,5}\/(?:r\/[a-z0-9][a-z0-9-]{0,39}\/)?#c=[A-Za-z0-9_-]{22}$/;
 export const OPEN_TIMEOUT_MS = 15_000;
 
 export interface OpenConditions {

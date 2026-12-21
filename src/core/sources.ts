@@ -1,7 +1,7 @@
 import type { Config } from "./config.js";
 import { pageStatus } from "./gate.js";
 import { GitHubClient, GitHubError, type GitTreeEntry, type RepoInfo } from "./github.js";
-import { resolveToken } from "./identity.js";
+import { checkTokenAccount, IdentityError, type ResolvedToken, resolveTokenFrom } from "./identity.js";
 import type { Page, Repo } from "./repo.js";
 import type { Source } from "./schema.js";
 import { tokenApi, urlForError } from "./url.js";
@@ -25,6 +25,12 @@ export interface SourceOptions {
   budget?: number;
   /** Reads kept across runs, for one caller (`docsworth serve`'s, per login). */
   cache?: SourceCache;
+  /**
+   * Team mode: whether the person may read a repository (true, or why not), asked before
+   * anything of it is read, the memo and the cache included: the server's token can read more
+   * than the person, and a cache another person warmed would otherwise answer for them.
+   */
+  canRead?: (repo: string) => Promise<true | string>;
 }
 
 /** How long a repository and its head are kept in a SourceCache; commits and trees never change. */
@@ -131,6 +137,9 @@ class Unchecked extends Error {
   }
 }
 
+/** A repository the person can't read, by the server's account's answer (team mode). */
+class Refused extends Unchecked {}
+
 const REGULAR = (e: GitTreeEntry) => e.mode === "100644" || e.mode === "100755";
 
 /** A GitHub failure as the reason a source is unchecked. Anything else is a fault here, and thrown. */
@@ -161,6 +170,7 @@ class Reader {
     gh: GitHubClient,
     budget: number,
     private readonly cache?: SourceCache,
+    private readonly canRead?: (repo: string) => Promise<true | string>,
   ) {
     this.gh = gh.wrapped((fetch) => (url, init) => {
       // Thrown before sending: the client passes it on as it is, and it isn't retried.
@@ -191,6 +201,27 @@ class Reader {
     })();
     this.memo.set(key, p);
     this.cache?.put(key, p);
+    return p;
+  }
+
+  /** Team mode: refuses a repository the person can't read, asked once a run and never cached. */
+  private readable(slug: string): Promise<void> {
+    if (!this.canRead) return Promise.resolve();
+    const key = `readable ${slug.toLowerCase()}`;
+    let p = this.memo.get(key) as Promise<void> | undefined;
+    if (!p) {
+      const ask = this.canRead;
+      p = (async () => {
+        let ok: true | string;
+        try {
+          ok = await ask(slug);
+        } catch (err) {
+          throw unchecked(err, SOURCE_REASONS.repo);
+        }
+        if (ok !== true) throw new Refused(ok);
+      })();
+      this.memo.set(key, p);
+    }
     return p;
   }
 
@@ -225,6 +256,7 @@ class Reader {
    */
   async other(source: Source, knowledgeRepo: string | undefined): Promise<RepoInfo> {
     if (knowledgeRepo && source.repo.toLowerCase() === knowledgeRepo.toLowerCase()) throw new Unchecked(SOURCE_REASONS.knowledge);
+    await this.readable(source.repo);
     const info = await this.repo(source.repo);
     if (knowledgeRepo && (await this.repo(knowledgeRepo)).id === info.id) throw new Unchecked(SOURCE_REASONS.knowledge);
     return info;
@@ -268,7 +300,7 @@ async function compare(reader: Reader, s: Source, info: RepoInfo): Promise<Sourc
  * Callers pass the pages to report on (already filtered: not deprecated, the team asked for).
  */
 export async function checkSources(pages: Page[], gh: GitHubClient, opts: SourceOptions = {}): Promise<PageSourceReport[]> {
-  const reader = new Reader(gh, opts.budget ?? SOURCE_BUDGET, opts.cache);
+  const reader = new Reader(gh, opts.budget ?? SOURCE_BUDGET, opts.cache, opts.canRead);
   const named = pages.filter((p) => p.sources?.length || p.sourcesProblem);
   return Promise.all(
     named.map(async (p) => ({
@@ -292,7 +324,7 @@ export async function checkSources(pages: Page[], gh: GitHubClient, opts: Source
  * request budget is the run's, not each page's.
  */
 export function pinResolver(gh: GitHubClient, opts: SourceOptions = {}): (sources: Source[]) => Promise<{ pins: Pin[]; left: PinLeft[] }> {
-  const reader = new Reader(gh, opts.budget ?? SOURCE_BUDGET);
+  const reader = new Reader(gh, opts.budget ?? SOURCE_BUDGET, undefined, opts.canRead);
   return async (sources) => {
     const out = await Promise.all(
       sources.map(async (s): Promise<Pin | PinLeft> => {
@@ -301,6 +333,8 @@ export function pinResolver(gh: GitHubClient, opts: SourceOptions = {}): (source
         try {
           info = await reader.other(s, opts.knowledgeRepo);
         } catch (err) {
+          // A repository the person can't read (team mode) says so, as the knowledge repo does.
+          if (err instanceof Refused) return left(err.reason, false);
           const reason = unchecked(err, SOURCE_REASONS.unconfirmed).reason;
           return left(reason === SOURCE_REASONS.knowledge ? reason : SOURCE_REASONS.unconfirmed, false);
         }
@@ -370,17 +404,25 @@ export function codeSpan(text: string): string {
  * DOCSWORTH_GITHUB_API_URL, as lint sends it (a branch's config mustn't choose where a token
  * goes); or why there's none.
  */
-export function sourcesClient(config: Config, env: NodeJS.ProcessEnv = process.env): { gh: GitHubClient } | { why: string } {
+export async function sourcesClient(config: Config, env: NodeJS.ProcessEnv = process.env, root?: string): Promise<{ gh: GitHubClient } | { why: string }> {
   const url = tokenApi(config.github.api_url, env);
   if (!url)
     return {
       why: `the config's github.api_url, ${urlForError(config.github.api_url!)}, isn't github.com's API, and a token goes only there or to DOCSWORTH_GITHUB_API_URL: set DOCSWORTH_GITHUB_API_URL to the config's github.api_url`,
     };
-  const token = resolveToken(env);
-  if (!token) return { why: "set GITHUB_TOKEN or run `gh auth login`" };
+  let found: ResolvedToken | null;
+  try {
+    found = resolveTokenFrom(env, root); // root's git config may pin the account
+  } catch (err) {
+    if (err instanceof IdentityError) return { why: err.message };
+    throw err;
+  }
+  if (!found) return { why: "set GITHUB_TOKEN or run `gh auth login`" };
   try {
     // A short timeout: stale shouldn't wait half a minute on a network that isn't there.
-    return { gh: new GitHubClient(token, { baseUrl: url, timeoutMs: 10_000 }) };
+    const gh = new GitHubClient(found.token, { baseUrl: url, timeoutMs: 10_000 });
+    await checkTokenAccount(found, () => gh); // another account's token isn't the pinned one's
+    return { gh };
   } catch (err) {
     return { why: (err as Error).message };
   }

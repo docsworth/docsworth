@@ -28,6 +28,15 @@ const pick = async (type: string) => {
   await new Promise((r) => setTimeout(r, 0));
 };
 
+describe("Capture's preview", () => {
+  it("shows the id the server tries first: the title's whole words, no random end", () => {
+    mount(<CaptureForm caps={CAPS} teams={["platform"]} initial={{ type: "runbook", title: "Deploy a commit Railway skipped and check its status afterwards" }} onSubmit={vi.fn()} />);
+    const preview = root.querySelector(".dw-preview")!.textContent!;
+    expect(preview).toContain("id: rb-deploy-a-commit-railway-skipped  # -2, -3 if a page has it\n");
+    expect(preview).not.toMatch(/hex/);
+  });
+});
+
 describe("Capture's templates", () => {
   it("starts a runbook from the runbook template, and says it's still the template", () => {
     mount(<CaptureForm caps={CAPS} teams={["platform"]} onSubmit={vi.fn()} />);

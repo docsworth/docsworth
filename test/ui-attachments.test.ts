@@ -10,7 +10,7 @@ import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { pageLinks } from "../src/core/links.js";
 import { startServer } from "../src/core/serve/server.js";
 import { KnowledgeService, type ToolError } from "../src/core/service.js";
-import { copyAcme, fixedIdentity, NOW, page } from "./helpers.js";
+import { asPr, copyAcme, fixedIdentity, NOW, page } from "./helpers.js";
 import { otherPng, png } from "./image-fixtures.js";
 import { DEPLOY, writePathFixture } from "./write-path-fixture.js";
 
@@ -190,7 +190,7 @@ describe("ui_pr_page: the page as your own open PR has it (R14)", () => {
   it("shows the PR's version, redacted as ui_page is, and refuses another person's PR with the one not-found", async () => {
     const f = writePathFixture();
     cleanups.push(f.cleanup);
-    const opened = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "for at least 30 minutes", new: "for at least 45 minutes ([vault](../security/rotate-db-credentials.md))" }], reason: "r" });
+    const opened = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "for at least 30 minutes", new: "for at least 45 minutes ([vault](../security/rotate-db-credentials.md))" }], reason: "r" }));
     const s = f.service("alice");
     const r = await s.uiPrPage({ id: "rb-deploy-prod", pr_number: opened.pr_number });
     expect(r).toMatchObject({ id: "rb-deploy-prod", path: DEPLOY, title: "Deploy to production", pr: { number: opened.pr_number, url: opened.pr_url } });
@@ -206,7 +206,7 @@ describe("ui_pr_page: the page as your own open PR has it (R14)", () => {
   it("refuses a head whose page another push restricted, before showing or tainting anything", async () => {
     const f = writePathFixture();
     cleanups.push(f.cleanup);
-    const opened = await f.service("alice").proposeEdit({ id: "rb-deploy-prod", append: "More.", reason: "r" });
+    const opened = asPr(await f.service("alice").proposeEdit({ id: "rb-deploy-prod", append: "More.", reason: "r" }));
     f.gh.push(opened.branch, DEPLOY, f.gh.file(DEPLOY, opened.branch)!.replace("owner_team: platform", "owner_team: platform\nacl: security"));
     const s = f.service("alice");
     await expect(s.uiPrPage({ id: "rb-deploy-prod", pr_number: opened.pr_number })).rejects.toThrow(expect.objectContaining({ code: "not_found" }));
@@ -236,12 +236,12 @@ describe("ui_attachment on your own PR's version (pr_number)", () => {
   async function alicesUpload() {
     const f = writePathFixture();
     cleanups.push(f.cleanup);
-    const opened = await f.service("alice").proposeEdit({
+    const opened = asPr(await f.service("alice").proposeEdit({
       id: "rb-deploy-prod",
       append: "![Flow](deploy-production.assets/flow.png)",
       attachments: [{ name: "flow.png", data: otherPng().toString("base64") }],
       reason: "r",
-    });
+    }));
     return { f, opened };
   }
 

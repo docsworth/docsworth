@@ -57,7 +57,8 @@ describe("docsworth serve (CLI)", () => {
     const client = new Client({ name: "cli-test", version: "1" });
     await client.connect(transport);
     const caps = await client.callTool({ name: "ui_capabilities", arguments: {} });
-    expect(caps.structuredContent).toMatchObject({ mode: "local", writes: false, writes_off: "writes need github.repo in .knowledge/config.yaml and a GitHub token" });
+    // Local mode writes to the folder, as its local person, whose web app also discards a waiting change.
+    expect(caps.structuredContent).toMatchObject({ mode: "local", writes: true, write_tools: ["draft_page", "propose_edit", "ui_discard", "verify"] });
     await client.close();
 
     const file = join(stateDir(acme.root, { XDG_STATE_HOME: e.XDG_STATE_HOME }), TOKEN_FILE);

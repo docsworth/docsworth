@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -111,5 +111,29 @@ describe("serve token file (R10)", () => {
     expect(tokenMatches(t, `${t}a`)).toBe(false);
     expect(tokenMatches(t, "")).toBe(false);
     expect(tokenMatches(t, undefined)).toBe(false);
+  });
+
+  it("writes the whole token on a disk that takes a few bytes at a time", () => {
+    const dir = join(scratch(), "state");
+    const few = (fd: number, buf: Buffer, off: number, len: number) => writeSync(fd, buf, off, Math.min(len, 5));
+    const t = loadToken(dir, { write: few });
+    expect(t).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(readFileSync(join(dir, TOKEN_FILE), "utf8")).toBe(`${t}\n`);
+    expect(loadToken(dir, { rotate: true, write: few })).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  });
+
+  it("puts no part of a token in place when the disk stops taking it", () => {
+    const dir = join(scratch(), "state");
+    const old = loadToken(dir);
+    let calls = 0; // takes 10 bytes, then nothing more
+    const stalls = (fd: number, buf: Buffer, off: number, len: number) => (calls++ === 0 ? writeSync(fd, buf, off, Math.min(len, 10)) : 0);
+    expect(() => loadToken(dir, { rotate: true, write: stalls })).toThrow("write made no progress");
+    expect(loadToken(dir)).toBe(old); // the old token stands, whole
+    expect(readdirSync(dir)).toEqual([TOKEN_FILE]); // and no temporary file is left behind
+    const fresh = join(scratch(), "state");
+    calls = 0;
+    expect(() => loadToken(fresh, { write: stalls })).toThrow("write made no progress");
+    expect(readdirSync(fresh)).toEqual([]); // nothing was linked into place
+    expect(loadToken(fresh)).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 });

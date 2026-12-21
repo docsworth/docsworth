@@ -1,10 +1,13 @@
 import { render } from "preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { VerifyAction } from "../src/components/forms.js";
+import { ChangeView } from "../src/components/diff.js";
+import { DiscardAction, PrDone, VerifyAction } from "../src/components/forms.js";
 import { LinkGraph } from "../src/components/graph.js";
-import { PageDetails, PageView, plainSnippet, Prose, ResultList } from "../src/components/pages.js";
+import { PageView, plainSnippet, Prose, ResultList } from "../src/components/pages.js";
+import { PageRail } from "../src/components/rail.js";
+import type { DocsworthClient } from "../src/client.js";
 import type { Target } from "../src/headings.js";
-import type { Capabilities, Graph, MirrorReadResponse, ReadResponse, SearchResponse } from "../src/types.js";
+import type { Capabilities, Graph, HistoryFields, MirrorReadResponse, ReadResponse, SearchResponse, UiReadResponse, VerifiedSources, WaitingChange } from "../src/types.js";
 
 let root: HTMLElement;
 afterEach(() => {
@@ -183,9 +186,62 @@ describe("VerifyAction", () => {
   const caps: Capabilities = { mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", writes: true, write_tools: ["verify"], teams: [], pro: [] };
   const pr = { pr_url: "https://github.com/acme/knowledge/pull/9", pr_number: 9, branch: "docsworth/verify/rb-deploy-prod-x" };
 
-  it("asks the owner to confirm the page is still true, then opens the verify PR", async () => {
-    const onVerify = vi.fn(async () => pr);
+  const recorded = { id: "rb-deploy-prod", last_verified: "2026-11-02", recorded: { branch: "docsworth/verifications", commit: "a".repeat(40), url: `https://github.com/acme/knowledge/blob/${"a".repeat(40)}/pages/rb-deploy-prod.json` } };
+
+  it("asks the owner to confirm a canonical page is still true, then records it, with no PR", async () => {
+    const onVerify = vi.fn(async () => recorded);
     const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={onVerify} />);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Confirm that “Deploy to production” is still true as it stands."));
+    expect(root.textContent).toContain("no PR");
+    expect(root.textContent).not.toContain("Open the verify PR");
+    expect(onVerify).not.toHaveBeenCalled();
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Record that it's still true")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Verified today"));
+    const link = root.querySelector<HTMLAnchorElement>(`a[href='${recorded.recorded.url}']`)!;
+    expect([link.textContent, link.getAttribute("rel")]).toEqual(["the record", "noopener noreferrer"]);
+    expect(root.textContent).not.toContain("PR #");
+    expect(onVerify).toHaveBeenCalledOnce();
+  });
+
+  it("says what it found of the page's sources: no PR holds the pins it moved (Codex, branch review)", async () => {
+    const compare = "https://github.com/acme/infra/compare/aaa..bbb";
+    const sources: VerifiedSources = {
+      repinned: [
+        { repo: "acme/infra", path: "docs/scale.md", from: "a".repeat(40), to: "b".repeat(40), change: { state: "changed", compare_url: compare } },
+        { repo: "acme/infra", path: "docs/same.md", from: "a".repeat(40), to: "b".repeat(40), change: { state: "unchanged" } },
+        { repo: "acme/infra", path: "docs/dark.md", from: "a".repeat(40), to: "b".repeat(40), change: { state: "unchecked", reason: "GitHub didn't answer" } },
+      ],
+      left: [{ repo: "acme/infra", path: "docs/gone.md", reason: "the file is gone from the default branch" }, { reason: "this is the knowledge repository itself" }],
+    };
+    const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => ({ ...recorded, sources })} />);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Record that it's still true"));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Record that it's still true")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Verified today"));
+    const link = root.querySelector<HTMLAnchorElement>(`a[href='${compare}']`)!;
+    expect([link.textContent, link.getAttribute("rel")]).toEqual(["the change", "noopener noreferrer"]);
+    expect(root.textContent).toContain("docs/scale.md in acme/infra changed since the page was last checked against it");
+    expect(root.textContent).toContain("docs/dark.md in acme/infra: whether it changed couldn't be read (GitHub didn't answer)");
+    expect(root.textContent).toContain("Left the pin of docs/gone.md in acme/infra: the file is gone from the default branch.");
+    expect(root.textContent).toContain("Left a source's pin: this is the knowledge repository itself.");
+    expect(root.textContent).not.toContain("docs/same.md");
+  });
+
+  it("links no change whose address isn't GitHub's https", async () => {
+    const sources: VerifiedSources = { repinned: [{ repo: "acme/infra", path: "a.md", from: "a".repeat(40), to: "b".repeat(40), change: { state: "changed", compare_url: "javascript:alert(1)" } }], left: [] };
+    const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => ({ ...recorded, sources })} />);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Record that it's still true"));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Record that it's still true")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Verified today"));
+    expect(root.querySelector("a[href^='javascript']")).toBeNull();
+    expect(root.textContent).toContain("a.md in acme/infra changed since the page was last checked against it");
+  });
+
+  it("asks the owner to confirm a draft is still true, then opens the verify PR", async () => {
+    const onVerify = vi.fn(async () => pr);
+    const root = mount(<VerifyAction caps={caps} page={{ ...PAGE, status: "draft" }} onVerify={onVerify} />);
     const verify = [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!;
     verify.click();
     await vi.waitFor(() => expect(root.textContent).toContain("Confirm that “Deploy to production” is still true as it stands."));
@@ -193,6 +249,93 @@ describe("VerifyAction", () => {
     [...root.querySelectorAll("button")].find((b) => b.textContent === "Open the verify PR")!.click();
     await vi.waitFor(() => expect(root.querySelector("a[href='https://github.com/acme/knowledge/pull/9']")?.textContent).toBe("PR #9"));
     expect(onVerify).toHaveBeenCalledOnce();
+  });
+
+  it("in local mode, asks the person to confirm the page as they see it, then says it's canonical, with no PR or record", async () => {
+    const local: Capabilities = { ...caps, mode: "local", login: "Luke", repo: null };
+    const applied = { applied: true as const, id: "rb-deploy-prod", path: "knowledge/runbooks/deploy-production.md", status: "canonical", history: null, last_verified: "2026-11-02" };
+    const onVerify = vi.fn(async () => applied);
+    const root = mount(<VerifyAction caps={local} page={{ ...PAGE, status: "draft" }} onVerify={onVerify} />);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Confirm that “Deploy to production” is still true, as you see it here."));
+    expect(root.textContent).not.toMatch(/PR|record/);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify it")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Verified: “Deploy to production” is canonical, reviewed today."));
+    expect(root.querySelector("a")).toBeNull();
+    expect(onVerify).toHaveBeenCalledOnce();
+  });
+
+  // The page view shows the page as it is after a record or a local write (onVerified); the result
+  // asks for a reload only when it couldn't, and a PR, which changes nothing until it merges, asks
+  // for nothing.
+  describe("showing the page again after a verify (onVerified)", () => {
+    const click = (root: HTMLElement, label: string) => [...root.querySelectorAll("button")].find((b) => b.textContent === label)!.click();
+
+    it("says it's renewed at once, asks for the page again, and asks for no reload", async () => {
+      let shown!: (ok: boolean) => void;
+      const onVerified = vi.fn(() => new Promise<boolean>((r) => (shown = r)));
+      const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => recorded} onVerified={onVerified} />);
+      click(root, "Verify (still true)");
+      await vi.waitFor(() => expect(root.textContent).toContain("Record that it's still true"));
+      click(root, "Record that it's still true");
+      // The result shows while the page is asked for again, without waiting on it.
+      await vi.waitFor(() => expect(root.textContent).toContain("the page's review date is renewed."));
+      await vi.waitFor(() => expect(onVerified).toHaveBeenCalledOnce());
+      expect(root.textContent).not.toContain("Reload");
+      shown(true);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(root.textContent).toContain("the page's review date is renewed.");
+      expect(root.textContent).not.toContain("Reload");
+    });
+
+    it("asks for a reload when the page couldn't be shown again: refused, or failed", async () => {
+      for (const onVerified of [async () => false, async () => Promise.reject(new Error("offline"))]) {
+        const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => recorded} onVerified={onVerified} />);
+        click(root, "Verify (still true)");
+        await vi.waitFor(() => expect(root.textContent).toContain("Record that it's still true"));
+        click(root, "Record that it's still true");
+        await vi.waitFor(() => expect(root.textContent).toContain("Reload the page to see its new date."));
+        expect(root.textContent).not.toContain("offline");
+      }
+    });
+
+    it("in local mode, shows the page again after the write, and asks for no reload", async () => {
+      const local: Capabilities = { ...caps, mode: "local", login: "Luke", repo: null };
+      const applied = { applied: true as const, id: "rb-deploy-prod", path: "knowledge/runbooks/deploy-production.md", status: "canonical", history: null, last_verified: "2026-11-02" };
+      const onVerified = vi.fn(async () => true);
+      const root = mount(<VerifyAction caps={local} page={{ ...PAGE, status: "draft" }} onVerify={async () => applied} onVerified={onVerified} />);
+      click(root, "Verify (still true)");
+      await vi.waitFor(() => expect(root.textContent).toContain("Verify it"));
+      click(root, "Verify it");
+      await vi.waitFor(() => expect(onVerified).toHaveBeenCalledOnce());
+      expect(root.textContent).toContain("Verified: “Deploy to production” is canonical, reviewed today.");
+      expect(root.textContent).not.toContain("Reload");
+    });
+
+    it("with no host to show the page again, asks for a reload: a record, and a local write", async () => {
+      const local: Capabilities = { ...caps, mode: "local", login: "Luke", repo: null };
+      const applied = { applied: true as const, id: "rb-deploy-prod", path: "knowledge/runbooks/deploy-production.md", status: "canonical", history: null, last_verified: "2026-11-02" };
+      const recordedRoot = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => recorded} />);
+      click(recordedRoot, "Verify (still true)");
+      await vi.waitFor(() => expect(recordedRoot.textContent).toContain("Record that it's still true"));
+      click(recordedRoot, "Record that it's still true");
+      await vi.waitFor(() => expect(recordedRoot.textContent).toContain("Reload the page to see its new date."));
+      const localRoot = mount(<VerifyAction caps={local} page={{ ...PAGE, status: "draft" }} onVerify={async () => applied} />);
+      click(localRoot, "Verify (still true)");
+      await vi.waitFor(() => expect(localRoot.textContent).toContain("Verify it"));
+      click(localRoot, "Verify it");
+      await vi.waitFor(() => expect(localRoot.textContent).toContain("Verified: “Deploy to production” is canonical, reviewed today. Reload the page to see it."));
+    });
+
+    it("doesn't ask for the page again after a PR, which changes nothing until it merges", async () => {
+      const onVerified = vi.fn(async () => true);
+      const root = mount(<VerifyAction caps={caps} page={{ ...PAGE, status: "draft" }} onVerify={async () => pr} onVerified={onVerified} />);
+      click(root, "Verify (still true)");
+      await vi.waitFor(() => expect(root.textContent).toContain("Open the verify PR"));
+      click(root, "Open the verify PR");
+      await vi.waitFor(() => expect(root.querySelector("a[href='https://github.com/acme/knowledge/pull/9']")?.textContent).toBe("PR #9"));
+      expect(onVerified).not.toHaveBeenCalled();
+    });
   });
 
   it("is off, with the reason, when this server can't verify", () => {
@@ -203,17 +346,39 @@ describe("VerifyAction", () => {
   });
 });
 
-describe("PageDetails", () => {
-  it("names the file, the review cadence and the next review date", () => {
-    const root = mount(<PageDetails page={PAGE} repo={null} />);
-    expect(root.textContent).toContain("knowledge/runbooks/deploy-production.md");
-    expect(root.textContent).toContain("every 90d, next due 2027-01-13");
+describe("PrDone", () => {
+  it("says a folder's write is saved, a draft until the owning team verifies it, with no link", () => {
+    const root = mount(<PrDone result={{ applied: true, id: "rb-x", path: "knowledge/runbooks/x.md", status: "draft", history: "b".repeat(40) }} what="Proposed" team="platform" />);
+    expect(root.textContent).toBe("Saved. It's a draft, which agents don't cite, until someone on platform verifies it.");
     expect(root.querySelector("a")).toBeNull();
+    const moved = mount(<PrDone result={{ applied: true, id: "rb-x", path: "knowledge/b/x.md", status: "canonical", history: null, moved: { from: "knowledge/a/x.md", to: "knowledge/b/x.md" } }} what="Proposed" />);
+    expect(moved.textContent).toBe("Saved, moving the page to knowledge/b/x.md.");
+  });
+
+  it("names the PR a write opened, as before", () => {
+    const root = mount(<PrDone result={{ pr_url: "https://github.com/acme/knowledge/pull/3", pr_number: 3, branch: "docsworth/propose/x" }} what="Proposed" />);
+    expect(root.textContent).toBe("Proposed: PR #3. Its owners review it there; nothing changes until they merge it.");
+  });
+});
+
+describe("PageRail: Details", () => {
+  // The rail's own sections ask the server; these tests read Details, which asks nothing.
+  const client = { call: () => new Promise(() => {}) } as unknown as DocsworthClient;
+  const page: UiReadResponse = { ...PAGE, description: null };
+  const details = (el: HTMLElement) => el.querySelector<HTMLElement>('.dw-rail [aria-label="Details"]')!;
+
+  it("names the file, the review cadence and the next review date", () => {
+    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} />);
+    expect(details(root).textContent).toContain("Fileknowledge/runbooks/deploy-production.md");
+    expect(details(root).textContent).toContain("every 90d, due 2027-01-13");
+    expect(details(root).querySelector("a[target]")).toBeNull();
   });
 
   it("links the file on GitHub when there's a repository, each part of its path encoded", () => {
-    const root = mount(<PageDetails page={{ ...PAGE, path: "knowledge/run books/a#b?.md" }} repo="acme/knowledge" />);
-    const a = root.querySelector("a")!;
+    const caps: Capabilities = { mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", writes: true, write_tools: [], teams: [], pro: [] };
+    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} />);
+    const a = details(root).querySelector<HTMLAnchorElement>("a[target]")!;
+    expect(a.textContent).toBe("on GitHub");
     expect(a.getAttribute("href")).toBe("https://github.com/acme/knowledge/blob/HEAD/knowledge/run%20books/a%23b%3F.md");
     expect(a.getAttribute("rel")).toBe("noopener noreferrer");
   });
@@ -393,5 +558,98 @@ describe("Prose: links within the page, and the heading a navigation scrolls to"
     expect(scrolled()).toEqual(["dw-h-docker-1"]);
     expect(settled.mock.calls).toEqual([[1]]);
     expect(root.querySelector(".dw-prose a.dw-hash-link")?.getAttribute("href")).toBe("#docker-1");
+  });
+});
+
+// Local mode, a change waiting on a page (ui_page's `verified`): the notice, the change, Discard.
+describe("a change waiting on a page", () => {
+  const FIELDS: HistoryFields = {
+    type: "runbook",
+    status: "canonical",
+    owner_team: "platform",
+    acl: "internal",
+    review_every: "90d",
+    last_verified: "2026-10-15",
+    applies_to: [],
+    description: null,
+    supersedes: [],
+    sources: 1,
+  };
+  const side = (body: string, fields: Partial<HistoryFields> = {}) => ({ title: "Deploy to production", body, fields: { ...FIELDS, ...fields } });
+  const WAITING: WaitingChange = {
+    last_verified: "2026-10-15",
+    version: "c".repeat(40),
+    citable: true,
+    change: { before: side("Soak for 30 minutes.\n"), after: side("Soak for 45 minutes.\n", { status: "draft" }) },
+    sources_changed: false,
+  };
+  const draft: UiReadResponse = { ...PAGE, status: "draft", citable: false, gate_reason: "status is draft", description: null, verified: WAITING };
+
+  it("says what agents cite in place of the draft's gate, and offers the change where the host can show it", () => {
+    const shown = vi.fn();
+    const el = mount(<PageView page={draft} pageIds={new Map()} navigate={() => {}} changeShown={false} onToggleChange={shown} />);
+    const note = el.querySelector(".dw-waiting")!;
+    expect(note.textContent).toBe("Changed since it was verified on 2026-10-15. Agents cite the verified version until someone on platform verifies the change. Show the change");
+    expect(el.textContent).not.toContain("Agents won't cite this page");
+    note.querySelector("button")!.click();
+    expect(shown).toHaveBeenCalledTimes(1);
+    // Past its review date, the verified version isn't cited either; with no host to show it, no button.
+    const overdue: UiReadResponse = { ...draft, verified: { ...WAITING, citable: false, gate_reason: "past review date (due 2026-04-01), owned by platform" } };
+    const late = mount(<PageView page={overdue} pageIds={new Map()} navigate={() => {}} />);
+    expect(late.querySelector(".dw-waiting")!.textContent).toBe(
+      "Changed since it was verified on 2026-10-15. Agents cite neither version until someone on platform verifies the change (the verified one: past review date (due 2026-04-01), owned by platform).",
+    );
+    // A draft with nothing waiting keeps its gate's note.
+    const { verified: _none, ...nothing } = draft;
+    const plain = mount(<PageView page={nothing} pageIds={new Map()} navigate={() => {}} />);
+    expect(plain.textContent).toContain("Agents won't cite this page: status is draft.");
+    expect(plain.querySelector(".dw-waiting")).toBeNull();
+  });
+
+  it("shows a change to the fields alone as one, and a source pin moved where the count is the same", () => {
+    const only = mount(<ChangeView change={{ before: side("Same.\n"), after: side("Same.\n", { review_every: "30d" }) }} title="Changed" onClose={() => {}} />);
+    expect([...only.querySelectorAll(".dw-change-fields div")].map((d) => d.textContent)).toEqual(["review every90d → 30d"]);
+    expect(only.querySelectorAll(".dw-diff .dw-add, .dw-diff .dw-del")).toHaveLength(0);
+    const pins = mount(<ChangeView change={{ before: side("Same.\n"), after: side("Same.\n") }} title="Changed" sourcesChanged onClose={() => {}} />);
+    expect([...pins.querySelectorAll(".dw-change-fields div")].map((d) => d.textContent)).toEqual(["sourcessources changed"]);
+    const none = mount(<ChangeView change={{ before: side("Same.\n"), after: side("Same.\n") }} title="Changed" onClose={() => {}} />);
+    expect(none.querySelector(".dw-change-fields")).toBeNull();
+    expect(none.querySelector("h2")!.textContent).toBe("Changed");
+  });
+
+  it("says the draft's save note in terms of the version agents cite", () => {
+    const root = mount(<PrDone result={{ applied: true, id: "rb-x", path: "knowledge/runbooks/x.md", status: "draft", history: null }} what="Proposed" team="platform" waiting />);
+    expect(root.textContent).toBe("Saved. It's a draft until someone on platform verifies the change; till then agents cite the version verified before it.");
+  });
+
+  describe("DiscardAction", () => {
+    const caps: Capabilities = { mode: "local", login: "Luke", org: "acme", repo: null, writes: true, write_tools: ["draft_page", "propose_edit", "ui_discard", "verify"], teams: [], pro: [] };
+    const page = { title: "Deploy to production", owner_team: "platform", verified: WAITING };
+    const click = (root: HTMLElement, label: string) => [...root.querySelectorAll("button")].find((b) => b.textContent === label)!.click();
+
+    it("asks first, then discards and says which version the page is again", async () => {
+      const onDiscard = vi.fn(async () => ({ applied: true as const, id: "rb-deploy-prod", path: PAGE.path, status: "canonical", history: null, last_verified: "2026-10-15" }));
+      const onDiscarded = vi.fn(async () => true);
+      const root = mount(<DiscardAction caps={caps} page={page} onDiscard={onDiscard} onDiscarded={onDiscarded} />);
+      expect(root.textContent).toBe("Discard the change…");
+      click(root, "Discard the change…");
+      await vi.waitFor(() => expect(root.textContent).toContain("Discard the change made to “Deploy to production” since it was verified on 2026-10-15?"));
+      expect(root.textContent).toContain("files the change attached stay beside the page");
+      expect(onDiscard).not.toHaveBeenCalled();
+      click(root, "Discard it");
+      await vi.waitFor(() => expect(root.textContent).toBe("Discarded: “Deploy to production” is the version verified on 2026-10-15 again."));
+      expect(onDiscarded).toHaveBeenCalledTimes(1);
+    });
+
+    it("shows the server's refusal, and is off where the policy doesn't allow it", async () => {
+      const root = mount(<DiscardAction caps={caps} page={page} onDiscard={() => Promise.reject(new Error("`rb-deploy-prod` changed since you opened it"))} />);
+      click(root, "Discard the change…");
+      await vi.waitFor(() => expect(root.textContent).toContain("Discard it"));
+      click(root, "Discard it");
+      await vi.waitFor(() => expect(root.textContent).toContain("changed since you opened it"));
+      const off = mount(<DiscardAction caps={{ ...caps, write_tools: ["verify"] }} page={page} onDiscard={vi.fn()} />);
+      expect(off.querySelector("button")!.disabled).toBe(true);
+      expect(off.textContent).toContain("Discarding is off here: the policy doesn't allow you `ui_discard`.");
+    });
   });
 });

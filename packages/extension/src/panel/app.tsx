@@ -1,6 +1,7 @@
 import {
   AppendForm,
   type Capabilities,
+  type RepoInfo,
   CaptureForm,
   type DocsworthClient,
   DocsworthError,
@@ -31,6 +32,7 @@ import { type ConnectView, type Connector, MESSAGES } from "../connect.js";
 import { type Pending, PENDING_TTL_MS } from "../contract.js";
 import type { Taken } from "../pending.js";
 import { type ProofResult, unrecognised } from "../prove.js";
+import { TEAM } from "../team.js";
 
 // The side panel: search, read, add to a page, and save a capture (the panel's Save buttons,
 // the context menu or the Gmail button) as an addition to a page or a new draft. Like a
@@ -59,10 +61,16 @@ export type PanelEnv = {
   extensionId: string;
   /** The server the extension talks to. */
   server?: string;
+  /** On a server of several repos: them, the one shown, and how to show another (the panel then starts over). */
+  repos?: { list: RepoInfo[]; current: string; choose: (name: string) => void };
   /** The pairing flow, for Connect. Without it, Connect opens the options page. */
   connector?: (onView: (v: ConnectView) => void) => Connector;
   /** Proves the kept token again; and starts the panel over once it passes. */
   reprove?: () => Promise<ProofResult>;
+  /** A team's server (https): no pairing and no proof, and its own words for a token it refuses. */
+  team?: boolean;
+  /** Why there's no client, when there's more to say than "not connected" (a team server's refusal). */
+  notice?: string;
   reconnect?: () => void;
   retryMs?: number;
 };
@@ -102,7 +110,13 @@ export function Panel({ env }: { env: PanelEnv }) {
     return (
       <main class="dw-main">
         <h1>Docsworth</h1>
-        <p class="dw-sub">Not connected to Docsworth yet.</p>
+        {env.notice ? (
+          <p class="dw-error" role="alert">
+            {env.notice}
+          </p>
+        ) : (
+          <p class="dw-sub">Not connected to Docsworth yet.</p>
+        )}
         <PanelConnect env={env} />
       </main>
     );
@@ -209,6 +223,15 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
         <Link href="/search" navigate={navigate} class="dw-brand">
           Docsworth
         </Link>
+        {env.repos && (
+          <select class="dw-repo-switch" aria-label="Repository" value={env.repos.current} onChange={(e) => env.repos!.choose(e.currentTarget.value)}>
+            {env.repos.list.map((r) => (
+              <option key={r.name} value={r.name}>
+                {r.state === "ready" ? r.name : `${r.name} (${r.state})`}
+              </option>
+            ))}
+          </select>
+        )}
         {c && (
           <span class="dw-who">
             <span>{c.repo ?? `${c.org} (local)`}</span>
@@ -295,6 +318,29 @@ function ConnectError({ error, env }: { error: unknown; env: PanelEnv }) {
     changed,
     env.retryMs,
   );
+  // A team's server: a token it refuses was revoked or expired (a new invite, in the options page),
+  // and one that didn't answer may be off the network. Never a local server's hint.
+  const host = env.server ? new URL(env.server).host : "";
+  if (env.team && (code === "unrecognised" || code === "unauthorized"))
+    return (
+      <>
+        <p class="dw-error" role="alert">
+          {TEAM.refused(host)}
+        </p>
+        <PanelConnect env={env} />
+      </>
+    );
+  if (env.team && code === "unreachable")
+    return (
+      <>
+        <p class="dw-error" role="alert">
+          {TEAM.unreachable(host)}
+        </p>
+        <button type="button" onClick={() => location.reload()}>
+          Try again
+        </button>
+      </>
+    );
   // The kept token isn't this server's (rotated, another repo's serve, or another program),
   // or the server refused it after proving it holds it: connect again. Never a serve hint.
   if (code === "unrecognised" || code === "unauthorized")

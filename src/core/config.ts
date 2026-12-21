@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, YAMLParseError } from "yaml";
 import { z } from "zod";
 import { UserError } from "./errors.js";
 import { insecureUrl } from "./url.js";
@@ -179,7 +179,15 @@ export function loadConfig(repoRoot: string): Config {
 
 /** A config file's text, read as `loadConfig` reads it (a git blob of an older one, say). */
 export function parseConfig(text: string): Config {
-  const raw = parseYaml(text, { schema: "core" }) as unknown;
+  let raw: unknown;
+  try {
+    raw = parseYaml(text, { schema: "core" }) as unknown;
+  } catch (err) {
+    // Said as any invalid config is, with where it goes wrong: the first line of the parser's
+    // message, which names the line and column (the rest quotes the file).
+    if (err instanceof YAMLParseError) throw new ConfigError(`invalid ${CONFIG_PATH}: isn't valid YAML: ${err.message.split("\n")[0]!.replace(/:$/, "")}`);
+    throw err;
+  }
   const result = ConfigSchema.safeParse(raw ?? {});
   if (!result.success) {
     const detail = result.error.issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");

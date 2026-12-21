@@ -1,6 +1,7 @@
 import { HtmlRenderer, Node } from "commonmark";
 import { parseGfm } from "../../../src/core/gfm.js";
 import { regroupAdmonitions } from "./admonitions.js";
+import { appPath } from "./base.js";
 import { assignHeadingIds, fragmentOf, hashFor, isHeadingId } from "./headings.js";
 
 // Page markdown is untrusted text written by people. It renders through commonmark.js in
@@ -74,8 +75,8 @@ export function resolveRelative(from: string, target: string): string | null {
   return parts.join("/");
 }
 
-/** Where an app route for page `id` goes. */
-export const pageRoute = (id: string) => `/p/${encodeURIComponent(id)}`;
+/** Where an app route for page `id` goes, under the app's base. */
+export const pageRoute = (id: string) => appPath(`/p/${encodeURIComponent(id)}`);
 
 function textOf(node: Node): string {
   let out = "";

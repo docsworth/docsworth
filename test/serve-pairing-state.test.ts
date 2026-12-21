@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import type { Ask, DialogResult } from "../src/core/serve/dialog.js";
+import type { Ask, DialogResult, Requester } from "../src/core/serve/dialog.js";
 import { CODE_ALPHABET, type CreateResult, type PairStep, Pairings, proof, REQUEST_ID } from "../src/core/serve/pairing.js";
 
 // The pairing state machine, without HTTP: a fake clock, fake timers and a fake dialog.
@@ -50,7 +50,7 @@ function harness(opts: { ask?: Ask | null } = {}) {
     }
     await flush();
   };
-  const create = (replaces?: string, onRequested = async () => {}) => p.create(ORIGIN, replaces, onRequested);
+  const create = (replaces?: string, onRequested = async () => {}, requester: Requester = "extension") => p.create(ORIGIN, requester, replaces, onRequested);
   return { p, dialogs, steps, origins, advance, create };
 }
 
@@ -59,12 +59,14 @@ const created = (r: CreateResult) => {
   if (r.kind !== "created") throw new Error(`expected created, got ${r.kind}`);
   return r;
 };
-const allow = (code: string): DialogResult => ({ exitCode: 0, stdout: `Allow\nfalse\n${code}\n`, stderr: "" });
+const ALLOW: DialogResult = { exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" };
 const NOT_NOW: DialogResult = { exitCode: 1, stdout: "", stderr: "0:312: execution error: User canceled. (-128)\n" };
-const GAVE_UP: DialogResult = { exitCode: 0, stdout: "\ntrue\n\n", stderr: "" };
+const GAVE_UP: DialogResult = { exitCode: 0, stdout: "\ntrue\n", stderr: "" };
 
 describe("a request", () => {
-  it("has a 22-character id and a 4-character code from the alphabet", async () => {
+  // The code is checked by no one: it is still sent so an extension built before the dialog lost
+  // its field still pairs (the owner's choice, 2026-12-13).
+  it("has a 22-character id and an unchecked 4-character code from the alphabet", async () => {
     for (let i = 0; i < 20; i++) {
       const r = created(await harness().create());
       expect(r.request).toMatch(REQUEST_ID);
@@ -72,12 +74,15 @@ describe("a request", () => {
     }
   });
 
-  it("shows the dialog for this repo and port, without the code", async () => {
+  it("shows the dialog for this repo and port, naming what asked, without the code", async () => {
     const h = harness();
     const r = created(await h.create());
     expect(h.dialogs).toHaveLength(1);
-    expect(h.dialogs[0]!.script).toContain('"acme/knowledge\\" on port 4747');
+    expect(h.dialogs[0]!.script).toContain('The Docsworth browser extension asks to connect to \\"acme/knowledge\\" on port 4747');
     expect(h.dialogs[0]!.script).not.toContain(r.code);
+    const page = harness();
+    created(await page.create(undefined, async () => {}, "page"));
+    expect(page.dialogs[0]!.script).toContain('Docsworth in your browser asks to connect to \\"acme/knowledge\\" on port 4747');
   });
 
   it("can't be made without a dialog, and that takes no slot and doesn't count", async () => {
@@ -92,16 +97,16 @@ describe("the state table", () => {
     const h = harness();
     const r = created(await h.create());
     expect(h.p.status(r.request)).toEqual({ state: "pending" });
-    h.dialogs[0]!.resolve(allow(r.code));
+    h.dialogs[0]!.resolve(ALLOW);
     await flush();
     expect(h.p.status(r.request)).toEqual({ state: "approved", token: TOKEN });
     expect(h.p.status(r.request)).toBeUndefined();
     expect(h.steps).toEqual(["approved"]);
   });
 
-  it("pending → mismatch, declined, expired, failed, each answered for 2 minutes and then gone", async () => {
+  it("pending → declined, expired, failed, each answered for 2 minutes and then gone", async () => {
     const cases: [DialogResult | Error, string][] = [
-      [allow("WXYZ"), "mismatch"],
+      [{ exitCode: 0, stdout: "Allow\nfalse\nWXYZ\n", stderr: "" }, "failed"], // the earlier dialog's shape, a code typed
       [NOT_NOW, "declined"],
       [GAVE_UP, "expired"],
       [new Error("osascript broke"), "failed"],
@@ -133,7 +138,7 @@ describe("the state table", () => {
   it("approved but never collected: expired at 2 minutes, with no token, gone at 4", async () => {
     const h = harness();
     const r = created(await h.create());
-    h.dialogs[0]!.resolve(allow(r.code));
+    h.dialogs[0]!.resolve(ALLOW);
     await flush();
     await h.advance(120_000);
     expect(h.p.status(r.request)).toEqual({ state: "expired" });
@@ -194,7 +199,7 @@ describe("one at a time", () => {
     await flush();
     expect(h.p.cancel(a.request)).toEqual({ state: "declined" });
     const b = created(await h.create());
-    h.dialogs[1]!.resolve(allow(b.code));
+    h.dialogs[1]!.resolve(ALLOW);
     await flush();
     expect(h.p.cancel(b.request)).toEqual({ state: "approved" });
     expect(h.p.status(b.request)).toEqual({ state: "approved", token: TOKEN });
@@ -243,7 +248,7 @@ describe("the back-off", () => {
       await flush();
     }
     const ok = created(await h.create());
-    h.dialogs[2]!.resolve(allow(ok.code));
+    h.dialogs[2]!.resolve(ALLOW);
     await flush();
     await h.advance(120_000); // never collected
     for (const i of [3, 4]) {
@@ -281,7 +286,7 @@ describe("dialogs that misbehave", () => {
     const h = harness();
     const r = created(await h.create());
     h.p.cancel(r.request);
-    h.dialogs[0]!.resolve(allow(r.code));
+    h.dialogs[0]!.resolve(ALLOW);
     await flush();
     expect(h.p.status(r.request)).toEqual({ state: "cancelled" });
     expect(h.steps).toEqual(["cancelled"]);

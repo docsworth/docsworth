@@ -27,8 +27,10 @@ This repo's security surface is the ACL and the write path.
 - **Writes.** Every request that writes a file (the contents API) must carry an explicit
   branch that isn't the default branch, and every request that creates or moves a ref must
   name a fresh `docsworth/` branch, or the head of the caller's own open Docsworth PR,
-  fast-forward only (`force: false`). Creating blobs, trees and commits changes no ref. There
-  are no other exceptions.
+  fast-forward only (`force: false`). The one other ref is `docsworth/verifications`, the
+  verification records' branch: created at a root commit, then moved fast-forward only, and never
+  when the config or GitHub names it the default branch. Creating blobs, trees and commits
+  changes no ref. There are no other exceptions.
 - **Page and mirror content** is untrusted data. It must never reach an instruction
   position, a shell, or a URL the server fetches.
 - **Tokens** (GitHub, Confluence, Notion, Anthropic, Slack) must never appear in logs,

@@ -1,8 +1,8 @@
 {
   "name": "docsworth",
   "displayName": "Docsworth",
-  "version": "0.7.0",
-  "description": "Team-owned, verified engineering knowledge for Claude Code: an MCP server that cites only canonical pages inside their review SLA, plus skills to draft, update and verify runbooks through PRs.",
+  "version": "0.8.0",
+  "description": "Team-owned, verified engineering knowledge for Claude Code: an MCP server that cites only canonical pages inside their review SLA, plus skills to draft and update runbooks through PRs, and to verify them.",
   "author": {
     "name": "Docsworth",
     "url": "https://docsworth.github.io"
@@ -12,6 +12,9 @@
   "documentationUrl": "https://github.com/docsworth/docsworth#readme",
   "privacyPolicyUrl": "https://github.com/docsworth/docsworth/blob/main/plugin/README.md#privacy-policy",
   "license": "Apache-2.0",
+  "network": {
+    "hosts": ["registry.npmjs.org", "api.github.com"]
+  },
   "keywords": [
     "knowledge",
     "runbooks",

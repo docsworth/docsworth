@@ -107,7 +107,10 @@ export function QuickOpen({ loadPages, navigate, isMac = isMacLike() }: { loadPa
   return (
     <>
       <button type="button" class="dw-qo-open secondary" onClick={show} aria-keyshortcuts={isMac ? "Meta+K" : "Control+K"} title="Open a page by its title or id">
-        Find a page <kbd>{shortcut}</kbd>
+        <span>
+          Find<span class="dw-wide"> a page</span>
+        </span>{" "}
+        <kbd>{shortcut}</kbd>
       </button>
       {open && (
         <div class="dw-qo-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>

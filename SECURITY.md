@@ -27,8 +27,9 @@ Docsworth makes two promises, and a way to break either is a vulnerability:
 1. **No page leaks across its ACL.** An MCP tool never returns a page's content, id,
    title, path or description to a caller who can't see it, and a hidden id answers
    exactly like an unknown one. A mirrored page is held to the same rule.
-2. **No write reaches a default branch.** `propose_edit` and `verify` only ever open
-   pull requests from `docsworth/` branches.
+2. **No write reaches a default branch.** `propose_edit` and `draft_page` only ever open
+   pull requests from `docsworth/` branches; `verify` writes a verification record on
+   `docsworth/verifications` (or, for a draft, opens a pull request).
 
 Also in scope:
 

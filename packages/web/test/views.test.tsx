@@ -1,5 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { type Capabilities, DocsworthClient, DocsworthError, type MirrorReadResponse, type ReadResponse, resolveRelative, type WriteResult } from "@docsworth/ui";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Capabilities, DocsworthClient, DocsworthError, type MirrorReadResponse, type ReadResponse, type RecordResult, resolveRelative, type WriteResult } from "@docsworth/ui";
 import { acceptCompletion, currentCompletions } from "@codemirror/autocomplete";
 import { EditorView } from "@codemirror/view";
 import { render, type VNode } from "preact";
@@ -7,11 +10,11 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { loadRepo } from "../../../src/core/repo.js";
 import { PAGE_TEMPLATES } from "../../../src/core/templates.js";
 import { copyAcme } from "../../../test/helpers.js";
-import { App, Connecting, LEAVE_KEEPING_DRAFT, LEAVE_WHILE_SAVING_KEPT, LEAVE_WITH_CHANGES, NoToken } from "../src/app.js";
+import { App, Connecting, LEAVE_WHILE_SAVING_KEPT, LOCAL_LEAVE_KEEPING_DRAFT, LOCAL_LEAVE_WITH_CHANGES, NoToken } from "../src/app.js";
 import { fingerprint } from "@docsworth/ui/drafts";
-import { booter, memoryStorage, tabStorage } from "../src/boot.js";
+import { booter, followBrowser, memoryStorage, storageOr } from "../src/boot.js";
 import { setLeaveGuard } from "../src/router.js";
-import { claimCode, keepToken, pastedToken, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
+import { adopt, browserToken, claimCode, disconnect, pastedToken, publish, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
 import { renderMarkdown } from "../../ui/src/markdown.js";
 
 // Counted, so a test can see a page render its markdown once however often its view renders.
@@ -32,6 +35,9 @@ let hidden: { id: string; title: string; path: string }[] = [];
 
 beforeAll(async () => {
   const acme = copyAcme();
+  // Local mode writes to the folder; these views are checked with writes off, as the policy can
+  // turn them off (the folder's own writes have tests of their own, below).
+  appendFileSync(join(acme.root, ".knowledge/config.yaml"), "policy:\n  writes: disabled\n");
   hidden = loadRepo(acme.root).pages.filter((p) => p.acl !== "internal");
   const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "serve", acme.root, "--port", "0"], {
     env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", XDG_STATE_HOME: process.env.XDG_STATE_HOME ?? "", DOCSWORTH_NO_GH_CLI: "1" },
@@ -90,6 +96,8 @@ describe("web app views against a real serve (R13)", () => {
   it("overview: counts, teams, due soon, stale, and the pro note", async () => {
     const root = await open("/", "Knowledge overview");
     await vi.waitFor(() => expect(root.textContent).toContain("Refund failures"));
+    // Local mode with no teams: no draft waits on this person, so there's no such section.
+    expect(root.textContent).not.toContain("Drafts waiting on your teams");
     expect(root.querySelectorAll(".dw-tile")).toHaveLength(4);
     expect(root.querySelector(".dw-tile b")?.textContent).toBe("21"); // 24 pages, 3 of them team-only
     expect(root.textContent).toContain("Joining on-call");
@@ -124,24 +132,35 @@ describe("web app views against a real serve (R13)", () => {
     await vi.waitFor(() => expect(root.querySelector(".dw-result p")?.textContent).toContain("For insufficient_balance, do not retry"));
   });
 
-  it("page: rendered safely, links routed in-app, the hidden link shown as a placeholder, and Edit", async () => {
+  it("page: rendered safely, links routed in-app, the hidden link shown as a placeholder, and Edit beside the title", async () => {
     const root = await open("/p/svc-payments", "Payments API");
     await vi.waitFor(() => expect(root.querySelector(".dw-prose")).not.toBeNull());
     expect(root.querySelector(".dw-prose")?.textContent).toContain("[restricted page]");
     // The title shows once: the body's own "# Payments API" is dropped.
     expect([...root.querySelectorAll("h1")].map((h) => h.textContent)).toEqual(["Payments API"]);
     expect([...root.querySelectorAll(".dw-prose a")].map((a) => a.getAttribute("href"))).toContain("/p/adr-0001");
-    // Editing replaced "Suggest an addition", which only appended.
-    expect(root.querySelector(".dw-actions a")?.getAttribute("href")).toBe("/p/svc-payments/edit");
+    // Edit sits beside the title, the one action always shown. Editing replaced "Suggest an
+    // addition", which only appended.
+    expect(root.querySelector(".dw-title-row h1")?.textContent).toBe("Payments API");
+    expect([...root.querySelectorAll(".dw-title-row .dw-page-tools > a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([["Edit", "/p/svc-payments/edit"]]);
     expect(root.textContent).not.toContain("Suggest an addition");
-    // Verify's reason comes from the capabilities, which can answer after the page does: until
-    // then it reads "checking what this server allows…". So wait for the reason they give here.
-    await vi.waitFor(() => expect(root.querySelector(".dw-actions")?.textContent).toContain("Verifying is off here: writes need github.repo in .knowledge/config.yaml and a GitHub token."));
-    // Where its file is and when it's reviewed; no GitHub link, as this server has no repository.
-    // Below the wait: the link comes from the capabilities' repo, so before them it's never there.
-    expect(root.querySelector(".dw-details")?.textContent).toBe("Fileknowledge/services/payments/index.mdReviewevery 90d, next due 2026-12-30");
+    // The page reads first: nothing stands between its meta and its text.
+    expect(root.querySelector(".dw-page .dw-meta")?.nextElementSibling?.className).toBe("dw-prose");
+    // Verify is behind More, hidden until it's opened. Its reason comes from the capabilities,
+    // which can answer after the page does: until then it reads "checking what this server
+    // allows…". So wait for the reason they give here.
+    const more = root.querySelector<HTMLElement>(".dw-page-tools .dw-more-panel")!;
+    await vi.waitFor(() => expect(more.textContent).toContain("Verifying is off here: writes are disabled by policy (policy.writes in .knowledge/config.yaml)."));
+    expect(more.hidden).toBe(true);
     // Verify is the owners' "still true": off here, for that reason.
-    expect([...root.querySelectorAll<HTMLButtonElement>(".dw-actions button")].find((b) => b.textContent === "Verify (still true)")!.disabled).toBe(true);
+    expect([...more.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.disabled).toBe(true);
+    // Where its file is, in the rail beside when it's reviewed; no GitHub link, as this server
+    // has no repository. Below the wait: the link comes from the capabilities' repo, so before
+    // them it's never there.
+    const details = root.querySelector('.dw-rail [aria-label="Details"]')!;
+    expect(details.textContent).toContain("Fileknowledge/services/payments/index.md");
+    expect(details.textContent).toContain("every 90d, due 2026-12-30");
+    expect(details.querySelector("a[target]")).toBeNull();
     assertNoHiddenPage(root);
   });
 
@@ -190,6 +209,25 @@ describe("web app views against a real serve (R13)", () => {
     expect(links).toContainEqual(["devex (4)", "/graph?team=devex"]);
     expect(root.querySelector(".dw-teams strong")?.textContent).toBe(`platform (${platform.length})`);
     assertNoHiddenPage(root);
+  });
+
+  it("header: a folder's org label shows in local mode, but not `local`, the label init gives a folder with no org", async () => {
+    // `init --local` with no remote and no --org names the org `local`, and the header said "local (local)".
+    for (const [org, shown] of [
+      ["local", null],
+      ["acme", "acme (local)"],
+    ] as const) {
+      const caps = { mode: "local", login: "Ana", org, repo: null, writes: false, write_tools: [], teams: [], pro: [] };
+      const stub = { call: (tool: string) => (tool === "ui_capabilities" ? Promise.resolve(caps) : new Promise(() => {})) } as unknown as DocsworthClient;
+      (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL("http://127.0.0.1:1/");
+      container = document.createElement("div");
+      document.body.appendChild(container);
+      render(<App client={stub} />, container);
+      await vi.waitFor(() => expect(container.querySelector(".dw-who .dw-badge")?.textContent).toBe("local mode"));
+      expect([...container.querySelectorAll(".dw-who > span:not(.dw-badge)")].map((s) => s.textContent)).toEqual(shown === null ? [] : [shown]);
+      render(null, container);
+      container.remove();
+    }
   });
 
   it("graph: past the limit, asks the server for the most-linked pages and offers each team", async () => {
@@ -246,6 +284,44 @@ describe("web app views against a real serve (R13)", () => {
     expect(container.textContent).not.toContain("The first 20");
   });
 
+  it("overview: the drafts your teams own, each linked, and those for a team's eyes on asking", async () => {
+    const asked: Record<string, unknown>[] = [];
+    const draft = (id: string, title: string, changed: string) => ({ id, title, path: `knowledge/security/${id}.md`, type: "runbook", status: "draft", owner_team: "security", last_verified: "2026-10-20", due: "2027-01-18", sla_state: "fresh", citable: false, changed });
+    const purge = draft("sec-purge-dlq", "Purge a dead-letter queue", "2026-10-12");
+    const overview = (args: Record<string, unknown>) => ({
+      as_of: "2026-11-12",
+      totals: { pages: 21, citable: 16, overdue: 0, due_soon: 0, draft: 2, deprecated: 0 },
+      teams: [],
+      due_soon: [],
+      stale: [],
+      drafts: args.drafts_all ? [draft("sec-vault-audit", "Audit the vault", "2026-10-20"), purge] : [purge],
+      drafts_total: args.drafts_all ? 2 : 1,
+      drafts_others: args.drafts_all ? 0 : 1,
+    });
+    const stub = {
+      call: async (tool: string, args: Record<string, unknown> = {}) => {
+        if (tool === "ui_capabilities") return { mode: "github", login: "sam", org: "acme", repo: "acme/knowledge", writes: false, write_tools: [], teams: [], pro: [] };
+        asked.push(args);
+        return overview(args);
+      },
+    } as unknown as DocsworthClient;
+    (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL("http://127.0.0.1:1/");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App client={stub} />, container);
+    await vi.waitFor(() => expect(container.textContent).toContain("Drafts waiting on your teams"));
+    expect(container.textContent).toContain("Agents don't cite a draft until someone on its team verifies it.");
+    const items = () => [...container.querySelectorAll(".dw-drafts li")];
+    expect(items().map((li) => li.textContent)).toEqual(["Purge a dead-letter queue · security · changed 2026-10-12"]);
+    expect(items()[0]!.querySelector("a")!.getAttribute("href")).toBe("/p/sec-purge-dlq");
+    expect(container.textContent).toContain("Another draft waits on your teams: one for, or naming, a team's pages.");
+    button(container, "Show them").click();
+    await vi.waitFor(() => expect(items()).toHaveLength(2));
+    expect(items()[0]!.textContent).toBe("Audit the vault · security · changed 2026-10-20");
+    expect(asked).toEqual([{ list_limit: 20 }, { list_limit: 20, drafts_all: true }]);
+    expect(container.textContent).not.toContain("Another draft waits");
+  });
+
   it("overview: says how many files couldn't be read as pages, and where to find out why", async () => {
     const overview = (skipped: number) => ({
       as_of: "2026-11-12",
@@ -297,7 +373,8 @@ describe("web app views against a real serve (R13)", () => {
           await vi.waitFor(() => expect(container.textContent).toContain("Knowledge overview"));
           expect([...container.querySelectorAll(".dw-note")].map((n) => n.textContent).find((t) => /Docsworth pro/.test(t ?? "")) ?? null, JSON.stringify(pro)).toBe(shown);
         } else {
-          await vi.waitFor(() => expect(container.textContent).toContain("Settings"));
+          // Settings shows at once (the browser's part doesn't wait for the repository): wait for its row.
+          await vi.waitFor(() => expect([...container.querySelectorAll(".dw-table th[scope=row]")].some((t) => t.textContent === "Docsworth pro")).toBe(true));
           const th = [...container.querySelectorAll(".dw-table th[scope=row]")].find((t) => t.textContent === "Docsworth pro");
           expect(th?.nextElementSibling?.textContent, JSON.stringify(pro)).toBe(row);
         }
@@ -333,7 +410,7 @@ describe("web app views against a real serve (R13)", () => {
 
   it("capture: owners offered, and why drafting is off in local mode", async () => {
     const root = await open("/capture", "Capture a page");
-    await vi.waitFor(() => expect(root.textContent).toContain("Drafting is off here: writes need github.repo"));
+    await vi.waitFor(() => expect(root.textContent).toContain("Drafting is off here: writes are disabled by policy"));
     const owners = [...root.querySelectorAll("select")[1]!.querySelectorAll("option")].map((o) => o.textContent);
     expect(owners).toEqual(["devex", "payments", "platform", "security", "sre"]);
     await vi.waitFor(() => expect((root.querySelectorAll("select")[1] as HTMLSelectElement).value).toBe("devex"));
@@ -342,7 +419,7 @@ describe("web app views against a real serve (R13)", () => {
 
   it("settings: mode, repository and writes", async () => {
     const root = await open("/settings", "Settings");
-    await vi.waitFor(() => expect(root.textContent).toContain("local: internal pages only, no writes"));
+    await vi.waitFor(() => expect(root.textContent).toMatch(/local, as [^:]+: internal pages and your local\.yaml teams/));
   });
 
   it("a view whose session ended says so and reloads, so a new session reads it again", async () => {
@@ -371,10 +448,53 @@ describe("web app views against a real serve (R13)", () => {
     setURL("/");
     container = document.createElement("div");
     document.body.appendChild(container);
-    render(<App client={new DocsworthClient({ url: origin, token: "x".repeat(43) })} />, container);
-    await vi.waitFor(() => expect(container.textContent).toContain("This tab's token no longer works."));
+    const onRefused = vi.fn();
+    render(<App client={new DocsworthClient({ url: origin, token: "x".repeat(43) })} onRefused={onRefused} />, container);
+    await vi.waitFor(() => expect(container.textContent).toContain("This browser's token no longer works."));
     expect(container.textContent).toContain("--rotate-token");
     expect(container.querySelector(".dw-connect input")).not.toBeNull();
+    // The booter hears of it once (R3), from the server's own 401.
+    await vi.waitFor(() => expect(onRefused).toHaveBeenCalledOnce());
+  });
+});
+
+describe("Disconnect, wherever the app can be reached (R6)", () => {
+  /** A client whose repository doesn't answer as `code`, on a server serving `repos`. */
+  function failing(code: string, repos: { name: string; state: string }[] | null) {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    client.call = (async () => {
+      throw new DocsworthError(code, `the repository answered ${code}`);
+    }) as typeof client.call;
+    client.repos = (async () => repos) as typeof client.repos;
+    return client;
+  }
+  const disconnectButton = () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Disconnect this browser");
+
+  it("is in Settings even when the repository is unavailable", async () => {
+    const onDisconnect = vi.fn();
+    setURL("/settings");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App client={failing("unavailable", null)} onDisconnect={onDisconnect} />, container);
+    // Once the repository has answered that it's unavailable: its error, no "Loading…" left in
+    // Settings, and the browser's part there.
+    await vi.waitFor(() => expect(container.querySelector("main")?.textContent).toContain("the repository answered unavailable"));
+    expect(container.querySelector("main")?.textContent).not.toContain("Loading…");
+    expect(disconnectButton()).toBeDefined();
+    disconnectButton()!.click();
+    expect(onDisconnect).toHaveBeenCalledOnce();
+  });
+
+  it("is on the list of repositories a server of several shows", async () => {
+    const onDisconnect = vi.fn();
+    setURL("/");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App client={failing("choose_repo", [{ name: "a", state: "ready" }, { name: "b", state: "unavailable" }])} onDisconnect={onDisconnect} />, container);
+    await vi.waitFor(() => expect(container.textContent).toContain("Knowledge repositories"));
+    await vi.waitFor(() => expect(disconnectButton()).toBeDefined());
+    disconnectButton()!.click();
+    expect(onDisconnect).toHaveBeenCalledOnce();
   });
 });
 
@@ -417,7 +537,12 @@ describe("the connect screen against a real serve", () => {
 
   it("says what to do, with a field no browser offers to save", () => {
     const { field } = connectScreen();
-    expect(container.textContent).toContain("Connect this tab to docsworth serve.");
+    expect(container.textContent).toContain("Connect this browser to Docsworth.");
+    // R7: one click in the dialog, and then the browser stays connected.
+    expect(container.textContent).toContain("click Connect, then click Allow in the dialog that opens.");
+    expect(container.textContent).toContain("Once connected, this browser stays connected, in every tab and after a restart, until you disconnect it in Settings.");
+    expect(container.textContent).not.toContain("this tab only");
+    expect(container.textContent).not.toContain("type the code");
     expect(container.textContent).toContain("docsworth serve <dir> --print-token");
     expect(container.textContent).toContain(`at http://127.0.0.1:${new URL(origin).port}/#t=`);
     // Plain text, unnamed, and opted out of password managers: a password field would be offered for saving.
@@ -495,6 +620,8 @@ function clientWith(answers: Record<string, (args: Record<string, unknown>) => u
 
 const clickNav = (root: HTMLElement, label: string) => [...root.querySelectorAll<HTMLAnchorElement>(".dw-nav a")].find((a) => a.textContent === label)!.click();
 const button = (root: HTMLElement, label: string) => [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === label)!;
+/** What the page's Details say for `label` (Status, Verified, Review). */
+const fact = (root: HTMLElement, label: string) => [...root.querySelectorAll("dt")].find((d) => d.textContent === label)?.nextElementSibling?.textContent?.trim();
 
 describe("the edit screen against a real serve", () => {
   let confirm: ReturnType<typeof vi.fn>;
@@ -529,7 +656,7 @@ describe("the edit screen against a real serve", () => {
     expect(page.content).toContain("[restricted page]");
     // The reason comes from the capabilities, which can answer after the page does: until then
     // it reads "checking what this server allows…". So wait for the reason they give here.
-    await vi.waitFor(() => expect(root.textContent).toContain("Saving is off here: writes need github.repo in .knowledge/config.yaml and a GitHub token."));
+    await vi.waitFor(() => expect(root.textContent).toContain("Saving is off here: writes are disabled by policy (policy.writes in .knowledge/config.yaml)."));
     // Off even with a change and a reason: local mode can't write.
     const at = page.content.indexOf("under 400 ms");
     view.dispatch({ changes: { from: at, to: at + "under 400 ms".length, insert: "under 350 ms" } });
@@ -538,7 +665,8 @@ describe("the edit screen against a real serve", () => {
     reason.dispatchEvent(new Event("input", { bubbles: true }));
     await vi.waitFor(() => expect(root.querySelector(".dw-edit-preview")?.textContent).toContain("under 350 ms"));
     await new Promise((r) => setTimeout(r, 0));
-    expect(button(root, "Open a PR").disabled).toBe(true);
+    // Local mode's action is Save, off here as the policy turns writes off.
+    expect(button(root, "Save").disabled).toBe(true);
     assertNoHiddenPage(root);
     for (const p of hidden) for (const needle of [p.id, p.title, p.path]) expect(view.state.doc.toString()).not.toContain(needle);
   });
@@ -546,7 +674,7 @@ describe("the edit screen against a real serve", () => {
   it("asks before an in-app link leaves unsaved changes, and stays when told to", async () => {
     const { root } = await editing();
     clickNav(root, "Overview");
-    expect(confirm).toHaveBeenCalledWith(LEAVE_KEEPING_DRAFT);
+    expect(confirm).toHaveBeenCalledWith(LOCAL_LEAVE_KEEPING_DRAFT);
     expect(location.pathname).toBe("/p/svc-payments/edit");
     expect(root.textContent).toContain("Edit “Payments API”");
     confirm.mockReturnValue(true);
@@ -560,13 +688,13 @@ describe("the edit screen against a real serve", () => {
     // Back: the browser has already moved the address when it says so.
     setURL("/p/svc-payments");
     dispatchEvent(new PopStateEvent("popstate"));
-    expect(confirm).toHaveBeenCalledWith(LEAVE_KEEPING_DRAFT);
+    expect(confirm).toHaveBeenCalledWith(LOCAL_LEAVE_KEEPING_DRAFT);
     expect(location.pathname).toBe("/p/svc-payments/edit");
     expect(root.textContent).toContain("Edit “Payments API”");
     confirm.mockReturnValue(true);
     setURL("/p/svc-payments");
     dispatchEvent(new PopStateEvent("popstate"));
-    await vi.waitFor(() => expect(root.querySelector(".dw-actions a")?.textContent).toBe("Edit"));
+    await vi.waitFor(() => expect(root.querySelector(".dw-page-tools > a")?.textContent).toBe("Edit"));
     expect(location.pathname).toBe("/p/svc-payments");
   });
 
@@ -594,7 +722,7 @@ describe("the edit screen against a real serve", () => {
     const sent: Record<string, unknown>[] = [];
     // The server here is local (no writes): writes are switched on, and the PR answered, at the client.
     const client = clientWith({
-      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
       propose_edit: (args) => (sent.push(args), pr),
     });
     const { root } = await editing(client);
@@ -623,7 +751,7 @@ describe("the edit screen against a real serve", () => {
     const pr: WriteResult = { pr_url: "https://github.com/acme/knowledge/pull/8", pr_number: 8, branch: "docsworth/propose/svc-payments-y" };
     let finish!: (r: WriteResult) => void;
     const client = clientWith({
-      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
       propose_edit: () => new Promise<WriteResult>((r) => (finish = r)),
     });
     const { root } = await editing(client);
@@ -664,33 +792,169 @@ describe("the edit screen against a real serve", () => {
     expect(fields.querySelector(".dw-fixed")?.textContent).toBe("OwnerpaymentsAudienceinternalLast verified2026-10-01");
     // From the capabilities, which can answer after the page does ("checking what this server
     // allows…" until then): wait for it.
-    await vi.waitFor(() => expect(root.textContent).toContain("Saving is off here: writes need github.repo in .knowledge/config.yaml and a GitHub token."));
+    await vi.waitFor(() => expect(root.textContent).toContain("Saving is off here: writes are disabled by policy (policy.writes in .knowledge/config.yaml)."));
     assertNoHiddenPage(root);
   });
 
-  it("offers Retire this page on a page that isn't retired, and not on one that is", async () => {
+  it("offers Retire this page last in More, set apart and never beside Edit, on a page that isn't retired; not on one that is", async () => {
     const live = await open("/p/svc-payments", "Payments API");
-    await vi.waitFor(() => expect(live.querySelector(".dw-actions")).not.toBeNull());
-    const retire = [...live.querySelectorAll<HTMLAnchorElement>(".dw-actions a")].find((a) => a.textContent === "Retire this page");
-    expect(retire?.getAttribute("href")).toBe("/p/svc-payments/edit?retire");
+    await vi.waitFor(() => expect(live.querySelector(".dw-more-panel")).not.toBeNull());
+    const panel = live.querySelector<HTMLElement>(".dw-more-panel")!;
+    const retire = [...panel.querySelectorAll<HTMLAnchorElement>("a")].find((a) => a.textContent === "Retire this page…")!;
+    expect(retire.getAttribute("href")).toBe("/p/svc-payments/edit?retire");
+    expect(panel.lastElementChild).toBe(retire);
+    expect(retire.previousElementSibling?.tagName).toBe("HR");
+    expect([...live.querySelectorAll(".dw-page-tools > a")].map((a) => a.textContent)).toEqual(["Edit"]);
     render(null, container);
     container.remove();
     const retired = await open("/p/rb-deploy-legacy", "Deploy with Jenkins (legacy)");
-    await vi.waitFor(() => expect(retired.querySelector(".dw-actions")).not.toBeNull());
-    expect(retired.querySelector(".dw-actions")?.textContent).not.toContain("Retire this page");
-    expect(retired.querySelector(".dw-actions a")?.getAttribute("href")).toBe("/p/rb-deploy-legacy/edit");
+    await vi.waitFor(() => expect(retired.querySelector(".dw-more-panel")).not.toBeNull());
+    expect(retired.querySelector(".dw-more-panel")?.textContent).not.toContain("Retire this page");
+    expect(retired.querySelector(".dw-more-panel hr")).toBeNull();
+    expect(retired.querySelector(".dw-page-tools > a")?.getAttribute("href")).toBe("/p/rb-deploy-legacy/edit");
+  });
+
+  it("opens More from the keyboard, verifies from inside it, and leaves a mirrored page with no actions", async () => {
+    // A canonical page's verification is a record on the records branch, with no PR.
+    const commit = "a".repeat(40);
+    const record: RecordResult = {
+      id: "svc-payments",
+      last_verified: "2026-11-02",
+      recorded: { branch: "docsworth/verifications", commit, url: `https://github.com/acme/knowledge/blob/${commit}/pages/svc-payments.json` },
+    };
+    const verified: Record<string, unknown>[] = [];
+    const client = clientWith({
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["verify", "propose_edit"] }),
+      verify: (args) => (verified.push(args), record),
+    });
+    const root = await open("/p/svc-payments", "Payments API", client);
+    const toggle = await vi.waitFor(() => {
+      const found = root.querySelector<HTMLButtonElement>(".dw-page-tools .dw-more-toggle");
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    const panel = root.querySelector<HTMLElement>(".dw-more-panel")!;
+    expect([toggle.textContent, toggle.getAttribute("aria-expanded"), toggle.getAttribute("aria-controls")]).toEqual(["More", "false", panel.id]);
+    // More focuses its first enabled control as it opens, and leaves focus there when Verify turns
+    // on later: wait for the capabilities to turn it on first, or a slow answer opens More on Retire.
+    await vi.waitFor(() => expect(button(root, "Verify (still true)")?.disabled).toBe(false));
+    toggle.focus();
+    toggle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(toggle.getAttribute("aria-expanded")).toBe("true"));
+    expect(panel.hidden).toBe(false);
+    // Verify is on here (the capabilities say so), so it's first and takes the focus.
+    await vi.waitFor(() => expect(document.activeElement?.textContent).toBe("Verify (still true)"));
+    (document.activeElement as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(panel.textContent).toContain("Confirm that “Payments API” is still true as it stands."));
+    button(root, "Record that it's still true").click();
+    await vi.waitFor(() => expect(panel.querySelector(`a[href='${record.recorded.url}']`)?.textContent).toBe("the record"));
+    // With the version it showed: in local mode verify refuses another.
+    expect(verified).toEqual([{ id: "svc-payments", version: expect.stringMatching(/^[0-9a-f]{40}$/) }]);
+    document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(panel.hidden).toBe(true));
+    expect(document.activeElement).toBe(toggle);
+    render(null, container);
+    container.remove();
+    // A mirrored page is a copy of the old wiki: no Edit, no More, its title as it was.
+    const mirrored = await open("/p/mirror%3Aconfluence%3AENG%3A1", "Old text.", clientWith({ ui_page: () => MIRRORED }));
+    expect(mirrored.querySelector(".dw-page h1")?.textContent).toBe("Old wiki page");
+    expect(mirrored.querySelector(".dw-page-tools, .dw-title-row, .dw-more")).toBeNull();
+    expect(mirrored.querySelector(".dw-page h1")?.parentElement?.className).toBe("dw-page");
+  });
+
+  // A record renews the page's date at once (the service counts its own record: core's tests), so
+  // the page view asks for the page again and shows it, with More still open on the result.
+  it("after a record, shows the page's new review date without a reload, More still open on the result", async () => {
+    const commit = "b".repeat(40);
+    const record: RecordResult = {
+      id: "svc-payments",
+      last_verified: "2026-11-02",
+      recorded: { branch: "docsworth/verifications", commit, url: `https://github.com/acme/knowledge/blob/${commit}/pages/svc-payments.json` },
+    };
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    let recorded = false;
+    const asked: string[] = [];
+    const client = clientWith({
+      ui_capabilities: async () => ({ ...(await real.call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["verify", "propose_edit"] }),
+      verify: () => ((recorded = true), record),
+      // The server's page, as it answers once the record counts.
+      ui_page: async (args) => {
+        asked.push(recorded ? "ui_page after" : "ui_page");
+        const page = await real.call<Record<string, unknown>>("ui_page", args);
+        return recorded ? { ...page, last_verified: "2026-11-02", due: "2027-01-31" } : page;
+      },
+      ui_history: (args) => (asked.push("ui_history"), real.call("ui_history", args)),
+    });
+    const root = await open("/p/svc-payments", "Payments API", client);
+    await vi.waitFor(() => expect(fact(root, "Verified")).toBe("2026-10-01"));
+    await vi.waitFor(() => expect(button(root, "Verify (still true)")?.disabled).toBe(false));
+    root.querySelector<HTMLButtonElement>(".dw-more-toggle")!.click();
+    button(root, "Verify (still true)").click();
+    await vi.waitFor(() => expect(root.querySelector(".dw-more-panel")?.textContent).toContain("Confirm that “Payments API” is still true as it stands."));
+    button(root, "Record that it's still true").click();
+    await vi.waitFor(() => expect(fact(root, "Verified")).toBe("2026-11-02"), { timeout: 8000 });
+    expect(fact(root, "Review")).toContain("due 2027-01-31");
+    const panel = root.querySelector<HTMLElement>(".dw-more-panel")!;
+    expect(panel.hidden).toBe(false);
+    expect(panel.textContent).toContain("the page's review date is renewed.");
+    expect(panel.textContent).not.toContain("Reload");
+    expect(asked.filter((a) => a.startsWith("ui_page"))).toEqual(["ui_page", "ui_page after"]);
+    // The rail is asked again too: its sections change with the page (its sources' pins, its history).
+    await vi.waitFor(() => expect(asked.filter((a) => a === "ui_history")).toHaveLength(2));
+  });
+
+  it("a draft offers Verify under the notice that it's a draft, and More doesn't", async () => {
+    const root = await open("/p/rb-payments-chargeback", "Respond to a chargeback dispute");
+    const action = await vi.waitFor(() => {
+      const found = root.querySelector<HTMLElement>(".dw-status-action");
+      expect(found).not.toBeNull();
+      return found!;
+    });
+    expect(action.previousElementSibling?.textContent).toBe("Agents won't cite this page: status is draft.");
+    expect(action.textContent).toContain("Someone on payments makes it citable by verifying it.");
+    expect([...action.querySelectorAll("button")].map((b) => b.textContent)).toContain("Verify (still true)");
+    expect([...root.querySelectorAll(".dw-more-panel button")].map((b) => b.textContent)).not.toContain("Verify (still true)");
+  });
+
+  it("a draft verified there keeps its result, and what it found of the sources, once the page is canonical", async () => {
+    let verified = false;
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    const client = clientWith({
+      ui_capabilities: async () => ({ ...(await real.call<Capabilities>("ui_capabilities")), mode: "local", writes: true, write_tools: ["verify"] }),
+      verify: () => (
+        (verified = true),
+        { applied: true, id: "rb-payments-chargeback", path: "knowledge/runbooks/payments-chargeback-dispute.md", status: "canonical", history: null, sources: { repinned: [], left: [{ repo: "acme/payments-api", path: "docs/disputes.md", reason: "the file is gone" }] } }
+      ),
+      // The page as the folder has it after the verify: canonical, reviewed today.
+      ui_page: async (args) => {
+        const page = await real.call<Record<string, unknown>>("ui_page", args);
+        return verified ? { ...page, status: "canonical", citable: true, gate_reason: undefined, last_verified: "2026-11-02" } : page;
+      },
+    });
+    const root = await open("/p/rb-payments-chargeback", "Respond to a chargeback dispute", client);
+    await vi.waitFor(() => expect(button(root, "Verify (still true)")?.disabled).toBe(false));
+    button(root, "Verify (still true)").click();
+    await vi.waitFor(() => expect(button(root, "Verify it")).toBeDefined());
+    button(root, "Verify it").click();
+    await vi.waitFor(() => expect(fact(root, "Status")).toBe("canonical · runbook"), { timeout: 8000 });
+    expect(root.textContent).toContain("Verified: “Respond to a chargeback dispute” is canonical, reviewed today.");
+    expect(root.querySelector(".dw-source-notes")?.textContent).toBe("Left the pin of docs/disputes.md in acme/payments-api: the file is gone.");
+    // The draft's words went with it.
+    expect(root.textContent).not.toContain("Agents won't cite this page");
+    expect(root.textContent).not.toContain("Someone on payments makes it citable");
   });
 
   it("Retire this page opens the edit screen set to retire, and sends the status alone", async () => {
     const pr: WriteResult = { pr_url: "https://github.com/acme/knowledge/pull/8", pr_number: 8, branch: "docsworth/propose/svc-payments-y" };
     const sent: Record<string, unknown>[] = [];
     const client = clientWith({
-      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
       propose_edit: (args) => (sent.push(args), pr),
     });
     const root = await open("/p/svc-payments", "Payments API", client);
-    await vi.waitFor(() => expect(root.querySelector(".dw-actions")).not.toBeNull());
-    [...root.querySelectorAll<HTMLAnchorElement>(".dw-actions a")].find((a) => a.textContent === "Retire this page")!.click();
+    await vi.waitFor(() => expect(root.querySelector(".dw-more-toggle")).not.toBeNull());
+    root.querySelector<HTMLButtonElement>(".dw-more-toggle")!.click();
+    [...root.querySelectorAll<HTMLAnchorElement>(".dw-more-panel a")].find((a) => a.textContent === "Retire this page…")!.click();
     await vi.waitFor(() => expect(root.textContent).toContain("Edit “Payments API”"));
     expect(`${location.pathname}${location.search}`).toBe("/p/svc-payments/edit?retire");
     const status = root.querySelector<HTMLSelectElement>("select[name=status]")!;
@@ -708,7 +972,7 @@ describe("the edit screen against a real serve", () => {
   const DRAFT = "docsworth-draft:edit:svc-payments";
   const drafts = () => Object.keys(sessionStorage).filter((k) => k.startsWith("docsworth-draft:"));
   const writes = () => clientWith({
-    ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+    ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
     propose_edit: () => ({ pr_url: "https://github.com/acme/knowledge/pull/8", pr_number: 8, branch: "docsworth/propose/svc-payments-y" }),
   });
   const giveReason = async (root: HTMLElement, text: string) => {
@@ -742,6 +1006,93 @@ describe("the edit screen against a real serve", () => {
     expect(localStorage.length).toBe(0);
   });
 
+  /**
+   * A tab booted as main.tsx boots one, with the browser keeping the token and this tab's real
+   * session storage, editing svc-payments until its draft is kept.
+   */
+  async function bootedEditing() {
+    setURL("/p/svc-payments/edit");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    const browser = memoryStorage();
+    browser.setItem("docsworth-token", TOKEN);
+    const t = booter({ tab: sessionStorage, browser, location, history, show: (view) => render(view, container) });
+    await t.start();
+    await vi.waitFor(() => expect(container.textContent).toContain("Edit “Payments API”"), { timeout: 8000 });
+    const view = await editorView(container);
+    const at = view.state.doc.toString().indexOf("under 400 ms");
+    view.dispatch({ changes: { from: at, to: at + "under 400 ms".length, insert: "under 350 ms" } });
+    await giveReason(container, "The SLO is now 350 ms.");
+    await vi.waitFor(() => expect(drafts()).toEqual([DRAFT]), { timeout: 3000 });
+    const session = sessionStorage.getItem("docsworth-session");
+    expect(session).toMatch(/^[0-9a-f-]{36}$/);
+    return { t, browser, session };
+  }
+
+  /** Another tab disconnects this browser: this tab shows Connect, keeping its session and draft. */
+  async function disconnectedElsewhere(t: { follow: () => void }, browser: Storage, session: string | null) {
+    browser.removeItem("docsworth-token");
+    t.follow();
+    await vi.waitFor(() => expect(container.textContent).toContain("Connect this browser to Docsworth."));
+    await new Promise((r) => setTimeout(r, 50)); // the edit screen's last flush, a frame later
+    expect(drafts()).toEqual([DRAFT]);
+    expect(sessionStorage.getItem("docsworth-session")).toBe(session);
+  }
+
+  /** The edit screen offers the draft back; restoring it brings the change and reason back. */
+  async function restores() {
+    await vi.waitFor(() => expect(container.textContent).toContain("You changed this page in this tab at"), { timeout: 8000 });
+    // Offered to restore, not only to discard as one kept in a session that has ended.
+    expect(container.textContent).not.toContain("can't be restored here");
+    const view = await editorView(container);
+    expect(button(container, "Restore those changes"), "the Restore button").toBeDefined();
+    button(container, "Restore those changes").click();
+    await vi.waitFor(() => expect(view.state.doc.toString()).toContain("under 350 ms"));
+    expect(container.querySelector<HTMLInputElement>("input[name=reason]")!.value).toBe("The SLO is now 350 ms.");
+  }
+
+  it("restores a draft after another tab's Disconnect, once another tab connects with the same token (R5)", async () => {
+    const reload = vi.spyOn(window.location, "reload").mockImplementation(() => undefined);
+    try {
+      const { t, browser, session } = await bootedEditing();
+      await disconnectedElsewhere(t, browser, session);
+      browser.setItem("docsworth-token", TOKEN);
+      t.follow();
+      await restores();
+      // The same session, alive on the server: nothing closed it, and nothing reloaded.
+      expect(sessionStorage.getItem("docsworth-session")).toBe(session);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      reload.mockRestore();
+    }
+  });
+
+  it("restores a draft after another tab's Disconnect, once this tab connects again through Connect (R5)", async () => {
+    const reload = vi.spyOn(window.location, "reload").mockImplementation(() => undefined);
+    const real = globalThis.fetch;
+    const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    // The dialog, approved: /pair and /pair/status answer as serve does after Allow. Everything
+    // else goes to the real server.
+    const fetching = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.endsWith("/pair")) return json(201, { request: "r".repeat(22), code: "AB2C", expires_in: 120 });
+      if (url.endsWith("/pair/status")) return json(200, { state: "approved", token: TOKEN });
+      return real(input, init);
+    });
+    try {
+      const { t, browser, session } = await bootedEditing();
+      await disconnectedElsewhere(t, browser, session);
+      button(container, "Connect").click();
+      await restores();
+      expect(browser.getItem("docsworth-token")).toBe(TOKEN);
+      expect(sessionStorage.getItem("docsworth-session")).toBe(session);
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      fetching.mockRestore();
+      reload.mockRestore();
+    }
+  }, 15_000);
+
   it("only offers to discard a draft kept in another session (the last one ended), and shows none of it", async () => {
     const { root } = await editing();
     await vi.waitFor(() => expect(drafts()).toEqual([DRAFT]), { timeout: 3000 });
@@ -772,7 +1123,7 @@ describe("the edit screen against a real serve", () => {
   it("drops the draft when the PR opens after the person has left", async () => {
     let finish!: (r: WriteResult) => void;
     const client = clientWith({
-      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
       propose_edit: () => new Promise<WriteResult>((r) => (finish = r)),
     });
     const { root } = await editing(client);
@@ -861,12 +1212,12 @@ describe("the edit screen against a real serve", () => {
     vi.stubGlobal("sessionStorage", { getItem: blocked, setItem: blocked, removeItem: blocked, key: blocked, clear: blocked, length: 0 });
     const { root } = await editing();
     clickNav(root, "Overview");
-    expect(confirm).toHaveBeenCalledWith(LEAVE_WITH_CHANGES);
+    expect(confirm).toHaveBeenCalledWith(LOCAL_LEAVE_WITH_CHANGES);
   });
 
   it("when the session has ended, says to copy the changes before reloading", async () => {
     const client = clientWith({
-      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
       propose_edit: () => {
         throw new DocsworthError("session_expired", "This tab's session with docsworth serve ended.");
       },
@@ -925,8 +1276,11 @@ describe("the edit screen against a real serve", () => {
     expect(root.textContent).not.toContain("open pull request");
   });
 
+  // Open pull requests are GitHub mode's: in local mode the editor says nothing of them.
   it("names the open PRs that already change the page, each linked, as text", async () => {
     const client = clientWith({
+      // Someone else's PRs: one of the caller's own would be opened in the editor instead.
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "carol" }),
       ui_page_prs: () => ({
         id: "svc-payments",
         checked: true,
@@ -950,6 +1304,7 @@ describe("the edit screen against a real serve", () => {
 
   it("says when it couldn't check for open PRs, for a reason other than no GitHub", async () => {
     const client = clientWith({
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice" }),
       ui_page_prs: () => {
         throw new Error("the network went away");
       },
@@ -974,27 +1329,29 @@ describe("the edit screen against a real serve", () => {
   });
 
   it("won't edit a mirrored page", async () => {
-    const mirror: MirrorReadResponse & { links: Record<string, string> } = {
-      id: "mirror:confluence:ENG:1",
-      title: "Old wiki page",
-      source: "confluence",
-      space: "ENG",
-      source_url: "https://acme.atlassian.net/wiki/x",
-      owner_team: null,
-      last_edited: null,
-      acl: "internal",
-      citable: false,
-      flags: ["mirrored"],
-      gate_reason: "mirrored",
-      content: "Old text.\n",
-      links: {},
-    };
-    const root = await open("/p/mirror%3Aconfluence%3AENG%3A1/edit", "Mirrored pages are copies of the old wiki and can't be edited here.", clientWith({ ui_page: () => mirror }));
+    const root = await open("/p/mirror%3Aconfluence%3AENG%3A1/edit", "Mirrored pages are copies of the old wiki and can't be edited here.", clientWith({ ui_page: () => MIRRORED }));
     expect(root.querySelector(".dw-editor")).toBeNull();
   });
 });
 
 type UiPage = ReadResponse & { links: Record<string, string> };
+
+/** A page mirrored from the old wiki, as `ui_page` gives one (pro's mirror, which local mode lacks). */
+const MIRRORED: MirrorReadResponse & { links: Record<string, string> } = {
+  id: "mirror:confluence:ENG:1",
+  title: "Old wiki page",
+  source: "confluence",
+  space: "ENG",
+  source_url: "https://acme.atlassian.net/wiki/x",
+  owner_team: null,
+  last_edited: null,
+  acl: "internal",
+  citable: false,
+  flags: ["mirrored"],
+  gate_reason: "mirrored",
+  content: "Old text.\n",
+  links: {},
+};
 
 /** A client whose `ui_page` answers are changed by `edit`, around the real server's. */
 function editedPages(edit: (page: UiPage) => UiPage, over: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
@@ -1082,6 +1439,9 @@ describe("headings: ids, links to them, and where the page scrolls", () => {
     const { client, tools } = editedPages(LINKED);
     const root = await open("/p/svc-payments", "Payments API", client);
     await vi.waitFor(() => expect(link(root, "the SLOs")).toBeDefined());
+    // The sidebar's tree asks for its folders once the page has settled, a render or two after
+    // its links show (all in one effect): counted from then, as everything the page loads itself.
+    await vi.waitFor(() => expect(tools).toContain("ui_tree"));
     const fetched = tools.length;
     const rendered = vi.mocked(renderMarkdown).mock.calls.length;
     expect(rendered).toBeGreaterThan(0); // the count is the app's: the mock is in its path
@@ -1142,7 +1502,8 @@ describe("headings: ids, links to them, and where the page scrolls", () => {
     // Away before the page it named loaded, so it never settled.
     link(root, "roll back").click();
     clickNav(root, "Overview");
-    await vi.waitFor(() => expect(root.textContent).toContain("Knowledge overview"));
+    // The overview reads the folder's history first (a git call or more), so it gets its own time.
+    await vi.waitFor(() => expect(root.textContent).toContain("Knowledge overview"), { timeout: 5000 });
     setURL("/p/rb-rollback-deploy");
     dispatchEvent(new PopStateEvent("popstate"));
     await vi.waitFor(() => expect(prose(root)?.querySelector("#dw-h-rollback")).not.toBeNull());
@@ -1173,12 +1534,12 @@ describe("headings: ids, links to them, and where the page scrolls", () => {
   it("scrolls the edit preview within itself, leaving the URL; and Save goes back to the page without scrolling", async () => {
     const pr: WriteResult = { pr_url: "https://github.com/acme/knowledge/pull/8", pr_number: 8, branch: "docsworth/propose/svc-payments-y" };
     const { client } = editedPages(LINKED, {
-      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }),
+      ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Capabilities>("ui_capabilities")), mode: "github", login: "alice", writes: true, write_tools: ["propose_edit"] }),
       propose_edit: () => pr,
     });
     const root = await open("/p/svc-payments#slos", "Payments API", client);
     await vi.waitFor(() => expect(scrolled()).toEqual(["dw-h-slos"]));
-    root.querySelector<HTMLAnchorElement>(".dw-actions a")!.click();
+    root.querySelector<HTMLAnchorElement>(".dw-page-tools > a")!.click();
     const view = await editorView(root);
     const preview = () => root.querySelector<HTMLElement>(".dw-edit-preview")!;
     await vi.waitFor(() => expect(preview().querySelector("#dw-h-slos")).not.toBeNull());
@@ -1205,43 +1566,47 @@ describe("drafts and the token", () => {
     document.body.appendChild(container);
   });
 
-  it("a new token drops the drafts this tab kept, and nothing else of its; the same token keeps them", () => {
-    for (const storage of [memoryStorage(), sessionStorage]) {
-      storage.setItem("docsworth-token", "a".repeat(43));
-      storage.setItem("docsworth-draft:edit:rb-x", "{}");
-      storage.setItem("docsworth-draft:capture", "{}");
-      storage.setItem("other", "kept");
-      keepToken(storage, "a".repeat(43));
-      expect(storage.getItem("docsworth-draft:capture")).toBe("{}");
-      keepToken(storage, "b".repeat(43));
-      expect([storage.getItem("docsworth-draft:edit:rb-x"), storage.getItem("docsworth-draft:capture"), storage.getItem("other"), storage.getItem("docsworth-token")]).toEqual([null, null, "kept", "b".repeat(43)]);
-      storage.clear();
+  it("a new token drops the drafts and sessions this tab kept, and nothing else of its; the same token keeps them", () => {
+    for (const tab of [memoryStorage(), sessionStorage]) {
+      tab.setItem("docsworth-token", "a".repeat(43));
+      tab.setItem("docsworth-draft:edit:rb-x", "{}");
+      tab.setItem("docsworth-draft:capture", "{}");
+      tab.setItem("docsworth-session:two", "s2");
+      tab.setItem("other", "kept");
+      adopt(tab, "a".repeat(43));
+      expect([tab.getItem("docsworth-draft:capture"), tab.getItem("docsworth-session:two")]).toEqual(["{}", "s2"]);
+      adopt(tab, "b".repeat(43));
+      expect([tab.getItem("docsworth-draft:edit:rb-x"), tab.getItem("docsworth-draft:capture"), tab.getItem("docsworth-session:two"), tab.getItem("other"), tab.getItem("docsworth-token")]).toEqual([null, null, null, "kept", "b".repeat(43)]);
+      tab.clear();
     }
+  });
+
+  it("adopting marks only the tab; publishing keeps the token in the browser too; disconnecting forgets both", () => {
+    const tab = memoryStorage();
+    const browser = memoryStorage();
+    adopt(tab, "a".repeat(43));
+    expect([tab.getItem("docsworth-token"), browser.getItem("docsworth-token")]).toEqual(["a".repeat(43), null]);
+    publish(tab, browser, "b".repeat(43));
+    expect([tab.getItem("docsworth-token"), browser.getItem("docsworth-token")]).toEqual(["b".repeat(43), "b".repeat(43)]);
+    expect(browserToken(browser)).toBe("b".repeat(43));
+    disconnect(tab, browser);
+    expect([tab.getItem("docsworth-token"), browser.getItem("docsworth-token")]).toEqual([null, null]);
   });
 });
 
 describe("token handoff", () => {
   const ORIGIN = "http://127.0.0.1:4747";
-  const memoryStorage = () => {
-    const store = new Map<string, string>();
-    return { store, storage: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } as Storage };
-  };
   const recorder = () => {
     const replaced: string[] = [];
     return { replaced, history: { replaceState: (_s: unknown, _t: string, url: string) => void replaced.push(url) } };
   };
 
-  it("takes the token out of the URL, keeps it for the tab, and starts a fresh session for a new token", () => {
-    const { store, storage } = memoryStorage();
+  it("takes the token out of the URL, and nothing else", () => {
     const { replaced, history } = recorder();
-    store.set("docsworth-session", "old-session");
-    store.set("docsworth-token", "a".repeat(43));
-    expect(takeToken({ hash: `#t=${"b".repeat(43)}`, origin: ORIGIN, pathname: "/p/x", search: "?q=1" }, storage, history)).toBe("b".repeat(43));
+    expect(takeToken({ hash: `#t=${"b".repeat(43)}`, origin: ORIGIN, pathname: "/p/x", search: "?q=1" }, history)).toBe("b".repeat(43));
     expect(replaced).toEqual([`${ORIGIN}/p/x?q=1`]);
-    expect(store.get("docsworth-token")).toBe("b".repeat(43));
-    expect(store.has("docsworth-session")).toBe(false);
-    // Later loads read it back; a fragment that isn't a token is ignored.
-    expect(takeToken({ hash: "#t=short", origin: ORIGIN, pathname: "/", search: "" }, storage, history)).toBe("b".repeat(43));
+    // A fragment that isn't a token is left alone, and gives none.
+    for (const hash of ["#t=short", `#t=${"b".repeat(44)}`, `#c=${"c".repeat(22)}`, "#section", ""]) expect(takeToken({ hash, origin: ORIGIN, pathname: "/", search: "" }, history)).toBeNull();
     expect(replaced).toHaveLength(1);
   });
 
@@ -1249,7 +1614,7 @@ describe("token handoff", () => {
     // serve answers //evil.example/x with the app; that path alone would name another host.
     const at = { origin: ORIGIN, pathname: "//evil.example/x", search: "?q=1" };
     const { replaced, history } = recorder();
-    takeToken({ ...at, hash: `#t=${"b".repeat(43)}` }, memoryStorage().storage, history);
+    takeToken({ ...at, hash: `#t=${"b".repeat(43)}` }, history);
     takeCode({ ...at, hash: `#c=${"c".repeat(22)}` }, history);
     expect(replaced).toEqual([`${ORIGIN}//evil.example/x?q=1`, `${ORIGIN}//evil.example/x?q=1`]);
     for (const url of replaced) expect(new URL(url, `${ORIGIN}/`).origin).toBe(ORIGIN);
@@ -1330,46 +1695,62 @@ describe("booting a tab", () => {
   });
   const ORIGIN = "http://127.0.0.1:4747";
   const KEPT = "k".repeat(43);
+  const OTHER = "o".repeat(43);
   const CLAIMED = "c".repeat(43);
   const CODE = "q".repeat(22);
-  type AppProps = { client: DocsworthClient | null; reason?: string; onToken?: (token: string) => void };
+  type AppProps = {
+    client: DocsworthClient | null;
+    reason?: string;
+    onToken?: (token: string) => void;
+    onPaired?: (token: string) => void;
+    onRefused?: () => void;
+    onDisconnect?: () => void;
+  };
+  type Opts = { token: string; session: string | null; onSession?: (id: string) => void; onSessionLost?: () => void };
   /** What a client was made with: its options are private, read here only. */
-  const made = (client: DocsworthClient | null) => (client as unknown as { opts: { token: string; session: string | null } } | null)?.opts ?? null;
+  const made = (client: DocsworthClient | null) => (client as unknown as { opts: Opts } | null)?.opts ?? null;
 
-  /** A tab at /p/x with `hash`, its storage holding `kept` (token and session), and a claim that answers `answer`. */
-  function tab(hash: string, kept: { token?: string; session?: string } = {}, answer: string | null = null) {
+  /**
+   * A tab at /p/x with `hash`. The browser keeps `browser` (a token), the tab `kept` (its marker,
+   * and a session), and a claim answers `answer`.
+   */
+  function tab(hash: string, kept: { token?: string; session?: string } = {}, answer: string | null = null, browserHolds: string | null = null) {
     const storage = memoryStorage();
+    const browser = memoryStorage();
     if (kept.token) storage.setItem("docsworth-token", kept.token);
     if (kept.session) storage.setItem("docsworth-session", kept.session);
+    if (browserHolds) browser.setItem("docsworth-token", browserHolds);
     const steps: string[] = [];
     const shown: VNode<AppProps>[] = [];
     const t = booter({
-      storage,
+      tab: storage,
+      browser,
       location: { hash, origin: ORIGIN, pathname: "/p/x", search: "" },
       history: { replaceState: (_s: unknown, _t: string, url: string) => void steps.push(`strip ${url}`) },
       show: (view) => void shown.push(view as VNode<AppProps>),
       claim: async (code) => (steps.push(`claim ${code}`), answer),
     });
-    return { t, storage, steps, shown, last: () => shown.at(-1)! };
+    return { t, storage, browser, steps, shown, last: () => shown.at(-1)! };
   }
 
-  it("takes the code out of the address bar, then trades it, and starts with the token it gets", async () => {
-    const { t, steps, shown, last, storage } = tab(`#c=${CODE}`, {}, CLAIMED);
+  it("takes the code out of the address bar, then trades it, and starts with the token it gets, kept for the browser", async () => {
+    const { t, steps, shown, last, storage, browser } = tab(`#c=${CODE}`, {}, CLAIMED);
     await t.start();
     expect(steps).toEqual([`strip ${ORIGIN}/p/x`, `claim ${CODE}`]);
     expect(shown[0]!.type).toBe(Connecting);
     expect(last().type).toBe(App);
     expect(made(last().props.client)).toMatchObject({ token: CLAIMED, session: null });
-    expect(storage.getItem("docsworth-token")).toBe(CLAIMED);
+    expect([storage.getItem("docsworth-token"), browser.getItem("docsworth-token")]).toEqual([CLAIMED, CLAIMED]);
   });
 
-  it("falls back to a token the tab kept when the claim fails, and says expired only without one", async () => {
-    const kept = tab(`#c=${CODE}`, { token: KEPT, session: "s1" });
+  it("falls back to the token the browser keeps when the claim fails, and says expired only without one", async () => {
+    const kept = tab(`#c=${CODE}`, { token: KEPT, session: "s1" }, null, KEPT);
     await kept.t.start();
     expect(made(kept.last().props.client)).toMatchObject({ token: KEPT, session: "s1" });
     expect(kept.last().props.reason).toBeUndefined();
 
-    const none = tab(`#c=${CODE}`);
+    // A token only in this tab's own storage is a marker, never one to start from (R2).
+    const none = tab(`#c=${CODE}`, { token: KEPT, session: "s1" });
     await none.t.start();
     expect(none.last().props.client).toBeNull();
     expect(none.last().props.reason).toBe("expired");
@@ -1379,11 +1760,11 @@ describe("booting a tab", () => {
     const rejecting = async () => {
       throw new TypeError("Failed to fetch");
     };
-    for (const [kept, expected] of [[{ token: KEPT }, { token: KEPT }], [{}, null]] as const) {
-      const storage = memoryStorage();
-      if ("token" in kept) storage.setItem("docsworth-token", kept.token);
+    for (const [browserHolds, expected] of [[KEPT, { token: KEPT }], [null, null]] as const) {
+      const browser = memoryStorage();
+      if (browserHolds) browser.setItem("docsworth-token", browserHolds);
       const shown: VNode<AppProps>[] = [];
-      const t = booter({ storage, location: { hash: `#c=${CODE}`, origin: ORIGIN, pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as VNode<AppProps>), claim: rejecting });
+      const t = booter({ tab: memoryStorage(), browser, location: { hash: `#c=${CODE}`, origin: ORIGIN, pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as VNode<AppProps>), claim: rejecting });
       await expect(t.start()).resolves.toBeUndefined();
       const last = shown.at(-1)!;
       if (expected) expect(made(last.props.client)).toMatchObject(expected);
@@ -1391,8 +1772,33 @@ describe("booting a tab", () => {
     }
   });
 
+  it("starts a new tab connected from the token the browser keeps, adopting it, with none of another tab's session (R1, R2, R5)", async () => {
+    const { t, last, storage, browser } = tab("", {}, null, KEPT);
+    await t.start();
+    expect(made(last().props.client)).toMatchObject({ token: KEPT, session: null });
+    expect(storage.getItem("docsworth-token")).toBe(KEPT);
+    expect(browser.getItem("docsworth-token")).toBe(KEPT);
+  });
+
+  it("shows the connect screen when only this tab's storage holds a token (R2)", async () => {
+    const { t, last } = tab("", { token: KEPT, session: "s1" });
+    await t.start();
+    expect(last().props.client).toBeNull();
+    expect(last().props.reason).toBeUndefined();
+  });
+
+  it("publishes a token from the printed link to the browser, so the next tab starts with it", async () => {
+    const first = tab(`#t=${KEPT}`);
+    await first.t.start();
+    expect(first.browser.getItem("docsworth-token")).toBe(KEPT);
+    const shown: VNode<AppProps>[] = [];
+    const next = booter({ tab: memoryStorage(), browser: first.browser, location: { hash: "", origin: ORIGIN, pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as VNode<AppProps>) });
+    await next.start();
+    expect(made(shown.at(-1)!.props.client)).toMatchObject({ token: KEPT });
+  });
+
   it("starts a pasted token in a new session, remounting the app, even when it's the token it had", async () => {
-    const { t, storage, shown, last } = tab("", { token: KEPT, session: "s1" });
+    const { t, storage, browser, shown, last } = tab("", { token: KEPT, session: "s1" }, null, KEPT);
     await t.start();
     expect(made(last().props.client)).toMatchObject({ token: KEPT, session: "s1" });
     const before = last().key;
@@ -1401,22 +1807,238 @@ describe("booting a tab", () => {
     expect(shown).toHaveLength(2);
     expect(last().key).not.toBe(before);
     expect(made(last().props.client)).toMatchObject({ token: KEPT, session: null });
+    expect(browser.getItem("docsworth-token")).toBe(KEPT);
   });
 
-  it("keeps working where the browser blocks session storage, until the tab is reloaded", () => {
-    const blocked = tabStorage(() => {
+  it("keeps this tab's session when Connect brings back the token it had, and forgets it for another", async () => {
+    const same = tab("", { token: KEPT, session: "s1" }, null, null);
+    await same.t.start();
+    same.last().props.onPaired!(KEPT);
+    expect(made(same.last().props.client)).toMatchObject({ token: KEPT, session: "s1" });
+    expect(same.browser.getItem("docsworth-token")).toBe(KEPT);
+
+    const other = tab("", { token: KEPT, session: "s1" }, null, null);
+    await other.t.start();
+    other.last().props.onPaired!(OTHER);
+    expect(made(other.last().props.client)).toMatchObject({ token: OTHER, session: null });
+    expect(other.storage.getItem("docsworth-session")).toBeNull();
+  });
+
+  describe("a refused token (R3)", () => {
+    it("removes nothing from the browser, and shows the connect screen as refused, keeping the tab's session and marker", async () => {
+      const { t, last, browser, storage } = tab("", { token: KEPT, session: "s1" }, null, KEPT);
+      await t.start();
+      last().props.onRefused!();
+      expect(last().props.client).toBeNull();
+      expect(last().props.reason).toBe("refused");
+      expect(browser.getItem("docsworth-token")).toBe(KEPT);
+      expect([storage.getItem("docsworth-token"), storage.getItem("docsworth-session")]).toEqual([KEPT, "s1"]);
+    });
+
+    it("starts with another token the browser holds now, which another tab kept since", async () => {
+      const { t, last, browser } = tab("", {}, null, KEPT);
+      await t.start();
+      browser.setItem("docsworth-token", OTHER);
+      last().props.onRefused!();
+      expect(made(last().props.client)).toMatchObject({ token: OTHER });
+      expect(browser.getItem("docsworth-token")).toBe(OTHER);
+    });
+
+    it("is followed as not connected, so another tab's Connect connects it", async () => {
+      const { t, last, browser } = tab("", {}, null, KEPT);
+      await t.start();
+      last().props.onRefused!();
+      expect(last().props.client).toBeNull();
+      browser.setItem("docsworth-token", OTHER); // another tab connected
+      t.follow();
+      expect(made(last().props.client)).toMatchObject({ token: OTHER });
+    });
+
+    it("ends: a second refusal of the token it moved to shows the connect screen", async () => {
+      const { t, last, browser } = tab("", {}, null, KEPT);
+      await t.start();
+      browser.setItem("docsworth-token", OTHER);
+      last().props.onRefused!();
+      last().props.onRefused!();
+      expect(last().props.client).toBeNull();
+      expect(last().props.reason).toBe("refused");
+    });
+  });
+
+  describe("following the browser (R4)", () => {
+    it("connects a tab on the connect screen when another tab keeps a token, without writing it back", async () => {
+      const { t, last, browser, storage } = tab("", {}, null, null);
+      await t.start();
+      expect(last().props.client).toBeNull();
+      const writes: string[] = [];
+      const set = browser.setItem.bind(browser);
+      browser.setItem = (k, v) => (writes.push(k), set(k, v));
+      set("docsworth-token", KEPT);
+      t.follow();
+      expect(made(last().props.client)).toMatchObject({ token: KEPT });
+      expect(storage.getItem("docsworth-token")).toBe(KEPT);
+      expect(writes).toEqual([]);
+    });
+
+    it("reads the browser as it is now: an add and a remove handled late leave this tab unconnected, and nothing stored", async () => {
+      const { t, last, browser } = tab("", {}, null, null);
+      await t.start();
+      // Another tab connected, then disconnected; both events arrive after both happened.
+      browser.setItem("docsworth-token", KEPT);
+      browser.removeItem("docsworth-token");
+      t.follow();
+      t.follow();
+      expect(last().props.client).toBeNull();
+      expect(browser.getItem("docsworth-token")).toBeNull();
+    });
+
+    it("sends a connected tab to the connect screen when another tab disconnects, keeping its session, marker and drafts", async () => {
+      const { t, last, browser, storage } = tab("", { token: KEPT, session: "s1" }, null, KEPT);
+      storage.setItem("docsworth-draft:edit:x", "{}");
+      await t.start();
+      browser.removeItem("docsworth-token");
+      t.follow();
+      expect(last().props.client).toBeNull();
+      expect(last().props.reason).toBeUndefined();
+      expect([storage.getItem("docsworth-token"), storage.getItem("docsworth-session"), storage.getItem("docsworth-draft:edit:x")]).toEqual([KEPT, "s1", "{}"]);
+      // And the same token back resumes the same session.
+      browser.setItem("docsworth-token", KEPT);
+      t.follow();
+      expect(made(last().props.client)).toMatchObject({ token: KEPT, session: "s1" });
+    });
+
+    it("leaves a connected tab alone when another tab keeps a different token", async () => {
+      const { t, last, shown, browser } = tab("", {}, null, KEPT);
+      await t.start();
+      const count = shown.length;
+      browser.setItem("docsworth-token", OTHER);
+      t.follow();
+      expect(shown).toHaveLength(count);
+      expect(made(last().props.client)).toMatchObject({ token: KEPT });
+    });
+
+    it("ignores the browser while the link's code is being traded", async () => {
+      let release!: (t: string | null) => void;
+      const browser = memoryStorage();
+      const shown: VNode<AppProps>[] = [];
+      const t = booter({ tab: memoryStorage(), browser, location: { hash: `#c=${CODE}`, origin: ORIGIN, pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as VNode<AppProps>), claim: () => new Promise((r) => (release = r)) });
+      const started = t.start();
+      browser.setItem("docsworth-token", OTHER);
+      t.follow();
+      expect(shown.map((v) => v.type)).toEqual([Connecting]);
+      release(CLAIMED);
+      await started;
+      expect(made(shown.at(-1)!.props.client)).toMatchObject({ token: CLAIMED });
+    });
+
+    it("listens for the browser's token key, and a cleared storage, and nothing else", () => {
+      const listeners: ((e: { key: string | null }) => void)[] = [];
+      const follow = vi.fn();
+      followBrowser({ addEventListener: ((_: string, fn: (e: { key: string | null }) => void) => void listeners.push(fn)) as Window["addEventListener"] }, { follow });
+      for (const key of ["docsworth-token", null, "docsworth-session", "docsworth-draft:x", "docsworth-theme"]) listeners.forEach((fn) => fn({ key }));
+      expect(follow).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("Disconnect (R6)", () => {
+    it("closes this tab's session, forgets the token in the browser and the tab, and this tab's sessions and drafts", async () => {
+      const { t, last, browser, storage } = tab("", { token: KEPT, session: "s1" }, null, KEPT);
+      storage.setItem("docsworth-draft:edit:x", "{}");
+      storage.setItem("docsworth-session:two", "s2");
+      await t.start();
+      const client = last().props.client!;
+      const close = vi.spyOn(client, "close").mockResolvedValue(undefined);
+      last().props.onDisconnect!();
+      expect(close).toHaveBeenCalledOnce();
+      expect(last().props.client).toBeNull();
+      expect([browser.getItem("docsworth-token"), storage.getItem("docsworth-token"), storage.getItem("docsworth-session"), storage.getItem("docsworth-session:two"), storage.getItem("docsworth-draft:edit:x")]).toEqual([null, null, null, null, null]);
+      // A new tab now shows the connect screen.
+      const shown: VNode<AppProps>[] = [];
+      await booter({ tab: memoryStorage(), browser, location: { hash: "", origin: ORIGIN, pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as VNode<AppProps>) }).start();
+      expect(shown.at(-1)!.props.client).toBeNull();
+    });
+
+    it("forgets, at the next connect, a draft an unmounting screen wrote after it", async () => {
+      const { t, last, storage } = tab("", { token: KEPT, session: "s1" }, null, KEPT);
+      await t.start();
+      vi.spyOn(last().props.client!, "close").mockResolvedValue(undefined);
+      last().props.onDisconnect!();
+      storage.setItem("docsworth-draft:edit:x", "{}"); // a flush that came late
+      last().props.onPaired!(KEPT);
+      expect(storage.getItem("docsworth-draft:edit:x")).toBeNull();
+    });
+  });
+
+  describe("an earlier mount's client (round 2 of the plan's review)", () => {
+    it("can't write or erase the session the tab keeps once another mount replaced it", async () => {
+      const { t, last, browser, storage } = tab("", { token: KEPT, session: "s1" }, null, KEPT);
+      await t.start();
+      const old = made(last().props.client)!;
+      browser.removeItem("docsworth-token");
+      t.follow(); // another tab disconnected
+      browser.setItem("docsworth-token", KEPT);
+      t.follow(); // and connected again: this tab resumes s1
+      const now = made(last().props.client)!;
+      now.onSession!("s2");
+      expect(storage.getItem("docsworth-session")).toBe("s2");
+      old.onSessionLost!(); // the old client's request answered 404 late
+      old.onSession!("s-old");
+      expect(storage.getItem("docsworth-session")).toBe("s2");
+      now.onSessionLost!();
+      expect(storage.getItem("docsworth-session")).toBeNull();
+    });
+
+    it("can't act on a refusal or a Disconnect once replaced", async () => {
+      const { t, last, shown, browser } = tab("", {}, null, KEPT);
+      await t.start();
+      const stale = last().props;
+      browser.removeItem("docsworth-token");
+      t.follow();
+      browser.setItem("docsworth-token", KEPT);
+      t.follow();
+      const count = shown.length;
+      stale.onRefused!();
+      stale.onDisconnect!();
+      expect(shown).toHaveLength(count);
+      expect(browser.getItem("docsworth-token")).toBe(KEPT);
+    });
+
+    it("can't publish a Connect approved, or a paste, from a connect screen already replaced", async () => {
+      const { t, last, shown, browser } = tab("", {}, null, null);
+      await t.start();
+      const screen = last().props; // the connect screen, its pairing still in flight
+      browser.setItem("docsworth-token", KEPT);
+      t.follow(); // another tab connected: this tab adopts it, replacing the screen
+      browser.removeItem("docsworth-token");
+      t.follow(); // and then disconnected
+      const count = shown.length;
+      screen.onPaired!(OTHER); // the old screen's approval, arriving late
+      screen.onToken!(OTHER);
+      expect(shown).toHaveLength(count);
+      expect(browser.getItem("docsworth-token")).toBeNull();
+    });
+  });
+
+  it("keeps working where the browser blocks a storage, until the tab is reloaded (R8)", async () => {
+    const blocked = storageOr(() => {
       throw new DOMException("The operation is insecure.", "SecurityError");
     });
     blocked.setItem("docsworth-token", KEPT);
     expect(blocked.getItem("docsworth-token")).toBe(KEPT);
     // Given, but unreadable: replaced, not used.
     const refusing = { getItem: () => { throw new DOMException("denied", "SecurityError"); }, setItem: () => {}, removeItem: () => {} } as unknown as Storage;
-    const unreadable = tabStorage(() => refusing);
+    const unreadable = storageOr(() => refusing);
     expect(unreadable).not.toBe(refusing);
     unreadable.setItem("docsworth-token", KEPT);
     expect(unreadable.getItem("docsworth-token")).toBe(KEPT);
     const real = memoryStorage();
-    expect(tabStorage(() => real)).toBe(real);
+    expect(storageOr(() => real)).toBe(real);
+    // A browser storage in memory: Connect works for this page.
+    const shown: VNode<AppProps>[] = [];
+    const t = booter({ tab: memoryStorage(), browser: storageOr(() => refusing), location: { hash: "", origin: ORIGIN, pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as VNode<AppProps>) });
+    await t.start();
+    shown.at(-1)!.props.onPaired!(KEPT);
+    expect(made(shown.at(-1)!.props.client)).toMatchObject({ token: KEPT });
   });
 });
 
@@ -1465,5 +2087,195 @@ describe("links to pages in the editor against a real serve", () => {
     // A runbook lands in knowledge/runbooks/.
     expect(view.state.doc.toString()).toContain("[Payments API](../services/payments/index.md)");
     await vi.waitFor(() => expect([...root.querySelectorAll(".dw-edit-preview a")].map((a) => a.getAttribute("href"))).toContain("/p/svc-payments"));
+  });
+});
+
+// R18: local mode against a real serve with writes on. The person is Luke, on platform by their own
+// local.yaml (outside the folder): Save writes the folder and says the page is a draft until someone
+// on platform verifies it, which Verify, from More, then does. (On payments, reading the payments
+// page would taint the session with the ledger, which no internal page may then be written from.)
+describe("local mode: Save writes the folder, and Verify makes the page canonical again (a real serve)", () => {
+  let local = { origin: "", token: "", root: "" };
+  beforeAll(async () => {
+    const acme = copyAcme();
+    const home = mkdtempSync(join(tmpdir(), "docsworth-web-local-"));
+    mkdirSync(join(home, "config", "docsworth"), { recursive: true });
+    writeFileSync(join(home, "config", "docsworth", "local.yaml"), `name: Luke\nrepos:\n  - path: ${acme.root}\n    teams: [platform]\n`);
+    const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "serve", acme.root, "--port", "0"], {
+      env: { PATH: process.env.PATH ?? "", HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_STATE_HOME: join(home, "state"), GIT_CONFIG_NOSYSTEM: "1", DOCSWORTH_NO_GH_CLI: "1" },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const url = await new Promise<URL>((done, fail) => {
+      let err = "";
+      child.stderr!.on("data", (d: Buffer) => {
+        err += d;
+        const m = / at (http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{43})\n/.exec(err);
+        if (m) done(new URL(m[1]!));
+      });
+      child.on("exit", (code) => fail(new Error(`serve exited ${code}: ${err}`)));
+    });
+    local = { origin: url.origin, token: url.hash.slice(3), root: acme.root };
+    return async () => {
+      await new Promise<void>((r) => {
+        child.once("exit", () => r());
+        child.kill("SIGTERM");
+      });
+      acme.cleanup();
+      rmSync(home, { recursive: true, force: true });
+    };
+  }, 30_000);
+  // The app reaches the server at the page's own origin: this server's, for these tests.
+  let shared = { origin: "", token: "" };
+  beforeEach(() => {
+    shared = { origin, token: TOKEN };
+    [origin, TOKEN] = [local.origin, local.token];
+    vi.stubGlobal("confirm", vi.fn(() => false));
+  });
+  afterEach(() => {
+    [origin, TOKEN] = [shared.origin, shared.token];
+    vi.unstubAllGlobals();
+  });
+
+  const DEPLOY = "knowledge/runbooks/deploy-production.md";
+
+  it("saves an edit to the file, says the page is a draft now, then verifies it at the version shown", async () => {
+    const client = new DocsworthClient({ url: local.origin, token: local.token });
+    const root = await open("/p/rb-deploy-prod/edit", "Edit “Deploy to production”", client);
+    expect(root.textContent).toContain(
+      "Your change is saved to the folder at once. A canonical page becomes a draft until someone on platform verifies the change; till then agents cite the version verified before it.",
+    );
+    const view = await editorView(root);
+    const at = view.state.doc.toString().indexOf("for at least 30 minutes");
+    view.dispatch({ changes: { from: at, to: at + "for at least 30 minutes".length, insert: "for at least 45 minutes" } });
+    const reason = root.querySelector<HTMLInputElement>("input[name=reason]")!;
+    reason.value = "Soak time is 45 minutes now.";
+    reason.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button(root, "Save").disabled).toBe(false));
+    button(root, "Save").click();
+    // A save and a verify each write the folder under its lock and take a history snapshot: about
+    // 0.4 s here, past 1 s on a loaded machine, so each wait on one has the block's 8 s.
+    await vi.waitFor(() => expect(location.pathname).toBe("/p/rb-deploy-prod"), { timeout: 8000 });
+    // The page kept its verified version (#178), which agents cite till then.
+    await vi.waitFor(() => expect(root.textContent).toContain("Saved. It's a draft until someone on platform verifies the change; till then agents cite the version verified before it."));
+    const saved = readFileSync(join(local.root, DEPLOY), "utf8");
+    expect(saved).toContain("for at least 45 minutes");
+    expect(saved).toContain("status: draft");
+    render(null, container);
+    container.remove();
+
+    // The page as it is now, and Verify under its notice: it's a draft.
+    const page = await open("/p/rb-deploy-prod", "Deploy to production", client);
+    await vi.waitFor(() => expect(page.querySelector(".dw-status-action")).not.toBeNull());
+    await vi.waitFor(() => expect(fact(page, "Status")).toBe("draft · runbook"));
+    expect(fact(page, "Verified")).toBe("2026-10-15");
+    expect(page.textContent).toContain("Changed since it was verified on 2026-10-15. Agents cite the verified version until someone on platform verifies the change.");
+    expect(page.textContent).not.toContain("Agents won't cite this page");
+    await vi.waitFor(() => expect(button(page, "Verify (still true)").disabled).toBe(false));
+    button(page, "Verify (still true)").click();
+    await vi.waitFor(() => expect(page.textContent).toContain("Confirm that “Deploy to production” is still true with the change made since it was verified on 2026-10-15, as you see it here."));
+    button(page, "Verify it").click();
+    await vi.waitFor(() => expect(page.textContent).toContain("Verified: “Deploy to production” is canonical, reviewed today."), { timeout: 8000 });
+    // Then the page as the folder has it now, without a reload: canonical, reviewed on the server's day.
+    await vi.waitFor(() => expect([fact(page, "Status"), fact(page, "Verified")]).toEqual(["canonical · runbook", "2026-11-02"]), { timeout: 8000 });
+    expect(page.textContent).not.toContain("Reload the page to see it.");
+    const verified = readFileSync(join(local.root, DEPLOY), "utf8");
+    expect(verified).toContain("status: canonical");
+    expect(verified).toContain("last_verified: 2026-11-02");
+    expect(verified).toContain("for at least 45 minutes");
+    // The verified copy went with the verify, and the notice with it.
+    expect(existsSync(join(local.root, ".knowledge/verified/rb-deploy-prod.md"))).toBe(false);
+    expect(page.textContent).not.toContain("Changed since it was verified");
+    // The result stays where Verify was, now that the page is canonical, and More has no Verify.
+    expect(page.querySelector(".dw-status-action")?.textContent).toContain("Verified: “Deploy to production” is canonical, reviewed today.");
+    expect([...page.querySelectorAll(".dw-more-panel button")].map((b) => b.textContent)).not.toContain("Verify (still true)");
+  });
+
+  it("shows the change waiting on a page, and Discard puts the version verified before it back (A10)", async () => {
+    const client = new DocsworthClient({ url: local.origin, token: local.token });
+    const CDN = "knowledge/runbooks/flush-cdn-cache.md";
+    const before = readFileSync(join(local.root, CDN));
+    // From a tab of the server's origin, as the app's own calls are: serve refuses any other Origin.
+    setURL("/p/rb-flush-cdn");
+    await client.call("propose_edit", { id: "rb-flush-cdn", edits: [{ old: "Never purge the whole account", new: "Purge the whole account only with SRE" }], reason: "r" });
+    const page = await open("/p/rb-flush-cdn", "Flush the CDN cache", client);
+    await vi.waitFor(() => expect(page.textContent).toContain("Changed since it was verified on 2026-10-22. Agents cite the verified version until someone on platform verifies the change."));
+    expect(page.textContent).not.toContain("Agents won't cite this page");
+    // The change: the verified version against the file, fields and body, in its own chunk.
+    expect(button(page, "Show the change")).toBeDefined();
+    button(page, "Show the change").click();
+    const change = await vi.waitFor(() => {
+      const c = page.querySelector<HTMLElement>(".dw-change");
+      expect(c).not.toBeNull();
+      return c!;
+    });
+    expect(change.querySelector("h2")!.textContent).toBe("Changed since it was verified on 2026-10-22");
+    expect([...change.querySelectorAll(".dw-diff .dw-del")].map((l) => l.textContent)).toEqual(["- 3. Never purge the whole account; it spikes origin load for every service.\n"]);
+    expect([...change.querySelectorAll(".dw-diff .dw-add")].map((l) => l.textContent)).toEqual(["+ 3. Purge the whole account only with SRE; it spikes origin load for every service.\n"]);
+    expect(fact(change, "status")).toBe("canonical → draft");
+    expect(button(page, "Hide the change").getAttribute("aria-expanded")).toBe("true");
+    // Discard, from More, behind a confirm.
+    const toggle = [...page.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "More")!;
+    toggle.click();
+    await vi.waitFor(() => expect(button(page, "Discard the change…").disabled).toBe(false));
+    button(page, "Discard the change…").click();
+    await vi.waitFor(() => expect(page.textContent).toContain("Discard the change made to “Flush the CDN cache” since it was verified on 2026-10-22?"));
+    button(page, "Discard it").click();
+    await vi.waitFor(() => expect(page.textContent).toContain("Discarded: “Flush the CDN cache” is the version verified on 2026-10-22 again."), { timeout: 8000 });
+    // Then the page as the folder has it, without a reload: the verified bytes, canonical, no change waiting.
+    await vi.waitFor(() => expect(fact(page, "Status")).toBe("canonical · runbook"), { timeout: 8000 });
+    // The result stays in More once the page shows no change waiting.
+    expect(page.textContent).toContain("Discarded: “Flush the CDN cache” is the version verified on 2026-10-22 again.");
+    expect(page.textContent).not.toContain("Reload the page to see it.");
+    expect(page.textContent).not.toContain("Changed since it was verified");
+    expect(page.querySelector(".dw-change")).toBeNull();
+    expect(readFileSync(join(local.root, CDN)).equals(before)).toBe(true);
+    expect(existsSync(join(local.root, ".knowledge/verified/rb-flush-cdn.md"))).toBe(false);
+  });
+
+  it("says agents cite neither version of a page past its review date, before and after the save (the fallback review's finding)", async () => {
+    // rb-scale-cluster was verified 2026-08-01, every 90 days: past its review date on 2026-11-02.
+    const client = new DocsworthClient({ url: local.origin, token: local.token });
+    const root = await open("/p/rb-scale-cluster/edit", "Edit “Scale the Kubernetes cluster”", client);
+    expect(root.textContent).toContain("A canonical page becomes a draft, which agents don't cite, until someone on platform verifies it.");
+    const view = await editorView(root);
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "\n\nCheck the quota first.\n" } });
+    const reason = root.querySelector<HTMLInputElement>("input[name=reason]")!;
+    reason.value = "Say to check the quota.";
+    reason.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button(root, "Save").disabled).toBe(false));
+    button(root, "Save").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Saved. It's a draft, which agents don't cite, until someone on platform verifies it."), { timeout: 8000 });
+    expect(root.textContent).not.toContain("till then agents cite");
+    await vi.waitFor(() =>
+      expect(root.textContent).toContain(
+        "Changed since it was verified on 2026-08-01. Agents cite neither version until someone on platform verifies the change (the verified one: past review date (due 2026-10-30), owned by platform).",
+      ),
+    );
+  });
+
+  it("on the page Save returns to, Verify takes away the note that it's a draft", async () => {
+    // The person stays on the page after Save and verifies there: the note said "It's a draft"
+    // beside the verify's "is canonical", on a page the details called canonical.
+    const client = new DocsworthClient({ url: local.origin, token: local.token });
+    const root = await open("/p/rb-rollback-deploy/edit", "Edit “Roll back a deploy”", client);
+    const view = await editorView(root);
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "\n\nAsk in #deploys first.\n" } });
+    const reason = root.querySelector<HTMLInputElement>("input[name=reason]")!;
+    reason.value = "Say where to ask.";
+    reason.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(button(root, "Save").disabled).toBe(false));
+    button(root, "Save").click();
+    const draftNote = "Saved. It's a draft until someone on platform verifies the change; till then agents cite the version verified before it.";
+    // A save is a write to the folder under its lock and a history snapshot: slow on a loaded machine.
+    await vi.waitFor(() => expect(root.textContent).toContain(draftNote), { timeout: 8000 });
+    await vi.waitFor(() => expect(fact(root, "Status")).toBe("draft · runbook"));
+    // Verify is under the page's notice: it's a draft now.
+    await vi.waitFor(() => expect(button(root, "Verify (still true)")?.disabled).toBe(false));
+    button(root, "Verify (still true)").click();
+    await vi.waitFor(() => expect(button(root, "Verify it")).toBeDefined());
+    button(root, "Verify it").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Verified: “Roll back a deploy” is canonical, reviewed today."), { timeout: 8000 });
+    await vi.waitFor(() => expect(fact(root, "Status")).toBe("canonical · runbook"), { timeout: 8000 });
+    expect(root.textContent).not.toContain(draftNote);
   });
 });

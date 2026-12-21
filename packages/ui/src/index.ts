@@ -1,15 +1,17 @@
 // Docsworth's shared UI, used by the web app (packages/web) and the browser extension.
-export { DocsworthClient, DocsworthError, PROTOCOL_VERSION, type ClientOptions } from "./client.js";
+export { DocsworthClient, DocsworthError, PROTOCOL_VERSION, type ClientOptions, type RepoInfo } from "./client.js";
+export { appBase, appPath, appRepo, repoFromPath, setAppBase, stripBase } from "./base.js";
 export { pageRoute, renderMarkdown, resolveRelative, type RenderOptions } from "./markdown.js";
 export { hashFor, hashTarget, type Target } from "./headings.js";
 export { type AttachmentResponse, type LoadAttachment } from "./attachments.js";
 export * from "./types.js";
 export { Bar, CitableBadge, ErrorNotice, Link, type Navigate, PageMeta, SlaBadge, StaleTable, TeamBars, ThemeToggle, Tiles } from "./components/basics.js";
-export { AppendForm, CaptureForm, type DraftInput, PrDone, VerifyAction, writeBlocked } from "./components/forms.js";
+export { AppendForm, CaptureForm, DiscardAction, type DraftInput, PrDone, VerifyAction, writeBlocked } from "./components/forms.js";
 export { type Call, Loaded, useCall } from "./components/call.js";
 export { GRAPH_LIMIT, layout, LinkGraph, teamColors } from "./components/graph.js";
-export { headingsIn, PageDetails, type PageHeading, PageView, plainSnippet, Prose, ResultList, SearchBox } from "./components/pages.js";
+export { headingsIn, type PageHeading, PageView, plainSnippet, Prose, ResultList, SearchBox } from "./components/pages.js";
 export { Breadcrumbs, type CurrentPage, foldersOf, Sidebar } from "./components/nav.js";
+export { MoreMenu, PageActions } from "./components/actions.js";
 export { Contents, type HistoryEntry, MirrorRail, PageRail } from "./components/rail.js";
 export { pagesHref, type PagesFilter, PagesTable } from "./components/listing.js";
 export { applyTheme, nextTheme, savedTheme, saveTheme, THEME_KEY, type ThemeChoice } from "./theme.js";

@@ -187,3 +187,12 @@ export class FakeChild extends EventEmitter {
     setImmediate(() => this.emit("close", code, code === null ? "SIGTERM" : null));
   }
 }
+
+/**
+ * A write's answer that must be a pull request (GitHub mode), narrowed to that kind: the write tools
+ * answer a pull request or, in local mode, the folder changed. Asserts it at run time too.
+ */
+export function asPr<T extends object>(answer: T): Extract<T, { pr_url: string }> {
+  if (!("pr_url" in answer) || typeof answer.pr_url !== "string") throw new Error(`expected a pull request, got ${JSON.stringify(answer)}`);
+  return answer as Extract<T, { pr_url: string }>;
+}

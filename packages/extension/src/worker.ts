@@ -79,3 +79,34 @@ export async function onAlarm(api: Pick<WorkerApi, "storage" | "alarms">, alarm:
     await api.alarms.create(alarm.name, { when: now + 60_000 }).catch(() => undefined);
   }
 }
+
+/** The toolbar icon's two looks: Docsworth's D in the web app's accent, or grey (scripts/icons.mjs draws them). */
+export const ICONS = {
+  on: { path: { 16: "icons/on-16.png", 32: "icons/on-32.png" }, title: "Docsworth (connected)" },
+  off: { path: { 16: "icons/off-16.png", 32: "icons/off-32.png" }, title: "Docsworth (not connected)" },
+} as const;
+
+export type IconApi = { action: { setIcon(d: { path: Record<number, string> }): Promise<void>; setTitle(d: { title: string }): Promise<void> } };
+
+/**
+ * Shows on the toolbar whether the extension keeps a connection: the icon in colour while a token
+ * is kept, grey without one. `kept` says only whether one is (token-store.ts's tokenKept), so the
+ * worker still never sees the token. Called on every start and whenever a page saves or forgets
+ * the token (its marker, PAIRED). One update at a time, each reading the store when its turn
+ * comes, so the last says what's kept now, not what an earlier, slower read found. The title is
+ * set after the icon, so it says what the icon shows. A read or a set that fails leaves both as
+ * they were, for the next update.
+ */
+export function iconUpdater(api: IconApi, kept: () => Promise<boolean>): () => Promise<void> {
+  let queue = Promise.resolve();
+  return () =>
+    (queue = queue.then(async () => {
+      try {
+        const look = (await kept()) ? ICONS.on : ICONS.off;
+        await api.action.setIcon({ path: look.path });
+        await api.action.setTitle({ title: look.title });
+      } catch {
+        // as it was: the next update tries again
+      }
+    }));
+}

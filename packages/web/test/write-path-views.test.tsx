@@ -126,9 +126,9 @@ const type = (input: HTMLInputElement, value: string) => {
 };
 
 /** A server that lets the caller write, as GitHub mode would: the edit screen's Open a PR works. */
-async function writable(real: DocsworthClient["call"]): Promise<Capabilities> {
+async function writable(real: DocsworthClient["call"], login = "alice"): Promise<Capabilities> {
   const caps = await real<Capabilities>("ui_capabilities");
-  return { ...caps, mode: "github", login: "alice", writes: true, write_tools: ["propose_edit", "verify", "draft_page"] };
+  return { ...caps, mode: "github", login, writes: true, write_tools: ["propose_edit", "verify", "draft_page"] };
 }
 
 describe("the page view draws a page's own attachments (R11)", () => {
@@ -200,9 +200,9 @@ describe("the edit screen's write path (R20–R22)", () => {
     vi.stubGlobal("confirm", vi.fn(() => true));
   });
 
-  async function editing(extra: Record<string, (args: Record<string, unknown>) => unknown> = {}) {
+  async function editing(extra: Record<string, (args: Record<string, unknown>) => unknown> = {}, login = "alice") {
     const { client, real } = clientWith({ propose_edit: answer, ...extra });
-    client.call = ((orig) => (async (name: string, args?: Record<string, unknown>) => (name === "ui_capabilities" ? writable(real) : orig(name, args))) as typeof client.call)(client.call);
+    client.call = ((orig) => (async (name: string, args?: Record<string, unknown>) => (name === "ui_capabilities" ? writable(real, login) : orig(name, args))) as typeof client.call)(client.call);
     const root = await open("/p/rb-diagrams/edit", "Edit “Deploy diagrams”", client);
     const view = await editorView(root);
     // happy-dom reports a focused editor's selection inside CodeMirror's update, which a browser
@@ -521,6 +521,71 @@ describe("the edit screen's write path (R20–R22)", () => {
     await submit(root, "r");
     await vi.waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]).not.toHaveProperty("pr_number");
+  });
+
+  /**
+   * Team mode (R29): the server's account (docsbot) opens every PR, crediting the person, and its
+   * ledger says whose each is: `yours` to the caller, and whom it's `for`.
+   */
+  const TEAM_PRS = (yours: boolean, forLogin: string | null, author = "docsbot") => ({
+    ui_page_prs: () => ({
+      id: "rb-diagrams",
+      checked: true,
+      truncated: false,
+      prs: [{ number: 7, url: "https://github.com/acme/knowledge/pull/7", kind: "propose", author, opened: "2026-11-01T09:00:00Z", draft: false, yours, for: forLogin }],
+    }),
+  });
+
+  it("in team mode, resumes Alice's own PR, which the server's account opened, by `yours`, and adds to it", async () => {
+    const { real } = clientWith();
+    const { root, view } = await editing({ ...TEAM_PRS(true, "alice"), ui_pr_page: prVersion(real) });
+    await vi.waitFor(() => expect(root.textContent).toContain("You're changing this page as your open PR #7 has it"));
+    expect(view.state.doc.toString()).toContain("A line from PR 7.");
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "And one more.\n" } });
+    await submit(root, "One more line.");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]!.pr_number).toBe(7);
+  });
+
+  it("in team mode, resuming Alice's own PR still lists another person's open PR on the page, and not hers (the real run's step 6)", async () => {
+    const { real } = clientWith();
+    const pr = (number: number, yours: boolean, forLogin: string) => ({ number, url: `https://github.com/acme/knowledge/pull/${number}`, kind: "propose", author: "docsbot", opened: "2026-11-01T09:00:00Z", draft: false, yours, for: forLogin });
+    const { root } = await editing({
+      ui_page_prs: () => ({ id: "rb-diagrams", checked: true, truncated: false, prs: [pr(8, false, "bob"), pr(7, true, "alice")] }),
+      ui_pr_page: prVersion(real),
+    });
+    await vi.waitFor(() => expect(root.textContent).toContain("You're changing this page as your open PR #7 has it"));
+    const pending = () => root.querySelector<HTMLElement>(".dw-pending");
+    await vi.waitFor(() => expect(pending()?.textContent ?? "").toContain("An open pull request already changes this page: PR #8 (a change, for @bob, opened on 2026-11-01)"));
+    expect(pending()!.textContent).not.toContain("PR #7");
+  });
+
+  it("in team mode, opens Bob his own PR, never adding to Alice's, and names whom hers is for", async () => {
+    const { root, view } = await editing({ ...TEAM_PRS(false, "alice"), ui_pr_page: () => expect.unreachable("ui_pr_page") }, "bob");
+    await vi.waitFor(() => expect(root.textContent).toContain("(a change, for @alice, opened on 2026-11-01)"));
+    expect(root.textContent).not.toContain("opened by @docsbot");
+    expect(root.textContent).not.toContain("You're changing this page as your open");
+    view.dispatch({ changes: { from: view.state.doc.length, insert: "Bob's line.\n" } });
+    await submit(root, "r");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).not.toHaveProperty("pr_number");
+  });
+
+  it("goes by `yours` over the author: a PR the server says isn't the caller's is left alone, whoever its author", async () => {
+    const { root, view } = await editing({ ...TEAM_PRS(false, null, "alice"), ui_pr_page: () => expect.unreachable("ui_pr_page") });
+    await vi.waitFor(() => expect(root.textContent).toContain("opened by @alice"));
+    expect(view.state.doc.toString()).not.toContain("A line from PR 7.");
+    expect(root.textContent).not.toContain("You're changing this page as your open");
+  });
+
+  it("in team mode, the page's rail names whom a PR is for, rather than the server's account", async () => {
+    const { client, real } = clientWith(TEAM_PRS(false, "alice"));
+    client.call = ((orig) => (async (name: string, args?: Record<string, unknown>) => (name === "ui_capabilities" ? writable(real, "bob") : orig(name, args))) as typeof client.call)(client.call);
+    const root = await open("/p/rb-diagrams", "Deploy diagrams", client);
+    const pending = () => root.querySelector<HTMLElement>('.dw-rail [aria-label="Pending changes"]');
+    await vi.waitFor(() => expect(pending()?.textContent).toContain("#7"));
+    expect(pending()!.textContent).toContain("propose for @alice, 2026-11-01");
+    expect(pending()!.textContent).not.toContain("docsbot");
   });
 
   it("leaves another person's PR alone: the page on the default branch, with their PR listed", async () => {

@@ -11,6 +11,12 @@ import { KnowledgeService } from "../../../src/core/service.js";
 import { FakeGitHub } from "../../../test/fake-github.js";
 import { acmeOnGitHub, NOW } from "../../../test/helpers.js";
 
+/** The branch of a write that must have opened a PR (GitHub mode): in local mode a write has none. */
+function branchOf(answer: { branch?: string }): string {
+  if (typeof answer.branch !== "string") throw new Error(`expected a pull request, got ${JSON.stringify(answer)}`);
+  return answer.branch;
+}
+
 // The web editor's write path against core's real service and write flow, with GitHub faked at
 // the HTTP boundary (as test/github-write.test.ts does): the page as ui_page shows it, the
 // person's change, the edits the app computes, and the file the PR branch ends up with.
@@ -410,7 +416,7 @@ describe("links to pages through the real write path", () => {
     expect(link).toBe("[Deploy to production](./deploy-production.md)");
     const edited = page.content.replace("Then check the queue drains.", `Then check the queue drains, as in ${link}.`);
     const pr = await proposeChange(page.content, edited, (change) => svc.proposeEdit({ id: page.id, ...change, reason: "r" }));
-    const repo = merged(page.path, pr.branch);
+    const repo = merged(page.path, branchOf(pr));
     expect(lintRepo(repo, NOW).diagnostics.filter((d) => d.path === page.path)).toEqual([]);
     expect((await alice().uiPage({ id: page.id })).links).toEqual({ [target.path]: "rb-deploy-prod" });
   });
@@ -430,7 +436,7 @@ describe("links to pages through the real write path", () => {
         expect(d.path.split("/").length, where).toBe(from.split("/").length);
         const parent = type === "service" && !dir ? (p: string) => dirname(dirname(p)) : dirname;
         expect(parent(d.path), where).toBe(parent(from));
-        const repo = merged(d.path, d.branch);
+        const repo = merged(d.path, branchOf(d));
         expect(lintRepo(repo, NOW).diagnostics.filter((x) => x.path === d.path), where).toEqual([]);
         expect((await alice().uiPage({ id: d.id })).links, where).toEqual({ [DEPLOY]: "rb-deploy-prod" });
       }

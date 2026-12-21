@@ -4,15 +4,16 @@ import { canSee, visiblePages } from "./acl.js";
 import { CONFIG_PATH, loadConfig } from "./config.js";
 import { pageStatus } from "./gate.js";
 import { IdentityError, IdentityProvider, LOCAL_IDENTITY } from "./identity.js";
-import { isPage, loadRepo, parsePage, type Repo, walkMarkdown } from "./repo.js";
+import { isPage, loadRepo, parsePage, type Repo, served, walkMarkdown } from "./repo.js";
 import type { PageType } from "./schema.js";
 
 /** The pointer, or why there's none. */
 export type SessionContext = { text: string } | { silent: string };
 
 /**
- * The pointer for the knowledge repo at `root`, or why it says nothing. It reads files only:
- * no git and no network, so a session's start waits on nothing remote.
+ * The pointer for the knowledge repo at `root`, or why it says nothing. It reads the clone only:
+ * its files, and the verification records git has (nothing fetched), so a session's start waits
+ * on nothing remote.
  *
  *  - `DOCSWORTH_SESSION_CONTEXT=off`, or no `.knowledge/config.yaml`: nothing.
  *  - GitHub mode: only when what the server needs before it starts is here, checked as
@@ -36,7 +37,7 @@ export function sessionContextAt(root: string, now: Date, env: NodeJS.ProcessEnv
   const config = loadConfig(root);
   if (config.github.repo) {
     try {
-      IdentityProvider.fromEnv(config, env);
+      IdentityProvider.fromEnv(config, env, {}, root);
     } catch (err) {
       if (err instanceof IdentityError) return { silent: `the server couldn't start: ${err.message}` };
       throw err;
@@ -50,7 +51,7 @@ export function sessionContextAt(root: string, now: Date, env: NodeJS.ProcessEnv
     });
     return seen ? { text: pointer("more pages than it counts as a session starts") } : { silent: "no page that a reader on no team sees" };
   }
-  const text = sessionContext(loadRepo(root, config), now);
+  const text = sessionContext(loadRepo(root, config, { now }), now);
   return text === null ? { silent: "no page that a reader on no team sees" } : { text };
 }
 
@@ -75,7 +76,10 @@ export const MAX_COUNTED = 1500;
  * context; CODEOWNERS is the repository's own, reviewed. No title, id, path or description.
  */
 export function sessionContext(repo: Repo, now: Date): string | null {
-  const visible = visiblePages(repo, LOCAL_IDENTITY).filter((p) => p.status !== "deprecated");
+  // As agents are answered: a draft whose change waits counts as its verified copy (local mode).
+  const visible = visiblePages(repo, LOCAL_IDENTITY)
+    .map((p) => served(repo, p))
+    .filter((p) => p.status !== "deprecated");
   if (visible.length === 0) return null;
   const canonical = visible.filter((p) => p.status === "canonical");
   const status = new Map(visible.map((p) => [p, pageStatus(p, repo, now)]));

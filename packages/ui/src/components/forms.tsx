@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent } from "preact";
+import { draftSlug, NEW_PAGE_PREFIX } from "../../../../src/core/draft-name.js";
 import { PAGE_TEMPLATES } from "../../../../src/core/templates.js";
-import { DRAFT_PREFIX, type DraftStore, DraftKeeper, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
+import { draftKey, type DraftStore, DraftKeeper, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
 import { DocsworthError } from "../client.js";
-import type { Capabilities, DraftResult, PageType, WriteResult } from "../types.js";
+import type { Capabilities, DiscardResult, DraftResult, PageType, RecordResult, VerifiedSources, VerifyResult, WaitingChange, WriteResult } from "../types.js";
 import { ErrorNotice } from "./basics.js";
 
 export interface DraftInput {
@@ -32,8 +33,6 @@ const TEMPLATES: ReadonlySet<string> = new Set(Object.values(PAGE_TEMPLATES));
 /** The body for `type`: its template, unless something of the person's is there already. */
 const bodyFor = (type: DraftInput["type"], body: string) => (!body.trim() || TEMPLATES.has(body) ? PAGE_TEMPLATES[type] : body);
 
-const slug = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "page";
-const PREFIX: Record<DraftInput["type"], string> = { runbook: "rb", service: "svc", guide: "guide", policy: "pol" };
 
 /** Why a write tool can't be used here, or null when it can. */
 export function writeBlocked(caps: Capabilities | null, tool: string): string | null {
@@ -55,8 +54,29 @@ function Field(props: { label: string; hint?: string; children: ComponentChildre
   );
 }
 
-/** A PR a write opened: where it is, and that nothing changes until its owners merge it. */
-export function PrDone({ result, what }: { result: WriteResult; what: string }) {
+/**
+ * What a write did: the PR it opened, and that nothing changes until its owners merge it; or, in
+ * local mode, that it's saved, and a draft until someone on `team` verifies it. `waiting`: the page
+ * kept its verified version, and agents cite it till then (not one past its review date).
+ */
+export function PrDone({ result, what, team, waiting }: { result: WriteResult; what: string; team?: string; waiting?: boolean }) {
+  const who = team ?? "its owning team";
+  if (result.applied)
+    return (
+      <div class="dw-note" role="status">
+        Saved
+        {result.moved && (
+          <>
+            , moving the page to <code>{result.moved.to}</code>
+          </>
+        )}
+        .
+        {result.status === "draft" &&
+          (waiting
+            ? ` It's a draft until someone on ${who} verifies the change; till then agents cite the version verified before it.`
+            : ` It's a draft, which agents don't cite, until someone on ${who} verifies it.`)}
+      </div>
+    );
   return (
     <div class="dw-note" role="status">
       {result.updated ? "Added to your " : `${what}: `}
@@ -103,6 +123,7 @@ export function CaptureForm(props: {
   onWritten?: (written: boolean) => void;
 }) {
   const { caps, teams } = props;
+  const local = caps?.mode === "local";
   // An empty body starts as the type's template (core's, which lints clean where the page lands).
   const fresh = (): DraftInput => {
     const start: DraftInput = { type: "runbook", title: "", owner_team: teams[0] ?? "", body: "", reason: "", acl: "internal", ...props.initial };
@@ -118,7 +139,7 @@ export function CaptureForm(props: {
   // The draft: offered back on return, kept while anything's written, gone once the PR opens
   // or the person cancels. Nothing here writes over one that's still on offer.
   const session = props.session ?? null;
-  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<{ input: DraftInput; session: string | null }>(props.drafts, `${DRAFT_PREFIX}capture`) : null));
+  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<{ input: DraftInput; session: string | null }>(props.drafts, draftKey("capture")) : null));
   const [offer, setOffer] = useState<Kept<{ input: DraftInput; session: string | null }> | null>(() => {
     const d = keeper?.read() ?? null;
     return d && d.input && typeof d.input === "object" && typeof d.input.body === "string" ? d : null;
@@ -220,7 +241,8 @@ export function CaptureForm(props: {
   const preview = [
     "---",
     `title: ${v.title || "…"}`,
-    `id: ${PREFIX[v.type]}-${slug(v.title)}-<12 random hex>`,
+    // The name the server tries first (core's draftSlug); it numbers it where that's taken.
+    `id: ${NEW_PAGE_PREFIX[v.type]}-${draftSlug(v.title)}  # -2, -3 if a page has it`,
     `type: ${v.type}`,
     "status: draft",
     `owner_team: ${v.owner_team || "…"}`,
@@ -238,7 +260,7 @@ export function CaptureForm(props: {
       {offer && (restorable || session !== null) && (
         <div class="dw-note dw-draft" role="status">
           {restorable
-            ? `You were writing a page here at ${keptAt(offer.saved)} and didn't open a PR. Restore it, or discard it; writing here instead discards it. `
+            ? `You were writing a page here at ${keptAt(offer.saved)} and didn't ${local ? "save it" : "open a PR"}. Restore it, or discard it; writing here instead discards it. `
             : `You were writing a page here at ${keptAt(offer.saved)}, but this tab's session with the server has ended since, so it can't be restored here; writing here discards it. `}
           {restorable && (
             <button
@@ -336,7 +358,7 @@ export function CaptureForm(props: {
           <input value={v.dir ?? ""} onInput={set("dir")} placeholder="runbooks" />
         </Field>
       </div>
-      <Field label="Why it's needed" hint="goes in the PR">
+      <Field label="Why it's needed" hint={local ? undefined : "goes in the PR"}>
         <input value={v.reason} onInput={set("reason")} required />
       </Field>
       <details>
@@ -344,15 +366,21 @@ export function CaptureForm(props: {
         <div class="dw-preview">{preview}</div>
       </details>
       <div class="dw-note">
-        It opens as a draft PR{caps?.repo ? ` on ${caps.repo}` : ""}. Once the PR exists, everyone who can read the repository can read it,
-        whatever its audience. The page is a draft, so agents won't cite it until its owners make it canonical.
+        {local ? (
+          <>It's saved in the folder as a draft, so agents won't cite it until someone on its owning team verifies it.</>
+        ) : (
+          <>
+            It opens as a draft PR{caps?.repo ? ` on ${caps.repo}` : ""}. Once the PR exists, everyone who can read the repository can read it,
+            whatever its audience. The page is a draft, so agents won't cite it until, once the PR is merged, someone on its owning team verifies it and their verify PR is merged too.
+          </>
+        )}
       </div>
       {error ? <ErrorNotice error={error} /> : null}
       {error instanceof DocsworthError && error.code === "session_expired" && <div class="dw-note">{SESSION_ENDED_HINT}</div>}
-      {done && <PrDone result={done} what={`Drafted ${done.id}`} />}
+      {done && <PrDone result={done} what={`Drafted ${done.id}`} team={v.owner_team} />}
       <div class="dw-actions">
         <button type="submit" disabled={!ready || busy}>
-          {busy ? "Opening the PR…" : "Open a draft PR"}
+          {local ? (busy ? "Saving…" : "Save as a draft") : busy ? "Opening the PR…" : "Open a draft PR"}
         </button>
         {props.onCancel && (
           <button type="button" class="secondary" disabled={busy} onClick={cancel}>
@@ -365,7 +393,8 @@ export function CaptureForm(props: {
 }
 
 /** A section added to the end of a page, as a PR (propose_edit with append). */
-export function AppendForm(props: { caps: Capabilities | null; pageTitle: string; initial?: string; onSubmit: (append: string, reason: string) => Promise<WriteResult> }) {
+export function AppendForm(props: { caps: Capabilities | null; pageTitle: string; ownerTeam?: string; initial?: string; onSubmit: (append: string, reason: string) => Promise<WriteResult> }) {
+  const local = props.caps?.mode === "local";
   const [text, setText] = useState(props.initial ?? "");
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
@@ -391,36 +420,124 @@ export function AppendForm(props: { caps: Capabilities | null; pageTitle: string
       <Field label={`Add to “${props.pageTitle}”`} hint="markdown, added at the end">
         <textarea value={text} onInput={(e) => setText(e.currentTarget.value)} />
       </Field>
-      <Field label="Why" hint="goes in the PR">
+      <Field label="Why" hint={local ? undefined : "goes in the PR"}>
         <input value={reason} onInput={(e) => setReason(e.currentTarget.value)} />
       </Field>
       {error ? <ErrorNotice error={error} /> : null}
-      {done && <PrDone result={done} what="Proposed" />}
+      {done && <PrDone result={done} what="Proposed" team={props.ownerTeam} />}
       <div>
         <button type="submit" disabled={Boolean(blocked) || busy || !text.trim() || !reason.trim()}>
-          {busy ? "Opening the PR…" : "Propose the addition"}
+          {local ? (busy ? "Saving…" : "Add it") : busy ? "Opening the PR…" : "Propose the addition"}
         </button>
       </div>
     </form>
   );
 }
 
+/** A link the server gave for a change: GitHub's, over https, or none. */
+const httpsOnly = (url: string) => (/^https:\/\/[^\s<>"']+$/.test(url) ? url : null);
+
 /**
- * For the page's owners: confirm it's still true as it stands, as a PR that sets its review date
- * to today (verify). The server refuses anyone not on the owning team, and says so.
+ * What verify found of the page's sources. A record moves the pins at once, with no PR to hold
+ * them, and `stale` no longer reports a change it moved past: so the owner sees each change, and
+ * each pin it couldn't move, here.
  */
-export function VerifyAction(props: { caps: Capabilities | null; page: { title: string; owner_team: string }; onVerify: () => Promise<WriteResult> }) {
+function SourceNotes({ sources }: { sources: VerifiedSources }) {
+  const notes = [
+    ...sources.repinned.flatMap((p) => {
+      if (p.change?.state === "changed") {
+        const href = httpsOnly(p.change.compare_url);
+        return [
+          <li>
+            {p.path} in {p.repo} changed since the page was last checked against it
+            {href && (
+              <>
+                {": "}
+                <a href={href} target="_blank" rel="noopener noreferrer">
+                  the change
+                </a>
+              </>
+            )}
+            . Check the page against it, and propose an edit if it no longer matches.
+          </li>,
+        ];
+      }
+      if (p.change?.state === "unchecked")
+        return [
+          <li>
+            {p.path} in {p.repo}: whether it changed couldn't be read ({p.change.reason}). Check the page against the file by hand.
+          </li>,
+        ];
+      return [];
+    }),
+    ...sources.left.map((l) => <li>{"repo" in l ? `Left the pin of ${l.path} in ${l.repo}: ${l.reason}.` : `Left a source's pin: ${l.reason}.`}</li>),
+  ];
+  return notes.length ? <ul class="dw-source-notes">{notes}</ul> : null;
+}
+
+/** A verification recorded (verify on a canonical page): no PR, the record's link, and what it found of the sources. */
+function RecordDone({ result, shown }: { result: RecordResult; shown: boolean }) {
+  const href = httpsOnly(result.recorded.url);
+  return (
+    <div class="dw-note" role="status">
+      Verified today:{" "}
+      {href ? (
+        <a href={href} target="_blank" rel="noopener noreferrer">
+          the record
+        </a>
+      ) : (
+        "the record"
+      )}{" "}
+      is on the {result.recorded.branch} branch, and the page's review date is renewed.{shown ? "" : " Reload the page to see its new date."}
+      {result.sources && <SourceNotes sources={result.sources} />}
+    </div>
+  );
+}
+
+/**
+ * For the page's owners: confirm it's still true as it stands (verify). A canonical page's
+ * verification is a record, with no PR; a draft's is a PR that sets its review date, for its team
+ * to merge. The server refuses anyone not on the owning team, and says so.
+ *
+ * `onVerified` runs after a verification that changed the page in place (a record, or a local
+ * write), once its result shows: the host shows the page as it is now, and says whether it could.
+ * The result asks for a reload when there's no host to, or it couldn't.
+ */
+export function VerifyAction(props: {
+  caps: Capabilities | null;
+  page: { title: string; owner_team: string; status?: string; verified?: WaitingChange };
+  onVerify: () => Promise<VerifyResult>;
+  onVerified?: () => Promise<boolean>;
+}) {
+  const local = props.caps?.mode === "local";
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-  const [done, setDone] = useState<WriteResult | null>(null);
+  const [done, setDone] = useState<VerifyResult | null>(null);
+  // The page as it is now couldn't be shown (onVerified said so, or failed).
+  const [unshown, setUnshown] = useState(false);
+  const shown = Boolean(props.onVerified) && !unshown;
   const blocked = writeBlocked(props.caps, "verify");
-  if (done) return <PrDone result={done} what="Verification opened" />;
+  const records = props.page.status === undefined || props.page.status === "canonical";
+  if (done)
+    return "recorded" in done ? (
+      <RecordDone result={done} shown={shown} />
+    ) : done.applied ? (
+      <div class="dw-note" role="status">
+        Verified: “{props.page.title}” is canonical, reviewed today.{shown ? "" : " Reload the page to see it."}
+        {"sources" in done && done.sources ? <SourceNotes sources={done.sources as VerifiedSources} /> : null}
+      </div>
+    ) : (
+      <PrDone result={done} what="Verification opened" />
+    );
   const verify = async () => {
     setBusy(true);
     setError(null);
     try {
-      setDone(await props.onVerify());
+      const result = await props.onVerify();
+      setDone(result);
+      // A PR changes nothing until it merges; a record or a local write already has.
+      if (props.onVerified && ("recorded" in result || result.applied)) setUnshown(!(await props.onVerified().catch(() => false)));
     } catch (err) {
       setError(err);
     } finally {
@@ -435,10 +552,96 @@ export function VerifyAction(props: { caps: Capabilities | null; page: { title: 
       {blocked && <span class="dw-muted">Verifying is off here: {blocked}.</span>}
       {asking && !blocked && (
         <div class="dw-note dw-confirm">
-          Confirm that “{props.page.title}” is still true as it stands. This opens a PR that sets its review date to today, for {props.page.owner_team} to merge;
-          only members of {props.page.owner_team} can do this.{" "}
-          <button type="button" disabled={busy} onClick={verify}>
-            {busy ? "Opening the PR…" : "Open the verify PR"}
+          {props.page.status === "deprecated" ? (
+            // Verify refuses a deprecated page in every mode, so there's nothing to confirm.
+            <>
+              “{props.page.title}” is deprecated, and verifying doesn't make a deprecated page citable again. To bring it back, edit it and set its status.{" "}
+            </>
+          ) : local ? (
+            <>
+              {props.page.verified
+                ? `Confirm that “${props.page.title}” is still true with the change made since it was verified on ${props.page.verified.last_verified}, as you see it here. This makes it canonical, so agents cite this version from now on, and sets its review date to today, in the folder.`
+                : `Confirm that “${props.page.title}” is still true, as you see it here. This makes it canonical, so agents cite it again, and sets its review date to today, in the folder.`}{" "}
+              If it changed since you opened it, you'll be asked to reload it first. Only members of {props.page.owner_team} can do this.{" "}
+              <button type="button" disabled={busy} onClick={verify}>
+                {busy ? "Verifying…" : "Verify it"}
+              </button>{" "}
+            </>
+          ) : records ? (
+            <>
+              Confirm that “{props.page.title}” is still true as it stands. This records that you verified it today, on its own branch, and renews its review date at
+              once: no PR, and nothing on the page changes. Only members of {props.page.owner_team} can do this.{" "}
+              <button type="button" disabled={busy} onClick={verify}>
+                {busy ? "Recording…" : "Record that it's still true"}
+              </button>{" "}
+            </>
+          ) : (
+            <>
+              Confirm that “{props.page.title}” is still true as it stands. This opens a PR that makes it canonical, so agents can cite it once it's merged, and sets its review date to today, for {props.page.owner_team} to merge;
+              only members of {props.page.owner_team} can do this.{" "}
+              <button type="button" disabled={busy} onClick={verify}>
+                {busy ? "Opening the PR…" : "Open the verify PR"}
+              </button>{" "}
+            </>
+          )}
+          <button type="button" class="secondary" disabled={busy} onClick={() => setAsking(false)}>
+            Not now
+          </button>
+        </div>
+      )}
+      {error ? <ErrorNotice error={error} /> : null}
+    </>
+  );
+}
+
+/**
+ * Local mode, for the page's owners: discard the change waiting on it, so the version verified
+ * before it is the page again (ui_discard). Only at the versions shown, which the host sends; the
+ * server refuses anyone not on the owning team, and says so. `onDiscarded`, as VerifyAction's.
+ */
+export function DiscardAction(props: {
+  caps: Capabilities | null;
+  page: { title: string; owner_team: string; verified: WaitingChange };
+  onDiscard: () => Promise<DiscardResult>;
+  onDiscarded?: () => Promise<boolean>;
+}) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  const [done, setDone] = useState<DiscardResult | null>(null);
+  const [unshown, setUnshown] = useState(false);
+  const blocked = writeBlocked(props.caps, "ui_discard");
+  if (done)
+    return (
+      <div class="dw-note" role="status">
+        Discarded: “{props.page.title}” is the version verified on {done.last_verified} again.{props.onDiscarded && !unshown ? "" : " Reload the page to see it."}
+      </div>
+    );
+  const discard = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setDone(await props.onDiscard());
+      if (props.onDiscarded) setUnshown(!(await props.onDiscarded().catch(() => false)));
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button type="button" class="secondary" disabled={Boolean(blocked) || busy || asking} onClick={() => setAsking(true)}>
+        Discard the change…
+      </button>
+      {blocked && <span class="dw-muted">Discarding is off here: {blocked}.</span>}
+      {asking && !blocked && (
+        <div class="dw-note dw-confirm">
+          Discard the change made to “{props.page.title}” since it was verified on {props.page.verified.last_verified}? The page goes back to that version, in the folder,
+          and the change is taken out of it; files the change attached stay beside the page. If either changed since you opened the page, you'll be asked to reload it
+          first. Only members of {props.page.owner_team} can do this.{" "}
+          <button type="button" disabled={busy} onClick={discard}>
+            {busy ? "Discarding…" : "Discard it"}
           </button>{" "}
           <button type="button" class="secondary" disabled={busy} onClick={() => setAsking(false)}>
             Not now

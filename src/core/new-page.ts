@@ -13,13 +13,9 @@ import { NEW_PAGE_DIR } from "./templates.js";
 // decides which problems to keep to itself.
 
 export type NewPageType = Exclude<PageType, "adr">;
-/** Id prefixes by type, as the example repo uses them. */
-export const NEW_PAGE_PREFIX: Readonly<Record<NewPageType, string>> = { runbook: "rb", service: "svc", guide: "guide", policy: "pol" };
+// Both live with draft_page's naming (draft-name.ts, which the web app imports too).
+export { NEW_PAGE_PREFIX, slugify } from "./draft-name.js";
 export { NEW_PAGE_DIR };
-
-export function slugify(s: string): string {
-  return s.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "page";
-}
 
 export interface NewPageInput {
   type: PageType;

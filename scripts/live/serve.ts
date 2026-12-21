@@ -1,9 +1,12 @@
 // Live check for `docsworth serve`: the real CLI, over HTTP,
-// against the real GitHub scratch repo that `live:github` seeds. It opens a draft_page PR
+// against the real GitHub scratch repo that `live:github` seeds. It opens draft_page PRs
 // and an append PR, checks that they target new docsworth/ branches and leave main as it
-// was, then closes both and deletes their branches: scratch PRs are never merged.
+// was, then closes them and deletes their branches: scratch PRs are never merged.
+// draft_page's names are checked against real GitHub: a second draft of a title is numbered
+// past the first's open PR, and a page main has that the clone doesn't (removed from it before
+// serve starts) is read from main, so a draft of its name is numbered too.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -34,6 +37,15 @@ let child: ChildProcess | undefined;
 const opened: { number: number; branch: string }[] = [];
 try {
   execFileSync("git", [...GH_CREDS, "clone", "-q", `https://github.com/${repo}.git`, work], { stdio: "pipe" });
+  // A stale clone: one runbook main has is gone from it. One whose file isn't named for its id, so
+  // only reading main's page for its id can tell its name is taken.
+  const runbooks = join(work, "knowledge/runbooks");
+  const hidden = readdirSync(runbooks)
+    .filter((f) => f.endsWith(".md") && f !== "deploy-production.md")
+    .map((f) => ({ file: f, id: /^id: (rb-[a-z0-9-]+)$/m.exec(readFileSync(join(runbooks, f), "utf8"))?.[1] }))
+    .find((p) => p.id && p.id.slice(3) !== p.file.replace(/\.md$/, "") && p.id.length <= 43);
+  if (!hidden?.id) throw new Error(`${repo} has no runbook whose file isn't named for its id; reseed it with \`npm run live:github\``);
+  rmSync(join(runbooks, hidden.file));
   // The real entry point, as a person starts it. The token stays in the environment.
   child = spawn(process.execPath, ["--import", "tsx", resolve("src/cli.ts"), "serve", work, "--port", "0"], {
     env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", GITHUB_TOKEN: token, XDG_STATE_HOME: state },
@@ -61,16 +73,28 @@ try {
   const caps = await call("ui_capabilities");
   check("ui_capabilities says writes work", caps.data?.writes === true && caps.data?.mode === "github", JSON.stringify({ mode: caps.data?.mode, writes: caps.data?.writes, writes_off: caps.data?.writes_off }));
 
-  const draft = await call("draft_page", {
-    type: "runbook",
-    title: "Live serve check",
-    owner_team: "platform",
-    body: "# Live serve check\n\nOpened by `npm run live:serve`. Safe to close.\n",
-    source_url: "https://example.com/live-serve",
-    reason: "live:serve check (closed by the script)",
-  });
-  if (!draft.isError) opened.push({ number: draft.data.pr_number, branch: draft.data.branch });
-  check("draft_page opened a draft PR on a docsworth/draft/ branch", !draft.isError && /^docsworth\/draft\/rb-live-serve-check-[0-9a-f]{12}-/.test(draft.data.branch), draft.isError ? JSON.stringify(draft.data.error) : draft.data.pr_url);
+  // A title new to this run, so no PR left from another run claims its name.
+  const title = `Live serve check ${new Date().toISOString().replace(/\D/g, "").slice(0, 14)}`;
+  const stem = `rb-${title.toLowerCase().replace(/ /g, "-")}`;
+  const drafted = async (t: string) => {
+    const r = await call("draft_page", {
+      type: "runbook",
+      title: t,
+      owner_team: "platform",
+      body: `# ${t}\n\nOpened by \`npm run live:serve\`. Safe to close.\n`,
+      source_url: "https://example.com/live-serve",
+      reason: "live:serve check (closed by the script)",
+    });
+    if (!r.isError) opened.push({ number: r.data.pr_number, branch: r.data.branch });
+    return r;
+  };
+  const draft = await drafted(title);
+  check("draft_page opened a draft PR on a docsworth/draft/ branch, named from the title", !draft.isError && draft.data.id === stem && draft.data.branch.startsWith(`docsworth/draft/${stem}-`), draft.isError ? JSON.stringify(draft.data.error) : `${draft.data.id} ${draft.data.pr_url}`);
+  const again = await drafted(title);
+  check("a second draft of the title is numbered past the first's open PR", !again.isError && again.data.id === `${stem}-2`, again.isError ? JSON.stringify(again.data.error) : again.data.id);
+  // The title whose name is the hidden runbook's id: main has it, the clone doesn't.
+  const stale = await drafted(hidden.id.slice(3).replace(/-/g, " "));
+  check(`a draft named for a page main has and the clone doesn't (${hidden.id}) is numbered past it`, !stale.isError && stale.data.id === `${hidden.id}-2`, stale.isError ? JSON.stringify(stale.data.error) : stale.data.id);
 
   const append = await call("propose_edit", { id: "rb-deploy-prod", append: "## Live serve check\n\nAdded by `npm run live:serve`. Safe to close.", reason: "live:serve check (closed by the script)" });
   if (!append.isError) opened.push({ number: append.data.pr_number, branch: append.data.branch });

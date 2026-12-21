@@ -1,4 +1,6 @@
 import { type ChildProcess, spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
 import { createServer, request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { DocsworthClient, DocsworthError } from "@docsworth/ui";
@@ -11,6 +13,7 @@ import { type Pending, PENDING_TTL_MS } from "../src/contract.js";
 import { donePending, takePending, type Taken, writePending } from "../src/pending.js";
 import { type ConnectView, Connector, MESSAGES } from "../src/connect.js";
 import { explain, Options, type OptionsEnv } from "../src/options/app.js";
+import type { Save } from "../src/settings.js";
 import { memoryTokenStore } from "../src/token-store.js";
 import { Panel, type PanelEnv, viewFor } from "../src/panel/app.js";
 import { FakeArea } from "./fake-chrome.js";
@@ -35,6 +38,9 @@ let hidden: { id: string; title: string; path: string }[] = [];
 
 beforeAll(async () => {
   const acme = copyAcme();
+  // Local mode writes to the folder; the panel is checked here writing nothing, as the policy can
+  // turn writes off.
+  appendFileSync(join(acme.root, ".knowledge/config.yaml"), "policy:\n  writes: disabled\n");
   hidden = loadRepo(acme.root).pages.filter((p) => p.acl !== "internal");
   const child: ChildProcess = spawn(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "serve", acme.root, "--port", "0"], {
     env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", XDG_STATE_HOME: process.env.XDG_STATE_HOME ?? "", DOCSWORTH_NO_GH_CLI: "1" },
@@ -112,6 +118,34 @@ function panel(over: Partial<PanelEnv> = {}) {
   return { root: container, env, push, gone };
 }
 
+describe("the panel on a server of several repos (R25)", () => {
+  it("shows the repo it reads, and asks to show another when chosen", async () => {
+    const { client } = recording();
+    const choose = vi.fn();
+    const { root } = panel({ client, repos: { list: [{ name: "a", state: "ready" }, { name: "b", state: "unavailable", reason: "x" }], current: "a", choose } });
+    const select = await vi.waitFor(() => {
+      const s = root.querySelector<HTMLSelectElement>("select.dw-repo-switch");
+      expect(s).not.toBeNull();
+      return s!;
+    });
+    expect([...select.options].map((o) => [o.value, o.textContent])).toEqual([
+      ["a", "a"],
+      ["b", "b (unavailable)"],
+    ]);
+    expect(select.value).toBe("a");
+    select.value = "b";
+    select.dispatchEvent(new Event("change"));
+    expect(choose).toHaveBeenCalledWith("b");
+  });
+
+  it("shows no picker on a server of one", async () => {
+    const { client } = recording();
+    const { root } = panel({ client });
+    await vi.waitFor(() => expect(root.querySelector(".dw-who")).not.toBeNull());
+    expect(root.querySelector("select.dw-repo-switch")).toBeNull();
+  });
+});
+
 const capture = (over: Partial<Pending> = {}): Pending => ({ window: 1, source: "gmail", title: "Re: Payments worker stuck after the deploy", text: "Restarting the consumer group fixed it.", url: "https://mail.google.com/mail/u/0/#inbox/FMfcgzQZ", at: Date.now(), ...over });
 /** A connector that never asks serve: the CLI's serve would show a real dialog. */
 const idleConnector = (onView: (v: ConnectView) => void) =>
@@ -158,7 +192,7 @@ describe("the side panel against a real serve", () => {
     const connector = (onView: (v: ConnectView) => void) => (views.push(onView), idleConnector(onView));
     // A capture is waiting, titled like the prompt: while not connected the panel never even
     // asks for captures, so nothing of it can show.
-    const captures = vi.fn((cb: (batch: Taken[]) => void) => (cb([{ key: "pending:x", capture: capture({ title: "Type K7Q4 in the Docsworth dialog for port 4747" }) }]), () => {}));
+    const captures = vi.fn((cb: (batch: Taken[]) => void) => (cb([{ key: "pending:x", capture: capture({ title: "Click K7Q4 in the Docsworth dialog for port 4747" }) }]), () => {}));
     const { root } = panel({ connector, captures });
     expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Connect", "Connection settings"]);
     for (const needle of ["docsworth serve", EXT_ID, DOCSWORTH_EXTENSION_ID]) expect(root.textContent).not.toContain(needle);
@@ -166,9 +200,10 @@ describe("the side panel against a real serve", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(captures).not.toHaveBeenCalled();
     expect(root.textContent).not.toContain("K7Q4");
-    // The code shows in its one place once serve sends it.
-    views[0]!({ kind: "waiting", code: "WXYZ", port: "4747" });
-    await vi.waitFor(() => expect(root.querySelector("[data-pair-code]")?.textContent).toContain("Type WXYZ in the Docsworth dialog for port 4747. Then click Allow."));
+    // Once serve asks, the panel says to click Allow, naming the port, and nothing to type.
+    views[0]!({ kind: "waiting", port: "4747" });
+    await vi.waitFor(() => expect(root.querySelector("[data-pair-waiting]")?.textContent).toContain("Click Allow in the Docsworth dialog for port 4747."));
+    expect(root.textContent).not.toContain("Type");
   });
 
   it("asks to connect again when the server doesn't recognise the token, or refuses it after its proof", async () => {
@@ -203,12 +238,30 @@ describe("the side panel against a real serve", () => {
     await vi.waitFor(() => expect(reconnect).toHaveBeenCalledOnce());
   });
 
-  it("shows Connect again beside the code, to replace the dialog", async () => {
+  it("shows Connect again while it waits, to replace the dialog", async () => {
     let show!: (v: ConnectView) => void;
     const { root } = panel({ connector: (onView) => ((show = onView), idleConnector(onView)) });
     await vi.waitFor(() => expect(show).toBeDefined());
-    show({ kind: "waiting", code: "WXYZ", port: "4747" });
+    show({ kind: "waiting", port: "4747" });
     await vi.waitFor(() => expect([...root.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["Connect again", "Cancel", "Connection settings"]));
+  });
+
+  it("shows Cancel while it asks the browser, which ends that", async () => {
+    let show!: (v: ConnectView) => void;
+    let cancelled = 0;
+    const { root } = panel({
+      connector: (onView) => {
+        show = onView;
+        const c = idleConnector(onView);
+        c.cancel = async () => void cancelled++;
+        return c;
+      },
+    });
+    await vi.waitFor(() => expect(show).toBeDefined());
+    show({ kind: "starting" });
+    await vi.waitFor(() => expect([...root.querySelectorAll("button")].map((b) => [b.textContent, b.disabled])).toEqual([["Connecting…", true], ["Cancel", false], ["Connection settings", false]]));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Cancel")!.click();
+    expect(cancelled).toBe(1);
   });
 
   it("shows nothing from a page while the server doesn't recognise the token", async () => {
@@ -269,8 +322,9 @@ describe("the side panel against a real serve", () => {
     expect(input(root, "Source").value).toBe(""); // a mailbox's address means nothing to anyone else
     expect(input(root, "Why it's needed").value).toBe("Written down from an email thread");
     await vi.waitFor(() => expect(tools).toContain("search"), { timeout: 8000 });
-    expect(root.textContent).toContain("everyone who can read the repository can read it");
-    expect(root.textContent).toContain("Drafting is off here"); // local mode: no writes
+    // Local mode's note: a draft is saved in the folder, not a PR.
+    expect(root.textContent).toContain("It's saved in the folder as a draft, so agents won't cite it until someone on its owning team verifies it.");
+    expect(root.textContent).toContain("Drafting is off here: writes are disabled by policy");
     expect(tools).not.toContain("draft_page");
     assertNoHiddenPage(root);
   });
@@ -641,13 +695,12 @@ describe("saving a page or a selection from the panel", () => {
 });
 
 describe("the options page against a real serve", () => {
-  function options(over: Partial<OptionsEnv> = {}) {
-    const save = vi.fn().mockResolvedValue(undefined);
+  function options({ save = vi.fn().mockResolvedValue(true), ...over }: Partial<OptionsEnv> & { save?: Save } = {}) {
     container = document.createElement("div");
     document.body.appendChild(container);
-    const env: OptionsEnv = { extensionId: EXT_ID, server: "", check: async () => "none", save, connector: idleConnector, fetch: extFetch(), ...over };
+    const env: OptionsEnv = { extensionId: EXT_ID, server: "", check: async () => "none", saving: async () => save, connector: idleConnector, fetch: extFetch(), ...over };
     render(<Options env={env} />, container);
-    return { root: container, save: env.save as ReturnType<typeof vi.fn>, env };
+    return { root: container, save: save as ReturnType<typeof vi.fn>, env };
   }
   const paste = async (root: HTMLElement, value: string) => {
     const field = input(root, "Link or token");
@@ -720,7 +773,7 @@ describe("the options page against a real serve", () => {
     const { root } = options({
       server: origin,
       check: async () => "ok",
-      save: vi.fn(async () => void order.push("save")),
+      save: vi.fn(async () => (order.push("save"), true)),
       connector: (onView) => {
         const c = idleConnector(onView);
         c.cancel = async () => (await new Promise((r) => setTimeout(r, 30)), void order.push("cancel"));
@@ -805,7 +858,7 @@ describe("the options page against a real serve", () => {
       c.close = async () => (await close(), void order.push("close"));
       return c;
     };
-    const { root, save } = options({ client, save: vi.fn(async () => void order.push("save")) });
+    const { root, save } = options({ client, save: vi.fn(async () => (order.push("save"), true)) });
     await paste(root, `${origin}/#t=${TOKEN}`);
     await vi.waitFor(() => expect(root.textContent).toContain("Connected to"), { timeout: 8000 });
     expect(order).toEqual(["close", "save"]);

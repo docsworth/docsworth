@@ -7,9 +7,10 @@ import { formatDate, utcToday } from "./duration.js";
 import { applyEdits, type Edit } from "./edits.js";
 import { UserError } from "./errors.js";
 import { frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
-import { isPage, parsePage } from "./repo.js";
+import { isPage, parsePage, servedCopy } from "./repo.js";
 import { type Source, validateFrontmatter } from "./schema.js";
 import type { Pin } from "./sources.js";
+import { copyNow, removeCopy } from "./verified-copies.js";
 
 // `docsworth verify <path…>`: a team's verification of its pages, in the working tree. A draft
 // or canonical page becomes canonical with today's `last_verified`, each value replaced where
@@ -28,6 +29,13 @@ export interface VerifyResult {
   left: { path: string; reason: string }[];
   /** When it was given pins: the ones it wrote, and the ones that stay, each with its page. */
   sources?: { moved: (Pin & { page: string })[]; left: { page: string; repo: string; path: string; from: string; reason: string }[] };
+  /**
+   * Local mode: pages whose change was waiting, which verify accepts unseen (`since`: the date of
+   * the version agents were answered from), each copy removed (or, on a dry run, that would be).
+   */
+  accepted?: { path: string; since: string }[];
+  /** Local mode: any other copy of a verified page, left from before, removed (or that would be). */
+  cleaned?: string[];
 }
 
 /** What a page's sources may be pinned to (`resolvePins`), and those that stay, with why. */
@@ -65,7 +73,7 @@ function findPages(root: string, paths: string[]) {
     else if (real.endsWith(".md")) found.files.push(real);
     else throw new VerifyError(`${p} isn't a page (a .md file) or a directory of them`);
   }
-  return { rel, knowledge, found };
+  return { rel, knowledge, found, repo, local: !config.github.repo };
 }
 
 /** The sources of each page verify would read under `paths`, by repo-relative path: the pins to resolve before verifying. */
@@ -81,12 +89,14 @@ export function sourcesOf(root: string, paths: string[]): { path: string; source
 }
 
 export function verifyPages(root: string, paths: string[], opts: { now: Date; dryRun?: boolean; pins?: Map<string, PinPlan> }): VerifyResult {
-  const { rel, knowledge, found } = findPages(root, paths);
+  const { rel, knowledge, found, repo, local } = findPages(root, paths);
   const today = formatDate(utcToday(opts.now));
   const result: VerifyResult = { dryRun: opts.dryRun === true, verified: [], unchanged: [], left: [] };
   if (opts.pins?.size) result.sources = { moved: [], left: [] };
   for (const abs of new Set(found.symlinks)) result.left.push({ path: rel(abs), reason: symlinkReason("verify") });
   const writes: { abs: string; text: string }[] = [];
+  /** The ids whose verified copies go, after the pages are written. */
+  const removals: string[] = [];
   for (const abs of [...new Set(found.files)].sort((a, b) => rel(a).localeCompare(rel(b)))) {
     const path = rel(abs);
     const shared = hardLinked(abs, "verify");
@@ -105,6 +115,16 @@ export function verifyPages(root: string, paths: string[], opts: { now: Date; dr
       writes.push({ abs, text: out.text });
       result.verified.push(path);
     }
+    // The page's verified copy goes with this verify, whether or not the page was rewritten: the
+    // change it held back is the one being accepted.
+    const page = local ? parsePage(path, text) : null;
+    const copy = page && isPage(page) ? copyNow(repo, page.id) : null;
+    if (page && isPage(page) && copy && "bytes" in copy) {
+      const served = servedCopy(page, copy.bytes);
+      if ("page" in served) (result.accepted ??= []).push({ path, since: served.page.last_verified });
+      else (result.cleaned ??= []).push(path);
+      removals.push(page.id);
+    }
   }
 
   if (!opts.dryRun) {
@@ -113,12 +133,14 @@ export function verifyPages(root: string, paths: string[], opts: { now: Date; dr
       if (!lstatSync(w.abs).isFile() || lstatSync(w.abs).nlink > 1 || !within(knowledge, realpathSync(w.abs))) throw new VerifyError(`${rel(w.abs)} changed while verify ran; nothing written`);
     }
     for (const w of writes) writeFileSync(w.abs, w.text);
+    for (const id of removals) removeCopy(repo, id);
   }
   return result;
 }
 
 /** The page's text with `status: canonical`, `last_verified: today` and the pins, each written over its value; or why not. */
-function verified(text: string, today: string, pins: Pin[]): Rewritten | { reason: string } {
+/** A page made canonical and verified today, its pins moved: `docsworth verify`'s rewrite, and a folder's verify (local mode). */
+export function verified(text: string, today: string, pins: Pin[]): Rewritten | { reason: string } {
   const doc = splitFrontmatter(text);
   const span = frontmatterSpan(text);
   if (!doc.data || !span) return { reason: `its frontmatter doesn't parse: ${doc.error}` };
@@ -132,7 +154,7 @@ function verified(text: string, today: string, pins: Pin[]): Rewritten | { reaso
 
 const FLOW = "its frontmatter is a flow mapping (`{…}`); verify edits a block mapping only";
 const PIN_CANT = "`sources` can't be rewritten in place: re-pin it by hand";
-const PIN_CHANGED = "the source changed since it was read: verify again";
+export const PIN_CHANGED = "the source changed since it was read: verify again";
 
 export interface Rewritten {
   text: string;

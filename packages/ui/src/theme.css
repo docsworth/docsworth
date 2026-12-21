@@ -151,6 +151,8 @@
 /* A heading the app scrolls to keeps a little room above it, and shows no outline when a click
    (not the keyboard) moved focus there. */
 .dw-prose :is(h2, h3, h4, h5, h6)[id] { scroll-margin-top: 16px; }
+/* In the web app's page view, a heading jumped to lands below the sticky header, not under it. */
+.dw-app .dw-page .dw-prose :is(h2, h3, h4, h5, h6)[id] { scroll-margin-top: calc(var(--dw-header-h, 60px) + 16px); }
 .dw-prose :is(h2, h3, h4, h5, h6):focus:not(:focus-visible) { outline: none; }
 /* A heading's hash link: Docusaurus's (theme-classic's Heading), shown on hover or focus. From
    Docusaurus v3.10.2: Copyright (c) Facebook, Inc. and its affiliates, MIT License
@@ -226,6 +228,17 @@
 .dw-connect ol { padding-left: 20px; margin: 0 0 16px; }
 .dw-connect li { margin: 8px 0; }
 .dw-connect code { overflow-wrap: anywhere; }
+.dw-connect-now { margin: 20px 0 28px; padding: 16px 18px; border: 1px solid var(--dw-line); border-radius: var(--dw-radius); background: var(--dw-surface); }
+.dw-connect-now p { margin: 0 0 12px; }
+.dw-connect-now .dw-error { margin: 12px 0 0; }
+
+/* The login service: the repo switcher in the header, and the list of repos at its root */
+.dw .dw-repo-switch { width: auto; max-width: 220px; padding: 4px 8px; font-size: 13px; }
+.dw-home { max-width: 680px; }
+.dw-repos { list-style: none; padding: 0; margin: 16px 0; }
+.dw-repos li { padding: 10px 0; border-bottom: 1px solid var(--dw-line); }
+.dw-repos a { font-weight: 600; }
+.dw-repos .dw-note { margin: 6px 0 0; }
 
 /* Graph */
 .dw-graph { width: 100%; height: auto; border: 1px solid var(--dw-line); border-radius: var(--dw-radius); background: var(--dw-surface); display: block; }
@@ -238,9 +251,29 @@
 .dw-teams { display: flex; gap: 12px; flex-wrap: wrap; font-size: 14px; margin: -8px 0 16px; }
 .dw-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: -1px; }
 
-/* Actions on a page (Edit, Verify), and a link that looks like a button. */
+/* A form's actions (Save, Cancel), and a link that looks like a button. */
 .dw-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0; }
 .dw a.dw-button { display: inline-block; background: var(--dw-fg); color: var(--dw-bg); border-radius: 6px; padding: 8px 14px; font-weight: 550; text-decoration: none; }
+.dw a.dw-button.secondary { background: transparent; color: var(--dw-fg); border: 1px solid var(--dw-line); }
+/* A page's actions, beside its title: Edit, and More, whose panel holds Verify and Retire. On a
+   narrow window they wrap under the title. */
+.dw-title-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 6px 16px; }
+.dw-title-row h1 { flex: 1 1 18rem; min-width: 0; }
+.dw-page-tools { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.dw .dw-page-tools a.dw-button, .dw .dw-page-tools .dw-more-toggle { padding: 4px 12px; font-size: 14px; line-height: 1.5; }
+.dw .dw-page-tools a.dw-button:hover, .dw .dw-page-tools .dw-more-toggle:hover { border-color: var(--dw-accent); }
+.dw-more { position: relative; }
+.dw .dw-more-toggle::after { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 1px 3px 8px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.dw .dw-more-toggle[aria-expanded="true"]::after { margin-bottom: 0; transform: rotate(-135deg); }
+.dw-more-panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; width: min(320px, calc(100vw - 32px)); display: grid; gap: 2px; padding: 6px; background: var(--dw-surface); border: 1px solid var(--dw-line); border-radius: var(--dw-radius); box-shadow: 0 8px 24px rgb(0 0 0 / 18%); font-size: 14px; }
+.dw-more-panel[hidden] { display: none; }
+.dw .dw-more-panel > button, .dw .dw-more-panel > a { display: block; width: 100%; text-align: left; background: transparent; color: var(--dw-fg); border: 0; border-radius: 6px; padding: 7px 10px; font-weight: 500; text-decoration: none; }
+.dw .dw-more-panel > button:hover:not(:disabled), .dw .dw-more-panel > a:hover, .dw .dw-more-panel > button:focus-visible, .dw .dw-more-panel > a:focus-visible { background: var(--dw-track); }
+.dw .dw-more-panel > a.dw-retire { color: var(--dw-bad); }
+.dw-more-panel > .dw-muted { font-size: 12px; padding: 0 10px 6px; }
+.dw-more-panel > .dw-note { margin: 4px; font-size: 13px; }
+.dw .dw-more-panel > .dw-note button { margin-top: 8px; padding: 5px 12px; font-size: 13px; }
+.dw-more-panel hr { border: 0; border-top: 1px solid var(--dw-line); margin: 4px 0; width: 100%; }
 /* The edit screen: the Markdown beside its preview, stacked on a narrow window. */
 .dw-edit { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; align-items: start; margin: 8px 0 18px; }
 .dw-edit-preview { border: 1px solid var(--dw-line); border-radius: 6px; padding: 4px 16px; height: min(70vh, 640px); overflow: auto; background: var(--dw-surface); }
@@ -295,14 +328,27 @@
    beside the text. The text is about 72 characters wide; tables and the index keep the column. */
 /* Scoped to the web app (.dw-app): the extension's panel shares these classes, not this layout. */
 .dw-app { min-height: 100vh; }
-.dw-app > .dw-header { position: sticky; top: 0; z-index: 30; }
+/* The header is one row of a set height (two rows below 800 px), so what sits below it, the tree,
+   the rail and a heading jumped to, knows where it ends. Nothing in the row wraps: when it's short
+   of room, the repo's name gives way first, then the mode beside it, then the repo switch; the menu,
+   brand, nav, Find, theme and Settings never do. */
+.dw-app { --dw-header-h: 60px; }
+.dw-app > .dw-header { position: sticky; top: 0; z-index: 30; height: var(--dw-header-h); flex-wrap: nowrap; padding-block: 0; }
+.dw-app > .dw-header > :is(.dw-menu, .dw-brand, .dw-nav, .dw-qo-open) { flex-shrink: 0; white-space: nowrap; }
+.dw-app > .dw-header .dw-nav { flex-wrap: nowrap; }
+.dw-app > .dw-header .dw-nav a { white-space: nowrap; }
+.dw-app > .dw-header > .dw-repo-switch { min-width: 0; }
+.dw-app > .dw-header > .dw-who { min-width: 0; flex-shrink: 1000; }
+.dw-app .dw-who > * { flex-shrink: 0; white-space: nowrap; }
+.dw-app .dw-who > :is(.dw-repo, .dw-badge) { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dw-app .dw-who > .dw-repo { flex-shrink: 1000; }
 .dw-menu { width: 34px; height: 30px; padding: 0 !important; display: inline-grid; place-items: center; }
 .dw-menu::before { content: ""; width: 16px; height: 12px; background: linear-gradient(currentColor 0 0) top / 100% 2px no-repeat, linear-gradient(currentColor 0 0) center / 100% 2px no-repeat, linear-gradient(currentColor 0 0) bottom / 100% 2px no-repeat; }
 .dw-theme { font-size: 12px !important; padding: 4px 9px !important; }
 .dw-body { display: grid; grid-template-columns: minmax(0, 1fr); }
 .dw-body.dw-tree-open { grid-template-columns: 264px minmax(0, 1fr); }
 .dw-body > .dw-main { max-width: 1240px; width: 100%; margin: 0 auto; padding: 24px 32px 64px; }
-.dw-sidebar { position: sticky; top: 55px; align-self: start; height: calc(100vh - 55px); overflow: auto; border-right: 1px solid var(--dw-line); background: var(--dw-surface); padding: 14px 10px 32px 14px; font-size: 14px; }
+.dw-sidebar { position: sticky; top: var(--dw-header-h); align-self: start; height: calc(100vh - var(--dw-header-h)); overflow: auto; border-right: 1px solid var(--dw-line); background: var(--dw-surface); padding: 14px 10px 32px 14px; font-size: 14px; }
 .dw-sidebar[hidden] { display: none; }
 .dw-tree-all { display: block; font-weight: 600; margin: 0 0 8px 4px; }
 .dw-tree { list-style: none; margin: 0; padding: 0; }
@@ -326,7 +372,7 @@
 .dw-page-layout { display: grid; grid-template-columns: minmax(0, 1fr) 248px; gap: 40px; align-items: start; }
 .dw-reading { min-width: 0; }
 .dw-reading .dw-prose { max-width: 72ch; }
-.dw-rail { position: sticky; top: 72px; max-height: calc(100vh - 88px); overflow: auto; font-size: 13px; padding-bottom: 24px; }
+.dw-rail { position: sticky; top: calc(var(--dw-header-h, 60px) + 12px); max-height: calc(100vh - var(--dw-header-h, 60px) - 28px); overflow: auto; font-size: 13px; padding-bottom: 24px; }
 .dw-rail-section { padding: 0 0 14px; margin: 0 0 14px; border-bottom: 1px solid var(--dw-line); }
 .dw-rail-section:last-child { border-bottom: 0; }
 .dw .dw-rail h2 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dw-muted); margin: 0 0 8px; font-weight: 650; }
@@ -363,7 +409,7 @@
 .dw-diff .dw-add { background: color-mix(in srgb, var(--dw-good) 16%, transparent); }
 .dw-diff .dw-del { background: color-mix(in srgb, var(--dw-bad) 16%, transparent); }
 .dw-diff .dw-fold { color: var(--dw-muted); font-style: italic; }
-.dw-change-box { scroll-margin-top: 72px; }
+.dw-change-box { scroll-margin-top: calc(var(--dw-header-h, 60px) + 12px); }
 
 /* Code blocks: a copy button, drawn by CSS so the code's text is only the code. */
 .dw-prose pre { position: relative; }
@@ -393,30 +439,54 @@
 .dw .dw-index-filters select { width: auto; min-width: 150px; padding: 6px 8px; }
 .dw-index td { font-size: 14px; }
 .dw-index-state { white-space: nowrap; }
-.dw-recent { padding-left: 20px; }
-.dw-recent li { margin: 3px 0; }
+.dw-recent, .dw-drafts { padding-left: 20px; }
+.dw-recent li, .dw-drafts li { margin: 3px 0; }
+/* A draft's Verify, under the notice that agents won't cite it. */
+.dw-status-action { margin: -4px 0 12px; font-size: 14px; }
 
 @media (max-width: 1199px) {
   .dw-page-layout { grid-template-columns: minmax(0, 1fr); }
   .dw-rail { position: static; max-height: none; border-top: 1px solid var(--dw-line); padding-top: 16px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 28px; }
   .dw-rail-section { border-bottom: 0; }
+  /* A narrower header leaves out the repo's name and mode (Settings says both) and Find's key, and
+     with several repos their switch stands in for the brand (Overview goes home too). */
+  .dw-app > .dw-header { gap: 12px; padding-inline: 16px; }
+  .dw-app .dw-who > :is(.dw-repo, .dw-badge), .dw-app .dw-header .dw-qo-open kbd { display: none; }
+  /* Left with the theme and Settings only, the who gives nothing: the switch gives way instead. */
+  .dw-app > .dw-header > .dw-who { flex-shrink: 0; }
+  .dw-app .dw-header:has(> .dw-repo-switch) > .dw-brand { display: none; }
 }
 @media (max-width: 899px) {
   .dw-body.dw-tree-open { grid-template-columns: minmax(0, 1fr); }
-  .dw-sidebar { position: fixed; z-index: 25; top: 55px; left: 0; bottom: 0; width: min(300px, 86vw); height: auto; box-shadow: 0 8px 30px rgb(0 0 0 / 20%); }
+  /* The tree's overlay starts just below the header and runs to the bottom (stretch: the sticky
+     sidebar's `start` would size a fixed box to its content). */
+  .dw-sidebar { position: fixed; z-index: 25; top: var(--dw-header-h); left: 0; bottom: 0; width: min(300px, 86vw); height: auto; align-self: stretch; box-shadow: 0 8px 30px rgb(0 0 0 / 20%); }
   .dw-body > .dw-main { padding: 20px 16px 48px; }
-  /* One line of header, so the tree's overlay starts below it. */
-  .dw-app > .dw-header { flex-wrap: nowrap; gap: 10px; padding: 12px 14px; }
-  .dw-app .dw-nav { flex-wrap: nowrap; overflow-x: auto; min-width: 0; }
-  .dw-app .dw-nav a { white-space: nowrap; padding: 6px 8px; }
-  .dw-app .dw-who > span:first-child, .dw-app .dw-who > .dw-badge { display: none; }
-  /* Quick open and the theme stay one line each; the nav scrolls instead. */
-  .dw-app .dw-qo-open, .dw-app .dw-theme { white-space: nowrap; flex-shrink: 0; }
-  .dw-app .dw-qo-open kbd { display: none; }
+  .dw-app > .dw-header { gap: 10px; padding-inline: 14px; }
+  .dw-app .dw-nav a { padding: 6px 8px; }
+  /* Find and the theme say less; their full names are kept for a reader. */
+  .dw-app .dw-header .dw-wide { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+/* Too narrow for the nav beside the rest (one row needs about 780 px with a desktop browser's
+   scrollbar): a second row is the nav's own, scrolling sideways only on the narrowest screens. A
+   grid, so the first row never wraps: when it's short of room, the brand (or the repo switch) gives
+   up width, and Find, the theme and Settings keep theirs. Spaced by margins, not gaps, so a page
+   without the tree's button has no empty gap for it. */
+@media (max-width: 799px) {
+  .dw-app { --dw-header-h: 92px; }
+  .dw-app > .dw-header { display: grid; grid-template-columns: auto minmax(0, max-content) 1fr auto auto; grid-template-areas: "menu brand . find who" "nav nav nav nav nav"; align-content: center; gap: 4px 0; }
+  .dw-app .dw-header > .dw-menu { grid-area: menu; margin-right: 8px; }
+  .dw-app .dw-header > .dw-brand { grid-area: brand; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .dw-app .dw-header > .dw-qo-open { grid-area: find; margin-left: 8px; }
+  .dw-app .dw-header > .dw-who { grid-area: who; margin-left: 8px; }
+  .dw-app .dw-header > .dw-nav { grid-area: nav; overflow-x: auto; min-width: 0; }
+  .dw-app .dw-header:has(> .dw-repo-switch) > .dw-repo-switch { grid-area: brand; max-width: 100%; }
+  /* A header with no nav (the repos page) has no second row to make room for. */
+  .dw-app > .dw-header:not(:has(> .dw-nav)) { height: auto; padding: 12px 14px; }
 }
 
 @media print {
-  .dw-app > .dw-header, .dw-sidebar, .dw-rail, .dw-actions, .dw-crumbs, .dw-change, .dw-prose .dw-copy, .dw-prose .dw-hash-link, .dw-prose .dw-section-edit { display: none !important; }
+  .dw-app > .dw-header, .dw-sidebar, .dw-rail, .dw-actions, .dw-page-tools, .dw-crumbs, .dw-change, .dw-prose .dw-copy, .dw-prose .dw-hash-link, .dw-prose .dw-section-edit { display: none !important; }
   .dw-body, .dw-body.dw-tree-open, .dw-page-layout { display: block; }
   .dw-body > .dw-main { padding: 0; max-width: none; }
   .dw-reading .dw-prose { max-width: none; }

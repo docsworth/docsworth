@@ -18,6 +18,8 @@ knowledge/
   onboarding/<role>.md         # type: guide
   <anything>/…                 # any type; only the three directories above constrain it
 .knowledge/config.yaml         # org, repo, SLA window, mirror sources
+.knowledge/git/                # local mode outside git: the folder's history (Docsworth's; gitignored)
+.knowledge/write.lock          # held while Docsworth changes the folder (gitignored)
 CODEOWNERS                     # or .github/CODEOWNERS or docs/CODEOWNERS
 ```
 
@@ -32,6 +34,105 @@ admonitions (`:::tip` … `:::`, and its other eight types) as boxes; to everyth
 GitHub, lint and agents included, they're the paragraphs CommonMark reads. Its headings get
 the ids Docusaurus gives them, an explicit `{#id}` included (taken off the heading's text), so
 a link to `page.md#section` lands on that section.
+
+## History without git
+
+A page's history (its versions, when each page last changed, files a page names that are gone)
+comes from git. A folder in a git checkout uses the checkout's commits. In local mode (no
+`github.repo`), a folder in no git repository at all keeps its own: a git directory at
+`.knowledge/git`, which Docsworth makes on the first history read, used with the folder as its
+work tree. A folder in a repository with no commit yet, or one git refuses to read, has no
+history until it has one: Docsworth never writes into a repository's working tree. It needs git 2.32 or later; without it, the history views say
+so and everything else works.
+
+- **What a version is.** Before each history read, Docsworth records what changed under the
+  knowledge root, and `.knowledge/config.yaml`, as one version by `edited outside Docsworth`. Once
+  the store exists, so does `docsworth mcp` when it starts, and `docsworth serve` after it
+  sees a change. Files are kept as the bytes on disk. Links are left out, as the loader leaves
+  them out, and so are attachments over 5 MiB, which the page's history names. A page is kept
+  whatever its size. Only the knowledge root is kept, so in a folder outside git the files a page
+  names that are gone are those under it.
+- **When it falls behind.** A write that didn't finish (its lock left behind), or a snapshot that
+  failed (a read-only folder, a page over 64 MiB, or a page git won't keep under its name, such as
+  one under `git~1/`), leaves history at its last snapshot, and the page's history says so. The server's
+  log says why. No snapshot ever leaves a page out.
+- **What it isn't.** Nothing in it is ever checked out, committed to the folder's own git, or
+  pushed. A folder that gains a checkout with a commit reads that checkout's history from then
+  on, and the store is left as it is. `.knowledge/.gitignore` names it, so the checkout doesn't
+  take it in: its lines are read as git reads them, and added again after any `!` line that
+  could take them back.
+- **What Docsworth refuses to use.** A store that is a link, holds a `commondir`, `logs`,
+  alternates or a link where git writes, or has config Docsworth didn't write, is refused, and
+  the history views say why. Remove it (`rm -rf .knowledge/git`) to start again: the history
+  begins anew from the files as they are.
+
+**The folder's lock.** Whatever changes the folder (a snapshot, or a write in local mode) holds
+`.knowledge/write.lock`. A second one waits up to 5 s, then refuses. The lock is never taken
+over: a process killed while holding it leaves it, and the next one says so. Check the folder's
+pages, then run `docsworth unlock [dir]`, which removes it only once the process that held it is
+gone (`--force` for a lock from another computer, one it can't read, or one whose process number
+another program has taken since). Only a write at work is waited for: any other lock is said at
+once.
+
+## Local mode
+
+With no `github.repo`, the knowledge repo is a folder on one person's machine, and its writes
+land there.
+
+- **Who.** The local person: whoever runs `docsworth mcp`, `docsworth serve` or the CLI on the
+  folder. Their name is `name` in their own `$XDG_CONFIG_HOME/docsworth/local.yaml` (else
+  `~/.config/docsworth/local.yaml`), else git's `user.name`, else the OS user. Their teams are
+  the ones that file gives the folder, matched by its real path:
+
+  ```yaml
+  name: Luke                     # optional
+  repos:
+    - path: /srv/kb              # absolute
+      teams: [payments, platform]
+  ```
+
+  The file is the person's, never the folder's, so a folder someone sent can't grant itself
+  teams. A file that doesn't parse, or a team that isn't a slug, names the file and line, and
+  the server doesn't start. With no file, there's no name and no teams.
+- **What they see.** `internal` pages, and pages whose `acl` is one of their teams, as in
+  GitHub mode. The teams are the person's claim about themselves: they can read the folder's
+  files anyway. What they decide is which pages agents and the web app are shown.
+- **Writes.** `propose_edit` and `draft_page` change the folder at once, after every check they
+  make in GitHub mode, with the same refusals; where those say "on main", local mode says "on
+  disk". The answer is `{ applied: true, id, path, status, history }`, with `history` the
+  folder's history's commit after the write (null without one). There are no pull requests:
+  `pr_number` is refused, `draft` is ignored, and `draft_page`'s `verified` is refused. A move doesn't carry an attachment over 5 MiB
+  (one put there outside Docsworth), which a write never reads: move such a page by hand.
+- **A changed page is a draft.** A write that changes a canonical page's text or frontmatter, or
+  attaches a file to it, also sets `status: draft`, so its change isn't cited until a person on
+  its owning team verifies it. A move that changes only the path keeps the status. No write but
+  verify makes a page canonical.
+- **Its verified version is kept meanwhile.** The same write keeps the bytes it read, the version
+  a person verified, at `.knowledge/verified/<id>.md`, and agents' `search`, `read`, `list` and
+  `stale` answer from that copy while the page's file is a draft: it's cited as any canonical page
+  is, by its own review date, and marked `pending: true` (`read` with `include_stale` adds the
+  draft's text as `draft_content`). The answer to the write says so in `note`. A copy is used only
+  while the page's file says `draft` and the copy is `canonical` with the page's `id`,
+  `owner_team` and `acl`; otherwise the page answers as its file does. The web app shows the file,
+  marked as changed since the version agents cite, and the change between the two.
+  A move rewrites copies' links as it does pages'. An id too long for a file name (`<id>.md` over
+  255 bytes) can't have a copy, so such a change is refused. An agent's retire
+  (`status: deprecated`) keeps no copy: the page is out of citation at once. In a checkout the
+  copy is the folder's to commit with the draft; `docsworth lint` warns of one no page is
+  answered from.
+- **Verify is a person's.** In the web app, or with `docsworth verify`: an agent's `verify` (on
+  `docsworth mcp`) is refused. In the web app it needs the page's owning team among the person's
+  teams, and the version of the page they were shown, its file and its attachments: one changed
+  since is refused, so a change an agent saved meanwhile can't be made canonical unseen. It writes what `docsworth verify` writes:
+  `status: canonical`, `last_verified` today, and the sources' pins, and removes the page's
+  verified copy in the same write. `docsworth verify` removes it too, and prints a line for each
+  waiting change it accepts without showing it.
+- **So is Discard,** in the web app only: for the page's owning team, at the versions they were
+  shown (the page's file and attachments, as verify takes them, and its verified copy), it writes
+  the copy back over the page, which is canonical again as last verified, and removes the copy, in
+  one write. Files the change attached stay in the page's `.assets/`.
+- **In a git checkout,** writes change the work tree and nothing else: nothing is staged,
+  committed or pushed. History is the checkout's.
 
 ## Frontmatter
 
@@ -97,7 +198,8 @@ with its extension.
 ## Review SLA
 
 Dates are date-only and compared as UTC calendar dates. The due date is
-`last_verified + review_every`:
+`last_verified + review_every`, where `last_verified` is the newer of the page's own and a
+[verification record](#verification-records) that counts for it:
 
 - `d` and `w` add fixed days.
 - `m` and `y` add calendar months or years, clamped to the end of the month
@@ -133,6 +235,59 @@ The gate is fixed by this spec; configuration cannot widen it.
   `content`, with a `note` saying its text was left out and to name the owning team
   instead, unless the agent passes `include_stale: true`, which is for updating the page.
   `policy.include_stale: denied` leaves the text out even then.
+
+## Verification records
+
+Verifying a canonical page (the MCP `verify` tool, or Verify in the web app) writes a
+**record**, not a pull request: who verified it, for which team, on which day, at which commit
+of the default branch. A reader takes the newer of the page's `last_verified` and its record.
+
+- **Where.** On the branch `docsworth/verifications`, one file per page: `pages/<id>.json`, the
+  page's latest record. The branch's history is the record of every verification. It shares no
+  history with the default branch, which is never written: Docsworth refuses where the config
+  or GitHub names `docsworth/verifications` the default branch.
+- **The file:**
+
+  ```json
+  {
+    "format": 1,
+    "id": "rb-deploy-prod",
+    "path": "knowledge/runbooks/deploy-production.md",
+    "verified": "2026-12-13",
+    "by": "alice",
+    "team": "platform",
+    "commit": "3de4f7e9c0a1b2c3…",
+    "sources": [{ "repo": "acme/payments", "path": "docs/deploy.md", "from": "9a1b…", "to": "4c2d…" }]
+  }
+  ```
+
+  `verified` is a UTC date, `by` the GitHub login that verified it, `team` the page's
+  `owner_team` then, `commit` the default branch's head it read the page at (all 40 or 64 hex),
+  and `sources` the source pins it moved (below), when it moved any. No other field, at most
+  64 KB.
+- **A record counts** when the page is canonical, the record is its own (same `id`, at its own
+  file), names the team that owns the page as the page states it, and is dated no later than
+  today. Then the page's review date is the record's, if that's no older than `last_verified`.
+  Anything else counts for nothing: a record that doesn't parse, has a field missing, extra or
+  malformed, names another team (a non-owner, or a page that has changed hands since), or is
+  dated after today. A record never makes a page canonical: verifying a draft still opens a PR.
+- **Sources.** A record moves a source's pin as a verify PR would: a source whose `repo`,
+  `path` and `commit` are a pin's `repo`, `path` and `from` reads as pinned at its `to`. `from`
+  is the commit the page's file names, so a later verify carries an earlier record's pin on.
+- **Readers read the clone,** never the network: the remote-tracking ref
+  `refs/remotes/<remote>/docsworth/verifications` of the remote whose URL names `github.repo`,
+  resolved once per load to one commit. `git pull` and `git fetch` bring it, as they bring every
+  branch. The server that wrote a record counts it at once, and fetches the branch behind its
+  answer. A clone without the ref reads no records, a partial clone whose git would fetch what it
+  lacks among them: its pages are as their files say. CI that runs `docsworth lint`, `stale` or
+  `compile --check` on a single-branch checkout sees no records unless it fetches the branch into
+  that ref, which such a clone's refspec doesn't do by itself:
+
+  ```sh
+  git fetch origin +refs/heads/docsworth/verifications:refs/remotes/origin/docsworth/verifications
+  ```
+- **Readers before 0.8** don't read records: to them, a page verified by one is as overdue as
+  its file says.
 
 ## Sources
 
@@ -190,10 +345,12 @@ a file in a `--dates-from` repository (unless `--no-sources`):
   gets no entry, and adopt says why. A page's own `sources` is left as it is.
 
 **Verifying** a page, with `docsworth verify` or the MCP `verify` tool, moves each source's
-commit to its repository's default branch head.
+commit to its repository's default branch head: in the file, by `docsworth verify` or a draft's
+verify PR, and in its record for a canonical page (Verification records).
 - For each commit it moves, verify says whether the file changed since the old commit, with a
   link to the change, or why it couldn't tell. Once the commit moves, `stale` no longer
-  reports the change, so check the page against it first. The MCP tool says so in the PR.
+  reports the change, so check the page against it first. The MCP tool says so in its answer,
+  and in the PR for a draft.
 - A source that's gone, or isn't a regular file there, or can't be read, keeps its commit,
   and verify says so. Remove or replace it.
 - Sources never stop a page being verified.
@@ -338,6 +495,10 @@ set `status: deprecated`.
 - **Refused:**
   - the protected fields (`id`, `owner_team`, `acl`, `last_verified`), by name, and any
     other key;
+  - `status: canonical` on a page that isn't canonical on the default branch, whether by
+    `frontmatter`, `edits`, `content`, a move or an add to an open PR. Only `verify`, by a member
+    of the owning team, makes a page canonical, or `draft_page` with `verified` for a new one
+    (New pages, below). That holds on GitHub as in local mode;
   - a value holding `[restricted page]`;
   - a page whose frontmatter on the default branch is a flow mapping, uses anchors or
     aliases, has a duplicate or quoted key, has a list or a map as the value of a field being
@@ -353,23 +514,72 @@ set `status: deprecated`.
 
 ## New pages (`draft_page`)
 
-`draft_page` opens a draft PR that adds one page, on a `docsworth/draft/<id>-…` branch.
+`draft_page` opens a draft PR that adds one page, on a `docsworth/draft/<id>-…` branch, or adds
+the page to one already open (`pr_number`, below).
 
-- **The server names it.** Its id is `<prefix>-<slug>-<12 hex>` and its file
-  `<slug>-<12 hex>.md`, where the slug comes from the title and the hex is random. A name
-  the caller chose could be aimed at a page they can't see, and "already exists" would
-  then say it is there. Owners can rename it in the PR before merging.
+- **The server names it from the title.** Its id is `<prefix>-<slug>` and its file
+  `<slug>.md`. The slug is the title's words in lowercase letters and digits, accents
+  dropped: as many whole words as fit in 40 characters, less a filler word (`and`, `the`,
+  `of`, …) that the cut leaves at the end. "Deploy a commit Railway skipped and check its
+  status" is `rb-deploy-a-commit-railway-skipped`. Owners can rename it in the PR before
+  merging.
+- **A taken name is numbered:** `-2`, `-3`, up to `-20`, then `draft_page` refuses and
+  asks for a more specific title.
+  - **A name is taken** where a page holds its id or its path. That's any page: one the
+    caller can't see, or one whose frontmatter doesn't validate. It counts on the default
+    branch as it is now, read from GitHub, as well as in the server's checkout.
+  - **It's also taken** where a draft PR Docsworth opened, still open, adds the path, or a
+    page of that name. A PR is known by its branch, which names its first page, and by the
+    pages it adds, each by its file's name (`pr_number` adds more). So a draft of the same
+    name in any directory counts.
+  - **Only a service in its own directory is an `index.md`:** a page titled "Index"
+    elsewhere is `index-2`.
+  - **In local mode,** the folder is checked again under its write lock, so two writes at
+    once can't take one name.
+  - **When it can't check:** where the server can't read every page on the default branch (a
+    tree GitHub truncates, or more than 200 pages its checkout doesn't have), it refuses and
+    asks for a pull.
+- **What a number tells the caller:** that the plain name is taken, even by a page they
+  can't see, and never by what. Their push access reads the whole repository, and in local
+  mode the folder is theirs, so it's nothing they can't already read. A move's "already
+  exists" says as much.
+- **What can still give two pages one id** (`lint` reports it):
+  - two drafts of one name opened at the same moment;
+  - a page with the name merged after the draft read the default branch;
+  - a draft renamed on its branch, which is still known by the name it opened with.
 - **Where it lands.** The type's directory (`runbooks/`, `services/<name>/index.md`,
   `guides/`, `policies/`) or a `dir` under the knowledge root. CODEOWNERS must assign
   `owner_team` there, so the page lints. Where the plain name is another team's, the
-  server tries `<owner_team>-<slug>-<12 hex>` (id `<prefix>-<owner_team>-<slug>-<12 hex>`)
-  in the same directory, so rules on file names (`runbooks/payments-*`) route the page to
-  its team; if that isn't the team's either, `draft_page` refuses and names the directory.
-  ADRs are written by hand.
-- **What it holds.** `status: draft` (never citable until its owners make it canonical),
-  `last_verified` today, `review_every: 90d`, the caller's one-line title and optional
-  description, and `acl` `internal` or a team the caller is on. A `source_url` becomes a
-  first line, `> Captured from <url> on <date>.`
+  server tries `<owner_team>-<slug>` (id `<prefix>-<owner_team>-<slug>`), numbered the same
+  way, in the same directory, so rules on file names (`runbooks/payments-*`) route the page
+  to its team; if that isn't the team's either, `draft_page` refuses and names the
+  directory. ADRs are written by hand.
+- **What it holds.**
+  - **Its status:** `status: draft`, never citable until, once merged, a member of its owning
+    team verifies it, and verify's PR, once merged too, makes it canonical. With `verified`
+    (below), `status: canonical`.
+  - **Its fields:** `last_verified` today, `review_every: 90d`, the caller's one-line title and
+    optional description, and `acl` `internal` or a team the caller is on.
+  - **Its source:** a `source_url` becomes a first line, `> Captured from <url> on <date>.`
+- **Verified in its own PR (`verified: true`).** A member of the owning team who has read the
+  page as written opens it `status: canonical`, so merging its PR makes it citable.
+  - **Who may:** the team is checked live, as `verify` checks it, under `verify`'s policy too.
+    Anyone else is refused.
+  - **What the PR says:** it's titled `New page: <title>`. Its body's first line says it's citable
+    once merged and who verified it.
+  - **What the merger reads:** its diff is the whole page, so whoever merges it reads every word
+    agents will cite. A draft's verify PR shows two lines.
+  - **Local mode:** refused. The write is the page, and no review follows it, so a person
+    verifies it afterwards, in the web app or with `docsworth verify`.
+- **Several pages in one PR (`pr_number`).** The page is added to the caller's own open draft PR,
+  as one commit moved fast-forward only.
+  - **What the PR must hold:** every page it adds has the same `owner_team` and `acl`, and is
+    verified as this one is or isn't. Each is a `.md` under the knowledge root, where the
+    checkout has no page.
+  - **Any other PR,** the caller's or not, is one `not_found`.
+  - **A PR holds at most 20 files** (`check_pr`'s bound), so a bigger batch takes another.
+  - **A name the PR already has** is numbered past, as any taken name is, and never named.
+  - **`draft` can't go with it,** and local mode refuses it.
 
 **How it's checked.** Besides its own tests, the guard is fuzzed against CommonMark's
 reference parser (commonmark.js): pages are mutated at random, and no pair may change a

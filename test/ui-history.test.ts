@@ -1,12 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Identity } from "../src/core/acl.js";
 import { GIT, type GitRunner } from "../src/core/git.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { KnowledgeService, type ToolError } from "../src/core/service.js";
+import { parseConfig } from "../src/core/config.js";
+import { OUTSIDE, snapshot } from "../src/core/store.js";
 import { gitAt } from "./git-fixture.js";
 import { DEFAULT_CODEOWNERS, DEFAULT_CONFIG, fixedIdentity, NOW, page } from "./helpers.js";
 
@@ -20,13 +22,56 @@ afterEach(() => {
   for (const d of made.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function kb() {
+/** What a test builds history with: commits of a checkout, or snapshots of a folder outside git. */
+interface Fixture {
+  root: string;
+  write(files: Record<string, string>): void;
+  remove(...paths: string[]): void;
+  commit(date: string, subject?: string, author?: string): string | Promise<string>;
+}
+type Mode = "checkout" | "store";
+const MODES: Mode[] = ["checkout", "store"];
+let mode: Mode = "checkout";
+
+function gitKb() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "docsworth-ui-history-")));
   made.push(root);
   const g = gitAt(root);
   g.write({ ".knowledge/config.yaml": DEFAULT_CONFIG, CODEOWNERS: DEFAULT_CODEOWNERS, "knowledge/index.md": page({ id: "index", title: "Index" }) });
   return g;
 }
+
+/**
+ * The same files and dates, kept by the folder's hidden store instead (local mode outside git): each
+ * commit is a snapshot by that author at that date. The suites below run against both, and must
+ * answer alike.
+ */
+function storeKb(): Fixture {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "docsworth-ui-history-store-")));
+  made.push(root);
+  const fx: Fixture = {
+    root,
+    write(files) {
+      for (const [path, text] of Object.entries(files)) {
+        mkdirSync(dirname(join(root, path)), { recursive: true });
+        writeFileSync(join(root, path), text);
+      }
+    },
+    remove(...paths) {
+      for (const p of paths) rmSync(join(root, p), { recursive: true, force: true });
+    },
+    async commit(date, _subject, author = "Tess Tester") {
+      // The default config's knowledge root, whatever the folder's config says now (a case writes
+      // one that doesn't parse): all of `knowledge/`, as `git add -A` takes it in the checkout.
+      await snapshot(root, parseConfig(DEFAULT_CONFIG), author, { now: new Date(`${date}T12:00:00Z`) });
+      return readFileSync(join(root, ".knowledge", "git", "refs", "heads", "main"), "utf8").trim();
+    },
+  };
+  fx.write({ ".knowledge/config.yaml": DEFAULT_CONFIG, CODEOWNERS: DEFAULT_CODEOWNERS, "knowledge/index.md": page({ id: "index", title: "Index" }) });
+  return fx;
+}
+
+const kb = (): Fixture => (mode === "store" ? storeKb() : gitKb());
 const local = (root: string) => new KnowledgeService(root, fixedIdentity(LOCAL_IDENTITY), () => NOW);
 const sam = (root: string) => new KnowledgeService(root, fixedIdentity(SAM), () => NOW);
 const taintOf = (s: KnowledgeService) => [...(s as unknown as { tainted: Set<string> }).tainted].sort();
@@ -35,13 +80,15 @@ const deploy = (body: string, fm: Record<string, unknown> = {}) => page({ id: "d
 type Side = { title?: string; body?: string; withheld?: true; absent?: true; fields?: Record<string, unknown> };
 const sides = async (s: KnowledgeService, commit: string) => (await s.uiHistory({ id: "deploy", commit })) as unknown as { before: Side; after: Side };
 
-describe("ui_history: the list", () => {
+describe.each(MODES)("ui_history: the list (%s)", (m) => {
+  beforeEach(() => void (mode = m));
+
   it("names each change by date, author and sha, never its subject, newest first, with a limit", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": deploy("v1"), "knowledge/keys.md": page({ id: "keys", title: "Payments key rotation", acl: "security" }) });
-    const c1 = g.commit("2026-08-01", "Add Payments key rotation", "Ana");
+    const c1 = await g.commit("2026-08-01", "Add Payments key rotation", "Ana");
     g.write({ "knowledge/deploy.md": deploy("v2") });
-    const c2 = g.commit("2026-09-01", "Link deploy to Payments key rotation", "Bo");
+    const c2 = await g.commit("2026-09-01", "Link deploy to Payments key rotation", "Bo");
     const h = await local(g.root).uiHistory({ id: "deploy" });
     expect(h).toEqual({ checked: true, commits: [{ sha: c2, date: "2026-09-01", author: "Bo" }, { sha: c1, date: "2026-08-01", author: "Ana" }], more: false });
     expect(JSON.stringify(h)).not.toMatch(/Payments key rotation|Link deploy/);
@@ -51,11 +98,11 @@ describe("ui_history: the list", () => {
   it("stops where the path held another page, or one the reader can't see", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": page({ id: "old-secret", title: "Old secret", acl: "security" }) });
-    const c1 = g.commit("2026-07-01");
+    const c1 = await g.commit("2026-07-01");
     g.write({ "knowledge/deploy.md": page({ id: "something-else", title: "Else" }) });
-    const c2 = g.commit("2026-08-01");
+    const c2 = await g.commit("2026-08-01");
     g.write({ "knowledge/deploy.md": deploy("v1") });
-    const c3 = g.commit("2026-09-01");
+    const c3 = await g.commit("2026-09-01");
     expect((await local(g.root).uiHistory({ id: "deploy" })).commits).toEqual([{ sha: c3, date: "2026-09-01", author: "Tess Tester" }]);
     // A change the list cut off can't be opened: it was another page's.
     for (const c of [c1, c2]) expect(await rejection(local(g.root).uiHistory({ id: "deploy", commit: c }))).toMatchObject({ code: "not_found", message: `no change \`${c}\` to \`deploy\`` });
@@ -65,7 +112,7 @@ describe("ui_history: the list", () => {
     const g = kb();
     for (let i = 0; i < 30; i++) {
       g.write({ "knowledge/deploy.md": deploy(`v${i}`) });
-      g.commit(`2026-0${1 + Math.floor(i / 10)}-${String(1 + (i % 10)).padStart(2, "0")}`);
+      await g.commit(`2026-0${1 + Math.floor(i / 10)}-${String(1 + (i % 10)).padStart(2, "0")}`);
     }
     const read: number[] = [];
     const counting: GitRunner = {
@@ -87,28 +134,22 @@ describe("ui_history: the list", () => {
   it("stops where the page had another audience, so its commits taint nothing they don't show", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": deploy("secret v1", { acl: "security" }) });
-    g.commit("2026-07-01");
+    await g.commit("2026-07-01");
     g.write({ "knowledge/deploy.md": deploy("public v2") });
-    const c2 = g.commit("2026-08-01");
+    const c2 = await g.commit("2026-08-01");
     g.write({ "knowledge/deploy.md": deploy("public v3") });
-    const c3 = g.commit("2026-09-01");
+    const c3 = await g.commit("2026-09-01");
     const s = sam(g.root);
     expect((await s.uiHistory({ id: "deploy" })).commits?.map((c) => c.sha)).toEqual([c3, c2]);
     expect(taintOf(s)).toEqual([]);
   });
 
-  it("is checked: false outside git", async () => {
-    const g = kb();
-    g.write({ "knowledge/deploy.md": deploy("v1") });
-    expect(await local(g.root).uiHistory({ id: "deploy" })).toEqual({ checked: false, commits: [], more: false, why: "the served folder isn't a git checkout with commits" });
-  });
-
   it("refuses a commit outside the page's list, from another file or unknown, alike", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": deploy("v1") });
-    g.commit("2026-08-01");
+    await g.commit("2026-08-01");
     g.write({ "knowledge/other.md": page({ id: "other", title: "Other" }) });
-    const other = g.commit("2026-09-01");
+    const other = await g.commit("2026-09-01");
     const fromOther = await rejection(local(g.root).uiHistory({ id: "deploy", commit: other }));
     expect(fromOther).toMatchObject({ code: "not_found", message: `no change \`${other}\` to \`deploy\`` });
     for (const commit of ["b".repeat(40), "c".repeat(64), "abc", "B".repeat(40)])
@@ -116,13 +157,15 @@ describe("ui_history: the list", () => {
   });
 });
 
-describe("ui_history: a change's sides", () => {
+describe.each(MODES)("ui_history: a change's sides (%s)", (m) => {
+  beforeEach(() => void (mode = m));
+
   it("shows an add's before as absent, and a delete's after; the body and fields of each side shown", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": deploy("v1", { applies_to: ["service:payments"] }) });
-    const add = g.commit("2026-08-01");
+    const add = await g.commit("2026-08-01");
     g.write({ "knowledge/deploy.md": deploy("v2", { status: "draft" }) });
-    const edit = g.commit("2026-09-01");
+    const edit = await g.commit("2026-09-01");
     const a = await sides(local(g.root), add);
     expect(a.before).toEqual({ absent: true });
     expect(a.after.body).toContain("v1");
@@ -136,9 +179,9 @@ describe("ui_history: a change's sides", () => {
   it("redacts both sides' links to a page the reader can't see now", async () => {
     const g = kb();
     g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("See [Payments key rotation](keys.md).") });
-    g.commit("2026-08-01");
+    await g.commit("2026-08-01");
     g.write({ "knowledge/deploy.md": deploy("See [Payments key rotation](keys.md) first.") });
-    const c = g.commit("2026-09-01");
+    const c = await g.commit("2026-09-01");
     const s = await sides(local(g.root), c);
     for (const side of [s.before, s.after]) {
       expect(side.body).toContain("[restricted page]");
@@ -150,9 +193,9 @@ describe("ui_history: a change's sides", () => {
   it("redacts a link to a path that held a hidden page then, though a visible page holds it now", async () => {
     const g = kb();
     g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("See [Payments key rotation](keys.md).") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write({ "knowledge/keys.md": page({ id: "keys-public", title: "Public keys" }), "knowledge/deploy.md": deploy("See the keys page.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     const s = await sides(local(g.root), c);
     expect(s.after.body).toContain("[restricted page]");
     expect(s.after.body).not.toContain("Payments key rotation");
@@ -166,10 +209,10 @@ describe("ui_history: a change's sides", () => {
     for (const later of laters) {
       const g = kb();
       g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys" }), "knowledge/deploy.md": deploy("See [Payments key rotation](keys.md).") });
-      const c = g.commit("2026-08-01");
+      const c = await g.commit("2026-08-01");
       g.remove("knowledge/keys.md");
       g.write({ ...later, "knowledge/deploy.md": deploy("Nothing now.") });
-      g.commit("2026-09-01");
+      await g.commit("2026-09-01");
       expect((await sides(local(g.root), c)).after.body).not.toContain("Payments key rotation");
       const s = sam(g.root);
       expect((await sides(s, c)).after.body).toContain("Payments key rotation");
@@ -184,10 +227,10 @@ describe("ui_history: a change's sides", () => {
       "knowledge/old-keys.md": page({ id: "old-keys", title: "Old keys", slug: "/old/keys", acl: "security" }),
       "knowledge/new-keys.md": page({ id: "new-keys", title: "New keys", slug: "/new/keys" }),
     });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.remove("knowledge/old-keys.md");
     g.write({ "knowledge/deploy.md": page({ id: "deploy", title: "Deploy", slug: "/new/reader" }, "# Deploy\n\nNothing now.\n") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after.body).not.toContain("Secret rotation procedure");
   });
 
@@ -199,9 +242,9 @@ describe("ui_history: a change's sides", () => {
       "knowledge/vault.md": page({ id: "vault", title: "Vault", slug: "/vault-key", acl: "security" }),
       "knowledge/deploy.md": deploy("See [Secret rotation procedure](https://old-docs.example.com/vault-key)."),
     });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write({ ".knowledge/config.yaml": cfg("https://new-docs.example.com"), "knowledge/deploy.md": deploy("Nothing now.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after.body).not.toContain("Secret rotation procedure");
     const s = sam(g.root);
     expect((await sides(s, c)).after.body).toContain("Secret rotation procedure");
@@ -213,9 +256,9 @@ describe("ui_history: a change's sides", () => {
   it("withholds a side whose commit's config can't be read: how its links were read then is unknown", async () => {
     const g = kb();
     g.write({ ".knowledge/config.yaml": "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\npolciy: {}\n", "knowledge/deploy.md": deploy("v1") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write({ ".knowledge/config.yaml": "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n", "knowledge/deploy.md": deploy("v2") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after).toEqual({ withheld: true });
   });
 
@@ -227,37 +270,37 @@ describe("ui_history: a change's sides", () => {
       "knowledge/vault.md": page({ id: "vault", title: "Vault", slug: "/vault", acl: "security" }),
       "knowledge/public/deploy.md": deploy("See [Secret rotation procedure](/vault)."),
     });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write({ ".knowledge/config.yaml": cfg("knowledge/public"), "knowledge/public/index.md": page({ id: "index", title: "Index" }), "knowledge/public/vault.md": page({ id: "vault-public", title: "Vault", slug: "/vault" }), "knowledge/public/deploy.md": deploy("Nothing now.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after).toEqual({ withheld: true });
   });
 
   it("doesn't let an old version stand in for a page that doesn't load now", async () => {
     const g = kb();
     g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys" }), "knowledge/deploy.md": deploy("See [Old keys procedure](keys.md).") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.remove("knowledge/keys.md");
     g.write({ "knowledge/security/keys.md": page({ id: "keys", title: "Keys", acl: "security", type: "not-a-type" }), "knowledge/deploy.md": deploy("Nothing now.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after.body).not.toContain("Old keys procedure");
   });
 
   it("counts the pages it reads against the cap, not every file that changed since", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": deploy("v1") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write(Object.fromEntries(Array.from({ length: 600 }, (_, i) => [`knowledge/images/i${i}.png`, `png ${i}`])));
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after.body).toContain("v1");
   });
 
   it("redacts the same after the page itself was read in that session", async () => {
     const g = kb();
     g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("See [Payments key rotation](keys.md).") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write({ "knowledge/keys.md": page({ id: "keys-public", title: "Public keys" }), "knowledge/deploy.md": deploy("See the keys page.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     const s = local(g.root);
     await s.uiPage({ id: "deploy" });
     expect((await sides(s, c)).after.body).not.toContain("Payments key rotation");
@@ -266,28 +309,28 @@ describe("ui_history: a change's sides", () => {
   it("redacts a link to a hidden page that's been deleted since", async () => {
     const g = kb();
     g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("See [Payments key rotation](keys.md).") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.remove("knowledge/keys.md");
     g.write({ "knowledge/deploy.md": deploy("Nothing now.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after.body).not.toContain("Payments key rotation");
   });
 
   it("shows only supersedes ids of pages visible now", async () => {
     const g = kb();
     g.write({ "knowledge/old.md": page({ id: "old-secret", acl: "security" }), "knowledge/legacy.md": page({ id: "legacy" }), "knowledge/deploy.md": deploy("v1", { supersedes: ["old-secret", "legacy", "never-a-page"] }) });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.remove("knowledge/old.md");
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after.fields!.supersedes).toEqual(["legacy"]);
   });
 
   it("taints a shown side with the pages its supersedes names, which no text shows", async () => {
     const g = kb();
     g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("v1", { supersedes: ["keys"] }) });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.write({ "knowledge/deploy.md": deploy("v2") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     const s = sam(g.root);
     expect((await sides(s, c)).after.fields!.supersedes).toEqual(["keys"]);
     expect(taintOf(s)).toEqual(["security"]);
@@ -296,9 +339,9 @@ describe("ui_history: a change's sides", () => {
   it("withholds a side that isn't this page, or one the reader couldn't see, as one value", async () => {
     const g = kb();
     g.write({ "knowledge/deploy.md": deploy("secret v1", { acl: "security" }) });
-    g.commit("2026-07-01");
+    await g.commit("2026-07-01");
     g.write({ "knowledge/deploy.md": deploy("public v2") });
-    const toPublic = g.commit("2026-08-01");
+    const toPublic = await g.commit("2026-08-01");
     const hidden = (await sides(local(g.root), toPublic)).before;
     // sam could see it: shown, and the tab tainted by the audience it had then.
     const s = sam(g.root);
@@ -307,16 +350,16 @@ describe("ui_history: a change's sides", () => {
 
     const h = kb();
     h.write({ "knowledge/deploy.md": page({ id: "another", title: "Another" }) });
-    h.commit("2026-07-01");
+    await h.commit("2026-07-01");
     h.write({ "knowledge/deploy.md": deploy("v2") });
-    const fromAnother = h.commit("2026-08-01");
+    const fromAnother = await h.commit("2026-08-01");
     const another = (await sides(local(h.root), fromAnother)).before;
 
     const k = kb();
     k.write({ "knowledge/deploy.md": "not a page at all" });
-    k.commit("2026-07-01");
+    await k.commit("2026-07-01");
     k.write({ "knowledge/deploy.md": deploy("v2") });
-    const fromText = k.commit("2026-08-01");
+    const fromText = await k.commit("2026-08-01");
     const text = (await sides(local(k.root), fromText)).before;
 
     expect(hidden).toEqual({ withheld: true });
@@ -328,19 +371,48 @@ describe("ui_history: a change's sides", () => {
     const g = kb();
     const big = page({ id: "big-secret", title: "Big", acl: "security", slug: "/big" }, `# Big\n\n${"x".repeat(1024 * 1024 + 10)}\n`);
     g.write({ "knowledge/big.md": big, "knowledge/deploy.md": deploy("See [the big one](big.md).") });
-    const c = g.commit("2026-08-01");
+    const c = await g.commit("2026-08-01");
     g.remove("knowledge/big.md");
     g.write({ "knowledge/deploy.md": deploy("Nothing now.") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     expect((await sides(local(g.root), c)).after).toEqual({ withheld: true });
   });
 
-  it("isn't read on a partial clone by a git that would fetch, list or change", async () => {
+  it("taints with what a side shows: the pages it links to, and the teams its text names", async () => {
     const g = kb();
+    g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("v1") });
+    await g.commit("2026-08-01");
+    g.write({ "knowledge/deploy.md": deploy("See [the keys](keys.md).") });
+    const c = await g.commit("2026-09-01");
+    const s = sam(g.root);
+    await s.uiHistory({ id: "deploy" });
+    expect(taintOf(s)).toEqual([]);
+    await s.uiHistory({ id: "deploy", commit: c });
+    expect(taintOf(s)).toEqual(["security"]);
+  });
+});
+
+describe("ui_history: which history a folder has", () => {
+  // Local mode outside git reads the folder's hidden history (docs/format-spec.md, local mode); this
+  // test said `checked: false` there until that existed. GitHub mode outside git still has none.
+  it("reads the folder's hidden history outside git in local mode, and is checked: false in GitHub mode", async () => {
+    const g = storeKb();
     g.write({ "knowledge/deploy.md": deploy("v1") });
-    const c = g.commit("2026-08-01");
+    const h = await local(g.root).uiHistory({ id: "deploy" });
+    expect(h).toMatchObject({ checked: true, more: false });
+    expect((h as { commits: { author: string }[] }).commits.map((c) => c.author)).toEqual([OUTSIDE]);
+    const gh = gitKb();
+    gh.write({ ".knowledge/config.yaml": `${DEFAULT_CONFIG}  repo: acme/knowledge\n`, "knowledge/deploy.md": deploy("v1") });
+    expect(await local(gh.root).uiHistory({ id: "deploy" })).toEqual({ checked: false, commits: [], more: false, why: "the served folder isn't a git checkout with commits" });
+    expect(existsSync(join(gh.root, ".knowledge", "git"))).toBe(false);
+  });
+
+  it("isn't read on a partial clone by a git that would fetch, list or change", async () => {
+    const g = gitKb();
+    g.write({ "knowledge/deploy.md": deploy("v1") });
+    const c = await g.commit("2026-08-01");
     g.write({ "knowledge/deploy.md": deploy("v2") });
-    g.commit("2026-09-01");
+    await g.commit("2026-09-01");
     const clone = realpathSync(mkdtempSync(join(tmpdir(), "docsworth-ui-partial-")));
     made.push(clone);
     execFileSync("git", ["clone", "-q", "--filter=blob:none", `file://${g.root}`, clone], { env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
@@ -357,18 +429,5 @@ describe("ui_history: a change's sides", () => {
     expect(await rejection(s.uiHistory({ id: "deploy", commit: c }))).toMatchObject({ code: "unavailable", message: why });
     // Nothing that reads an object ran.
     expect(calls.filter((a) => ["log", "cat-file", "ls-tree"].includes(a[0]!))).toEqual([]);
-  });
-
-  it("taints with what a side shows: the pages it links to, and the teams its text names", async () => {
-    const g = kb();
-    g.write({ "knowledge/keys.md": page({ id: "keys", title: "Keys", acl: "security" }), "knowledge/deploy.md": deploy("v1") });
-    g.commit("2026-08-01");
-    g.write({ "knowledge/deploy.md": deploy("See [the keys](keys.md).") });
-    const c = g.commit("2026-09-01");
-    const s = sam(g.root);
-    await s.uiHistory({ id: "deploy" });
-    expect(taintOf(s)).toEqual([]);
-    await s.uiHistory({ id: "deploy", commit: c });
-    expect(taintOf(s)).toEqual(["security"]);
   });
 });

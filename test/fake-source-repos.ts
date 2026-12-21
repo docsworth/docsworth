@@ -18,6 +18,13 @@ interface RepoRec {
   slug: string;
   id: number;
   defaultBranch: string;
+  /** Anyone may read it (GitHub's `private: false`). */
+  public: boolean;
+  /**
+   * Who GitHub gives read on it, for …/collaborators/:login/permission: logins, or user ids (an
+   * account's, whatever its login becomes). Unset, that route answers 404.
+   */
+  readers?: ReadonlySet<string | number>;
   heads: Map<string, string>;
   commits: Map<string, string>; // commit sha → root tree sha
 }
@@ -40,12 +47,22 @@ export class FakeSourceRepos {
   readonly truncated = new Set<string>();
   /** Every request, as `METHOD path?query`. */
   readonly requests: string[] = [];
+  /** A login's user id, as the fake GitHub in front of these repos knows it: permission answers name it. */
+  idOf: ((login: string) => number | undefined) | null = null;
   /** Answers this instead of the route when it returns one: a 404, a 5xx, a rate limit. */
   fail: ((method: string, path: string) => FakeAnswer | null) | null = null;
   private counter = 0;
 
-  add(slug: string, opts: { id: number; defaultBranch?: string }): void {
-    this.repos.set(slug.toLowerCase(), { slug, id: opts.id, defaultBranch: opts.defaultBranch ?? "main", heads: new Map(), commits: new Map() });
+  add(slug: string, opts: { id: number; defaultBranch?: string; public?: boolean; readers?: (string | number)[] }): void {
+    this.repos.set(slug.toLowerCase(), {
+      slug,
+      id: opts.id,
+      defaultBranch: opts.defaultBranch ?? "main",
+      public: opts.public ?? false,
+      ...(opts.readers ? { readers: new Set(opts.readers.map((r) => (typeof r === "string" ? r.toLowerCase() : r))) } : {}),
+      heads: new Map(),
+      commits: new Map(),
+    });
   }
 
   /** `old` now redirects to `to`'s repository (a rename). */
@@ -116,7 +133,15 @@ export class FakeSourceRepos {
     const rest = m[2] ?? "";
     if (method !== "GET") return { status: 404, json: { message: "Not Found" } };
     if (rest === "")
-      return { status: 200, json: { id: repo.id, full_name: repo.slug, default_branch: repo.defaultBranch, html_url: `https://github.com/${repo.slug}`, private: true } };
+      return { status: 200, json: { id: repo.id, full_name: repo.slug, default_branch: repo.defaultBranch, html_url: `https://github.com/${repo.slug}`, private: !repo.public } };
+    const perm = /^\/collaborators\/([^/]+)\/permission$/.exec(rest);
+    if (perm) {
+      if (!repo.readers) return { status: 404, json: { message: "Not Found" } };
+      const login = decodeURIComponent(perm[1]!);
+      const id = this.idOf?.(login);
+      const reads = repo.readers.has(login.toLowerCase()) || (id !== undefined && repo.readers.has(id));
+      return { status: 200, json: { permission: reads ? "read" : "none", ...(id !== undefined ? { user: { login, id } } : {}) } };
+    }
     const ref = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
     if (ref) {
       const head = repo.heads.get(decodeURIComponent(ref[1]!));

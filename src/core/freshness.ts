@@ -1,6 +1,6 @@
 import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, join, posix, relative, resolve, sep } from "node:path";
-import { CONFIG_PATH } from "./config.js";
+import { CONFIG_PATH, loadConfig } from "./config.js";
 import { addDuration, daysBetween, type Duration, type DurationUnit, formatDate, parseDate, parseDuration, subtractDuration, utcToday } from "./duration.js";
 import { UserError } from "./errors.js";
 import { frontmatterSpan, splitFrontmatter } from "./frontmatter.js";
@@ -12,6 +12,7 @@ import { Parser } from "./commonmark.js";
 import { linkSpans, pageLinks } from "./links.js";
 import { printable } from "./printable.js";
 import { computeSla } from "./sla.js";
+import { readRecords, recordCounts, type RecordedPage } from "./verifications.js";
 
 // `docsworth freshness`: how long since each page of a docs folder changed, from git alone.
 // No init, no config, no frontmatter: it runs on any repository's docs, so a reader can check
@@ -264,6 +265,30 @@ function folderRows(pages: Dated[]): FolderRow[] {
       return { folder: label(r), pages: r.pages.length, unchanged: r.pages.filter((p) => p.unchanged).length, oldest: dates[0]!, newest: dates.at(-1)! };
     })
     .sort((a, b) => b.unchanged - a.unchanged || b.pages - a.pages || (a.folder < b.folder ? -1 : a.folder > b.folder ? 1 : 0));
+}
+
+/**
+ * Each page's review date as Docsworth's readers take it: the newer of its `last_verified` and a
+ * verification record that counts (verifications.ts), read from the clone when the repo's config
+ * names its GitHub repository; undefined where the frontmatter's stands.
+ */
+function reviewDates(top: string, fms: (Record<string, unknown> | null)[], now: Date): (string | undefined)[] {
+  let githubRepo: string | undefined;
+  try {
+    githubRepo = loadConfig(top).github.repo;
+  } catch {
+    return [];
+  }
+  const ids = fms.map((fm) => (typeof fm?.id === "string" ? fm.id : "")).filter(Boolean);
+  const read = readRecords(top, githubRepo, ids);
+  if (!read?.records.size) return [];
+  const today = formatDate(utcToday(now));
+  return fms.map((fm) => {
+    if (!fm || typeof fm.id !== "string" || typeof fm.last_verified !== "string") return undefined;
+    const record = read.records.get(fm.id);
+    const page = { id: fm.id, status: fm.status as RecordedPage["status"], owner_team: String(fm.owner_team), last_verified: fm.last_verified };
+    return record && recordCounts(page, record, today) && record.verified >= fm.last_verified ? record.verified : undefined;
+  });
 }
 
 /** A page's frontmatter from the working tree, read only when no link is on its path. */
@@ -1126,11 +1151,12 @@ export function freshness(dirArg: string, opts: FreshnessOptions): Freshness {
 
   const realTop = realpathSync(repo, { encoding: "buffer" });
   const reviews: FreshnessReport["review_dates"] = {};
-  for (const p of pages) {
-    const fm = frontmatterOf(realTop, p.path);
+  const fms = pages.map((p) => frontmatterOf(realTop, p.path));
+  const verified = reviewDates(repo, fms, opts.now);
+  for (const [i, fm] of fms.entries()) {
     if (!fm) continue;
     if (fm.last_verified !== undefined && fm.review_every !== undefined && fm.status !== "deprecated") {
-      const sla = computeSla(fm.last_verified, fm.review_every, opts.now, 0);
+      const sla = computeSla(verified[i] ?? fm.last_verified, fm.review_every, opts.now, 0);
       if (sla.due) {
         const d = (reviews.docsworth ??= { pages: 0, past_due: 0 });
         d.pages++;

@@ -1,10 +1,11 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ConfigError } from "../src/core/config.js";
 import { type FetchLike, GitHubClient } from "../src/core/github.js";
 import { formatDiagnostics, lintRepo, lintTeams, withDiagnostics } from "../src/core/lint.js";
 import { loadRepo } from "../src/core/repo.js";
@@ -327,6 +328,22 @@ describe("lint: R4 duplicate ids and structure", () => {
     expect(() => lint({}, { config: `format: 1\nknowledge_root: ${JSON.stringify(root)}\ngithub:\n  org: acme\n` })).toThrow(
       "invalid .knowledge/config.yaml: knowledge_root: the knowledge root can't be in git's own directory (.git) or Docsworth's (.knowledge)",
     );
+  });
+
+  it.each([
+    ["format: [\n", "Flow sequence in block collection must be sufficiently indented and end with a ] at line 2, column 1"],
+    ["format: 1\nformat: 1\n", "Map keys must be unique at line 2, column 1"],
+    ["\tformat: 1\n", "Tabs are not allowed as indentation at line 1, column 1"],
+  ])("says where a config that isn't valid YAML goes wrong, as any invalid config, not as a crash: %j", (config, why) => {
+    const message = `invalid .knowledge/config.yaml: isn't valid YAML: ${why}`;
+    expect(() => lint({}, { config })).toThrow(message);
+    expect(() => lint({}, { config })).toThrow(ConfigError);
+    const root = mkdtempSync(join(tmpdir(), "docsworth-yaml-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    mkdirSync(join(root, ".knowledge"));
+    writeFileSync(join(root, ".knowledge", "config.yaml"), config);
+    const r = spawnSync("npx", ["tsx", "src/cli.ts", "lint", root], { encoding: "utf8" });
+    expect({ code: r.status, out: r.stdout, err: r.stderr }).toEqual({ code: 2, out: "", err: `docsworth: ${message}\n` });
   });
 
   it("reads a knowledge root whose own name starts with a dot", () => {

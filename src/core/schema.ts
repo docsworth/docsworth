@@ -83,10 +83,10 @@ export const MAX_SOURCES = 20;
 const SOURCE_KEYS = new Set(["repo", "path", "commit"]);
 /** GitHub's owner (letters, digits, `-`, and `_` on Enterprise) and repository name. */
 export const SOURCE_REPO_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,38}\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/;
-const COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+export const COMMIT_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const PATH_BAD = /[\\\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 
-const validPath = (p: unknown): p is string =>
+export const validPath = (p: unknown): p is string =>
   typeof p === "string" && p.length >= 1 && p.length <= 1024 && !PATH_BAD.test(p) && p.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
 
 /**

@@ -1,6 +1,7 @@
 import type { ComponentChildren, TargetedMouseEvent } from "preact";
 import { useState } from "preact/hooks";
 import { nextTheme, savedTheme, saveTheme, type ThemeChoice } from "../theme.js";
+import { appPath } from "../base.js";
 import { DocsworthError } from "../client.js";
 import type { PageSummary, SlaState, StaleEntry, Tally } from "../types.js";
 
@@ -18,7 +19,7 @@ export function Link(props: { href: string; navigate: Navigate; children: Compon
     props.navigate(props.href);
   };
   return (
-    <a href={props.href} class={props.class} onClick={onClick} aria-current={props.current === true ? "page" : props.current || undefined}>
+    <a href={appPath(props.href)} class={props.class} onClick={onClick} aria-current={props.current === true ? "page" : props.current || undefined}>
       {props.children}
     </a>
   );
@@ -164,6 +165,7 @@ export function ErrorNotice({ error }: { error: unknown }) {
   );
 }
 
+const THEME_WORD: Record<ThemeChoice, string> = { system: "System", light: "Light", dark: "Dark" };
 const THEME_LABEL: Record<ThemeChoice, string> = { system: "System theme", light: "Light theme", dark: "Dark theme" };
 
 /** Cycles the colour theme: the system's, light, dark. */
@@ -181,7 +183,8 @@ export function ThemeToggle() {
         setChoice(next);
       }}
     >
-      {THEME_LABEL[choice]}
+      {THEME_WORD[choice]}
+      <span class="dw-wide"> theme</span>
     </button>
   );
 }

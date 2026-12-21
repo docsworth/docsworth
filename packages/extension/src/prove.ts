@@ -1,11 +1,13 @@
 import { DocsworthError } from "@docsworth/ui";
-import { TOKEN_RE } from "./settings.js";
+import { SERVE_TOKEN_RE, serverOrigin } from "@docsworth/ui/link";
 import type { TokenStore } from "./token-store.js";
 
-// Before the extension sends its token anywhere, the server must prove it holds the same
-// token, for the address the extension is talking to: an HMAC, keyed with the token, over
-// a fresh nonce and 127.0.0.1:<port>. A program that took the port while serve was stopped,
-// or one relaying to a serve on another port, can't, and gets nothing.
+// Before the extension sends its token to Docsworth on this computer, the server must prove it
+// holds the same token, for the address the extension is talking to: an HMAC, keyed with the
+// token, over a fresh nonce and 127.0.0.1:<port>. A program that took the port while serve was
+// stopped, or one relaying to a serve on another port, can't, and gets nothing. A team's server
+// (https) proves itself by its certificate instead, and is never asked: its proof would bind
+// 127.0.0.1, which it isn't, and asking would send its address a token's proof for nothing.
 
 export type ProofResult = "ok" | "unreachable" | "unrecognised";
 
@@ -25,6 +27,7 @@ export async function verifyProof(token: string, port: string, nonce: string, pr
 
 /** Asks the server at `origin` to prove it holds `token`. */
 export async function prove(origin: string, token: string, fetchImpl: typeof fetch, timeoutMs = PROOF_TIMEOUT_MS): Promise<ProofResult> {
+  if (serverOrigin(origin) !== origin) return "unrecognised"; // only Docsworth on this computer proves
   const nonce = b64url(crypto.getRandomValues(new Uint8Array(32)));
   const signal = AbortSignal.timeout(timeoutMs);
   let res: Response;
@@ -51,7 +54,7 @@ export const notRunning = () => new DocsworthError("unreachable", "Docsworth isn
 export function provingToken(origin: string, token: () => Promise<string | null>, fetchImpl: typeof fetch): () => Promise<string> {
   return async () => {
     const t = await token();
-    if (!t || !TOKEN_RE.test(t)) throw unrecognised(origin);
+    if (!t || !SERVE_TOKEN_RE.test(t)) throw unrecognised(origin);
     const r = await prove(origin, t, fetchImpl);
     if (r === "unreachable") throw notRunning();
     if (r !== "ok") throw unrecognised(origin);

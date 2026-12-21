@@ -5,16 +5,18 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, InvalidArgumentError } from "commander";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { adoptRepo } from "./core/adopt.js";
+import { AdoptError, adoptRepo, repoPaths } from "./core/adopt.js";
 import { actorOf, createAuditLog, type AuditLog, stateDir } from "./core/audit-log.js";
 import { type Config, CONFIG_PATH, ConfigError, loadConfig } from "./core/config.js";
 import { computeCoverage, formatCoverage } from "./core/coverage.js";
 import { parseDate } from "./core/duration.js";
 import { adoptionLines, formatFreshness, freshness } from "./core/freshness.js";
 import { GitHubClient } from "./core/github.js";
-import { IdentityProvider, resolveToken } from "./core/identity.js";
-import { checkGithubOrg, githubApiFor, githubRemote, initRepo, missingOrgMessage } from "./core/init.js";
-import { localOnlyRepo } from "./core/git.js";
+import { checkTokenAccount, IdentityError, IdentityProvider, type ResolvedToken, resolveTokenFrom } from "./core/identity.js";
+import { checkGithubOrg, githubApiFor, githubRemote, initRepo, LOCAL_ORG, localTeamLines, missingOrgMessage } from "./core/init.js";
+import { LocalFileError, localIdentity } from "./core/local-identity.js";
+import { inWorkTree, localOnlyRepo } from "./core/git.js";
+import { folderWrite, settled, snapshotIfKept, unlock } from "./core/store.js";
 import { formatDiagnostics, lintRepo, lintTeams, teamsApi, withDiagnostics } from "./core/lint.js";
 import { auditTransport } from "./core/mcp/audit-transport.js";
 import { createMcpServer } from "./core/mcp/server.js";
@@ -22,18 +24,29 @@ import { policySummary } from "./core/policy.js";
 import { loadRepo } from "./core/repo.js";
 import { EXTENSION_ID } from "./core/serve/auth.js";
 import { pairingAsk, sanitizeLabel } from "./core/serve/dialog.js";
-import { maybeOpen } from "./core/serve/open-browser.js";
+import { maybeOpen, openInBrowser } from "./core/serve/open-browser.js";
+import { RebuildingIdentity } from "./core/serve/rebuilding-identity.js";
+import { ManagedRepo, type Stoppable } from "./core/serve/repo-host.js";
 import { DEFAULT_PORT, startServer } from "./core/serve/server.js";
+import { SessionTable } from "./core/serve/sessions.js";
 import { loadToken } from "./core/serve/token.js";
+import { ServiceClient, waitForServer } from "./core/service/client.js";
+import * as service from "./core/service/commands.js";
+import { managerFor } from "./core/service/manager.js";
+import { serviceStateDir } from "./core/service/paths.js";
+import { readRegistry } from "./core/service/registry.js";
+import { PeopleStore } from "./core/team/people.js";
+import { type TeamRepoParts, teamRepo, teamServer } from "./core/team/serve.js";
+import { findOnPath, serviceEnv } from "./core/service/unit.js";
 import { memoryDirFor, offerNotes, readMemoryNotes } from "./core/memory-notes.js";
 import { KnowledgeService } from "./core/service.js";
 import { sessionContextAt } from "./core/session-context.js";
 import { changedSourceLines, checkSources, type PageSourceReport, pinLine, pinResolver, sourcesClient, staleSourceEntries, uncheckedLines } from "./core/sources.js";
 import { listDrafts, listStale, withSourceStates } from "./core/stale.js";
-import { printable, printableJson } from "./core/printable.js";
-import { type PinPlan, sourcesOf, verifyPages } from "./core/verify-pages.js";
+import { logToStderr, printable, printableJson } from "./core/printable.js";
+import { type PinPlan, sourcesOf, VerifyError, verifyPages } from "./core/verify-pages.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/version.js";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 // Pro loads lazily through `pro()` below; the CLI knows it only by core's contract.
 import { isUserError } from "./core/errors.js";
@@ -55,7 +68,11 @@ export function now(): Date {
   return asOf ? parseDate(asOf)! : new Date();
 }
 
-const repoAt = (dir: string | undefined) => loadRepo(resolve(dir ?? "."));
+// Records are judged by the same clock as everything else: one dated after `--as-of` doesn't count.
+const repoAt = (dir: string | undefined) => {
+  const root = resolve(dir ?? ".");
+  return loadRepo(root, loadConfig(root), { now: now() });
+};
 
 /**
  * The change happened but its outcome isn't in a required log: say so, and exit 3 (done,
@@ -213,22 +230,29 @@ program
   .option("--org <org>", "GitHub org owning the teams (default: from the origin remote)")
   .option("--team <team>", "team that owns the knowledge root to start with", "docs")
   .option("--repo <owner/name>", "GitHub repo; enables GitHub ACLs and PR tools (default: from the origin remote)")
-  .option("--local", "do not set github.repo even if a GitHub remote exists")
+  .option("--local", "do not set github.repo even if a GitHub remote exists; with no remote and no --org, the org is the label `local`")
   .option("--knowledge-root <dir>", "the folder of pages, such as an existing docs/ (default: knowledge)")
   .option("--ci", "also add .github/workflows/knowledge.yml")
   .action(async (dir: string, opts: { org?: string; team: string; repo?: string; local?: boolean; knowledgeRoot?: string; ci?: boolean }) => {
     const root = resolve(dir);
     const remote = githubRemote(root);
-    const org = opts.org ?? remote?.owner;
+    // In local mode a folder with no remote needs no org: it gets a label, as a team is one.
+    const org = opts.org ?? remote?.owner ?? (opts.local ? LOCAL_ORG : undefined);
     if (!org) throw new ConfigError(missingOrgMessage(root));
     const repo = opts.local ? undefined : (opts.repo ?? (remote ? `${remote.owner}/${remote.name}` : undefined));
     // GitHub mode needs teams, so an organization: asked before anything is written, of the
     // GitHub that holds the repo, when init can tell which.
     const apiUrl = repo ? githubApiFor(root, { fromRemote: remote !== null }) : null;
+    const found = apiUrl ? resolveTokenFrom(process.env, root) : null;
+    // Only whose token it is: checkGithubOrg says so when GitHub can't be reached.
+    if (found && apiUrl)
+      await checkTokenAccount(found, () => new GitHubClient(found.token, { baseUrl: apiUrl, timeoutMs: 10_000 })).catch((err: unknown) => {
+        if (err instanceof IdentityError) throw err;
+      });
     const checked = !repo
       ? []
       : apiUrl
-        ? await checkGithubOrg(org, { token: resolveToken(), apiUrl })
+        ? await checkGithubOrg(org, { token: found?.token ?? null, apiUrl })
         : [`couldn't tell which GitHub holds ${org}, so init didn't ask whether it's an organization; GitHub mode needs one, since a user account has no teams (on GitHub Enterprise, set DOCSWORTH_GITHUB_API_URL)`];
     const r = initRepo(root, { org, team: opts.team, repo, ci: opts.ci, knowledgeRoot: opts.knowledgeRoot, now: now() });
     for (const f of r.created) console.log(`created  ${f}`);
@@ -236,6 +260,16 @@ program
     for (const h of [...checked, ...r.hints]) console.log(printable(`hint     ${h}`));
     const at = dir === "." ? "." : dir;
     console.log(`\nNext: ${r.firstRun && r.existingPages > 0 ? `docsworth adopt ${at}, then ` : ""}docsworth lint ${at}, then install the Claude Code plugin (see README).`);
+    // Local mode: verifying in the web app needs the page's team among the person's teams, which
+    // only their own local.yaml gives. Without it, their first edit there made a draft they
+    // couldn't verify back, with nothing saying what to write where.
+    const lines = repo ? null : localTeamLines(root, opts.team);
+    if (lines) {
+      console.log(
+        `\n${printable(`To verify its pages in the web app, you need to be on ${opts.team.toLowerCase()} here. In local mode your teams come from your own local.yaml, never from the folder: add this to ${lines.file} (if it lists repos already, add the entry to them), or verify from a terminal with \`docsworth verify\`.`)}\n`,
+      );
+      for (const line of lines.yaml.trimEnd().split("\n")) console.log(printable(line));
+    }
   });
 
 program
@@ -249,19 +283,60 @@ program
     let result = lintRepo(repo, now());
     if (repo.config.github.repo && !opts.offline) {
       const api = teamsApi(repo.config);
-      const token = "url" in api ? resolveToken() : null;
+      let found: ResolvedToken | null = null;
+      let noToken: string | undefined;
+      try {
+        found = "url" in api ? resolveTokenFrom(process.env, repo.root) : null;
+      } catch (err) {
+        if (!(err instanceof IdentityError)) throw err;
+        noToken = err.message; // a pinned account gh doesn't hold: unchecked, and why
+      }
       let github: GitHubClient | null = null;
       try {
         // A short timeout: lint shouldn't wait half a minute on a network that isn't there.
-        github = token && "url" in api ? new GitHubClient(token, { baseUrl: api.url, timeoutMs: 10_000 }) : null;
+        github = found && "url" in api ? new GitHubClient(found.token, { baseUrl: api.url, timeoutMs: 10_000 }) : null;
       } catch (err) {
         throw new ConfigError((err as Error).message); // an API URL a token may not go to
       }
-      result = withDiagnostics(result, await lintTeams(repo, github, "why" in api ? api.why : undefined));
+      // Another account's token isn't the pinned one's: unchecked, and why.
+      const client = github;
+      if (client)
+        await checkTokenAccount(found, () => client).catch((err: unknown) => {
+          github = null;
+          noToken = (err as Error).message;
+        });
+      result = withDiagnostics(result, await lintTeams(repo, github, "why" in api ? api.why : noToken));
     }
     console.log(opts.json ? printableJson(result) : formatDiagnostics(result));
     process.exitCode = result.errors > 0 ? 1 : 0;
   });
+
+/**
+ * A command's change to the folder's pages. In local mode it runs as serve's writes do: holding the
+ * folder's lock, so it never interleaves with a save, and, outside git, between snapshots of the
+ * folder's history, so edits by hand before it are recorded as outside and the change as the
+ * person's. In GitHub mode no server writes the folder, so it runs as it is.
+ */
+async function folderChange<T>(root: string, verb: "adopt" | "verify", change: () => T): Promise<T> {
+  // The command's own checks of the folder first: one it refuses is refused before anything in it
+  // is locked or snapshotted.
+  const { config } = repoPaths(root, verb === "adopt" ? AdoptError : VerifyError, verb);
+  if (config.github.repo) return change();
+  const author = (() => {
+    try {
+      return localIdentity(root).login ?? "the local person";
+    } catch (err) {
+      // A local.yaml that doesn't read names no one; the change goes ahead, as it did before.
+      if (err instanceof LocalFileError) return "the local person";
+      throw err;
+    }
+  })();
+  let out: { value: T } | undefined;
+  await folderWrite(root, config, author, async () => {
+    out = { value: change() };
+  });
+  return out!.value;
+}
 
 program
   .command("adopt")
@@ -278,8 +353,9 @@ program
   .option("--no-sources", "with --dates-from: don't name each copied page's file in `sources`")
   .option("--dry-run", "report what would change; write nothing")
   .option("--json", "machine-readable output")
-  .action((dir: string, opts: { team?: string; reviewEvery: string; datesFrom: string[]; sources: boolean; dryRun?: boolean; json?: boolean }) => {
-    const r = adoptRepo(resolve(dir), { now: now(), team: opts.team, reviewEvery: opts.reviewEvery, datesFrom: opts.datesFrom.map((repo) => resolve(repo)), sources: opts.sources, dryRun: opts.dryRun });
+  .action(async (dir: string, opts: { team?: string; reviewEvery: string; datesFrom: string[]; sources: boolean; dryRun?: boolean; json?: boolean }) => {
+    const adopt = () => adoptRepo(resolve(dir), { now: now(), team: opts.team, reviewEvery: opts.reviewEvery, datesFrom: opts.datesFrom.map((repo) => resolve(repo)), sources: opts.sources, dryRun: opts.dryRun });
+    const r = opts.dryRun ? adopt() : await folderChange(resolve(dir), "adopt", adopt);
     if (opts.json) return console.log(printableJson(r));
     // Paths, links, keys and reasons quote what pages hold: printed escaped.
     const say = (line: string) => console.log(printable(line));
@@ -302,7 +378,9 @@ program
     console.log(
       r.dryRun
         ? "Dry run: nothing written."
-        : `Nothing is committed. Review the diff, run \`docsworth lint ${dir}\`, and ${localOnlyRepo(dir) ? "commit it" : "open a pull request"}: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`,
+        : !inWorkTree(dir)
+          ? `Nothing to commit: the folder isn't in git. Run \`docsworth lint ${dir}\`: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`
+          : `Nothing is committed. Review the diff, run \`docsworth lint ${dir}\`, and ${localOnlyRepo(dir) ? "commit it" : "open a pull request"}: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`,
     );
   });
 
@@ -323,7 +401,7 @@ program
     const pins = new Map<string, PinPlan>();
     if (named.length) {
       const config = loadConfig(root);
-      const client = sourcesClient(config);
+      const client = await sourcesClient(config, process.env, root);
       // One resolver for the run: pages naming the same file share its reads and one budget.
       const resolve = "gh" in client ? pinResolver(client.gh, { knowledgeRepo: config.github.repo }) : null;
       for (const n of named) {
@@ -334,9 +412,13 @@ program
         }
       }
     }
-    const r = verifyPages(root, abs, { now: now(), dryRun: opts.dryRun, pins });
+    const verify = () => verifyPages(root, abs, { now: now(), dryRun: opts.dryRun, pins });
+    const r = opts.dryRun ? verify() : await folderChange(root, "verify", verify);
     if (opts.json) return console.log(printableJson(r));
     for (const l of r.left) console.log(printable(`left  ${l.path}: ${l.reason}`));
+    // Local mode: a change agents weren't cited from until now, accepted here without being shown.
+    for (const a of r.accepted ?? []) console.log(printable(`accepted ${a.path}: a change made since ${a.since}, verified unseen`));
+    for (const c of r.cleaned ?? []) console.log(printable(`removed ${c}'s leftover verified copy`));
     for (const m of r.sources?.moved ?? []) console.log(printable(pinLine(m)));
     for (const l of r.sources?.left ?? []) console.log(printable(`left pin ${l.repo}/${l.path} (${l.page}): ${l.reason}`));
     // Once the pin moves, stale no longer reports the change: say it once more where it can't be missed.
@@ -350,10 +432,22 @@ program
     console.log(`\n${r.dryRun ? "Would verify" : "Verified"} ${r.verified.length} page${r.verified.length === 1 ? "" : "s"} (${r.unchanged.length} already verified today, ${r.left.length} left).`);
     if (r.dryRun) return console.log("Dry run: nothing written.");
     console.log(
-      localOnlyRepo(root)
-        ? "Nothing is committed: this repository has no remote, so review the diff and commit it."
-        : "Nothing is committed: open a pull request, which the owning team reviews.",
+      !inWorkTree(root)
+        ? "Nothing to commit: the folder isn't in git, so the change is in its files now."
+        : localOnlyRepo(root)
+          ? "Nothing is committed: this repository has no remote, so review the diff and commit it."
+          : "Nothing is committed: open a pull request, which the owning team reviews.",
     );
+  });
+
+program
+  .command("unlock")
+  .description("remove the lock a Docsworth write left in a folder when its process stopped part-way (local mode)")
+  .argument("[dir]", "knowledge repo root", ".")
+  .option("--force", "also remove a lock held from another computer, or one that can't be read")
+  .addHelpText("after", "\nA write holds .knowledge/write.lock while it changes the folder. A process killed mid-write leaves it, and writes then refuse until it's removed. Check the folder's pages first: the write may have stopped part-way. unlock refuses a lock whose process is still running.")
+  .action((dir: string, opts: { force?: boolean }) => {
+    console.log(unlock(resolve(dir), { force: opts.force, dir }));
   });
 
 program
@@ -371,7 +465,7 @@ program
     const named = repo.pages.filter((p) => p.status !== "deprecated" && (!opts.ownerTeam || p.owner_team === opts.ownerTeam) && (p.sources?.length || p.sourcesProblem));
     let reports: PageSourceReport[] = [];
     if (opts.sources && named.length) {
-      const client = sourcesClient(repo.config);
+      const client = await sourcesClient(repo.config, process.env, repo.root);
       if ("why" in client) console.error(`docsworth: ${named.length} ${named.length === 1 ? "page names" : "pages name"} sources; not checked: ${client.why}`);
       else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
     }
@@ -425,7 +519,7 @@ program
     const named = drafts.map((d) => byPath.get(d.path)!).filter((p) => p.sources?.length || p.sourcesProblem);
     let reports: PageSourceReport[] | null = null;
     if (opts.sources && named.length) {
-      const client = sourcesClient(repo.config);
+      const client = await sourcesClient(repo.config, process.env, repo.root);
       if ("why" in client) console.error(`docsworth: ${named.length} ${named.length === 1 ? "draft names" : "drafts name"} sources; not checked: ${client.why}`);
       else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
     }
@@ -492,17 +586,21 @@ program
   .command("mcp")
   .description("serve the knowledge repo to agents over MCP (stdio)")
   .argument("[dir]", "knowledge repo root (default: DOCSWORTH_KNOWLEDGE_DIR, else the current directory)")
+  .addHelpText("after", "\nIn local mode (no github.repo), you are the local person: your name and teams come from $XDG_CONFIG_HOME/docsworth/local.yaml (else ~/.config/docsworth/local.yaml), never from the folder. Writes change the folder at once, and a canonical page a write changes becomes a draft until someone on its team verifies it. Agents can't verify there: a person does, in the web app or with `docsworth verify`.")
   .action(async (dir: string | undefined) => {
     // The plugin launcher passes the repo in the environment: on Windows its command line
     // goes through cmd.exe, which would split a path at a space.
     const root = resolve(dir ?? (process.env.DOCSWORTH_KNOWLEDGE_DIR || "."));
     const config = loadConfig(root);
-    const identity = IdentityProvider.fromEnv(config);
+    const identity = IdentityProvider.fromEnv(config, process.env, {}, root);
     // Fail closed: in GitHub mode, prove the caller's identity before serving anything.
     const who = await identity.fresh();
     const audit = await openAuditLog(root, config);
     // A required audit log that can't record the start refuses to serve at all.
     await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy) } });
+    // What changed outside Docsworth since the last session, as a version of the folder's hidden
+    // history, if it keeps one (local mode outside git). It never holds up the start.
+    void snapshotIfKept(root, config);
     // From here on, stdin's end, SIGINT and SIGTERM, in any order, share one stop, which
     // records server_stop once. The MCP SDK's client ends stdin, waits 2 s, then sends
     // SIGTERM (and SIGKILL 2 s later), and a client may signal without ending stdin at all.
@@ -511,6 +609,8 @@ program
       (stopping ??= (async () => {
         // The fs watcher keeps the event loop alive; closing it lets the process end.
         service.close();
+        // A history snapshot still running finishes first: its git would outlive the process.
+        await settled(root);
         // The same details as server_start, for the config in force at the end. A stop that a
         // required log can't take is said on stderr, and the process exits 1, however it was
         // stopped, rather than lose it silently.
@@ -593,6 +693,7 @@ program
 program
   .command("serve")
   .description("serve the knowledge repo to the Docsworth web app and browser extension (MCP over HTTP, on 127.0.0.1 only)")
+  .addHelpText("after", "\nIn local mode (no github.repo), you are the local person: your name and teams come from $XDG_CONFIG_HOME/docsworth/local.yaml (else ~/.config/docsworth/local.yaml), never from the folder. Writes change the folder at once, and a canonical page a write changes becomes a draft until someone on its team verifies it.")
   .argument("[dir]", "knowledge repo root (default: DOCSWORTH_KNOWLEDGE_DIR, else the current directory)")
   .option("--port <n>", "port on 127.0.0.1", (v) => {
     const n = Number(v);
@@ -615,7 +716,7 @@ program
       console.log(loadToken(tokenDir, { rotate: opts.rotateToken }));
       return;
     }
-    const identity = IdentityProvider.fromEnv(config);
+    const identity = IdentityProvider.fromEnv(config, process.env, {}, root);
     // Fail closed, as `mcp` does: in GitHub mode, prove the identity before listening.
     const who = await identity.fresh();
     const audit = await openAuditLog(root, config);
@@ -638,9 +739,9 @@ program
       proCommands: await proForServe(),
       // The extension pairs through a native dialog, on macOS; elsewhere it pastes the link.
       pairing: { ask: pairingAsk(process.platform), label: sanitizeLabel(config.github.repo ?? config.github.org) },
-      log: (msg) => process.stderr.write(`docsworth: ${msg}\n`),
+      log: logToStderr,
     }).catch((err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") throw new ConfigError(`port ${opts.port} is in use; pick another with --port`);
+      if (err.code === "EADDRINUSE") throw new ConfigError(`port ${opts.port} is in use (by the Docsworth service, if it's installed: \`docsworth open\` opens it); pick another with --port`);
       throw err;
     });
     // The URL carries the token in its fragment, which the browser never sends to a server.
@@ -664,8 +765,233 @@ program
       hasApp: webRoot !== null,
       env: process.env,
       link: () => serving.connectLink(),
-      log: (msg) => process.stderr.write(`docsworth: ${msg}\n`),
+      log: logToStderr,
     });
+  });
+
+/** The built web app, next to the built CLI (dist/web); from source there is none. */
+function webRootHere(): string | null {
+  const web = join(dirname(fileURLToPath(import.meta.url)), "web");
+  return existsSync(join(web, "index.html")) ? web : null;
+}
+
+const portOption = (v: string) => {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) throw new InvalidArgumentError("expected a port number");
+  return n;
+};
+
+/** Each line the service logs, with the time: launchd's log file has none of its own. */
+const serviceLog = (msg: string) => process.stderr.write(`${new Date().toISOString()} docsworth: ${printable(msg)}\n`);
+
+/**
+ * Starts one of the service's repos as `serve <dir>` starts its one: config, identity proven
+ * (fail closed), its sessions, server_start recorded. Identity is built from the service's
+ * environment without a token or the pin variable (serviceEnv), and built again if GitHub
+ * later rejects its token. In team mode that identity is the server's account, which also
+ * proves it can read the org's teams; each person's sessions answer by their own identity.
+ */
+async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommands: readonly string[], team = false): Promise<Stoppable> {
+  try {
+    const config = loadConfig(root);
+    const build = () => IdentityProvider.fromEnv(config, env, {}, root); // root: its own pin (git config docsworth.githubUser)
+    // Team mode: a token gh gives later must still be the server's own account's.
+    const identity = new RebuildingIdentity(build(), build, undefined, { sameAccount: team });
+    const who = await identity.fresh();
+    const audit = await openAuditLog(root, config);
+    const detail = () => ({ config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" });
+    let sessions: SessionTable | undefined;
+    const parts: TeamRepoParts | null = team
+      ? teamRepo({
+          config,
+          server: identity,
+          who,
+          stateDir: stateDir(root),
+          loaded: () => {
+            const l = sessions!.loader.current();
+            return [l.repo, l.mirror];
+          },
+        })
+      : null;
+    sessions = new SessionTable({
+      root,
+      identity,
+      who,
+      audit,
+      includeQueries: config.audit_log.include_queries,
+      now,
+      proCommands,
+      log: serviceLog,
+      ...(parts ? { personIdentity: parts.personIdentity, teamWrites: parts.teamWrites, pin: parts.pin } : {}),
+    });
+    try {
+      await parts?.prove();
+    } catch (err) {
+      await sessions.close();
+      throw err;
+    }
+    await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: detail() });
+    return {
+      sessions,
+      who,
+      audit,
+      ...(parts ? { team: parts.team } : {}),
+      async stop() {
+        await sessions.close();
+        await audit?.emit({ kind: "server_stop", actor: actorOf(who), detail: detail() }).catch((err: unknown) => serviceLog(`couldn't record server_stop for ${root}: ${(err as Error).message}`));
+        await audit?.flush();
+      },
+    };
+  } catch (err) {
+    throw service.startHint(err, root, process.platform);
+  }
+}
+
+/** This command's node, by the path on PATH when that's the same file (Homebrew's stays put across upgrades). */
+function ownNode(): string {
+  const onPath = findOnPath("node", process.env.PATH);
+  try {
+    if (onPath && realpathSync(onPath) === realpathSync(process.execPath)) return onPath;
+  } catch {
+    /* fall through */
+  }
+  return process.execPath;
+}
+
+function serviceDeps(): service.ServiceDeps {
+  const env = process.env;
+  const cli = realpathSync(fileURLToPath(import.meta.url));
+  return {
+    env,
+    platform: process.platform,
+    manager: () => managerFor(process.platform, env),
+    self: { node: ownNode(), cli, built: cli.endsWith(".js") },
+    token: (rotate) => loadToken(serviceStateDir(env), { rotate }),
+    client: (port, token) => new ServiceClient(port, token),
+    teamClient: (port, token, team) => new ServiceClient(port, token, 5000, { team }),
+    wait: (port, token) => waitForServer(port, token, 30_000),
+    open: (link) => openInBrowser(link).done,
+    canOpen: process.platform === "darwin" && !env.SSH_CONNECTION && !env.SSH_TTY && env.BROWSER !== "none",
+    cwd: process.cwd(),
+    out: (line) => console.log(`docsworth: ${line}`),
+  };
+}
+
+const serviceCmd = program
+  .command("service")
+  .description("the login service: one server for every registered knowledge repo, started at login (launchd on macOS, systemd on Linux)");
+
+serviceCmd
+  .command("install")
+  .description("register these repos, install the service and start it; run again to apply a change")
+  .argument("[dirs...]", "knowledge repos to register (they're kept in the registry)")
+  .option("--port <n>", "port on 127.0.0.1 (kept in the registry; default 4747)", portOption)
+  .option("--rotate-token", "replace the service's access token (tabs and the extension connect again)")
+  .option("--no-open", "don't open the web app afterwards")
+  .action(async (dirs: string[], opts: { port?: number; rotateToken?: boolean; open: boolean }) => {
+    const d = serviceDeps();
+    const open = opts.open && d.canOpen && process.stdout.isTTY === true && !process.env.CI;
+    process.exitCode = await service.install(d, dirs, { port: opts.port, rotateToken: opts.rotateToken, open });
+  });
+
+serviceCmd
+  .command("add")
+  .description("register a knowledge repo, and restart the service if it's installed")
+  .argument("<dir>", "the knowledge repo")
+  .option("--name <name>", "its name in the app and in URLs (default: the directory's name)")
+  .action(async (dir: string, opts: { name?: string }) => {
+    process.exitCode = await service.add(serviceDeps(), dir, opts.name);
+  });
+
+serviceCmd
+  .command("remove")
+  .description("stop serving a repo (the repo itself is untouched), and restart the service if it's installed")
+  .argument("<name-or-dir>", "its name, or its directory")
+  .action(async (which: string) => {
+    process.exitCode = await service.remove(serviceDeps(), which);
+  });
+
+serviceCmd
+  .command("status")
+  .description("whether the service is installed and running, and each repo's state (exit 1 when something needs attention)")
+  .action(async () => {
+    process.exitCode = await service.status(serviceDeps());
+  });
+
+serviceCmd
+  .command("invite")
+  .description("team mode: a link that connects one person's browser to this server once, as them, with what GitHub gives them")
+  .argument("<login>", "their GitHub login")
+  .option("--expires <duration>", "how long the link works: 30m, 24h or 7d at most (default: the registry's team.invite_hours, else 24h)")
+  .action(async (login: string, opts: { expires?: string }) => {
+    process.exitCode = await service.invite(serviceDeps(), login, opts);
+  });
+
+serviceCmd
+  .command("people")
+  .description("team mode: who is connected or invited, the repos GitHub gives them, and each client's token id")
+  .action(async () => {
+    process.exitCode = await service.people(serviceDeps());
+  });
+
+serviceCmd
+  .command("revoke")
+  .description("team mode: end a person's access (by login: every client, and their invite) or one client's (by token id, with what it connected)")
+  .argument("<login-or-token-id>", "a GitHub login, or a token id from `docsworth service people`")
+  .action(async (target: string) => {
+    process.exitCode = await service.revoke(serviceDeps(), target);
+  });
+
+serviceCmd
+  .command("uninstall")
+  .description("stop the service and remove it from login (the registry and token are kept)")
+  .action(async () => {
+    process.exitCode = await service.uninstall(serviceDeps());
+  });
+
+serviceCmd
+  .command("run")
+  .description("run the service in the foreground: what launchd or systemd runs, and how to see why it fails")
+  .option("--port <n>", "port on 127.0.0.1, instead of the registry's", portOption)
+  .action(async (opts: { port?: number }) => {
+    const reg = readRegistry();
+    if (!reg.repos.length) throw new ConfigError("no repos are registered: `docsworth service add <dir>`");
+    const token = loadToken(serviceStateDir());
+    const env = serviceEnv(process.env);
+    const proCommands = await proForServe();
+    const team = reg.team;
+    const hosts = reg.repos.map((r) => new ManagedRepo(r.name, { log: serviceLog, start: () => startServiceRepo(r.path, env, proCommands, Boolean(team)) }));
+    const port = opts.port ?? reg.port;
+    // Team mode: people connect by invite, each with a personal token; there's no one to ask Allow.
+    const people = team ? new PeopleStore(serviceStateDir(), { idleDays: team.tokenIdleDays }) : null;
+    const serving = await startServer({
+      repos: hosts,
+      port,
+      token,
+      extensions: new Set(),
+      webRoot: webRootHere(),
+      log: serviceLog,
+      ...(team && people ? { team: teamServer({ config: team, people, hosts }) } : { pairing: { ask: pairingAsk(process.platform) } }),
+    }).catch(
+      (err: NodeJS.ErrnoException) => {
+        if (err.code === "EADDRINUSE") throw new ConfigError(`port ${port} is in use: another docsworth serve, or another program; \`docsworth service status\` says more`);
+        throw err;
+      },
+    );
+    serviceLog(`serving ${hosts.length} repo${hosts.length === 1 ? "" : "s"} at http://127.0.0.1:${serving.port}/${team ? `, for people at ${team.origin}` : ""}`);
+    // One stop for SIGINT and SIGTERM both: a second signal waits for the first to record
+    // each repo's server_stop, rather than exit under it.
+    let stopping: Promise<void> | undefined;
+    const stop = () => (stopping ??= serving.close().then(() => process.exit(0)));
+    for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => void stop());
+  });
+
+program
+  .command("open")
+  .description("open the web app in your browser, already connected to the login service")
+  .argument("[repo]", "a registered repo's name or directory (default: the one you're in, else the list of repos)")
+  .action(async (repo: string | undefined) => {
+    process.exitCode = await service.open(serviceDeps(), repo);
   });
 
 function configHash(root: string): string {
@@ -740,7 +1066,8 @@ program
   .argument("[dir]", "knowledge repo root", ".")
   .option("--members", "list each team's members through GitHub (your token decides what you see)")
   .option("--format <md|csv>", "markdown report, or CSV of pages (or people, with --members)", "md")
-  .action(async (dir: string, opts: { members?: boolean; format: string }) => (await proCommands("access-review")).accessReview(ctx, dir, opts));
+  .option("--server-account <login>", "team mode: also check the account a team server opens PRs as (push, read:org, and whether it can bypass code-owner review)")
+  .action(async (dir: string, opts: { members?: boolean; format: string; serverAccount?: string }) => (await proCommands("access-review")).accessReview(ctx, dir, opts));
 
 program
   .command("usage-report")

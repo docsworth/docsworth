@@ -247,6 +247,19 @@ describe("EditPage, the page's details", () => {
     expect(details().textContent).toContain("next due 2027-01-13");
   });
 
+  it("offers Canonical only on a page that is canonical: on GitHub as in a folder, only Verify makes a page canonical", () => {
+    const options = () => [...field("status").querySelectorAll("option")].map((o) => o.value);
+    open({ page: { ...PAGE, status: "draft" } });
+    expect(options()).toEqual(["draft", "deprecated"]);
+    expect(details().textContent).toContain("To make it canonical, someone on platform verifies it: Verify is under the page's notice that it's a draft.");
+    open({ page: { ...PAGE, status: "deprecated" } });
+    expect(options()).toEqual(["draft", "deprecated"]);
+    expect(details().textContent).toContain("To make it canonical again, make it a draft, then someone on platform verifies it.");
+    open({ page: WITH_DESCRIPTION });
+    expect(options()).toEqual(["canonical", "draft", "deprecated"]);
+    expect(details().textContent).not.toContain("To make it canonical");
+  });
+
   it("sends a field change alone, as frontmatter with only that field", async () => {
     const calls = open({ page: WITH_DESCRIPTION });
     choose("status", "deprecated");

@@ -1,9 +1,11 @@
 import { diffLines } from "diff";
+import type { ComponentChildren } from "preact";
 import type { HistoryChange, HistoryFields, HistorySide } from "../types.js";
 
-// One history entry's change, for the web app's page view: its own chunk, loaded the first time
-// someone opens one. The sides come redacted from the server (ui_history); this diffs them line
-// by line and shows them as text, never HTML.
+// One history entry's change, or the change waiting on a page in local mode, for the web app's page
+// view: its own chunk, loaded the first time someone opens one. The sides come redacted from the
+// server (ui_history, ui_page's `verified`); this diffs them line by line and shows them as text,
+// never HTML.
 
 type Shown = Extract<HistorySide, { body: string }>;
 const shown = (s: HistorySide): s is Shown => "body" in s;
@@ -69,19 +71,45 @@ function sideNote(s: HistorySide, which: "before" | "after"): string | null {
   return null;
 }
 
-export function ChangeView({ change, sha, date, author, onClose }: { change: HistoryChange; sha: string; date?: string; author?: string; onClose: () => void }) {
+/**
+ * A change's two sides. A history entry's is headed by its commit (`sha`); a waiting change's by
+ * `title`. `sourcesChanged`: a source's pin moved, which the sides' counts alone can't show.
+ */
+export function ChangeView({
+  change,
+  sha,
+  title,
+  date,
+  author,
+  sourcesChanged,
+  onClose,
+}: {
+  change: Pick<HistoryChange, "before" | "after">;
+  sha?: string;
+  title?: ComponentChildren;
+  date?: string;
+  author?: string;
+  sourcesChanged?: boolean;
+  onClose: () => void;
+}) {
   // A side missing from the answer reads as not shown.
   const before: HistorySide = change.before ?? { withheld: true };
   const after: HistorySide = change.after ?? { withheld: true };
   const notes = [sideNote(before, "before"), sideNote(after, "after")].filter((n): n is string => n !== null);
   const fields = shown(before) && shown(after) ? (Object.keys(FIELD_LABEL) as (keyof HistoryFields)[]).filter((k) => fieldText(before.fields[k]) !== fieldText(after.fields[k])) : [];
+  // A pin replaced one for one leaves the count as it was: said, without naming the sources.
+  const pinsMoved = Boolean(sourcesChanged) && shown(before) && shown(after) && !fields.includes("sources");
   const titleChanged = shown(before) && shown(after) && before.title !== after.title;
   const lines = diffBody(shown(before) ? before.body : "", shown(after) ? after.body : "");
   return (
     <section class="dw-change" aria-label="Change">
       <header>
         <h2>
-          Change <code>{sha.slice(0, 7)}</code>
+          {title ?? (
+            <>
+              Change <code>{(sha ?? "").slice(0, 7)}</code>
+            </>
+          )}
         </h2>
         <span class="dw-muted">{[date, author].filter(Boolean).join(" · ")}</span>
         <button type="button" class="secondary dw-small" onClick={onClose}>
@@ -93,7 +121,7 @@ export function ChangeView({ change, sha, date, author, onClose }: { change: His
           {n}
         </p>
       ))}
-      {(titleChanged || fields.length > 0) && (
+      {(titleChanged || fields.length > 0 || pinsMoved) && (
         <dl class="dw-change-fields">
           {titleChanged && (
             <div>
@@ -111,6 +139,12 @@ export function ChangeView({ change, sha, date, author, onClose }: { change: His
               </dd>
             </div>
           ))}
+          {pinsMoved && (
+            <div>
+              <dt>{FIELD_LABEL.sources}</dt>
+              <dd>sources changed</dd>
+            </div>
+          )}
         </dl>
       )}
       {(shown(before) || shown(after)) && (

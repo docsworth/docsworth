@@ -1,13 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { stringify } from "yaml";
 import { CODEOWNERS_LOCATIONS } from "./codeowners.js";
 import { CONFIG_PATH, ConfigSchema, loadConfig } from "./config.js";
 import { countPages, siteIn } from "./docs-site.js";
 import { formatDate, utcToday } from "./duration.js";
 import { UserError } from "./errors.js";
 import type { FetchLike } from "./github.js";
+import { LocalFileError, localFilePath, localIdentity } from "./local-identity.js";
 import { GITHUB_API, insecureUrl, isGithubApi, urlForError } from "./url.js";
 import { ownedPackage, PUBLISHED_PACKAGE } from "./version.js";
 
@@ -95,7 +97,29 @@ function githubUrl(url: string, sshConfig: string | undefined): { owner: string;
  */
 export function missingOrgMessage(root: string): string {
   const url = originUrl(root)?.replace(/^([a-z][\w+.-]*:\/\/)[^@/]*@/i, "$1");
-  return `${url ? `the origin remote (${url}) isn't a GitHub repo, or an SSH alias for one, that init can read` : "no GitHub remote found"}; pass --org <org>, and --repo <owner/name> for GitHub mode`;
+  return `${url ? `the origin remote (${url}) isn't a GitHub repo, or an SSH alias for one, that init can read` : "no GitHub remote found"}; pass --org <org>, and --repo <owner/name> for GitHub mode, or --local, where a team is a label Docsworth keeps itself`;
+}
+
+/**
+ * The org local mode names when neither --org nor a GitHub remote gives one. In local mode the
+ * org is a label, as a team is: CODEOWNERS says `@local/<team>`, and nothing on GitHub is asked.
+ */
+export const LOCAL_ORG = "local";
+
+/**
+ * In local mode, the lines for the person's own local.yaml that put them on `team` for the folder
+ * at `root`, and that file's path; null when it already does. The web app's verify needs the
+ * owning team among the person's teams, and they come from that file only, never the folder's.
+ */
+export function localTeamLines(root: string, team: string, env: NodeJS.ProcessEnv = process.env): { file: string; yaml: string } | null {
+  const slug = team.toLowerCase();
+  try {
+    if (localIdentity(root, env).teams.has(slug)) return null;
+  } catch (err) {
+    // A file that doesn't read: serve names it and its line; the lines still say what to add.
+    if (!(err instanceof LocalFileError)) throw err;
+  }
+  return { file: localFilePath(env), yaml: stringify({ repos: [{ path: realpathSync(root), teams: [slug] }] }) };
 }
 
 const LOCAL_INSTEAD = "Rerun with --local, where a team is a label Docsworth keeps itself, or --org and --repo for a repo an organization owns";
@@ -200,7 +224,7 @@ function page(fm: Record<string, string>, body: string): string {
 }
 
 /** `.knowledge/.gitignore`: local state that must never be committed. */
-export const LOCAL_STATE_GITIGNORE = "# Written by Docsworth at runtime; never commit these.\nusage.jsonl\nmirror/\ncache/\naudit/\n";
+export const LOCAL_STATE_GITIGNORE = "# Written by Docsworth at runtime; never commit these.\nusage.jsonl\nmirror/\ncache/\naudit/\ngit/\ngit.tmp-*/\nwrite.lock*\n";
 
 const WORKFLOW = ".github/workflows/knowledge.yml";
 
@@ -290,7 +314,7 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
           "",
           "## Keeping pages citable",
           "- A page is citable while `status: canonical` and today is on or before `last_verified + review_every`.",
-          "- To re-verify, ask Claude Code to `verify` the page (owners only), or edit `last_verified` in a PR.",
+          "- To re-verify, ask Claude Code to `verify` the page (owners only): it records the verification on the `docsworth/verifications` branch, with no PR. Or edit `last_verified` in a PR.",
           "- `docsworth stale .` lists overdue and unowned pages.",
           "",
         ].join("\n"),

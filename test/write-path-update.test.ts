@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { type FetchLike, GitHubClient } from "../src/core/github.js";
 import type { KnowledgeService } from "../src/core/service.js";
 import { FAKE_REPO_ID, type FakeGitHub } from "./fake-github.js";
-import { page } from "./helpers.js";
+import { asPr, page } from "./helpers.js";
 import { png } from "./image-fixtures.js";
 import { DEPLOY, writePathFixture } from "./write-path-fixture.js";
 
@@ -30,18 +30,18 @@ const tainted = (s: KnowledgeService) => [...(s as unknown as { tainted: Set<str
 
 /** alice's own PR on the page, opened by propose_edit. */
 async function alicesPr(service = fixture.service("alice")) {
-  const r = await service.proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "for at least 30 minutes", new: "for at least 45 minutes" }], reason: "Soak longer." });
+  const r = asPr(await service.proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "for at least 30 minutes", new: "for at least 45 minutes" }], reason: "Soak longer." }));
   gh.createdBranches.clear(); // a later session: the branch is only the PR's now
-  return r;
+  return asPr(r);
 }
 
 describe("pr_number adds one commit to the caller's own PR (R12)", () => {
   it("applies the change to the PR's version, as one more commit, and opens nothing", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     const head = gh.heads.get(opened.branch)!;
     // `old` is text only the PR's version has: the change is applied there, not to main's.
-    const r = await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, edits: [{ old: "for at least 45 minutes", new: "for at least 60 minutes" }], reason: "Even longer." });
+    const r = asPr(await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, edits: [{ old: "for at least 45 minutes", new: "for at least 60 minutes" }], reason: "Even longer." }));
     expect(r).toEqual({ pr_url: opened.pr_url, pr_number: opened.pr_number, branch: opened.branch, updated: true });
     expect(gh.pulls).toHaveLength(1);
     expect(gh.file(DEPLOY, opened.branch)).toContain("for at least 60 minutes");
@@ -51,7 +51,7 @@ describe("pr_number adds one commit to the caller's own PR (R12)", () => {
 
   it("adds an attachment to it, linked from the PR's version", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     await fixture.service("alice").proposeEdit({
       id: "rb-deploy-prod",
       pr_number: opened.pr_number,
@@ -68,28 +68,28 @@ describe("pr_number adds one commit to the caller's own PR (R12)", () => {
   it.each([
     ["no such PR", async () => 99],
     ["a closed PR", async () => {
-      const r = await alicesPr();
+      const r = asPr(await alicesPr());
       gh.closePull(r.pr_number);
       return r.pr_number;
     }],
     ["another person's PR on the page", async () => (await alicesPr(fixture.service("bob"))).pr_number],
     ["alice's PR on another page", async () => {
-      const r = await fixture.service("alice").proposeEdit({ id: "rb-rollback-deploy", append: "x", reason: "r" });
+      const r = asPr(await fixture.service("alice").proposeEdit({ id: "rb-rollback-deploy", append: "x", reason: "r" }));
       gh.createdBranches.clear();
       return r.pr_number;
     }],
     ["a PR that also changes another page", async () => {
-      const r = await alicesPr();
+      const r = asPr(await alicesPr());
       gh.push(r.branch, "knowledge/runbooks/hotfix-branch.md", "changed\n");
       return r.pr_number;
     }],
     ["a PR that adds a page under the .assets directory", async () => {
-      const r = await alicesPr();
+      const r = asPr(await alicesPr());
       gh.push(r.branch, "knowledge/runbooks/deploy-production.assets/private.md", page({ id: "hidden-nested", owner_team: "security", acl: "security" }));
       return r.pr_number;
     }],
     ["a PR whose head restricted the page", async () => {
-      const r = await alicesPr();
+      const r = asPr(await alicesPr());
       gh.push(r.branch, DEPLOY, gh.file(DEPLOY, r.branch)!.replace("owner_team: platform", "owner_team: platform\nacl: security"));
       return r.pr_number;
     }],
@@ -139,7 +139,7 @@ describe("pr_number adds one commit to the caller's own PR (R12)", () => {
     setup();
     const shots = (from: number, n: number) => Array.from({ length: n }, (_, i) => ({ name: `s${from + i}.png`, data: png().toString("base64") }));
     const links = (from: number, n: number) => Array.from({ length: n }, (_, i) => `![s](deploy-production.assets/s${from + i}.png)`).join(" ");
-    const opened = await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", append: links(0, 10), attachments: shots(0, 10), reason: "r" });
+    const opened = asPr(await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", append: links(0, 10), attachments: shots(0, 10), reason: "r" }));
     gh.createdBranches.clear();
     const before = gh.heads.get(opened.branch);
     await expect(
@@ -170,7 +170,7 @@ describe("a PR GitHub hasn't caught up with its branch yet", () => {
   };
   it("is waited for, then updated on its branch's head", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "First.", reason: "r" });
     gh.pullLag.set(opened.pr_number, 2);
     const s = instant(fixture.service("alice"));
@@ -181,7 +181,7 @@ describe("a PR GitHub hasn't caught up with its branch yet", () => {
 
   it("says so when it stays behind, writing nothing", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "First.", reason: "r" });
     gh.pullLag.set(opened.pr_number, 100);
     const before = gh.heads.get(opened.branch);
@@ -193,7 +193,7 @@ describe("a PR GitHub hasn't caught up with its branch yet", () => {
 
   it("refuses a PR closed while it waited, with the one not-found, writing nothing", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "First.", reason: "r" });
     gh.pullLag.set(opened.pr_number, 1);
     const before = gh.heads.get(opened.branch);
@@ -204,7 +204,7 @@ describe("a PR GitHub hasn't caught up with its branch yet", () => {
 
   it("answers another person's lagging PR with the one not-found, not that it's updating", async () => {
     setup();
-    const opened = await alicesPr(fixture.service("bob"));
+    const opened = asPr(await alicesPr(fixture.service("bob")));
     gh.pullLag.set(opened.pr_number, 100);
     await expect(instant(fixture.service("alice")).proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "x", reason: "r" })).rejects.toThrow(NOT_YOURS(opened.pr_number));
   });
@@ -213,7 +213,7 @@ describe("a PR GitHub hasn't caught up with its branch yet", () => {
 describe("one head, read and written (R13, R16)", () => {
   it("refuses when the head moves while the commit is built, and leaves it", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     let pushed = false;
     const pushing: FetchLike = (url, init) => {
       if (!pushed && init?.method === "POST" && url.endsWith("/git/blobs")) {
@@ -232,7 +232,7 @@ describe("one head, read and written (R13, R16)", () => {
 
   it("refuses an append on a head whose last_verified another push changed: the PR may not change it", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     gh.push(opened.branch, DEPLOY, gh.file(DEPLOY, opened.branch)!.replace(/last_verified: \S+/, "last_verified: 2026-11-01"));
     await expect(fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "x", reason: "r" })).rejects.toThrow(
       refusal("propose_edit may not change `last_verified`; owners bump it with the verify tool"),
@@ -241,7 +241,7 @@ describe("one head, read and written (R13, R16)", () => {
 
   it("refuses when main's page isn't the checkout's", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     gh.push("main", DEPLOY, gh.file(DEPLOY)!.replace("owner_team: platform", "owner_team: sre"));
     await expect(fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "x", reason: "r" })).rejects.toThrow(
       refusal("`rb-deploy-prod` on main no longer matches the server's checkout; update the checkout, then try again", "unavailable"),
@@ -250,16 +250,16 @@ describe("one head, read and written (R13, R16)", () => {
 
   it("a move applied whose answer was lost is confirmed by reading the ref again", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     gh.faults.push({ method: "PATCH", path: /git\/refs/, when: "after", status: 0 });
-    const r = await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "Kept.", reason: "r" });
+    const r = asPr(await fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "Kept.", reason: "r" }));
     expect(r).toMatchObject({ updated: true });
     expect(gh.file(DEPLOY, opened.branch)).toContain("Kept.");
   });
 
   it("one that can't be confirmed says so", async () => {
     setup();
-    const opened = await alicesPr();
+    const opened = asPr(await alicesPr());
     gh.faults.push({ method: "PATCH", path: /git\/refs/, when: "late", status: 0 });
     await expect(fixture.service("alice").proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "Maybe.", reason: "r" })).rejects.toThrow(
       refusal(`PR #${opened.pr_number} may or may not have the change; check it before trying again`, "unavailable"),

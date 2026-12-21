@@ -7,7 +7,7 @@ import { IdentityProvider } from "../src/core/identity.js";
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService, RepoLoader } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, fixedIdentity, NOW } from "./helpers.js";
+import { acmeOnGitHub, asPr, fixedIdentity, NOW } from "./helpers.js";
 
 // A title is free text in a page the caller can see, so a hidden page it names reads
 // `[restricted page]`, as the same text in the body does: in every answer that shows it,
@@ -154,7 +154,7 @@ describe("a title that names a page the caller can't see", () => {
 
   it("reads `[restricted page]` in `check_pr`, on the default branch and in a PR's new page", async () => {
     const s = service("alice");
-    const pr = await s.proposeEdit({ id: "rb-titled", edits: [{ old: "# Titled", new: "# Titled again" }], reason: "r" });
+    const pr = asPr(await s.proposeEdit({ id: "rb-titled", edits: [{ old: "# Titled", new: "# Titled again" }], reason: "r" }));
     const checked = await s.checkPr({ pr_number: pr.pr_number });
     expect(checked.pages).toMatchObject([{ id: "rb-titled", title: R, on_default: true }]);
     // A page only the PR's head has: its title as that page's text.

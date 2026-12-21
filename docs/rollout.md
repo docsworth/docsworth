@@ -48,7 +48,9 @@ Server-managed settings from the claude.ai admin console carry the same keys.
 ## 3. Give engineers a token with the right scopes
 
 The server uses each engineer's own GitHub identity: `GITHUB_TOKEN`, then `GH_TOKEN`,
-then `gh auth token`. On GitHub Enterprise Server, also set `DOCSWORTH_GITHUB_API_URL` to
+then `gh auth token`. An engineer whose `gh` holds a second account (a personal one, say)
+should pin the work account in the knowledge repo, `git config docsworth.githubUser <login>`,
+so switching `gh` elsewhere doesn't change who Docsworth acts as. On GitHub Enterprise Server, also set `DOCSWORTH_GITHUB_API_URL` to
 the config's `github.api_url`, in the managed settings' `env` or each engineer's shell.
 Docsworth sends a token only there or to github.com's API: the config may come from a
 branch under review, so it can't choose where a token goes, and a config that names
@@ -57,6 +59,8 @@ another API without the variable stops the server.
 - **Read-only use:** `repo` (or fine-grained *contents: read*) on the knowledge repo,
   plus `read:org` so team ACLs work.
 - **For `propose_edit` and `verify`:** also *contents: write* and *pull requests: write*.
+  Verifying a canonical page needs only *contents: write*: it writes a record on the
+  `docsworth/verifications` branch, and opens no PR.
 - **For `check_pr`:** *pull requests: read*, beside the *contents: read* above (`repo`
   covers both). Without the first, it says which permission is missing. Without the
   second, it reports every PR as not found.

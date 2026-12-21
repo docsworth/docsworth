@@ -2,6 +2,9 @@
 // initialize once, then tools/call, with the session id and the bearer token on every
 // request. The server answers in JSON (enableJsonResponse), so no event stream is read.
 
+import { REPO_NAME } from "./base.js";
+import { isPersonalToken, parseInvite } from "./link.js";
+
 export const PROTOCOL_VERSION = "2025-06-18";
 
 /** A refusal or failure, with the server's structured code (not_found, forbidden, …). */
@@ -23,6 +26,8 @@ export interface ClientOptions {
    * then the request isn't sent at all.
    */
   token: string | (() => Promise<string>);
+  /** The repo's MCP path: `/mcp` (the default) on a server of one repo, `/r/<name>/mcp` on the service. */
+  path?: string;
   /** Who this client is, for the audit log ("docsworth-web", "docsworth-extension"). */
   name?: string;
   fetch?: typeof fetch;
@@ -35,9 +40,35 @@ export interface ClientOptions {
   onSession?: (id: string) => void;
   /** Called when the session ends after it answered: the host forgets it and reloads. */
   onSessionLost?: () => void;
+  /**
+   * Called when the server refuses the token (a 401) on any request, not only the first: a
+   * person revoked while their tab is open finds out at their next click, from the host's
+   * screen for a refused token, rather than as an error inside a view.
+   */
+  onUnauthorized?: () => void;
+}
+
+/** A repo the server serves, as `/repos` says: its name, its state, and who it reads as or why it can't. */
+export interface RepoInfo {
+  name: string;
+  state: "starting" | "ready" | "unavailable";
+  mode?: "github" | "local";
+  login?: string | null;
+  reason?: string;
+  /** Team mode: what GitHub lets the person do in the repo. */
+  access?: "read" | "write";
+}
+
+/** Team mode: who a person's token is (`GET /me`), and each repo they can access. */
+export interface Me {
+  login: string;
+  repos: { name: string; access: "read" | "write" }[];
 }
 
 type ToolResult = { isError?: boolean; structuredContent?: Record<string, any>; content?: { type: string; text?: string }[] };
+
+/** A person's token the server refused: revoked, or unused too long. Only a new invite helps. */
+const PERSON_REFUSED = "the server no longer takes this browser's token: ask its admin for a new invite";
 
 const sessionExpired = () =>
   new DocsworthError("session_expired", "This tab's session with docsworth serve ended (it was idle for 30 minutes, the server restarted, or it was idle longest when the server needed room for another tab). Reload the page to start a new one.");
@@ -45,11 +76,19 @@ const sessionExpired = () =>
 export class DocsworthClient {
   private session: string | null = null;
   private starting: Promise<void> | null = null;
-  private nextId = 0;
+  /**
+   * Request ids start at a random point, not 0: another client may be using this session (the
+   * page before a reload, a remount with the same token, a duplicated tab), and the server
+   * refuses an id still in flight in it. Starts drawn from 2^48 practically never come within a
+   * page's requests of each other, and stay far below Number.MAX_SAFE_INTEGER.
+   */
+  private nextId = Math.floor(Math.random() * 2 ** 48);
   /** A call was answered in this session, so the page may show what it said. */
   private served = false;
   /** That session ended: nothing more runs until the page reloads. */
   private lost = false;
+  /** The token sent last is a person's (team mode), so a refusal is said in a team's words. */
+  private personal = false;
 
   /**
    * The session a call has been answered in, or null before one has. The edit and capture screens
@@ -71,25 +110,95 @@ export class DocsworthClient {
     const fetchImpl = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
     // Resolved for every request, outside the catch below: a resolver's own error (the
     // server didn't prove it holds the token) must reach the caller as itself.
-    const token = typeof this.opts.token === "string" ? this.opts.token : await this.opts.token();
+    const token = await this.token();
     const headers: Record<string, string> = {
       authorization: `Bearer ${token}`,
       accept: "application/json, text/event-stream",
       ...(body ? { "content-type": "application/json" } : {}),
       ...(session ? { "mcp-session-id": session, "mcp-protocol-version": PROTOCOL_VERSION } : {}),
     };
-    const url = new URL("/mcp", this.opts.url);
+    const url = new URL(this.opts.path ?? "/mcp", this.opts.url);
     // The browser's own words for a server that isn't there ("Failed to fetch") tell a person
     // nothing: say which server didn't answer. The next call tries again.
-    return fetchImpl(url, { method, headers, body: body ? JSON.stringify(body) : undefined }).catch(() => {
-      throw new DocsworthError("unreachable", `No docsworth serve answered at ${url.origin}. Is it running, on that port?`);
-    });
+    return fetchImpl(url, { method, headers, body: body ? JSON.stringify(body) : undefined })
+      .catch(() => {
+        throw new DocsworthError("unreachable", `No docsworth serve answered at ${url.origin}. Is it running, on that port?`);
+      })
+      .then((res) => this.answered(res));
   }
 
-  private static async failure(res: Response): Promise<DocsworthError> {
+  /** The token for a request, noting whose it is. */
+  private async token(): Promise<string> {
+    const token = typeof this.opts.token === "string" ? this.opts.token : await this.opts.token();
+    this.personal = isPersonalToken(token);
+    return token;
+  }
+
+  /** Every answer passes here: a refused token tells the host. */
+  private answered(res: Response): Response {
+    if (res.status === 401) this.opts.onUnauthorized?.();
+    return res;
+  }
+
+  private async failure(res: Response): Promise<DocsworthError> {
     const body = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
-    if (res.status === 401) return new DocsworthError("unauthorized", "the server didn't accept this link's token; open the URL `docsworth serve` printed");
+    if (res.status === 401) return new DocsworthError("unauthorized", this.personal ? PERSON_REFUSED : "the server didn't accept this link's token; open the URL `docsworth serve` printed");
     return new DocsworthError(body?.error?.code ?? `http_${res.status}`, body?.error?.message ?? `the server answered ${res.status}`);
+  }
+
+  /**
+   * The repos this server serves (`GET /repos`, with the same token), or null from a server
+   * that doesn't list them (one older than the login service).
+   */
+  async repos(): Promise<RepoInfo[] | null> {
+    const fetchImpl = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
+    const token = await this.token();
+    const res = await fetchImpl(new URL("/repos", this.opts.url), { headers: { authorization: `Bearer ${token}` } })
+      .catch(() => {
+        throw new DocsworthError("unreachable", `No docsworth serve answered at ${new URL(this.opts.url).origin}. Is it running, on that port?`);
+      })
+      .then((r) => this.answered(r));
+    if (res.status === 404) return null;
+    if (!res.ok) throw await this.failure(res);
+    const body = (await res.json().catch(() => null)) as { repos?: unknown } | null;
+    // Names go into URLs: only names the server could have given are kept.
+    return Array.isArray(body?.repos) ? (body.repos as RepoInfo[]).filter((r) => typeof r?.name === "string" && REPO_NAME.test(r.name) && typeof r.state === "string") : null;
+  }
+
+  /** A team server's route for the token's person (`/me`, `/me/invite`): its JSON answer. */
+  private async person(path: string, method: "GET" | "POST"): Promise<Record<string, unknown>> {
+    const fetchImpl = this.opts.fetch ?? globalThis.fetch.bind(globalThis);
+    const token = await this.token();
+    const url = new URL(path, this.opts.url);
+    const res = await fetchImpl(url, { method, headers: { authorization: `Bearer ${token}` } })
+      .catch(() => {
+        throw new DocsworthError("unreachable", `No Docsworth answered at ${url.origin}.`);
+      })
+      .then((r) => this.answered(r));
+    if (res.status === 401) throw new DocsworthError("unauthorized", PERSON_REFUSED);
+    if (!res.ok) throw await this.failure(res);
+    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== "object") throw new DocsworthError("garbled", "the server's answer wasn't JSON");
+    return body;
+  }
+
+  /** Team mode: who this token is, and the repos they can access. */
+  async me(): Promise<Me> {
+    const body = await this.person("/me", "GET");
+    if (typeof body.login !== "string") throw new DocsworthError("garbled", "the server didn't say who this is");
+    const repos = Array.isArray(body.repos) ? (body.repos as Me["repos"]).filter((r) => typeof r?.name === "string" && REPO_NAME.test(r.name) && (r.access === "read" || r.access === "write")) : [];
+    return { login: body.login, repos };
+  }
+
+  /**
+   * Team mode: a single-use invite for this person, to connect another browser or the extension
+   * (`POST /me/invite`). Only a link to this same server is taken.
+   */
+  async selfInvite(): Promise<{ link: string; expires: string }> {
+    const body = await this.person("/me/invite", "POST");
+    const link = typeof body.link === "string" ? parseInvite(body.link) : null;
+    if (!link || link.origin !== new URL(this.opts.url).origin || typeof body.expires !== "string") throw new DocsworthError("garbled", "the server's invite isn't a link to itself");
+    return { link: `${link.origin}/#i=${link.code}`, expires: body.expires };
   }
 
   /** Opens the session; concurrent callers share one initialize. */
@@ -99,16 +208,16 @@ export class DocsworthClient {
         jsonrpc: "2.0",
         id: ++this.nextId,
         method: "initialize",
-        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.7.0" } },
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.8.0" } },
       });
-      if (!res.ok) throw await DocsworthClient.failure(res);
+      if (!res.ok) throw await this.failure(res);
       const session = res.headers.get("mcp-session-id");
       if (!session) throw new DocsworthError("invalid", "the server opened no session");
       // The session is kept only once acknowledged: one that wasn't is closed, never reused,
       // or the next initialize would carry it and be refused.
       const ack = await this.send("POST", { jsonrpc: "2.0", method: "notifications/initialized" }, session);
       if (!ack.ok) {
-        const err = await DocsworthClient.failure(ack);
+        const err = await this.failure(ack);
         await this.send("DELETE", undefined, session).catch(() => undefined);
         throw err;
       }
@@ -157,7 +266,7 @@ export class DocsworthClient {
       this.end();
       throw sessionExpired();
     }
-    if (!res.ok) throw await DocsworthClient.failure(res);
+    if (!res.ok) throw await this.failure(res);
     const msg = (await res.json()) as { result?: ToolResult; error?: { code: number; message: string } };
     if (used !== this.session) {
       this.end();

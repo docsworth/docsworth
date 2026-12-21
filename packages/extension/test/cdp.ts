@@ -59,8 +59,13 @@ export class Chrome {
     return this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
-  static launch(path: string): Chrome {
-    const profile = mkdtempSync(join(tmpdir(), "docsworth-ext-e2e-"));
+  /**
+   * A Chrome on a profile of its own: a new one, or `opts.profile`, one an earlier launch made
+   * and kept (`close({ keepProfile: true })`), to see what survives a restart.
+   */
+  static launch(path: string, opts: { profile?: string; args?: readonly string[] } = {}): Chrome {
+    if (opts.profile !== undefined) ownProfile(opts.profile); // only a profile this harness made
+    const profile = opts.profile ?? mkdtempSync(join(tmpdir(), "docsworth-ext-e2e-"));
     const args = [
       `--user-data-dir=${profile}`,
       "--remote-debugging-pipe",
@@ -75,6 +80,7 @@ export class Chrome {
       "--password-store=basic",
       // CI's Linux runners can't give Chrome its sandbox.
       ...(process.platform === "linux" && process.env.CI ? ["--no-sandbox"] : []),
+      ...(opts.args ?? []),
       "about:blank",
     ];
     const proc = spawn(path, args, { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] });
@@ -116,8 +122,11 @@ export class Chrome {
     return (await this.send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
   }
 
-  /** Stops Chrome, then removes the profile it made: that exact directory, under the temp dir. */
-  async close(): Promise<void> {
+  /**
+   * Stops Chrome, then removes the profile it made: that exact directory, under the temp dir.
+   * `keepProfile` leaves it, for a launch on it again; that launch's close removes it.
+   */
+  async close(opts: { keepProfile?: boolean } = {}): Promise<void> {
     if (this.running) {
       const exited = new Promise<void>((r) => this.proc.once("exit", () => r()));
       // Asked over the protocol, Chrome stops its helper processes before it exits. After a
@@ -133,11 +142,17 @@ export class Chrome {
         await exited;
       }
     }
-    const base = realpathSync(tmpdir()) + sep;
-    const at = realpathSync(this.profile);
-    if (!at.startsWith(join(base, "docsworth-ext-e2e-"))) throw new Error(`refusing to remove ${at}: not a profile this test made`);
-    rmSync(at, { recursive: true, force: true });
+    if (opts.keepProfile) return;
+    rmSync(ownProfile(this.profile), { recursive: true, force: true });
   }
+}
+
+/** The real path of a profile this harness made, under the temp dir; anything else is refused. */
+function ownProfile(profile: string): string {
+  const base = realpathSync(tmpdir()) + sep;
+  const at = realpathSync(profile);
+  if (!at.startsWith(join(base, "docsworth-ext-e2e-"))) throw new Error(`refusing to use ${at}: not a profile this test made`);
+  return at;
 }
 
 /** Polls `check` until it returns something other than undefined, or fails after `ms`. */

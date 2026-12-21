@@ -9,12 +9,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LOCAL_IDENTITY } from "../../../src/core/identity.js";
 import { DOCSWORTH_EXTENSION_ID } from "../../../src/core/serve/auth.js";
 import type { Ask, DialogResult } from "../../../src/core/serve/dialog.js";
-import { CODE_ALPHABET } from "../../../src/core/serve/pairing.js";
 import { type Serving, startServer } from "../../../src/core/serve/server.js";
 import { copyAcme, fixedIdentity, NOW } from "../../../test/helpers.js";
-import { CODE, type ConnectView, Connector, MESSAGES } from "../src/connect.js";
+import { type ConnectView, Connector, MESSAGES } from "../src/connect.js";
+import type { FromBrowser } from "../src/from-browser.js";
 import { prove, provingStoredToken, provingToken, verifyProof } from "../src/prove.js";
-import { PAIRED, PAIRING_PREFIX } from "../src/settings.js";
+import { PAIRED, PAIRING_PREFIX, saveSettings } from "../src/settings.js";
 import { memoryTokenStore } from "../src/token-store.js";
 import { FakeArea } from "./fake-chrome.js";
 
@@ -55,11 +55,11 @@ afterEach(async () => {
 });
 
 function fakeDialog() {
-  const shown: { answer: (r: DialogResult) => void }[] = [];
-  const ask: Ask = () => {
+  const shown: { script: string; answer: (r: DialogResult) => void }[] = [];
+  const ask: Ask = (script) => {
     let answer!: (r: DialogResult) => void;
     const done = new Promise<DialogResult>((r) => (answer = r));
-    shown.push({ answer });
+    shown.push({ script, answer });
     return { done, kill: () => undefined };
   };
   return { ask, shown };
@@ -218,11 +218,17 @@ class WatchedArea extends FakeArea {
   };
 }
 
-function connector(server: string, opts: { fetch?: typeof fetch; session?: WatchedArea; tokens?: ReturnType<typeof memoryTokenStore>; now?: () => number } = {}) {
+function connector(
+  server: string,
+  opts: { fetch?: typeof fetch; session?: WatchedArea; tokens?: ReturnType<typeof memoryTokenStore>; now?: () => number; fromBrowser?: (signal: AbortSignal) => Promise<FromBrowser> } = {},
+) {
   const session = opts.session ?? new WatchedArea();
   const tokens = opts.tokens ?? memoryTokenStore();
   const views: ConnectView[] = [];
-  const c = new Connector({ server, fetch: opts.fetch ?? extFetch(), session, tokens, watch: session.watch, sleep: () => new Promise((r) => setTimeout(r, 5)), now: opts.now }, (v) => views.push(v));
+  const c = new Connector(
+    { server, fetch: opts.fetch ?? extFetch(), session, tokens, watch: session.watch, sleep: () => new Promise((r) => setTimeout(r, 5)), now: opts.now, fromBrowser: opts.fromBrowser },
+    (v) => views.push(v),
+  );
   cleanups.push(() => c.stop());
   return { c, views, session, tokens, last: () => views.at(-1) };
 }
@@ -234,28 +240,22 @@ const until = async (check: () => boolean, ms = 3000) => {
     await new Promise((r) => setTimeout(r, 5));
   }
 };
-const allow = (code: string): DialogResult => ({ exitCode: 0, stdout: `Allow\nfalse\n${code}\n`, stderr: "" });
+const ALLOW: DialogResult = { exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" };
 const NOT_NOW: DialogResult = { exitCode: 1, stdout: "", stderr: "0:312: execution error: User canceled. (-128)\n" };
 
 describe("connecting, against a real serve", () => {
-  it("shows the code, and stores the token once the person types it into the dialog", async () => {
+  it("waits, and stores the token once the person clicks Allow in the dialog, which names the extension", async () => {
     const dialog = fakeDialog();
     const s = await realServe(T1, 0, dialog.ask);
     const k = connector(`http://127.0.0.1:${s.port}`);
     await k.c.connect();
-    const waiting = k.last();
-    expect(waiting).toMatchObject({ kind: "waiting", port: String(s.port) });
-    const code = (waiting as { code: string }).code;
-    expect(code).toMatch(CODE);
-    dialog.shown[0]!.answer(allow(code));
+    expect(k.last()).toEqual({ kind: "waiting", port: String(s.port) });
+    expect(dialog.shown[0]!.script).toContain("The Docsworth browser extension asks to connect to");
+    dialog.shown[0]!.answer(ALLOW);
     await until(() => k.last()?.kind === "connected");
     expect(k.tokens.value).toBe(T1);
     expect(pairings(k.session)).toEqual([]);
     expect(typeof k.session.data.get(PAIRED)).toBe("number");
-  });
-
-  it("the extension's alphabet is serve's", () => {
-    expect(CODE.source).toBe(`^[${CODE_ALPHABET}]{4}$`);
   });
 
   it("a rotated serve fails the proof and sees no token; pairing replaces the kept token", async () => {
@@ -266,7 +266,7 @@ describe("connecting, against a real serve", () => {
     expect(await prove(origin, (await tokens.get())!, extFetch())).toBe("unrecognised");
     const k = connector(origin, { tokens });
     await k.c.connect();
-    dialog.shown[0]!.answer(allow((k.last() as { code: string }).code));
+    dialog.shown[0]!.answer(ALLOW);
     await until(() => k.last()?.kind === "connected");
     expect(tokens.value).toBe(T2);
   });
@@ -301,7 +301,7 @@ describe("connecting, against a real serve", () => {
     await a.c.connect();
     await until(() => b.last()?.kind === "waiting");
     expect(b.last()).toEqual(a.last());
-    dialog.shown[0]!.answer(allow((a.last() as { code: string }).code));
+    dialog.shown[0]!.answer(ALLOW);
     await until(() => a.last()?.kind === "connected" && b.last()?.kind === "connected");
     expect(tokens.value).toBe(T1);
     expect(pairings(session)).toEqual([]);
@@ -342,7 +342,6 @@ describe("connecting, one case at a time", () => {
 
   for (const [state, message, advanced] of [
     ["declined", MESSAGES.notNow, false],
-    ["mismatch", MESSAGES.mismatch, false],
     ["expired", MESSAGES.timedOut, false],
     ["failed", MESSAGES.cannotShow, true],
   ] as const)
@@ -370,17 +369,32 @@ describe("connecting, one case at a time", () => {
     expect(MESSAGES.paused(540)).toBe("Connecting is paused for 9 minutes after several tries. You can still paste the link under Advanced.");
   });
 
-  it("refuses a code or a token that isn't the right shape", async () => {
-    for (const code of ["K7Q0", "k7q4", "K7Q", "<b>X", "K7Q4K"]) {
-      const s = scripted({ "/pair": () => ({ status: 201, body: { request: REQ, code, expires_in: 120 } }) });
+  it("ignores whatever code serve sends, or none, and shows none of it; refuses a request id or a token that isn't the right shape", async () => {
+    for (const code of ["K7Q4", "K7Q0", "<b>X", undefined]) {
+      const s = scripted({ "/pair": () => ({ status: 201, body: { request: REQ, code, expires_in: 120 } }), "/pair/status": () => ({ status: 200, body: { state: "pending" } }) });
       const k = connector(SERVER, { fetch: s.fetch });
       await k.c.connect();
-      expect(k.last()).toEqual({ kind: "error", message: MESSAGES.garbled });
+      expect(k.last()).toEqual({ kind: "waiting", port: "4747" });
+      expect(JSON.stringify(k.views)).not.toContain(String(code));
+      await k.c.cancel();
     }
+    const badId = scripted({ "/pair": () => ({ status: 201, body: { request: "short", code: "K7Q4", expires_in: 120 } }) });
+    const bad = connector(SERVER, { fetch: badId.fetch });
+    await bad.c.connect();
+    expect(bad.last()).toEqual({ kind: "error", message: MESSAGES.garbled });
     const s = scripted({ "/pair": () => created, "/pair/status": () => ({ status: 200, body: { state: "approved", token: "short" } }) });
     const k = connector(SERVER, { fetch: s.fetch });
     await k.c.connect();
     await until(() => k.last()?.kind === "error");
+    expect(k.last()).toEqual({ kind: "error", message: MESSAGES.garbled });
+    expect(k.tokens.value).toBeNull();
+  });
+
+  it("keeps only a serve token from pairing: a person's (a team server's) is garbled there", async () => {
+    const s = scripted({ "/pair": () => created, "/pair/status": () => ({ status: 200, body: { state: "approved", token: `dwp_${"i".repeat(12)}_${"s".repeat(43)}` } }) });
+    const k = connector(SERVER, { fetch: s.fetch });
+    await k.c.connect();
+    await until(() => k.last()?.kind === "error" || k.last()?.kind === "connected"); // either way it ends: then which
     expect(k.last()).toEqual({ kind: "error", message: MESSAGES.garbled });
     expect(k.tokens.value).toBeNull();
   });
@@ -462,8 +476,8 @@ describe("connecting, one case at a time", () => {
     replaced();
     await new Promise((r) => setTimeout(r, 60));
     expect(pairings(session)).toEqual([NEW]);
-    expect(a.last()).toEqual({ kind: "waiting", code: "BBBB", port: "4747" });
-    expect(b.last()).toEqual({ kind: "waiting", code: "BBBB", port: "4747" });
+    expect(a.last()).toEqual({ kind: "waiting", port: "4747" });
+    expect(b.last()).toEqual({ kind: "waiting", port: "4747" });
   });
 
   it("an old request serve forgot (it restarted) doesn't overwrite the new one Connect again made", async () => {
@@ -484,13 +498,13 @@ describe("connecting, one case at a time", () => {
     await until(() => s.calls.some((c) => c.path === "/pair/status" && c.body.request === OLD));
     await new Promise((r) => setTimeout(r, 50)); // OLD's loop has its 404, and waits up to 5 s in gone()
     await k.c.connect(); // Connect again
-    expect(k.views).toContainEqual({ kind: "waiting", code: "BBBB", port: "4747" });
+    expect(k.views).toContainEqual({ kind: "waiting", port: "4747" });
     await until(() => k.last()?.kind === "connected");
     expect(k.views).not.toContainEqual({ kind: "error", message: MESSAGES.interrupted });
     expect(k.tokens.value).toBe("c".repeat(43));
   });
 
-  it("forgets a request past its time, rather than showing a code for a dialog long gone", async () => {
+  it("forgets a request past its time, rather than waiting on a dialog long gone (a record an earlier build kept, with its code)", async () => {
     const t = 1_000_000;
     const session = new WatchedArea();
     await session.set({ [`${PAIRING_PREFIX}${REQ}`]: { server: SERVER, request: REQ, code: "K7Q4", expires: t - 1 } });
@@ -502,7 +516,7 @@ describe("connecting, one case at a time", () => {
 
   it("shows how the request ended on both pages, whichever saw it first", async () => {
     for (const [state, view] of [
-      ["mismatch", { kind: "error", message: MESSAGES.mismatch }],
+      ["declined", { kind: "error", message: MESSAGES.notNow }],
       ["failed", { kind: "error", message: MESSAGES.cannotShow, advanced: true }],
     ] as const) {
       let ended = false;
@@ -545,7 +559,7 @@ describe("connecting, one case at a time", () => {
     expect(JSON.stringify(k.views)).not.toContain("evil.example");
   });
 
-  it("keeps the pending request, and shows its code again, when serve couldn't start a new one (its audit log failed)", async () => {
+  it("keeps the pending request, and waits on it again, when serve couldn't start a new one (its audit log failed)", async () => {
     let asks = 0;
     const s = scripted({
       "/pair": () => (++asks === 1 ? created : { status: 500, body: { error: { code: "audit_unavailable" } } }),
@@ -555,7 +569,7 @@ describe("connecting, one case at a time", () => {
     await k.c.connect();
     await k.c.connect();
     expect(pairings(k.session)).toEqual([REQ]);
-    expect(k.last()).toEqual({ kind: "waiting", code: "K7Q4", port: "4747" });
+    expect(k.last()).toEqual({ kind: "waiting", port: "4747" });
   });
 
   it("says it was interrupted when serve forgot the request (it restarted)", async () => {
@@ -565,4 +579,470 @@ describe("connecting, one case at a time", () => {
     await until(() => k.last()?.kind === "error", 8000);
     expect(k.last()).toEqual({ kind: "error", message: MESSAGES.interrupted });
   }, 10_000);
+});
+
+// The browser's connection first (spec R1, R5): the hand-off itself (opening the tab, what it
+// takes, the proof) is from-browser.test.ts; here it's held and released as each case needs,
+// to show what the Connector does with what it gives, and with what happened meanwhile.
+describe("connecting from the browser", () => {
+  /** A hand-off the test answers: what it gives, whenever the test says. */
+  function handoff() {
+    const asked: AbortSignal[] = [];
+    let answer!: (v: FromBrowser) => void;
+    const fn = (signal: AbortSignal) => {
+      asked.push(signal);
+      return new Promise<FromBrowser>((r) => (answer = r));
+    };
+    return { fn, asked, answer: (v: FromBrowser) => answer(v) };
+  }
+  const T1 = "c".repeat(43);
+  const T2 = "d".repeat(43);
+  const pairCalls = (s: ReturnType<typeof scripted>) => s.calls.filter((x) => x.path === "/pair");
+
+  it("connects with one click when the browser is connected: keeps its token and sets the marker, with no dialog", async () => {
+    const s = scripted({ "/pair": () => created });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    expect(k.last()).toEqual({ kind: "starting" });
+    h.answer(T1);
+    await going;
+    expect(k.tokens.value).toBe(T1);
+    expect(typeof (await k.session.get("paired")).paired).toBe("number");
+    expect(k.last()).toEqual({ kind: "connected" });
+    expect(pairCalls(s)).toEqual([]);
+  });
+
+  it("asks the browser only when the extension keeps no token: a kept one goes to the dialog, as before", async () => {
+    const s = scripted({ "/pair": () => created, "/pair/status": () => ({ status: 200, body: { state: "pending" } }) });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, tokens: memoryTokenStore(T2) });
+    void k.c.connect();
+    await until(() => h.asked.length > 0 || pairCalls(s).length > 0);
+    expect(h.asked).toEqual([]);
+    await until(() => k.last()?.kind === "waiting");
+    expect(pairCalls(s)).toHaveLength(1);
+    expect(k.last()).toEqual({ kind: "waiting", port: "4747" });
+  });
+
+  it("says Docsworth isn't running when nothing answers, and asks for no dialog", async () => {
+    const s = scripted({ "/pair": () => created });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer("unreachable");
+    await going;
+    expect(k.last()).toEqual({ kind: "error", message: MESSAGES.notRunning });
+    expect(pairCalls(s)).toEqual([]);
+  });
+
+  it("goes on to the dialog when the browser gives nothing", async () => {
+    const s = scripted({ "/pair": () => created, "/pair/status": () => ({ status: 200, body: { state: "pending" } }) });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await going;
+    expect(pairCalls(s).map((c) => c.body)).toEqual([{}]);
+    expect(k.last()).toEqual({ kind: "waiting", port: "4747" });
+  });
+
+  it("ignores a second click while the browser is asked", async () => {
+    const h = handoff();
+    const k = connector(SERVER, { fetch: scripted({}).fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    await k.c.connect();
+    expect(h.asked).toHaveLength(1);
+    h.answer(null);
+    await going;
+  });
+
+  // R5: each ending, with the hand-off then answering a token (one that didn't notice), null,
+  // or that nothing answered.
+  const name = (late: FromBrowser) => (late === null ? "null" : late === "unreachable" ? "unreachable" : "token");
+  for (const late of [T1, null, "unreachable"] as FromBrowser[]) {
+    it(`Cancel ends the wait: its signal aborts, and a late ${name(late)} keeps nothing, starts no dialog and says nothing`, async () => {
+      const s = scripted({ "/pair": () => created });
+      const h = handoff();
+      const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+      const going = k.c.connect();
+      await until(() => h.asked.length === 1);
+      await k.c.cancel();
+      expect(h.asked[0]!.aborted).toBe(true);
+      h.answer(late);
+      await going;
+      expect(k.tokens.value).toBeNull();
+      expect(pairCalls(s)).toEqual([]);
+      expect(k.last()).toEqual({ kind: "idle" });
+    });
+
+    it(`the page going ends the wait: a late ${name(late)} keeps nothing, starts no dialog and shows nothing`, async () => {
+      const s = scripted({ "/pair": () => created });
+      const h = handoff();
+      const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+      const going = k.c.connect();
+      await until(() => h.asked.length === 1);
+      k.c.stop();
+      const shown = k.views.length;
+      expect(h.asked[0]!.aborted).toBe(true);
+      h.answer(late);
+      await going;
+      expect(k.tokens.value).toBeNull();
+      expect(pairCalls(s)).toEqual([]);
+      expect(k.views).toHaveLength(shown);
+    });
+
+    if (late !== "unreachable")
+    it(`another page's Disconnect meanwhile wins: a ${name(late)} after it keeps nothing and starts no dialog`, async () => {
+      const s = scripted({ "/pair": () => created });
+      const h = handoff();
+      const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+      const going = k.c.connect();
+      await until(() => h.asked.length === 1);
+      await k.tokens.clear(); // the options page's Disconnect: the store's generation moves on
+      h.answer(late);
+      await going;
+      expect(k.tokens.value).toBeNull();
+      expect(pairCalls(s)).toEqual([]);
+      expect(k.last()).toEqual({ kind: "idle" });
+    });
+  }
+
+  for (const ending of ["Cancel", "the page going"] as const)
+    it(`${ending} while it checks, after the browser gave nothing, whether another page changed anything: no dialog`, async () => {
+      const s = scripted({ "/pair": () => created });
+      const h = handoff();
+      const tokens = memoryTokenStore();
+      const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, tokens });
+      const snapshot = tokens.snapshot;
+      let reads = 0;
+      tokens.snapshot = async () => {
+        if (++reads === 2) void (ending === "Cancel" ? k.c.cancel() : k.c.stop()); // just as it reads the store again
+        return snapshot();
+      };
+      const going = k.c.connect();
+      await until(() => h.asked.length === 1);
+      h.answer(null);
+      await going;
+      expect(reads).toBe(2);
+      expect(pairCalls(s)).toEqual([]);
+    });
+
+  it("Cancel while the dialog it replaces is being closed: the browser's token isn't kept", async () => {
+    let k!: ReturnType<typeof connector>;
+    const s = scripted({
+      "/pair": () => created,
+      "/pair/status": () => ({ status: 200, body: { state: "pending" } }),
+      "/pair/cancel": () => (void k.c.cancel(), { status: 200, body: { state: "cancelled" } }),
+    });
+    const h = handoff();
+    k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+    const first = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await first;
+    const again = k.c.connect();
+    await until(() => h.asked.length === 2);
+    const generation = k.tokens.generation;
+    h.answer(T1);
+    await again;
+    expect(k.tokens.value).toBeNull();
+    expect(k.tokens.generation).toBe(generation); // never saved, rather than saved and undone
+    expect(await k.session.get("paired")).toEqual({});
+  });
+
+  /** A gate a test opens: `wait()` resolves once `open()` is called. */
+  function gate() {
+    let open!: () => void;
+    const p = new Promise<void>((r) => (open = r));
+    return { wait: () => p, open: () => open() };
+  }
+
+  for (const ending of ["Cancel", "the page going"] as const)
+    it(`${ending} while the browser's token is being saved: the save is undone, and no marker is set`, async () => {
+      const tokens = memoryTokenStore();
+      const saved = gate();
+      const setIf = tokens.setIf;
+      tokens.setIf = async (g, t) => {
+        const r = await setIf(g, t); // committed
+        await saved.wait(); // and its answer not back yet
+        return r;
+      };
+      const h = handoff();
+      const k = connector(SERVER, { fetch: scripted({}).fetch, fromBrowser: h.fn, tokens });
+      const going = k.c.connect();
+      await until(() => h.asked.length === 1);
+      h.answer(T1);
+      await until(() => tokens.value === T1);
+      if (ending === "Cancel") await k.c.cancel();
+      else k.c.stop();
+      saved.open();
+      await going;
+      expect(tokens.value).toBeNull();
+      expect(await k.session.get("paired")).toEqual({});
+      expect(k.views).not.toContainEqual({ kind: "connected" });
+    });
+
+  for (const ending of ["Cancel", "the page going"] as const)
+    it(`${ending} while the marker is written: the save is undone, the marker moves again, and it never says Connected`, async () => {
+      const marked = gate();
+      const session = new WatchedArea();
+      const set = session.set.bind(session);
+      let markers = 0;
+      session.set = async (items) => {
+        await set(items);
+        if ("paired" in items && ++markers === 1) await marked.wait(); // written, its answer not back
+      };
+      const h = handoff();
+      const k = connector(SERVER, { fetch: scripted({}).fetch, fromBrowser: h.fn, session });
+      const going = k.c.connect();
+      await until(() => h.asked.length === 1);
+      h.answer(T1);
+      await until(() => markers === 1);
+      if (ending === "Cancel") await k.c.cancel();
+      else k.c.stop();
+      marked.open();
+      await going;
+      expect(k.tokens.value).toBeNull();
+      expect(markers).toBe(2); // pages that started over on the first start over again
+      expect(k.views).not.toContainEqual({ kind: "connected" });
+    });
+
+  it("an undone save leaves a token another page saved after it", async () => {
+    const tokens = memoryTokenStore();
+    const saved = gate();
+    const setIf = tokens.setIf;
+    tokens.setIf = async (g, t) => {
+      const r = await setIf(g, t);
+      await saved.wait();
+      return r;
+    };
+    const h = handoff();
+    const k = connector(SERVER, { fetch: scripted({}).fetch, fromBrowser: h.fn, tokens });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(T1);
+    await until(() => tokens.value === T1);
+    await k.c.cancel();
+    await tokens.set(T2); // the other page connects in between
+    saved.open();
+    await going;
+    expect(tokens.value).toBe(T2);
+  });
+
+  it("Cancel while the fallback asks serve for a dialog: the request it made is cancelled, and nothing waits on it", async () => {
+    const asked = gate();
+    const s = scripted({
+      "/pair": async () => (await asked.wait(), created),
+      "/pair/status": () => ({ status: 200, body: { state: "pending" } }),
+      "/pair/cancel": () => ({ status: 200, body: { state: "cancelled" } }),
+    });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await until(() => pairCalls(s).length === 1);
+    await k.c.cancel(); // nothing stored yet for it to cancel
+    asked.open();
+    await going;
+    expect(s.calls.filter((c) => c.path === "/pair/cancel").map((c) => c.body)).toEqual([{ request: REQ }]);
+    expect(pairings(k.session)).toEqual([]);
+    expect(k.last()).toEqual({ kind: "idle" });
+    expect(k.views).not.toContainEqual({ kind: "waiting", port: "4747" });
+  });
+
+  // The reads just before POST /pair (the kept token, then the pairing records): another page's
+  // Disconnect, or the page going, during either asks for no dialog.
+  for (const during of ["the token's read", "the records' read"] as const)
+    for (const what of ["another page's Disconnect", "the page going"] as const)
+      it(`${what} during ${during} before the fallback's dialog: none is asked for`, async () => {
+        const tokens = memoryTokenStore();
+        const session = new WatchedArea();
+        const s = scripted({ "/pair": () => created });
+        const h = handoff();
+        let k!: ReturnType<typeof connector>;
+        let answered = false;
+        const happen = async () => {
+          if (!answered) return;
+          answered = false; // once
+          if (what === "the page going") k.c.stop();
+          else await tokens.clear();
+        };
+        if (during === "the token's read") {
+          const get = tokens.get;
+          tokens.get = async () => (await happen(), get());
+        } else {
+          const getKeys = session.getKeys.bind(session);
+          session.getKeys = async () => (await happen(), getKeys());
+        }
+        k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, tokens, session });
+        const going = k.c.connect();
+        await until(() => h.asked.length === 1);
+        answered = true;
+        h.answer(null);
+        await going;
+        expect(answered).toBe(false); // it happened
+        expect(pairCalls(s)).toEqual([]);
+        expect(pairings(session)).toEqual([]);
+      });
+
+  it("Cancel while it reads the store after serve made the dialog: it stays cancelled, not waiting", async () => {
+    const tokens = memoryTokenStore();
+    const s = scripted({
+      "/pair": () => created,
+      "/pair/status": () => ({ status: 200, body: { state: "pending" } }),
+      "/pair/cancel": () => ({ status: 200, body: { state: "cancelled" } }),
+    });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, tokens });
+    const snapshot = tokens.snapshot;
+    let reads = 0;
+    let read!: () => void;
+    tokens.snapshot = async () => {
+      // The third read is the one after the 201: Cancel lands while it's out.
+      if (++reads === 3) await new Promise<void>((r) => ((read = r), void k.c.cancel().then(() => read())));
+      return snapshot();
+    };
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await going;
+    expect(reads).toBe(3);
+    expect(k.last()).toEqual({ kind: "idle" });
+    expect(k.views).not.toContainEqual({ kind: "waiting", port: "4747" });
+    expect(pairings(k.session)).toEqual([]);
+  });
+
+  it("Cancel just before the fallback asks for a dialog: none is asked for", async () => {
+    const tokens = memoryTokenStore();
+    const s = scripted({ "/pair": () => created });
+    const h = handoff();
+    let k!: ReturnType<typeof connector>;
+    const get = tokens.get;
+    tokens.get = async () => (void k.c.cancel(), get()); // the read just before POST /pair
+    k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, tokens });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await going;
+    expect(pairCalls(s)).toEqual([]);
+  });
+
+  it("the page going while the fallback asks for a dialog leaves that dialog to the other page, as before", async () => {
+    const asked = gate();
+    const s = scripted({ "/pair": async () => (await asked.wait(), created), "/pair/cancel": () => ({ status: 200, body: {} }) });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await until(() => pairCalls(s).length === 1);
+    k.c.stop();
+    asked.open();
+    await going;
+    expect(pairings(k.session)).toEqual([REQ]); // the other page follows it
+    expect(s.calls.filter((c) => c.path === "/pair/cancel")).toEqual([]);
+  });
+
+  it("another page's connection meanwhile wins: its token stays", async () => {
+    const h = handoff();
+    const k = connector(SERVER, { fetch: scripted({}).fetch, fromBrowser: h.fn });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    await k.tokens.set(T2); // the panel connected by the dialog, or a pasted link
+    h.answer(T1);
+    await going;
+    expect(k.tokens.value).toBe(T2);
+    expect(k.last()).toEqual({ kind: "idle" });
+  });
+
+  it("a Disconnect while the fall-through's POST /pair is in flight cancels the request it made, so its dialog closes", async () => {
+    const tokens = memoryTokenStore();
+    const s = scripted({
+      "/pair": async () => {
+        await tokens.clear(); // another page disconnects while serve opens the dialog
+        return created;
+      },
+      "/pair/cancel": () => ({ status: 200, body: { state: "cancelled" } }),
+    });
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, tokens });
+    const going = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await going;
+    expect(s.calls.find((c) => c.path === "/pair/cancel")?.body).toEqual({ request: REQ });
+    expect(pairings(k.session)).toEqual([]);
+    expect(k.last()).toEqual({ kind: "idle" });
+  });
+
+  it("Connect again while the dialog waits, then the browser connects: the dialog is cancelled before the marker panels reload on", async () => {
+    const order: string[] = [];
+    const s = scripted({
+      "/pair": () => created,
+      "/pair/status": () => ({ status: 200, body: { state: "pending" } }),
+      "/pair/cancel": () => (order.push("cancel"), { status: 200, body: { state: "cancelled" } }),
+    });
+    const session = new WatchedArea();
+    const set = session.set.bind(session);
+    session.set = async (items) => (Object.keys(items).includes("paired") && order.push("paired"), set(items));
+    const h = handoff();
+    const k = connector(SERVER, { fetch: s.fetch, fromBrowser: h.fn, session });
+    const first = k.c.connect();
+    await until(() => h.asked.length === 1);
+    h.answer(null);
+    await first;
+    expect(pairings(session)).toEqual([REQ]);
+    const again = k.c.connect();
+    await until(() => h.asked.length === 2);
+    h.answer(T1);
+    await again;
+    expect(order).toEqual(["cancel", "paired"]);
+    expect(pairings(session)).toEqual([]);
+    expect(k.tokens.value).toBe(T1);
+    expect(k.last()).toEqual({ kind: "connected" });
+  });
+});
+
+// Team mode's adversarial review, round 7: pairing's approval against a team join in another page
+// (the options page's own saves are local-writes.test.tsx's). The dialog's token is kept only if no
+// page saved or forgot a token after this page read the store (at its click, or as it began to
+// follow another page's dialog), and never over a team's token: a person's token is revoked only
+// where it's known, so one written over would stay live on its server with no one holding it.
+describe("pairing's approval, against a team join in another page", () => {
+  const TEAM_ORIGIN = "https://docs.example.com";
+  const PERSON = `dwp_${"i".repeat(12)}_${"s".repeat(43)}`;
+  /** Another options page joins a team's server: what its join keeps (replaceKept's save). */
+  const join = async (k: ReturnType<typeof connector>) => {
+    await saveSettings({ local: new FakeArea(), session: k.session }, k.tokens, TEAM_ORIGIN, PERSON);
+    return k.tokens.value;
+  };
+
+  for (const page of ["the page that clicked Connect", "a page following another page's dialog"] as const)
+    for (const when of ["after this page read the store", "before it, the page about to reload for it"] as const)
+      it(`keeps nothing when another page joins a team's server ${when}: ${page}`, async () => {
+        let approved = false;
+        const s = scripted({ "/pair": () => created, "/pair/status": () => ({ status: 200, body: approved ? { state: "approved", token: T1 } : { state: "pending" } }) });
+        const k = connector(SERVER, { fetch: s.fetch, tokens: memoryTokenStore(T2) }); // a kept token serve didn't recognise: Connect asks for the dialog
+        let joined: string | null = null;
+        if (when.startsWith("before")) joined = await join(k);
+        if (page === "the page that clicked Connect") await k.c.connect();
+        else {
+          // Another page's request, stored as it stores it; this page finds it as it opens.
+          await k.session.set({ [`${PAIRING_PREFIX}${REQ}`]: { server: SERVER, request: REQ, expires: Date.now() + 120_000 } });
+          await k.c.resume();
+        }
+        expect(k.last()).toEqual({ kind: "waiting", port: "4747" });
+        if (when.startsWith("after")) joined = await join(k);
+        approved = true;
+        await until(() => k.last()?.kind !== "waiting");
+        expect(k.tokens.value).toBe(joined);
+        expect(k.last()).toEqual({ kind: "error", message: MESSAGES.changed });
+        expect(pairings(k.session)).toEqual([]);
+      });
 });

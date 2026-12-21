@@ -210,7 +210,7 @@ describe("the shell", () => {
     render(null, container);
     container.remove();
     const edit = clientWith();
-    const editing = await open("/p/rb-rollback-deploy/edit", /Open a PR|saving is off|Loading the editor/i, edit.client);
+    const editing = await open("/p/rb-rollback-deploy/edit", /Open a PR|Save|saving is off|Loading the editor/i, edit.client);
     await new Promise((r) => setTimeout(r, 300));
     expect(editing.querySelector(".dw-sidebar")).toBeNull();
     expect(edit.calls.some(([n]) => n === "ui_tree")).toBe(false);
@@ -324,7 +324,9 @@ describe("a page", () => {
         prs: [
           { number: 12, url: "https://github.com/acme/knowledge/pull/12", kind: "propose", author: "ana", opened: "2026-10-30T09:00:00Z", draft: false },
           // The editor's tool gives no URL or author where it can't vouch for them: text, no link.
-          { number: 14, url: null, kind: "verify", author: null, opened: "2026-11-01T10:00:00Z", draft: true },
+          { number: 14, url: null, kind: "verify", author: null, opened: "2026-11-01T10:00:00Z", draft: true, outdated: false },
+          // A verify PR the page changed under since it opened.
+          { number: 16, url: null, kind: "verify", author: "bo", opened: "2026-11-01T11:00:00Z", draft: false, outdated: true },
         ],
         truncated: true,
       }),
@@ -337,6 +339,11 @@ describe("a page", () => {
     await vi.waitFor(() => expect(rail(root, "Pending changes")?.textContent).toContain("#12"));
     expect(rail(root, "Pending changes")!.textContent).toContain("propose by ana, 2026-10-30");
     expect(rail(root, "Pending changes")!.textContent).toContain("#14 verify, draft, 2026-11-01");
+    // Only the outdated verify PR says so, and what to do.
+    const items = [...rail(root, "Pending changes")!.querySelectorAll("li")].map((li) => li.textContent);
+    expect(items.filter((t) => t?.includes("outdated"))).toEqual([
+      "#16 verify by bo, 2026-11-01 outdatedThe page changed since it opened, or the PR did: merging it would make citable text nobody verified. Close it, then verify again.",
+    ]);
     expect([...rail(root, "Pending changes")!.querySelectorAll("a")].map((a) => a.textContent)).toEqual(["#12"]);
     expect(rail(root, "Pending changes")!.textContent).toContain("Only the newest open pull requests were checked.");
   });
@@ -365,6 +372,15 @@ describe("a page", () => {
     // Nothing gone, but a reference git couldn't date by its line: said, not left out.
     await vi.waitFor(() => expect(rail(root, "Files it names that are gone")?.textContent).toContain("checked at its newest change only"));
     expect(rail(root, "Files it names that are gone")!.querySelector("ul")).toBeNull();
+  });
+
+  it("names the attachments a folder's hidden history doesn't keep", async () => {
+    const { client } = clientWith({
+      ui_history: () => ({ checked: true, commits: [{ sha: "a".repeat(40), date: "2026-09-01", author: "edited outside Docsworth" }], more: false, left_out: ["plan.png", "big.pdf"] }),
+    });
+    const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+    await vi.waitFor(() => expect(rail(root, "History")?.textContent).toContain("Not kept in this history, being over 5 MiB: plan.png, big.pdf."));
+    expect(rail(root, "History")?.textContent).toContain("edited outside Docsworth");
   });
 
   it("leaves pending changes out on a server without the editor's tool", async () => {
@@ -439,6 +455,12 @@ describe("the theme", () => {
     const root = await open("/", "Knowledge overview");
     const toggle = root.querySelector<HTMLButtonElement>(".dw-theme")!;
     expect(toggle.textContent).toBe("System theme");
+    // A narrow header shows only the first word of the toggle's and Find's names; a reader still
+    // gets all of each.
+    expect(toggle.querySelector(".dw-wide")?.textContent).toBe(" theme");
+    const find = root.querySelector<HTMLButtonElement>(".dw-header .dw-qo-open")!;
+    expect(find.textContent).toMatch(/^Find a page /);
+    expect(find.querySelector(".dw-wide")?.textContent).toBe(" a page");
     toggle.click();
     await vi.waitFor(() => expect(document.documentElement.getAttribute("data-theme")).toBe("light"));
     expect(localStorage.getItem(THEME_KEY)).toBe("light");

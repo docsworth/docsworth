@@ -11,7 +11,7 @@ modes, the checklist, who is responsible for what, and a pre-filled questionnair
 | --- | --- | --- | --- | --- |
 | GitHub | `github.repo` set | The caller's own token (`GITHUB_TOKEN`, then `GH_TOKEN`, then `gh auth token`) | `internal` pages plus pages whose `acl` is a team they're on | Opens PRs if the token has push access |
 | GitHub, no token | `github.repo` set | none | **Nothing.** The server refuses to start. | no |
-| Local-only | no `github.repo` | the filesystem user | `internal` pages only; team pages stay hidden | no |
+| Local-only | no `github.repo` | the local person: their own `local.yaml` (outside the folder) names them and their teams for it | `internal` pages plus pages whose `acl` is one of those teams | Writes the folder; a canonical page a write changes becomes a draft until a person verifies it ([Local mode](#local-mode-the-folders-writes)) |
 
 - **Startup fails closed.** If the token can't prove access to the repo (401, 403, 404,
   network error), `docsworth mcp` exits instead of falling back to anonymous.
@@ -25,6 +25,7 @@ modes, the checklist, who is responsible for what, and a pre-filled questionnair
 - **Tokens:**
   - **Accepted:** classic and fine-grained personal tokens, OAuth tokens (`gh auth token`) and GitHub App *user* tokens.
   - **Refused at startup:** GitHub App *installation* tokens (`ghs_`). They act for no person, so they can't carry anyone's team ACLs or put a name on an audit event.
+  - **A pinned account:** `git config docsworth.githubUser` in the knowledge repo (or `DOCSWORTH_GITHUB_USER`) names the account to act as. `gh` gives that account's token, and a token from the environment that's another account's is refused at startup. A commit can't set it: git config isn't in the repo's history. Unpinned, `gh auth token` is `gh`'s active account, which any tool can switch.
 - **Deprovisioning** comes in two parts:
   - **Removal from the org,** which SCIM or EMU usually drives: the token loses repo access. Writes stop at once, because they re-check live. Reads stop when the cache window ends, or at once after any failed live check.
   - **Removal from a team,** which needs IdP group to team sync configured in GitHub: that team's pages are hidden once the window ends.
@@ -37,7 +38,7 @@ Roles are derived from GitHub and `policy:` in `.knowledge/config.yaml`. None ar
 | --- | --- | --- |
 | Reader | anyone whose token can read the knowledge repo | search, read, list, stale and check_pr: `internal` pages, plus their teams' pages |
 | Contributor | push access, and `policy.tools.propose_edit` (if set) names one of their teams | open edit PRs |
-| Owner | member of a page's `owner_team` | open verify PRs for that page |
+| Owner | member of a page's `owner_team` | verify that page: a record for a canonical page, a PR for a draft |
 | Admin | member of `policy.admins` | approve changes to the config and to CODEOWNERS, as the *only* owner of the winning CODEOWNERS rule (lint errors otherwise, because any one co-owner's approval would satisfy GitHub) |
 
 The admin role is real only when three things hold. Lint can see none of them, so `docsworth access-review` reports all three:
@@ -82,7 +83,9 @@ bypass the filter:
   path or text comes with it, and the caller's own token can already read that PR on
   GitHub. A server that read PRs with a shared token would have to revisit this.
 - **No existence oracle:** a hidden id and an unknown id produce the same `not_found`
-  error, so writes can't be used to probe for hidden pages.
+  error, so a write naming a page can't be used to probe for it. A new name can say it's
+  taken, which push access shows anyway: a move's destination, and a drafted page's number
+  (New pages, below).
 - **No hidden directories:** `list` only reveals directories that contain a page the
   caller can see.
 - **Redacted links:** references from a visible page to a hidden one read
@@ -573,9 +576,13 @@ separate repository** whose GitHub access matches its audience, served by its ow
 
 ## Writes
 
-- **PRs only.** `propose_edit`, `verify` and `draft_page` read the file at the default branch, create
-  a new `docsworth/<verb>/<id>-<timestamp>` branch, commit to it with an explicit `branch`
-  parameter, and open a PR.
+- **In local mode,** writes land in the folder instead ([Local mode](#local-mode-the-folders-writes)).
+  What follows is GitHub mode's.
+- **PRs only, but verify's records.** `propose_edit`, `draft_page`, and `verify` on a page that
+  isn't canonical, read the file at the default branch, create a new
+  `docsworth/<verb>/<id>-<timestamp>` branch, commit to it with an explicit `branch` parameter,
+  and open a PR. `verify` on a canonical page writes a record on `docsworth/verifications`
+  instead, with no PR (Verification records, below). Nothing writes the default branch.
   - The GitHub contents API writes to the default branch when `branch` is omitted. The
     test fake treats any mutation without an explicit non-default branch as a violation.
   - If a step after branch creation fails, the branch is deleted.
@@ -583,7 +590,9 @@ separate repository** whose GitHub access matches its audience, served by its ow
     open PR), built with the Git Data API: a blob per file, a tree, a commit. They are objects
     no ref reaches, so a failure part-way changes no branch. Then the one ref the write changes:
     a fresh `docsworth/propose/…` branch created at that commit, or the caller's own PR head,
-    moved fast-forward only (`force: false`). Every read is pinned to the commit it builds on.
+    moved fast-forward only (`force: false`). That is a `docsworth/propose/` head for
+    `propose_edit`'s `pr_number`, or a `docsworth/draft/` head for `draft_page`'s. Every read is
+    pinned to the commit it builds on.
     The test fake records a violation for a `PATCH` of a default branch, of a ref neither the
     flow created nor the head of an open PR the token's user opened, or without `force: false`.
 - **Moving a page** (`propose_edit` with `move_to`). One PR moves the file, and everything under
@@ -592,8 +601,8 @@ separate repository** whose GitHub access matches its audience, served by its ow
     alphabet, `.md`, nothing at it or at its `.assets/`, no file where a directory of it goes, and
     CODEOWNERS giving it to the page's own team. A destination a page the caller can't see holds
     is refused as "already exists", which says a file is there. Push access reads the whole
-    repository, so their clone says so too, but it's weaker than `draft_page`'s random names (the
-    owner's decision, 2026-12-10).
+    repository, so their clone says so too (the owner's decision, 2026-12-10; a drafted page's
+    number says as much, below).
   - **An `.assets/` holding a `.md` file,** a link or a submodule refuses the move, with one
     message that names nothing in it: the loader reads a `.md` there as a page, maybe one the
     caller can't see, which moving the directory whole would move.
@@ -640,10 +649,11 @@ separate repository** whose GitHub access matches its audience, served by its ow
     or may not have the change.
   - **Protected fields** are held to the default branch's page after every step, whichever
     argument was given, so the PR as a whole can't change them.
-- **Verify re-reads the page it writes.** `verify` checks the page as the server's
+- **Verify re-reads the page it verifies.** `verify` checks the page as the server's
   checkout has it: visible to the caller, owned by their team. The page on the default
-  branch, which the PR changes, must have the same id, owner and `acl`. If it doesn't, the
-  tool refuses with nothing from that text, and says to update the checkout.
+  branch must have the same id, owner and `acl` (and, for a record, still be canonical; it's
+  read at the branch's head, the commit the record names). If it doesn't, the tool refuses
+  with nothing from that text, and says to update the checkout.
 - **Sources are read with the caller's own token.** Verify reads a page's `sources` in
   other repositories with the caller's token, sent only where any token goes (Credentials).
   So it learns nothing the caller can't already read.
@@ -689,12 +699,46 @@ separate repository** whose GitHub access matches its audience, served by its ow
   and says when either was redacted, so the form shows it read-only. Through `frontmatter`,
   a title or description that links to a page the caller can't see can't be replaced (or
   the description removed) by them: it's checked as the default branch has it.
-- **New pages.** `draft_page` names the page itself, with 12 random hex digits in its id
-  and file name, so it can't be aimed at a hidden page to learn that one exists there.
-  A name that turns out to be taken is retried with a fresh one and never named.
+- **New pages.** `draft_page` names the page from its title's words (the format spec, New
+  pages), numbered `-2`, `-3` where the name is taken.
+  - **What counts as taken:** any page's id or path, hidden or not, on the default branch as
+    well as in the checkout. So does a name an open Docsworth draft PR has: the page its branch
+    is named for, and each page it adds.
+  - **The leak, and why it's accepted:** a title can be aimed at a page the caller can't
+    see, and the number then says a page holds that name. It never says which page: not its
+    path, title or audience. Before 2026-12-19, 12 random hex digits kept even that from the
+    caller.
+    - **The owner accepted it** that day, as for moves: every caller who can draft can read
+      every id already. On GitHub `draft_page` needs push access, which reads the whole
+      repository; in team mode, the person's own write access; in local mode, the folder is
+      the person's, and teams are claims.
+  - **What it reads:** the default branch's pages that the checkout doesn't have as main has
+    them, for their ids.
+    - **Quietly:** a YAML warning on stderr would quote the line it's about, and that line can
+      be a hidden page's title.
+    - **Failing closed:** where it can't read them all, it refuses and names nothing.
+  - **`verified`** opens the page `status: canonical`, so merging its PR makes it citable.
+    - **Who may:** only a member of the owning team, checked live as `verify` checks it, and
+      under `verify`'s policy.
+    - **What the merger sees:** the PR's diff is the whole page, where a draft's verify PR shows
+      two lines.
+    - **How it's marked:** its title (`New page:`) and first line say it's citable once merged,
+      and name who verified it.
+    - **Local mode refuses it,** since no merge follows the write.
+  - **`pr_number`** adds the page to the caller's own open draft PR. That's one whose every file
+    is an added `.md` page under the knowledge root, where the checkout has none, with this
+    page's owner, audience and verified-ness. Any other PR, the caller's or another's, is one
+    `not_found`. A name the PR or the default branch already has is numbered past, and never named.
+- **Only verify makes a page canonical, on GitHub too.** `propose_edit` refuses a change that
+  makes canonical a page that isn't canonical on the default branch. It refuses it by
+  `frontmatter`, `edits`, `content`, a move, or an add to an open PR, whoever calls it.
+  - **Why:** it had opened such a PR for anyone with push, on any team, around verify's owner
+    check.
+  - **The web app's Status field** offers Canonical only on a canonical page.
+  - **A PR made by hand** outside Docsworth is the repository's own review.
 - **Polish.** `polish: true` adds a structural guard; see the format spec.
-- **Owner-only verify.** `verify` (which bumps `last_verified`) checks membership of the
-  page's owner team live.
+- **Owner-only verify.** `verify` (which renews the review date) checks membership of the
+  page's owner team live, before anything is written.
 - **Taint check.** Once a session has read a page whose `acl` is a team, `propose_edit`
   (and `draft_page` to create one) refuses to write into a page with a different
   audience. This closes the "read the security runbook, paste it into a public page's
@@ -709,9 +753,210 @@ separate repository** whose GitHub access matches its audience, served by its ow
     the overview and the graph) taint with the pages they list, not with what those
     pages' titles name, as `read` taints with its page and not with what its text names.
 - **Human approval.** The Claude Code plugin never pre-approves the write tools, so
-  Claude Code asks before every `propose_edit`, `verify` or `draft_page` call. Nothing reaches the
-  default branch without a human merging the PR, and CODEOWNERS makes that human a
-  member of the owning team when branch protection requires code-owner review.
+  Claude Code asks before every `propose_edit`, `verify` or `draft_page` call, and shows its
+  arguments, `verified` included. Nothing reaches the default branch without a human merging the
+  PR.
+  - **Code-owner review** makes that human a member of the owning team when branch protection
+    requires it. A free plan's private repository can't require it, so there the merger may be
+    anyone with write. That's as true of a verify PR, and of a verified draft's PR.
+  - **A verification record** is the exception to a review: the owner who verifies is the
+    human, and the record lands on its own branch (below).
+
+## Verification records
+
+Verifying a canonical page writes one commit on `docsworth/verifications` and opens no PR
+(the owner's decision of 2026-12-13: a verify PR needed a second team member's approval before
+agents could cite the page again). What a record is and how readers combine it with
+`last_verified` is in the format spec, "Verification records". What it can and can't do:
+
+- **Never the default branch.** The write is refused, before anything is created, where the
+  config or GitHub (read at the time of the write) names `docsworth/verifications` the default
+  branch. The branch starts at a root commit, so it shares no history with the default branch,
+  and is moved fast-forward only after (`force: false`). It isn't a `docsworth/<verb>/…` branch,
+  so `check_pr` never takes it for a Docsworth PR. The test fake records a violation for a
+  `PATCH` of any other branch that isn't the caller's own open PR, without `force: false`, or a
+  records branch created at a commit with a parent.
+- **The writer checks the verifier.** Only a member of the page's owner team, checked live,
+  can write one through Docsworth, and the record names them by their authenticated login.
+- **Readers trust the branch as far as push access to the repository.** A reader checks a
+  record's shape, that it's the page's own, that it names the team that owns the page as the
+  page states it now, and that it isn't dated after today. It can't check, offline, that the
+  login it names is on that team. So **anyone with push access can forge a record** by pushing
+  to the branch, naming the owning team. What that can do:
+  - make an overdue page citable again, for one review period from the day it's dated (a
+    record dated after today counts for nothing);
+  - move a page's source pins (only pins the page's file names: a forged record can't add a
+    source), which quiets `stale`'s report of a source that changed;
+  - overwrite or delete a page's record, which makes the page as overdue as its file says:
+    it fails closed.
+
+  What it can't: change a page's content, `acl`, owner or status, make a draft canonical, or
+  reach the default branch. Before 0.8, renewing a review date took a merge to the default
+  branch, so this is a weaker check than that one, chosen for the friction it removes.
+- **Narrow it with a ruleset** on `docsworth/verifications`: block force pushes and deletion,
+  and restrict updates to the teams that own pages (their members still verify through
+  Docsworth, which pushes as them). Docsworth doesn't check that the ruleset is there.
+- **ACL.** A record names a page id, which anyone who can read the repository can already
+  list. Docsworth shows a record's date and verifier only with its page, after `visiblePages`.
+- **Nothing is fetched to read one.** Readers read the clone's remote-tracking ref, with lazy
+  fetching off (`GIT_NO_LAZY_FETCH`), and read no records in a partial clone whose git ignores
+  that. After a write, the server that wrote it fetches the branch with the user's own git
+  credentials, in the background. Nothing of git's or ssh's can ask the user anything: no
+  terminal, an empty `GIT_ASKPASS` (so neither `core.askPass` nor `SSH_ASKPASS`), and
+  `SSH_ASKPASS_REQUIRE=never`. A credential helper or an SSH agent may still ask, as it does for
+  any git command. While the server runs, the fetch's process group is killed after 60 s.
+- **A record is dated today.** `verify` refuses to write one when the server answers as of a
+  later day (`--as-of`): readers would count it from that day for a whole review period.
+- **Which remote.** Readers take the remote whose URL ends in `github.repo`'s owner and name,
+  whatever its host, since an SSH alias names none: `origin` if it's one, else the first by name.
+  A mirror of the same owner and name on another host, with no `origin` among them, could be the
+  one read; its records are then trusted as far as push access to that mirror.
+
+## A folder's hidden history (local mode outside git)
+
+A folder outside git keeps its history in `.knowledge/git` (`docs/format-spec.md`, "History
+without git"). It is git run on a directory anyone who can write the folder can also write, so it
+is checked for anything that could send git elsewhere or run something before it's used, and what
+git could run is pinned off for every call.
+
+- **None of the person's git config is read.** Every call runs with `GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=/dev/null` and no `GIT_CONFIG_PARAMETERS` passed down, so no filter,
+  fsmonitor or hook of theirs runs. Its formats are pinned (`GIT_DEFAULT_HASH=sha1`,
+  `GIT_DEFAULT_REF_FORMAT=files`, `--object-format=sha1`), whatever the environment or a later
+  git's defaults would choose.
+- **Never inside a repository.** A folder with a `.git` above its real path (a link into a
+  checkout is in that checkout), readable or not, with commits or not, never gets a store: it would
+  write the repository's working tree.
+- **What git could run is pinned off at command-line scope,** which a store's config can't
+  override: `core.fsmonitor` and `core.hooksPath` on every call, `log.showSignature` on every
+  read, and blame runs with `--no-textconv`. History runs no diff driver, pager or filter.
+- **Nothing redirects git.** At the start of each history read and each snapshot, and again just
+  before a snapshot moves the branch:
+  - `.knowledge` and the store are real directories, and the store resolves inside the folder;
+  - it holds no `commondir`, `gitdir`, alternates, grafts, `shallow` or `logs` (git appends to a
+    reflog through a link, whatever the config says);
+  - there's no link at its config, `HEAD`, the refs, `objects` or anything in `objects`;
+  - its config holds only what `git init` and Docsworth wrote, with the marker
+    `docsworth.store = 1`, so a repository's `.git` copied in is refused;
+  - `refs` holds only `heads/main` and init's empty `tags/`, `main` names its commit directly
+    (never `ref: ...`), and the branch moves with `update-ref --no-deref`, so no ref git writes can
+    lead elsewhere;
+  - each of those, and every object (listed by its directory entry's type), is the file or
+    directory Docsworth made, not a FIFO, a socket or a device: one of those where git or Docsworth
+    reads would stop it, and a stop in Docsworth's own read would stop the whole server;
+  - every file of the store Docsworth reads (`HEAD`, `config`, the branch, its cache,
+    `.knowledge/.gitignore`) is read as a page file is: a regular file, capped, never through a
+    link or waiting on a FIFO.
+
+  Then git itself must name the store as both its git directory and its common one. Any git call on
+  the store that runs past a minute is killed, so a git stopped by something no check saw fails its
+  snapshot and lets go of the lock, rather than hold it, and the reads behind it. The store is made
+  whole in a directory of its own (`git.tmp-*`), then renamed into place, so one cut short is never
+  there to be refused.
+- **git never reads the folder's files.** Each file is opened once, through a descriptor that
+  refuses a link and doesn't wait on a FIFO (`O_NOFOLLOW | O_NONBLOCK`), and must be the file the
+  walk saw (device and inode), or the snapshot isn't made. An attachment over the limit is stat'ed,
+  never read. Docsworth writes each blob into the store itself. Each directory the walk lists must
+  still resolve inside the folder once listed.
+- **No page is left out.** `update-index` skips a path it won't keep (`git~1/`, say) with a
+  warning and status 0, so each new tree is listed and must hold every file; otherwise no snapshot
+  is made. A page missing from history would hide what its audience was then.
+- **What a reader is told is never git's or the system's words,** which can name a page they
+  can't see: a failed snapshot says only that history is as of its last one, and the detail goes to
+  the server's log. A refused store's reason names the store, never a page.
+- **What history names comes from what's there now, or from a snapshot read through the ACL.**
+  The attachments a page's history says aren't kept are listed from that page's own `.assets/` on
+  disk at read time, never from a snapshot's record, which may be another page's.
+- **No index is trusted.** History reads the store's trees (`ls-tree`), and what changed on disk
+  since a version is read from the disk itself, never from whether a snapshot ran. If that read
+  fails, the side is withheld.
+- **The lock.** One process changes the folder at a time, under `.knowledge/write.lock` (created
+  with `O_EXCL`, which doesn't follow a link, and read as a page file is: a regular file of a few
+  KB, never through a link, never waiting on a FIFO, which would stop the whole server). It's never taken over, by age or otherwise: both
+  automatic schemes reviewed let two writers in. Release checks the holder's token, and
+  `docsworth unlock` removes a lock only once its process is gone, under a guard of its own that
+  serializes unlocks; `--force` is the person's override, for another host's lock, one that can't
+  be read, or a process number reused. Only a writer at work here is waited for: a holder that's
+  gone, one on another computer, or a lock that can't be read is said at once, and the page's
+  history says so. What the lock can't
+  stop: another program (an editor) writing a page at the same moment.
+- **What these checks can't do.** Every check is of the folder as it is when it runs. Someone
+  else who can write the folder (a shared or synced folder, another user on a group-writable one)
+  and changes the store, or swaps a directory for a link, in the moment between a check and the git
+  call or read after it isn't stopped by the checks alone: only by the pins above, and by the
+  inode and per-directory checks, which narrow that window but can't close it. Closing it would take
+  keeping the store outside the folder (the spec's Q4 alternative, not chosen).
+- **Accepted:** a person who can write the folder can rewrite its history. The store is a record
+  for the folder's own reader, not evidence against them.
+
+## Local mode: the folder's writes
+
+In local mode the folder is the person's own: filesystem access is the authority, and nothing in
+Docsworth stands between the person and their files. What it guards is what agents are given and
+what they can change.
+
+- **Teams are claims, from the person's own file.** `$XDG_CONFIG_HOME/docsworth/local.yaml`
+  names the person and the teams they're on for each folder, by real path. It is never read from
+  the folder, so a folder someone sent (a clone, an archive) can't unhide its own team pages to
+  that person's agents. Anyone who can edit the file can claim any team: in local mode `acl`
+  decides what agents and the web app are shown, not who can read the files.
+- **An agent's change isn't cited until a person verifies it.** On GitHub a person on the owning
+  team merging the PR stands between an agent's text and a citation. Locally no one merges, so a
+  write that changes a canonical page makes it a draft in the same write, and the citation gate
+  cites only canonical pages. Only verify makes a page canonical (`draft_page`'s `verified` is
+  refused here, as `propose_edit`'s `status: canonical` is), and verify is refused on
+  `docsworth mcp` (the agents' surface): it's the web app's, or `docsworth verify`'s, which the
+  person runs on their own files. In the web app it needs the owning team among the person's
+  teams, and the version of the page they were shown (its file, and each of its attachments by
+  path and content), so what an agent saved after the person opened the page, an attachment the
+  page already linked to included, can't be made canonical without being seen.
+- **The verified version stays cited meanwhile, and only it.** The write that makes a canonical
+  page a draft keeps the bytes it read, which a person had made canonical, at
+  `.knowledge/verified/<id>.md`, and agents are answered from that copy while the file is a
+  draft. The copy only ever holds text a person verified: the write keeps what it read, never what
+  the agent sent, and a move rewrites only its links. It's served only while the file says
+  `draft`, and only a copy that says `canonical` with the file's `id`, `owner_team` and `acl`, so a
+  page narrowed or reassigned by hand since isn't answered with the copy's text, and anything that
+  doesn't hold (a copy lost, a link, a load that saw the folder change while it read) leaves the
+  page a draft, excluded: closed. Who may see the page is decided on the file before the copy is
+  looked at, so a hidden page with a change waiting reads as an unknown one, and the copy's text is
+  redacted as the page's would be. Copies are read, written and removed only through directories of
+  the folder's own, never through a link. The copy and the page land in one locked write, ordered
+  so a stop part-way never leaves agent text cited or a copy read from where it no longer is.
+  Accepted: an agent that can write the folder's files directly could write a copy, as it could
+  already write a page as `canonical`; local mode trusts the person's tools.
+- **Discard puts back only what a person verified.** It exists on the web app's sessions in local
+  mode alone (not on `docsworth mcp`, nor in GitHub mode, and the service refuses it on stdio),
+  answers to `verify`'s policy, and needs the owning team, as verify does. It writes the copy's
+  bytes back over the page only at the versions the person was shown, the file's and the copy's,
+  and, under the folder's lock, only a copy agents would be answered from (canonical, with the
+  file's `id`, `owner_team` and `acl`). The write removes that copy and no other: one changed
+  before or during the write refuses it, and the page is put back. The web app's view of the
+  change is a history's: each side redacted for the reader by the same code, tainting the tab
+  with what it shows.
+- **Every check a write makes on GitHub, it makes locally,** in the same order, with the same
+  refusals: the policy, the id (a hidden page reads as unknown), the protected fields, the taint
+  check, the polish guard, the move and attachment checks.
+- **On disk.** Each write holds the folder's lock (`.knowledge/write.lock`, never taken over).
+  - **The path:** no segment from the folder down may be a symbolic link, and the deepest that
+    exists must be inside the knowledge root by its real path. A knowledge root that is itself a
+    link can't be written.
+  - **The page must still be the page resolved:** its file is read and must parse with the same
+    id, owner and audience, before the change is applied, as on GitHub.
+  - **Compare, then rename.** A file is written beside the original and renamed over it, only if
+    the original still holds the bytes the change was made from; a new file is linked into place,
+    which fails if one is there. A change of several files checks every path it writes, and every
+    file it read, against what it read (a path read twice must read the same), writes them in order, and on a failure puts back what it wrote, each file only
+    if it still holds this write's bytes, naming any it couldn't.
+  - **What's left.** The lock keeps Docsworth's own processes apart, not other programs: an editor
+    that saves between the compare and the rename is overwritten. A folder on a network or synced
+    drive (Dropbox, iCloud) may rename and lock unpredictably, and isn't supported beyond the
+    compare.
+- **In a git checkout** a write changes the work tree only: Docsworth runs no git command that
+  changes the repository (nothing staged, committed or pushed).
+- **History** of a folder outside git is its hidden store (above): a snapshot before each write,
+  as an outside edit, and one of the write, by the local person. A snapshot that fails is logged,
+  never returned to the caller, as its words can name a page's path.
 
 ## The local server (`docsworth serve`)
 
@@ -735,9 +980,46 @@ no hosted service.
   (`$XDG_STATE_HOME/docsworth/<repo>-<hash>/serve-token`): a 0700 directory that isn't a
   symlink, a 0600 file read without following links and refused if others can read it,
   written atomically. `--rotate-token` replaces it.
-- **How a tab gets the token.** Three ways, and each tab keeps it in its session storage:
+- **How a tab gets the token, and where it's kept.** The browser keeps the token in local
+  storage, on the server's origin (`http://127.0.0.1:<port>`), so every tab, and the browser
+  after a restart, starts connected: a person connects once per browser (the owner's decision,
+  2026-12-13).
+  - **Each tab** keeps its own MCP sessions and drafts, and the token as a marker of what they
+    belong to, in session storage. Taint stays per tab, and page text never reaches storage
+    that outlives the tab. A tab never starts from its own marker, only from the browser.
+  - **A token a tab got itself** (one of the ways below) is kept in the browser; one a tab read
+    from the browser is only used, never written back. So a tab acting on another tab's late
+    `storage` event can't put back a token that tab removed.
+  - **Tabs follow each other** through the `storage` event, reading the browser as it is then: a
+    tab on the connect screen connects when the browser holds a token; a connected tab shows the
+    connect screen when it holds none.
+  - **A refused token** (a rotated one, or another server on the port) shows the connect screen.
+    Nothing is removed: the next Connect replaces it, and local storage has no lock across tabs
+    for a removal to race.
+  - **Disconnect this browser,** in the app's Settings, closes the tab's MCP session and
+    forgets the token in the browser and in that tab, with the tab's sessions and drafts; other
+    tabs go to the connect screen. It forgets; it doesn't revoke. Rotating the token
+    (`--rotate-token`) revokes it everywhere.
+  - **What keeping it past the tab exposes:**
+    - **Programs running as the user, unsandboxed:** nothing new. They can read the token file.
+    - **Extensions with access to 127.0.0.1:<port>:** they could already read it from a
+      connected tab, or script one; now they can read it with no connected tab open.
+    - **Whatever serves the origin:** when the server isn't running (stopped, crashed, before
+      login), a program under another account, or a sandboxed one that can't read the token
+      file, can bind 127.0.0.1:<port>. When the person then opens a bookmark of the app, that
+      program's page is the app's origin and reads the stored token. With the token in session
+      storage, a new tab had nothing to read. No check in the app can stop this, since the
+      impostor serves its own script. The extension's Connect opens that address too, in a
+      background tab, when the extension keeps no token (The browser extension, below). The
+      token the extension keeps isn't exposed this way: it proves the server before sending
+      it (The proof, below).
+    - **The Docsworth extension,** when its Connect opens the app at `#extension`: the tab
+      sends the token to the extension's fixed id, once (The browser extension, below).
+    - **Not exposed:** the browser's history, and Chrome sync, which doesn't sync local storage.
+
+  A tab gets the token three ways:
   - **The printed link.** The URL `serve` prints carries the token in its fragment, which
-    browsers never send to a server. The app moves it to session storage, and out of the
+    browsers never send to a server. The app moves it to the browser's storage, and out of the
     address bar and the tab's history. The browser's own history database still keeps the
     visited URL, fragment and all, where an extension with the `history` permission can read
     it and history sync can upload it. A copied link also passes through the clipboard, and
@@ -753,10 +1035,10 @@ no hosted service.
       line.
     - **The tab trades it.** It strips the code from the address bar and trades it for the
       token at `POST /connect`, so what reaches the browser's history is a code already used.
-      If the claim fails, a token the tab already kept still works; without one, the tab shows
-      the connect screen.
-  - **A paste.** A tab without a working token shows a connect screen. It takes the printed
-    link, the line it's in, or the token.
+      If the claim fails, a token the browser already keeps still works; without one, the tab
+      shows the connect screen.
+  - **Connect, or a paste.** A tab without a working token shows a connect screen: Connect
+    (pairing, below), and a field that takes the printed link, the line it's in, or the token.
     - **It connects the tab in place** and navigates nowhere, so no token enters history.
     - **A link for another port** gets that server's bare address, without its token.
     - **The field** is plain text, unnamed and opted out of password managers, so no
@@ -781,36 +1063,53 @@ no hosted service.
     the same user's session, which can read the token file anyway. And the minute runs from
     when serve opens the link, so a browser that takes longer (a profile picker left waiting)
     shows the expired screen, and the printed link still works.
-- **Pairing the extension.** The extension gets the token without anyone pasting it:
+- **Pairing the extension, or a browser.** The extension gets the token without anyone pasting
+  it, and so does the web app in a browser that has none, through its **Connect** button:
   - **The routes.** `POST /pair`, `/pair/status`, `/pair/cancel` and `/pair/prove` need no
-    token. Their `Origin` must be present and be the Docsworth extension's or one given with
-    `--allow-extension`; their bodies are at most 1 KB, arriving within 5 s; nothing they
-    answer is cached.
+    token. Their `Origin` must be present and be the Docsworth extension's, one given with
+    `--allow-extension`, or this server's own pages (`http://127.0.0.1:<port>`,
+    `http://localhost:<port>`); their bodies are at most 1 KB, arriving within 5 s; nothing they
+    answer is cached. Only an extension gets CORS headers: the server's own pages are its own
+    origin.
   - **The dialog.** `POST /pair` makes serve show a native macOS dialog, through
     `/usr/bin/osascript` with the script on its stdin, never in a command line (another
-    account can read those). Not now is its default and cancel button, so Return and Escape
-    decline, and Allow takes a click. It asks for the 4-character code the extension shows,
-    and never shows it. Approval is read only from osascript's output:
-    Allow, not given up, and the code typed. No route, flag or environment variable
-    approves. Off macOS, `POST /pair` answers 503; on a Mac with no display, the request ends
-    `failed`. Either way the extension falls back to pasting the link.
+    account can read those). It has Allow and Not now, and nothing to type (the owner's
+    decision, 2026-12-13). Not now is its default and cancel button, so Return and Escape
+    decline, and Allow takes a click. Approval is read only from osascript's output: exactly
+    Allow, and not given up; an answer in any other shape fails. No route, flag or environment
+    variable approves. Off macOS, `POST /pair` answers 503; on a Mac with no display, the
+    request ends `failed`. Either way the extension falls back to pasting the link, and a tab
+    to `docsworth open` or a pasted link.
+  - **What the dialog says.** It names what asked, by the `Origin` the request claimed:
+    "Docsworth in your browser" for the server's own pages, "The Docsworth browser extension"
+    for an extension. It says to click Allow only after clicking Connect. It names what the
+    token reaches: the repo, for `serve <dir>`; for the login service, Docsworth and how many
+    repositories, naming three. Nothing from the request reaches the script but the choice
+    between those two fixed names, and each repo's name passes through a sanitizer.
+  - **The code.** `POST /pair` still answers with a 4-character code, so an extension built
+    when the dialog asked for one still pairs. Nothing checks it, and the current clients
+    ignore it.
   - **Limits.** One request at a time. After three requests in a row end without approval,
     pairing pauses for 10 minutes; pasting still works.
   - **The token** goes once, to whoever polls with the request's id: 128 random bits, sent
-    only in request bodies, and only to the extension that asked.
-  - **Who can't pair without a person typing the code into the dialog:** websites; browser
-    extensions, including one that forges the Docsworth extension's `Origin`, since none can
-    click a native dialog; programs under another account, or sandboxed without the
-    Accessibility permission.
-  - **What remains.** A requester sees its own code, and can show it somewhere convincing: a
-    lookalike extension's panel, a web page, an app's window. A person who types it pairs
-    that requester. The dialog says to type a code only after clicking Connect in the
-    Docsworth extension. And at the moment of Connect the extension holds no secret, so it
-    trusts whatever answers on the port then, as a pasted link is trusted.
+    only in request bodies, and only to the extension or the tab that asked.
+  - **Who can't pair without a person clicking Allow:** websites, which the `Origin` check turns
+    away before any dialog; browser extensions, since none can click a native dialog; programs
+    under another account, or sandboxed without the Accessibility permission.
+  - **What remains.** Some requesters can raise the dialog and hope for a click: an extension
+    that forges the Docsworth extension's `Origin` or the server's own, or a program under
+    another account, or sandboxed, that can reach 127.0.0.1. The dialog names what the request
+    claimed, which such a requester can claim too. Before 2026-12-13 the person also had to type
+    a code the requester showed, which such a requester then had to show somewhere convincing;
+    now a click meant for something else pairs it. What still stands: Not now is the default,
+    three unapproved ends pause pairing, every step is audited with the claimed `Origin`, and
+    a browser connects once, so the dialog is rare enough to notice. At the moment of Connect
+    the extension holds no secret, so it trusts whatever answers on the port then, as a pasted
+    link is trusted.
   - **Keystrokes can reach Allow.** With macOS keyboard navigation turned on, Tab Tab Space
     and Shift-Tab Space each pressed Allow (recorded on macOS 27), and a dialog can have
-    focus behind a full-screen window. Approval still needs the code in the field, so
-    keystrokes meant for another window pair nothing unless they type that code first.
+    focus behind a full-screen window. Without a code to type, keystrokes meant for another
+    window that land there pair the requester. The owner accepted this on 2026-12-13.
 - **The proof.** Before every request that carries the token, the extension sends a fresh
   32-byte nonce to `/pair/prove` and checks the answer: HMAC-SHA256, keyed with the token,
   over `docsworth-serve-proof:v1:127.0.0.1:<port>:<nonce>`. Only a server that holds the
@@ -854,8 +1153,10 @@ no hosted service.
   a page the caller can see: Docsworth's by `check_pr`'s own test of a PR's shape and file count,
   and changing the page by one of the PR's own files, never by its branch name. Each is said by
   number, link, kind, opener and date: no title, branch or other file, which could name a page
-  the caller can't see. A hidden id is refused as an unknown one before GitHub is asked, and the
-  answer taints with that page alone. The overview also counts the files
+  the caller can't see. A verify PR also says whether it's `outdated`, as `check_pr` does, from
+  blob ids alone, and only for a PR that changes this page and nothing else: one of any other
+  shape is outdated with none of its other files read. A hidden id is refused as an unknown one
+  before GitHub is asked, and the answer taints with that page alone. The overview also counts the files
   under the knowledge root that aren't valid pages, whatever their audience, and names
   none of them: a count, so a person knows something is missing and runs `docsworth lint`.
   Anyone this server answers can read the repository's files anyway (the owner's decision,
@@ -882,8 +1183,9 @@ no hosted service.
   file (no link, no submodule), held to the same cap and type. `ui_pr_page` shows a page as the caller's own open
   PR has it, under the same checks as adding to that PR, the head's own page among them, before
   anything is shown or tainted. `/mcp` takes requests up to 16 MiB, for uploads.
-- **The web app.** It keeps the token, and its MCP session id, in that tab's session storage,
-  or in memory where the browser blocks that storage (the tab then works until it's reloaded).
+- **The web app.** The browser keeps the token in local storage (How a tab gets the token,
+  above); each tab keeps its MCP session id in its own session storage. Where the browser blocks
+  either storage, it's kept in memory, and the tab works until it's reloaded.
   The edit and capture screens keep an unsent change there too, as a draft per page, so a reload
   doesn't lose it: never in local storage, which outlives the tab. A new token drops every draft.
   A draft is offered back only in the MCP session it was kept in (a reload keeps the session), and
@@ -935,15 +1237,16 @@ no hosted service.
     extension that can script `127.0.0.1` pages can read its token from that tab's session
     storage, and one with `webRequest` and `extraHeaders` access to `127.0.0.1` can see its
     `Authorization` header (tested in a real Chrome).
-- **The wiki views** (the sidebar, the index, a page's rail, recently changed):
+- **The wiki views** (the sidebar, the index, a page's rail, recently changed, the overview's
+  drafts):
   - **What they taint.** Each taints the tab with the pages it returns, and with the teams
     whose pages a title it shows names (a title can link to a page of a team the reader is on),
     counted on what it returns, never on what it chose from.
   - **Editing stays possible from the tab you read in.** The tree's folders the app opens by
-    itself, a page's backlinks and recently changed list at first only pages of internal or the
-    current page's audience whose titles name no other team's page, and the tree only the folders
-    holding one: they taint nothing new. They count the rest. "Show N more" asks for them, and
-    they taint, a folder holding only a team's pages with that team.
+    itself, a page's backlinks, recently changed and the drafts your teams own list at first only
+    pages of internal or the current page's audience whose titles name no other team's page, and
+    the tree only the folders holding one: they taint nothing new. They count the rest. "Show N
+    more" asks for them, and they taint, a folder holding only a team's pages with that team.
   - **History has no commit subjects.** A subject can name a hidden page, so a page's history
     is a date, an author and a sha. The list stops where an older version at that path is
     another page, one the reader can't see, or the page for another audience than today's, whose
@@ -985,10 +1288,170 @@ no hosted service.
     - a program with the Accessibility or event-posting permission, which can also answer
       the dialog.
 
+## The login service (`docsworth service`)
+
+The login service is `docsworth serve` for every knowledge repo the user registers, in one
+process on one port, started at login by the platform's service manager. It is still one
+person's server, on their machine, with their identity per repo, on `127.0.0.1` only; every
+rule of the local server above holds, per repo.
+
+- **Each repo apart.** A repo is served at `/r/<name>/mcp` (a name of lowercase letters, digits
+  and hyphens, which needs no encoding). Each has its own config, its own identity (its own
+  GitHub token and teams), its own audit log, and its own sessions: a session id is found only
+  under the repo it was opened on, and taint is a session's, so a repo's. Every read goes
+  through that repo's `visiblePages(identity)`. `/mcp` answers only on a server of one repo; on
+  the service it says to choose. An unknown name gets `unknown_repo`, after the token.
+- **One token for the server.** The service already holds every repo's identity for the same
+  person, so a token per repo would protect nothing more, and would mean a dialog per repo. The
+  token is kept as `serve`'s is, in `$XDG_STATE_HOME/docsworth/service/serve-token`; `docsworth
+  service install --rotate-token` replaces it. `GET /repos` (each repo's name and state, and
+  who it reads as or why it can't start) and `POST /connect/issue` (a single-use code for
+  `docsworth open`, as serve's opener issues) need it, with the Host and Origin checks of the
+  MCP routes.
+- **Nothing secret in the unit.** The launchd agent or systemd user unit runs an absolute node
+  and the CLI's own path, recorded at install, with `PATH` (node's and `gh`'s directories, then
+  the system's), `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `DOCSWORTH_GITHUB_API_URL` when set.
+  Never `GITHUB_TOKEN`, `GH_TOKEN` or `DOCSWORTH_GITHUB_USER`. And since launchd's and systemd's
+  own environments can still hand those to the process, the service drops all three before it
+  builds any identity: a token would act for every repo, and the pin variable would override
+  each repo's own pin. Identity comes from `gh`, per repo. systemd values have `%` and `$`
+  escaped, so a path can't expand into another; a value with a line break or NUL is refused.
+- **The CLI proves the server first.** `docsworth open`, `install` and `status` send the token
+  only after the server on the port has answered `/pair/prove` for it (the extension's proof),
+  so a program that took the port while the service was stopped gets nothing.
+- **`docsworth open`.** It opens `http://127.0.0.1:<port>/r/<name>/#c=<code>` through
+  osascript's stdin on macOS, as serve's opener does, and the tab trades the code at
+  `/connect`. Elsewhere it prints the link: `xdg-open` would put the code on a command line.
+- **A repo that can't start.** Until its identity is proven and `server_start` recorded, a
+  repo answers 503 with the reason, and is tried again after 15 s, doubling to 10 minutes, or
+  at once on a request when its last try is 15 s old. One repo's failure never stops another.
+  A started repo keeps the token it proved. If GitHub later refuses that token outright (401),
+  its identity is built again from `gh`, at most once a minute, and kept only once it answers;
+  a 403 or 404 never does that, so whichever account `gh` has active can't stand in for the
+  one the repo proved.
+- **Audit, per repo.** Each repo records `server_start` once it starts and `server_stop` at
+  stop. A pairing step goes to every started repo's log, since the token reaches each; a
+  required log that refuses `requested` or `claimed` stops the pairing. While no repo has
+  started, pairing records nothing, and no repo can be read until one starts.
+- **What remains.** The web app's Connect has the extension's limits: a click on Allow pairs
+  whatever asked, whatever it claimed to be (Pairing, above). The browser keeps the token
+  past the tab, with what that exposes (How a tab gets the token, above).
+
+## Team mode (`team:` in the service's registry)
+
+Team mode makes the login service one server that several people reach from their own machines,
+each as themselves. It is opt-in: without a `team:` section the service is the local server
+above, unchanged. The server runs as a machine account of its own, and every rule below is in
+addition to the login service's.
+
+- **Reached through a TLS front.** Docsworth still listens on `127.0.0.1` only. A front
+  (`tailscale serve`, Caddy, nginx) terminates TLS at the team's origin and forwards to it, so
+  certificates are the front's and Node's server is never on the network. Docsworth reads no
+  `X-Forwarded-*` or `Forwarded` header. On every request, Host must be the team origin's host
+  or loopback, and a browser's Origin the team origin (or an allowed extension). The loopback
+  Origin is refused everywhere but `/pair/prove`, which takes no token and only shows that the
+  server holds one, for the CLI.
+- **An invite per person, a token per client.** The admin vouches for each person:
+  `docsworth service invite <login>` makes a link, and GitHub must give that login read access
+  to a repo the server serves. The link's code (22 characters, 128 bits) is in its `#i=`
+  fragment, so no server or proxy sees it in a request line. It works once, for one person, until
+  it expires (24 hours by default, at most 7 days), and a second claim is told the link was used.
+  Failed claims past 30 a minute answer 429, but a valid code is looked up first, so it still
+  claims. A claim gives that client a personal token: `dwp_`, a 12-character id, and a 256-bit
+  secret.
+- **What the server keeps.** `people.json`, in the service's 0700 state directory, 0600, read
+  without following links and written whole or not at all, holds each token's id, the SHA-256
+  of its secret, the person's GitHub user id and login, the client's kind and label, who invited
+  them, and the day it was last used. Never a secret: a 256-bit random secret can't be guessed,
+  so a slow hash would protect nothing more. A presented token is found by its id and its hash
+  compared in constant time. A token unused for `token_idle_days` (90 by default) stops working
+  and is removed.
+- **Revoking.** `docsworth service revoke <login>` removes every token bound to the person's user
+  id and every invite outstanding for them, the admin's unclaimed one included; `revoke <id>`
+  removes one token, every token it connected (a person's other clients connect through their
+  own token, and each remembers which), and their outstanding invites. Their sessions close, and
+  their next request is refused. A request admitted while their access held can still finish
+  after it's revoked, here or on GitHub: what it returns is limited to that one request, and to
+  what they could already see when it started. Local mode behaves the same.
+- **The clients.** The web app, served at the team origin, takes an invite's code out of the
+  address bar and the tab's history entry before anything else, and claims it only when the person
+  clicks **Connect**, so a link scanner that runs the page's script doesn't use it up. It keeps
+  the token as connect-once keeps a local one, in the team origin's local storage. **Disconnect
+  this browser** revokes the token on the server before forgetting it, with any other this
+  browser holds; one the server couldn't be told about is forgotten anyway, and the screen says
+  to ask the admin to revoke it. Settings' link for another browser or the extension is a
+  self-invite: once, for ten minutes. The extension joins with a pasted invite (below).
+- **The admin's routes stay on the machine.** `/admin/invite`, `/admin/people`, `/admin/revoke`
+  and `/admin/repos` take the server token, and only with a loopback Host: never through the
+  front. A personal token is refused there, and the server token is refused on every MCP route.
+  The pairing routes and `/connect` answer `team_mode`: there may be no one at the server to
+  click Allow.
+- **Identity, per person, from GitHub.** A token is bound to the person's numeric user id, so a
+  rename keeps their access and whoever takes their old login gets none of it. On each repo,
+  with the server's token, Docsworth reads the person's current login by id, their permission
+  on the repo (none, or a 404, and every tool for that repo refuses them as `forbidden`; their
+  other repos are unaffected), and the member lists of the teams the repo names (its pages'
+  audiences and owners, the policy's allowlists and admins). Each list is read once for everyone,
+  so the cost doesn't grow with the number of people. Nothing GitHub said is used for longer than
+  `identity_cache_seconds` after it said it: an identity expires when the oldest read it was built
+  from does, and writes read the permission and every list again. GitHub not answering fails
+  closed.
+- **The server's account must be able to answer.** A repo starts in team mode only once the
+  server's account proves it can read the org's teams (`read:org`), and it reads every named
+  team's members then. A team the account can't list (a secret team it isn't on) lists no one,
+  so its pages are hidden from everyone, and `docsworth service status` names it and fails until
+  it's fixed. Without push access, the server answers every write `unavailable`.
+- **A person's repos.** `/repos` lists only the repos GitHub gives the person, each with their
+  access. Only `/r/<name>/mcp` serves MCP, and a repo the person can't access answers as a name
+  that doesn't exist. Where GitHub doesn't answer for a person's access, the MCP route answers
+  503 without naming the repo; during an outage, that 503 against another name's 404 does say the
+  name exists.
+- **Sessions are their token's.** A session id is found only with the token that opened it;
+  with any other token, even the same person's, it is unknown. Taint stays per session. A person
+  holds at most 16 sessions per repo (at the cap, their own idlest is reclaimed, never someone
+  else's), and a repo at most 256.
+- **Writes as the server's account, crediting the person.** Every check made today on the
+  caller is made on the person: push access, the owner team, the policy's allowlists, taint,
+  protected fields. The server's account makes the commits and opens the PRs, with its own
+  token, and each commit message ends with the person's `Co-authored-by` trailer; a PR's body
+  says whom it was opened for, and a verification record's `by` is the person. Since every PR's
+  author is the server's account, and a PR's body can be edited by anyone with triage, neither
+  says whose a PR is: a ledger the server alone writes (`team-prs.json` in the repo's state
+  directory) does, by PR number and branch. A PR is a person's to add to only where the server's
+  account opened it and the ledger names them; any other is the one not-found.
+- **Sources, only where the person can read them.** The server's token can read repositories
+  the person can't, so verify and `ui_sources` ask GitHub whether the person can read a source's
+  repository before anything of it is read, the per-run memo and the cache included: a public
+  repository, or a permission above none. Otherwise the source isn't checked, and the answer says
+  so, with one reason for "can't read" and "couldn't ask", so neither is told apart.
+- **Audit, per person.** Each event's actor is the person, with their token's id and `via:
+  "team"`. A token's life (`invited`, `self_invited`, `claimed`, `claimed_again`, `revoked`,
+  `expired`) goes to every started repo's log; when a required log refuses `invited`, `self_invited`
+  or `claimed`, nothing is issued.
+- **What it costs.**
+  - Identity is the admin's word, not a GitHub sign-in: whoever opens the link first is that
+    login to Docsworth. The org's SSO and MFA gate who is in the org and the server's account,
+    not each request. A link read in transit (the chat or email it was sent by) before the person
+    opens it can be claimed by the reader; its short life narrows that, and the person then sees
+    "already used". The browser's history keeps the visited URL, fragment and all, until the code
+    is used.
+  - Docsworth computes the ACL from the server's account's view of GitHub. Since GitHub must give
+    each person read access to the repo, a mistake there shows only pages the person could clone
+    anyway, and "`acl` isn't confidentiality" still holds.
+  - A person can approve the PR the server's account opened for them, which GitHub wouldn't let
+    them do on their own PR; with one approval required, code-owner review then no longer means a
+    second person. The server's account must not be able to bypass branch protection (an admin
+    without "enforce for admins", or on a bypass list), or its stolen token could merge:
+    `access-review --server-account` reports whether it can.
+  - What a leaked credential reaches: a personal token, that person's reads and PRs, and new
+    tokens for them, until they're revoked or the token is idle; `people.json`, nothing; the
+    server's token or its host, everything the server's account can do.
+
 ## The browser extension
 
 The extension (`packages/extension`, Chromium, loaded unpacked) is another client of
-`docsworth serve`, with a side panel and a button in Gmail. It reaches only the local server.
+`docsworth serve`, with a side panel and a button in Gmail. It reaches the local server, and in
+team mode one team server, at the https origin its person joined.
 
 - **Who holds the token.** The side panel and the options page. They are extension pages:
   they read the token from the extension's own IndexedDB and call the server themselves,
@@ -999,17 +1462,67 @@ The extension (`packages/extension`, Chromium, loaded unpacked) is another clien
     token. It's pinned to trusted contexts: content scripts can't read it (checked in a real
     Chrome by `chrome.e2e.test.ts`).
   - **`storage.local`.** Content scripts can read it, so it holds only the server's address.
-  - **Never exposed.** The token is in no URL, message, DOM attribute or log, and it's sent
-    only to a server that proves it holds it (the proof, above).
+  - **Never exposed.** The token is in no URL, DOM attribute or log, and in no message it
+    sends. It's sent to Docsworth on this computer only once that server proves it holds it (the
+    proof, above), and to a team server only over https. It reaches the extension in a message
+    one way, and only a local server's token: from the browser's connection, below.
   - **Not connected.** The panel and the options page show no page-derived text then: no tab
     title, capture or search result. A page can't put a fake prompt where the real code
     appears, in the one place the code shows.
   - **The panel's session** is kept per window, and resumed when the panel is opened again.
     When the server no longer knows it, the panel ends as a tab does.
+- **A team's server.** The manifest lists `https://*/*` only as an optional host permission:
+  Chrome grants it one origin at a time, when the person pastes an invite and clicks Connect
+  in the options page, and Disconnect gives it back. Its pages' CSP connects over `https:` as
+  well as to `127.0.0.1`, since a host permission doesn't lift the CSP; the server's CORS still
+  answers only allowed extensions. Http is refused anywhere but `127.0.0.1`. There is no proof
+  here: the front's certificate proves the server, and the proof binds `127.0.0.1`. Each
+  server takes its own kind of token, so a person's token is never sent to a local server, nor
+  the local server's to a team's. It claims the invite as `client: "extension"`, keeps the
+  person's token in its IndexedDB as it keeps a local one, talks only to the named repo's
+  `/r/<name>/mcp`, and **Disconnect** revokes the token on the server before forgetting it.
+  It never takes a team's token from the browser's connection (below): only by its own invite.
+- **Connecting from the browser's connection.** In an extension that keeps no token, Connect
+  first asks the web app in this browser, which the browser may already have connected (How a
+  tab gets the token, above). One click, no dialog. Anything short of a token that proves
+  falls through to serve's dialog, as before.
+  - **How.** Connect checks that serve serves its web app (`HEAD /`), then opens
+    `http://127.0.0.1:<port>/#extension` in a background tab. That tab sends the token its browser keeps, or null, to the
+    Docsworth extension's fixed id, once, opens no session, and says what it's for. The tab is
+    closed whatever happens, within about 10 s.
+  - **What it takes, and from whom.** Only the page that clicked Connect listens, and only
+    while it waits; the worker never does. It takes a message only from the tab it opened, in
+    its top frame, at exactly the server's origin, in exactly the message's shape (two keys, a
+    token or null), and never replies. Any other page on 127.0.0.1, a frame, another
+    extension or a tab opened unasked gets nothing taken.
+  - **Proved, then kept only if nothing changed.** The server must prove it holds the token
+    first. The token store keeps a generation beside the token, moved on by every save and
+    clear in the same transaction, and the hand-off saves only in a transaction that finds the
+    generation it read at the click. A Disconnect, in either page, during the wait always
+    wins, and Cancel ends the wait keeping nothing.
+  - **Only with no token kept.** An extension that keeps a token, even one the server no
+    longer proves, never opens the server's address: what answers there then might not be
+    serve, and its page could read the browser's kept token. It goes to the dialog.
+  - **What a program on the port can do.** When serve isn't running, a program that holds
+    127.0.0.1:<port> can hand the extension its own token, which proves against itself, as it
+    can by answering `/pair` as approved. Its page also reads the token the browser keeps for
+    the web app, as it does when the person opens the app's address (What keeping it past the
+    tab exposes, above). Connect is one more way that address is opened, and in a background
+    tab, so the page goes unseen. The owner accepted this on 2026-12-19.
+  - **Pages on 127.0.0.1 can tell the extension is installed:** Chrome gives them
+    `chrome.runtime` for it. They can't send it anything it takes.
+  - **Local mode's only.** A person's token (team mode) is never handed over: the web app
+    sends null in its place, and the extension takes only a serve token's shape. An extension
+    set to a team's server never asks the browser.
 - **The worker** never calls the server and never sees the token. It opens the panel (on a
   toolbar click as well), leaves the panel a capture in `storage.session`, and removes
   captures whose time is up. It lists the area's keys and reads only the captures'
   (`getKeys`, Chrome 130), never the token or a panel's session.
+  - **The toolbar icon.** It's in colour while a token is kept and grey without one. The worker
+    learns which by counting the token's key in the extension's IndexedDB (`tokenKept`), which
+    never reads the value, on every start and on each save or Disconnect (`PAIRED`). In colour
+    means a token is kept, not that the server takes it now: a server that's down, or that no
+    longer takes the token, is the panel's to say.
 - **Captures.** Each is under its own key and names its window. The panel takes only its own
   window's, and shows the text only as form values, never as HTML.
   - **Until the panel is done with it.** A capture stays stored until its draft is a PR or
@@ -1087,7 +1600,9 @@ The extension (`packages/extension`, Chromium, loaded unpacked) is another clien
   - **An addition** is a PR its page's owners review. Its first line names the source.
 - **Permissions:** `sidePanel`, `storage`, `contextMenus`, `alarms`, `activeTab`, `scripting`, host access to
   `127.0.0.1` only, and the content script's match on Gmail.
-  - **Nothing exposed.** No web-accessible resources and no external connections.
+  - **One exposure.** No web-accessible resources. `externally_connectable` matches
+    `http://127.0.0.1/*` alone, with no `ids`, so no other extension can connect, and a page
+    there can only send the browser's connection (above).
   - **The pages' CSP** allows scripts from the extension only, and connections only to
     `127.0.0.1`.
   - **The server's side.** It answers the extension by its fixed id. A development build
@@ -1121,8 +1636,8 @@ Off unless `audit_log.enabled` (or `audit_http`) is set. One JSON line per event
   - an intent event before each write tool runs, and the outcome after it
   - server start and stop, with a hash of the config
   - mirror runs and promotes
-  - each step of pairing the extension (`pairing`): requested, approved, claimed, declined,
-    mismatch, cancelled, expired, failed, and paused when the back-off trips. Each carries
+  - each step of pairing the extension or a tab of the web app (`pairing`): requested, approved,
+    claimed, declined, cancelled, expired, failed, and paused when the back-off trips. Each carries
     `claimed_origin`: what the requester said it was, not who it was, since an extension can
     forge it. A refusal isn't recorded, so a requester can't grow the log. `requested` and
     `claimed` are written before the dialog shows or the token goes; if they can't be, it
@@ -1138,9 +1653,12 @@ Off unless `audit_log.enabled` (or `audit_http`) is set. One JSON line per event
     - the checkout's `HEAD`
     - whether the served files differ from it
     - a hash of the loaded config, ownership and pages
+    - the verification records' commit the pages' review dates were read at, and the records the
+      server wrote that its clone doesn't have yet, which it serves too (`records_pending`)
 
     It's refreshed on every reload. `server_start` and `server_stop` both carry the config hash and policy summary.
-  - the page ids taken from the final, ACL-filtered response, and the PR link
+  - the page ids taken from the final, ACL-filtered response, and the PR link (or, for a
+    verify that wrote a record, the record's commit)
 - **What it never contains:**
   - the caller's credentials: tokens are never read into an event. A credential the caller typed into an argument doesn't get in either, because argument values are closed-set (above).
   - page content, and edit or reason text

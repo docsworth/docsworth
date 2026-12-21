@@ -20,6 +20,7 @@ import { KnowledgeService } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
 import { ALL_SPACES, ENG_PAGE, SEC_PAGE, serveMirror, writeMirror } from "./mirror-helpers.js";
 import { acmeOnGitHub, copyAcme, NOW, fixedIdentity } from "./helpers.js";
+import { RECORDS_BRANCH } from "../src/core/verifications.js";
 
 // Token-shaped strings, built here so the file holds none for a secret scanner to flag.
 const GHP = ["ghp", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"].join("_");
@@ -509,16 +510,16 @@ describe("review fixes, round 29", () => {
     await clientSide.start();
     const call = { jsonrpc: "2.0" as const, id: 3, method: "tools/call", params: { name: "verify", arguments: { id: "rb-deploy-prod" } } };
     await clientSide.send(call);
-    for (let i = 0; i < 50 && gh.pulls.length === 0; i++) await new Promise((r) => setTimeout(r, 10));
+    for (let i = 0; i < 50 && !gh.branches.has(RECORDS_BRANCH); i++) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 20)); // the outcome is now being recorded, held by the gate
     const writesAfterFirst = gh.requests.filter((r) => r.method !== "GET").length;
     await clientSide.send(call); // same id
     release();
     await new Promise((r) => setTimeout(r, 100));
-    // Count GitHub writes, not PRs: with a fixed clock a second verify would reuse the
-    // first's branch and PR, so only the write requests show whether it ran again.
+    // Count GitHub writes: a second verify would add a record commit on the first's, so the
+    // write requests and the branch's one root commit show whether it ran again.
     const writes = gh.requests.filter((r) => r.method !== "GET").length;
-    expect(gh.pulls).toHaveLength(1);
+    expect(gh.commits.get(gh.heads.get(RECORDS_BRANCH)!)?.parent).toBeNull();
     expect(writes).toBe(writesAfterFirst);
     await clientSide.close();
   });
@@ -544,6 +545,33 @@ describe("review fixes, round 28", () => {
     expect(JSON.stringify(replies)).not.toMatch(/autoscaler/);
     expect(replies.filter((m) => "id" in m && m.id === 5)).toHaveLength(2);
     await clientSide.close();
+  });
+});
+
+describe("a repo that can't be loaded under an open session", () => {
+  it("still answers each call, read or write, and records it without a snapshot", async () => {
+    const { root, service } = localAcme();
+    const sink = new MemorySink();
+    const { call, audit } = await connect(service, [sink], async () => LOCAL_IDENTITY);
+    await call("list");
+    writeFileSync(join(root, ".knowledge/config.yaml"), "github: [not, a, config\n");
+    const later = new Date(Date.now() + 5000);
+    utimesSync(join(root, ".knowledge/config.yaml"), later, later);
+    // An answer, not silence: each races a timer that would say it hung.
+    const hung = () => new Promise<"hung">((r) => setTimeout(() => r("hung"), 5_000));
+    const read = await Promise.race([call("list"), hung()]);
+    const write = await Promise.race([call("propose_edit", { id: "rb-deploy-prod", append: "x", reason: "r" }), hung()]);
+    expect(read).not.toBe("hung");
+    expect(write).not.toBe("hung");
+    expect(read).toMatchObject({ isError: true });
+    expect(write).toMatchObject({ isError: true });
+    await audit.flush();
+    const after = sink.events.slice(1);
+    expect(after.map((e) => [e.kind, e.tool, Boolean(e.snapshot)])).toEqual([
+      ["tool_call", "list", false],
+      ["tool_intent", "propose_edit", false],
+      ["tool_call", "propose_edit", false],
+    ]);
   });
 });
 
@@ -604,14 +632,28 @@ describe("review fixes, round 25: degraded audits are visible to the caller", ()
     }
   }
 
-  it("a write whose outcome can't be recorded still returns its PR, marked audit.degraded", async () => {
+  it("a verify that wrote a record names the record's commit, and no PR", async () => {
+    const acme = acmeOnGitHub();
+    cleanups.push(acme.cleanup);
+    const gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
+    const identity = new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch }));
+    const sink = new MemorySink(true);
+    const { call, audit } = await connect(new KnowledgeService(acme.root, identity, () => NOW), [sink], () => identity.get());
+    await call("verify", { id: "rb-deploy-prod" });
+    await audit.flush();
+    const done = sink.events.find((e) => e.kind === "tool_call");
+    expect(done).toMatchObject({ tool: "verify", outcome: "ok", args: { id: "rb-deploy-prod" }, record_commit: gh.heads.get(RECORDS_BRANCH) });
+    expect(done).not.toHaveProperty("pr_url");
+  });
+
+  it("a write whose outcome can't be recorded still returns what it wrote, marked audit.degraded", async () => {
     const acme = acmeOnGitHub();
     cleanups.push(acme.cleanup);
     const gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
     const identity = new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch }));
     const { call } = await connect(new KnowledgeService(acme.root, identity, () => NOW), [new TakesN(1)], () => identity.get());
     const r = await call("verify", { id: "rb-deploy-prod" });
-    expect(r.data!.pr_url).toMatch(/\/pull\/1$/);
+    expect(r.data!.recorded).toMatchObject({ branch: RECORDS_BRANCH, commit: gh.heads.get(RECORDS_BRANCH) });
     expect(r.data!.audit).toEqual({ degraded: true, reason: expect.stringMatching(/^the outcome of verify couldn't be recorded \(the audit log \(memory\) could not record this call: collector down\); its intent was$/) });
   });
 

@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -107,7 +108,7 @@ describe("release guard", () => {
 });
 
 describe("release workflow", () => {
-  type Step = { name?: string; run?: string; uses?: string; env?: Record<string, string>; id?: string };
+  type Step = { name?: string; run?: string; uses?: string; env?: Record<string, string>; id?: string; with?: Record<string, unknown> };
   type Job = { permissions: Record<string, string>; environment?: string; needs?: string; steps: Step[] };
   const wf = parseYaml(readFileSync(".github/workflows/release.yml", "utf8")) as {
     on: { push: { tags: string[] } };
@@ -214,5 +215,243 @@ describe("release workflow", () => {
     const upload = release.indexOf('gh release upload "$GITHUB_REF_NAME" "$TARBALL" sbom.cdx.json --clobber');
     const create = release.indexOf('gh release create "$GITHUB_REF_NAME"');
     expect([exists === 0, exists < upload, upload < create]).toEqual([true, true, true]);
+  });
+
+  // The MCP registry listing: the publish job's last two steps, each run under bash as
+  // Actions runs it (`bash -e`), with stubs for curl, sleep and mcp-publisher. What a stub
+  // can't show (GitHub's OIDC token, the registry's answers) a run in a scratch repo
+  // showed, up to the sign-in, and the first release shows the rest.
+  describe("the MCP registry listing", () => {
+    const named = (re: RegExp) => publish.steps.find((s) => re.test(s.name ?? ""))!;
+    const install = named(/^Install mcp-publisher, pinned and checked$/);
+    const list = named(/^List the release on the MCP registry/);
+    type Server = { name: string; version: string; packages: { registryType: string; version: string; packageArguments?: unknown[]; environmentVariables?: Record<string, unknown>[] }[] };
+    const server = JSON.parse(readFileSync("server.json", "utf8")) as Server;
+    const V = server.version;
+    const npmOf = (s: Server) => s.packages.find((p) => p.registryType === "npm")!;
+    const sha256 = (b: Buffer) => createHash("sha256").update(b).digest("hex");
+    const stub = (path: string, body: string) => {
+      writeFileSync(path, `#!/bin/bash\n${body}\n`);
+      chmodSync(path, 0o755);
+    };
+    const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean) : []);
+
+    it("comes after npm and the GitHub release, with no secret and no git credential", () => {
+      const last = publish.steps.length - 1;
+      expect([publish.steps.indexOf(install), publish.steps.indexOf(list)]).toEqual([last - 1, last]);
+      expect(at(publish, /gh release/)).toBe(last - 2);
+      expect(at(publish, /npm publish "\$tarball"/)).toBeLessThan(last - 2);
+      expect(publish.steps[0]!.with?.["persist-credentials"]).toBe(false);
+      expect(JSON.stringify([install, list])).not.toMatch(/secrets\.|github\.token|GH_TOKEN|NODE_AUTH_TOKEN/);
+      expect((publish as Job & { "timeout-minutes": number })["timeout-minutes"]).toBeGreaterThanOrEqual(20);
+    });
+
+    // Run the install step with a curl that serves `bytes`; `sha` stands in for the pin.
+    const installWith = (bytes: Buffer, sha: string) => {
+      const dir = mkdtempSync(join(tmpdir(), "docsworth-mcp-install-"));
+      try {
+        mkdirSync(join(dir, "bin"));
+        mkdirSync(join(dir, "temp"));
+        writeFileSync(join(dir, "download"), bytes);
+        stub(join(dir, "bin/curl"), `out=; url=; while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; -*) ;; *) url=$1;; esac; shift; done\necho "$url" > "${dir}/url"\ncp "${dir}/download" "$out"`);
+        const r = spawnSync("bash", ["-e", "-c", install.run!], {
+          env: { PATH: `${join(dir, "bin")}:${process.env.PATH ?? ""}`, RUNNER_TEMP: join(dir, "temp"), VERSION: install.env!.VERSION!, SHA256: sha },
+          encoding: "utf8",
+        });
+        return { status: r.status, out: r.stdout + r.stderr, url: lines(join(dir, "url"))[0], unpacked: existsSync(join(dir, "temp/mcp-publisher/mcp-publisher")) };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    it("installs only the pinned mcp-publisher release, refused unless its sha256 matches before it's unpacked", () => {
+      expect(install.env!.VERSION).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(install.env!.SHA256).toMatch(/^[0-9a-f]{64}$/);
+      // A stand-in release archive, mcp-publisher at its root as goreleaser packs it.
+      const src = mkdtempSync(join(tmpdir(), "docsworth-mcp-archive-"));
+      stub(join(src, "mcp-publisher"), 'echo "mcp-publisher stand-in $*"');
+      spawnSync("tar", ["-czf", join(src, "a.tar.gz"), "-C", src, "mcp-publisher"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+      const archive = readFileSync(join(src, "a.tar.gz"));
+      rmSync(src, { recursive: true, force: true });
+
+      const ok = installWith(archive, sha256(archive));
+      expect(ok).toMatchObject({ status: 0, unpacked: true, url: `https://github.com/modelcontextprotocol/registry/releases/download/v${install.env!.VERSION}/mcp-publisher_linux_amd64.tar.gz` });
+      expect(ok.out).toContain("mcp-publisher stand-in --version");
+      // Other bytes than the pin's: refused, and nothing unpacked or run.
+      for (const refused of [installWith(Buffer.concat([archive, Buffer.from("\n")]), sha256(archive)), installWith(archive, install.env!.SHA256!)]) {
+        expect(refused.status).not.toBe(0);
+        expect(refused.unpacked).toBe(false);
+        expect(refused.out).not.toContain("stand-in");
+      }
+    });
+
+    type Registry = {
+      /** Publishes refused before one is taken (npm not serving the version yet). */
+      refusals?: number;
+      /** A refused publish the registry took anyway (its answer lost). */
+      lost?: boolean;
+      /** Listed already, before the step runs. */
+      listed?: boolean;
+      /** What the registry answers as its latest, once the version is listed: server.json as
+       *  sent, after `edit`, and isLatest (true unless given). */
+      latest?: { edit?: (s: Server) => void; isLatest?: boolean };
+      /** server.json's fields, as the tag's commit has them. */
+      server?: Record<string, unknown>;
+    };
+    // Run the listing step against a stand-in registry: curl answers for it, from what the
+    // stand-in mcp-publisher has published.
+    const listWith = (reg: Registry) => {
+      const dir = mkdtempSync(join(tmpdir(), "docsworth-mcp-list-"));
+      try {
+        const bin = join(dir, "bin");
+        const work = join(dir, "work");
+        const state = join(dir, "state");
+        for (const d of [bin, work, state, join(dir, "temp/mcp-publisher")]) mkdirSync(d, { recursive: true });
+        writeFileSync(join(work, "server.json"), JSON.stringify({ ...server, ...reg.server }));
+        const listing = structuredClone(server);
+        reg.latest?.edit?.(listing);
+        writeFileSync(join(state, "latest.json"), JSON.stringify({ server: listing, _meta: { "io.modelcontextprotocol.registry/official": { status: "active", isLatest: reg.latest?.isLatest ?? true } } }));
+        if (reg.listed) writeFileSync(join(state, "listed"), "");
+        stub(join(dir, "temp/mcp-publisher/mcp-publisher"), [
+          `echo "$*" >> "${state}/calls"`,
+          `if [ "$1" = publish ]; then`,
+          `  n=$(( $(cat "${state}/tries" 2> /dev/null || echo 0) + 1 )); echo "$n" > "${state}/tries"`,
+          `  if [ "$n" -le ${reg.refusals ?? 0} ]; then ${reg.lost ? `touch "${state}/listed"; ` : ""}echo "NPM package '@docsworth/cli' exists, but version '${V}' was not found (status: 404)"; exit 1; fi`,
+          `  touch "${state}/listed"`,
+          `fi`,
+        ].join("\n"));
+        stub(join(bin, "sleep"), `echo "$1" >> "${state}/sleeps"`);
+        stub(join(bin, "curl"), [
+          `for a; do url=$a; done; echo "$url" >> "${state}/urls"`,
+          `case "$url" in`,
+          `  https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions/latest) [ -e "${state}/listed" ] && cat "${state}/latest.json" || exit 22 ;;`,
+          `  https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions/${V}) [ -e "${state}/listed" ] || exit 22 ;;`,
+          `  *) exit 6 ;;`,
+          `esac`,
+        ].join("\n"));
+        const r = spawnSync("bash", ["-e", "-c", list.run!], {
+          cwd: work,
+          env: { PATH: `${bin}:${process.env.PATH ?? ""}`, RUNNER_TEMP: join(dir, "temp"), HOME: dir, GITHUB_REF_NAME: `v${V}` },
+          encoding: "utf8",
+        });
+        const calls = lines(join(state, "calls"));
+        return { status: r.status, out: r.stdout + r.stderr, calls, publishes: calls.filter((c) => c === "publish").length, sleeps: lines(join(state, "sleeps")).map(Number), urls: lines(join(state, "urls")) };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    it("signs in through GitHub's OIDC, validates and publishes, and reads the listing back as the latest", () => {
+      const r = listWith({});
+      expect(r.status).toBe(0);
+      expect(r.calls).toEqual(["login github-oidc", "validate", "publish", "logout"]);
+      expect(r.out).toContain(`the registry lists io.github.docsworth/docsworth ${V} as its latest`);
+      expect(r.urls.at(-1)).toBe("https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions/latest");
+    });
+
+    it("retries while npm doesn't serve the version yet, signing in again each time, with a growing wait", () => {
+      const r = listWith({ refusals: 3 });
+      expect(r.status).toBe(0);
+      const tryCalls = ["login github-oidc", "validate", "publish"];
+      expect(r.calls).toEqual([...tryCalls, ...tryCalls, ...tryCalls, ...tryCalls, "logout"]);
+      const waits = r.sleeps.slice(0, 4);
+      expect(waits[0]).toBe(0);
+      expect(waits.every((w, i) => i === 0 || w > waits[i - 1]!)).toBe(true);
+    });
+
+    it("fails when the budget runs out, never passes: a bounded backoff of five to ten minutes", () => {
+      const r = listWith({ refusals: 1000 });
+      expect(r.status).toBe(1);
+      expect(r.out).toContain(`the registry didn't take ${V} in about nine minutes`);
+      expect(r.publishes).toBeGreaterThanOrEqual(5);
+      const total = r.sleeps.reduce((a, b) => a + b, 0);
+      expect(r.sleeps).toHaveLength(r.publishes);
+      expect([total >= 300, total <= 600]).toEqual([true, true]);
+      expect(r.calls.at(-1)).toBe("logout");
+      expect(r.urls.some((u) => u.endsWith("/versions/latest"))).toBe(false);
+    });
+
+    it("can run again: a version listed already isn't published, and a publish taken with its answer lost isn't retried", () => {
+      const again = listWith({ listed: true });
+      expect(again.status).toBe(0);
+      expect(again.calls).toEqual(["logout"]);
+      expect(again.out).toContain(`the registry lists ${V} already`);
+      const lost = listWith({ refusals: 1, lost: true });
+      expect(lost.status).toBe(0);
+      expect(lost.publishes).toBe(1);
+    });
+
+    it("fails unless the read-back's latest is server.json as sent, with isLatest", () => {
+      const unlike = (version: string, at: string) => `the registry has io.github.docsworth/docsworth ${version} as its latest, unlike server.json at ${at}`;
+      const cases: [Registry["latest"], string][] = [
+        [{ edit: (s) => void (s.version = "0.0.1") }, unlike("0.0.1", "server.version")],
+        [{ edit: (s) => void (npmOf(s).version = "0.3.2") }, unlike(V, "server.packages[0].version")],
+        // It would install this release, but not start its server: no `mcp` argument.
+        [{ edit: (s) => void delete npmOf(s).packageArguments }, unlike(V, "server.packages[0].packageArguments")],
+        [{ edit: (s) => void npmOf(s).packageArguments!.push({ type: "positional", value: "--other" }) }, unlike(V, "server.packages[0].packageArguments")],
+        [{ edit: (s) => void (npmOf(s).environmentVariables![0]!.isRequired = false) }, unlike(V, "server.packages[0].environmentVariables[0].isRequired")],
+        // Review of this change, round 3: fields the listing adds that change how it starts.
+        [{ edit: (s) => void Object.assign(npmOf(s), { runtimeArguments: [{ type: "named", name: "--registry", value: "https://other-registry.example" }] }) }, unlike(V, "server.packages[0].runtimeArguments")],
+        [{ edit: (s) => void (npmOf(s).environmentVariables![0]!.value = "/another/repository") }, unlike(V, "server.packages[0].environmentVariables[0].value")],
+        [{ edit: (s) => void Object.assign(s, { websiteUrl: "https://example.com" }) }, unlike(V, "server.websiteUrl")],
+        [{ isLatest: false }, `the registry lists ${V}, but not as its latest (isLatest: false)`],
+      ];
+      for (const [latest, message] of cases) {
+        const r = listWith({ latest });
+        expect(r.status).toBe(1);
+        expect(r.out).toContain(message);
+        expect(r.urls.filter((u) => u.endsWith("/versions/latest")).length).toBeGreaterThan(1); // read again before failing
+      }
+      // Review of this change: a listing of this version made some other way isn't published
+      // over (the registry keeps a version), and isn't passed.
+      const other = listWith({ listed: true, latest: { edit: (s) => void delete npmOf(s).packageArguments } });
+      expect(other.status).toBe(1);
+      expect(other.calls).toEqual(["logout"]);
+    });
+
+    it("reads back the tag's version on its own, whatever server.json says", () => {
+      // The read-back's own script, apart from the server.json check before it.
+      const script = /if curl -fsS "\$api\/latest" \| node -e '([\s\S]*?)'; then exit 0; fi/.exec(list.run!)?.[1];
+      expect(script).toBeDefined();
+      const dir = mkdtempSync(join(tmpdir(), "docsworth-mcp-readback-"));
+      try {
+        const other = { ...server, version: "0.0.1" };
+        writeFileSync(join(dir, "server.json"), JSON.stringify(other));
+        const answer = JSON.stringify({ server: other, _meta: { "io.modelcontextprotocol.registry/official": { isLatest: true } } });
+        const read = (version: string) => spawnSync("node", ["-e", script!], { cwd: dir, input: answer, env: { PATH: process.env.PATH ?? "", VERSION: version }, encoding: "utf8" });
+        expect(read("0.0.1").status).toBe(0); // the positive control
+        const r = read(V);
+        expect(r.status).toBe(1);
+        expect(r.stderr).toContain("the registry has io.github.docsworth/docsworth 0.0.1 as its latest, unlike server.json at server.version");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("passes what the registry itself changes: a false or empty field left out", () => {
+      // As it listed 0.7.0, with GITHUB_TOKEN's `"isRequired": false` left out (Go's omitempty),
+      // and an empty field the other way.
+      let dropped = 0;
+      const r = listWith({
+        latest: {
+          edit: (s) => {
+            for (const e of npmOf(s).environmentVariables ?? []) if (e.isRequired === false && delete e.isRequired) dropped++;
+            Object.assign(npmOf(s), { runtimeArguments: [] });
+          },
+        },
+      });
+      expect(dropped).toBeGreaterThan(0);
+      expect(r.status).toBe(0);
+      expect(r.out).toContain(`the registry lists io.github.docsworth/docsworth ${V} as its latest`);
+    });
+
+    it("refuses a server.json that isn't this release before it signs in", () => {
+      for (const s of [{ version: "0.0.1" }, { name: "io.github.someone/else" }, { packages: [{ registryType: "npm", identifier: "@acme/other", version: V }] }]) {
+        const r = listWith({ server: s });
+        expect(r.status).toBe(1);
+        expect(r.out).toMatch(/^server\.json lists .*, not io\.github\.docsworth\/docsworth /m);
+        expect(r.calls).toEqual(["logout"]);
+      }
+    });
   });
 });

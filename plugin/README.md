@@ -14,8 +14,12 @@ each session, and five skills.
 - **The `docsworth` MCP server.**
   - **Read tools:** `search`, `read`, `list` and `stale`, and `check_pr`, which reports on a
     pull request the write tools opened: open, merged or closed, and its reviews.
-  - **Write tools:** `propose_edit`, `draft_page` and `verify`. Each opens a pull request for
-    the page's owning team. Nothing is written to a default branch.
+  - **Write tools:** `propose_edit`, `draft_page` and `verify`. `propose_edit` and `draft_page`
+    open a pull request for the page's owning team; `verify` records an owner's verification of
+    a canonical page on the `docsworth/verifications` branch, with no PR (a draft's opens one
+    that makes it canonical). A member of the owning team can draft a page verified, so it's
+    citable once its PR is merged, and add a team's pages to one PR. Nothing is written to a
+    default branch.
 - **A pointer at the start of each session** (a `SessionStart` hook). Before your first message,
   Claude reads one paragraph:
   - that a team knowledge base is connected;
@@ -124,7 +128,8 @@ docsworth/docsworth`, then run `/plugin install docsworth@docsworth`.
   server uses your GitHub token, from the first of these that is set:
   1. `GITHUB_TOKEN`;
   2. `GH_TOKEN`;
-  3. `gh auth token`.
+  3. `gh auth token`, for the account the repository names in `git config
+     docsworth.githubUser` (or `DOCSWORTH_GITHUB_USER`), else for `gh`'s active account.
 - It sends the token only to GitHub's API: `api.github.com`, or the GitHub Enterprise Server
   API in `DOCSWORTH_GITHUB_API_URL`. A config's `github.api_url` can't choose it, since the
   config may come from a branch you're reviewing: if it names another API, the server

@@ -212,6 +212,21 @@ describe("DocsworthClient", () => {
     await expect(c.call("ui_capabilities")).resolves.toEqual({ ok: true });
   });
 
+  it("tells the host of a 401 on any request, in words for the token's kind (the real run's step 9)", async () => {
+    const refusing: typeof fetch = async () => json(401, { error: { code: "unauthorized", message: "a valid bearer token is required" } });
+    let told = 0;
+    const PERSON = `dwp_${"i".repeat(12)}_${"s".repeat(43)}`;
+    const team = new DocsworthClient({ url: "https://docs.example.com", path: "/r/alpha/mcp", token: PERSON, fetch: refusing, onUnauthorized: () => told++ });
+    // A person's token was revoked or expired: no `docsworth serve` to open, as there is in local mode.
+    await expect(team.call("ui_pages")).rejects.toMatchObject({ code: "unauthorized", message: "the server no longer takes this browser's token: ask its admin for a new invite" });
+    expect(told).toBe(1);
+    await expect(team.repos()).rejects.toMatchObject({ code: "unauthorized", message: "the server no longer takes this browser's token: ask its admin for a new invite" });
+    expect(told).toBe(2);
+    const local = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "bad", fetch: refusing, onUnauthorized: () => told++ });
+    await expect(local.call("ui_pages")).rejects.toMatchObject({ code: "unauthorized", message: "the server didn't accept this link's token; open the URL `docsworth serve` printed" });
+    expect(told).toBe(3);
+  });
+
   it("reuses a session the tab kept, and reports a new one when it has expired", async () => {
     let calls = 0;
     const s = fakeServer({ "tools/call": (b) => (++calls === 1 ? json(404, { error: { code: "not_found", message: "expired" } }) : toolResult(b.id, { structuredContent: { ok: true } })) });
@@ -220,6 +235,32 @@ describe("DocsworthClient", () => {
     expect(await c.call("ui_overview")).toEqual({ ok: true });
     expect(s.seen[0]).toMatchObject({ method: "tools/call", headers: { "mcp-session-id": "old" } }); // no initialize first
     expect(kept).toEqual(["s1"]);
+  });
+
+  it("never reuses an id another client sent in the same session, so a reload's calls aren't refused", async () => {
+    // A reload, or a remount with the same token, makes a new client for the session the tab
+    // kept while calls the one before it sent may still be running; the server refuses a
+    // request that reuses the id of one still in flight in its session.
+    const inFlight = new Set<unknown>();
+    let arrived = 0;
+    let release!: () => void;
+    const allArrived = new Promise<void>((r) => (release = r));
+    const s = fakeServer({
+      "tools/call": async (b) => {
+        if (++arrived === 4) release();
+        if (inFlight.has(b.id)) return json(200, { jsonrpc: "2.0", id: b.id, error: { code: -32600, message: "a request with this id is already in progress" } });
+        inFlight.add(b.id);
+        await allArrived;
+        inFlight.delete(b.id);
+        return toolResult(b.id, { structuredContent: { ok: true } });
+      },
+    });
+    const before = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl, session: "kept" });
+    const after = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl, session: "kept" });
+    const settled = await Promise.allSettled([before.call("ui_overview"), before.call("ui_tree"), after.call("ui_overview"), after.call("ui_tree")]);
+    expect(settled).toEqual(Array(4).fill({ status: "fulfilled", value: { ok: true } }));
+    const ids = s.seen.map((x) => x.body.id);
+    expect(new Set(ids).size).toBe(4);
   });
 
   it("recovers from an expired session once for concurrent calls, opening one new session", async () => {
@@ -314,5 +355,40 @@ describe("a token resolver", () => {
     expect(reloaded.sessionId).toBeNull();
     await reloaded.call("ui_capabilities");
     expect(reloaded.sessionId).toBe("s1");
+  });
+});
+
+describe("a person's own routes on a team server (R13, R29)", () => {
+  const ORIGIN = "https://docs.example.com";
+  const CODE = "AbCdEfGhIjKlMnOp01-_xy";
+  /** A server answering one route with `body` (and `status`), recording what was sent. */
+  function answering(body: unknown, status = 200) {
+    const sent: { url: string; method?: string; auth?: string }[] = [];
+    const fetchImpl = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      sent.push({ url: String(url), method: init?.method, auth: (init?.headers as Record<string, string>)?.authorization });
+      return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    return { sent, client: new DocsworthClient({ url: ORIGIN, path: "/r/alpha/mcp", token: "dwp_tok", fetch: fetchImpl }) };
+  }
+
+  it("asks who the token is at /me, keeping only repos named as names, with an access", async () => {
+    const { client, sent } = answering({ login: "alice", repos: [{ name: "alpha", access: "write" }, { name: "../x", access: "read" }, { name: "beta", access: "admin" }] });
+    expect(await client.me()).toEqual({ login: "alice", repos: [{ name: "alpha", access: "write" }] });
+    expect(sent).toEqual([{ url: `${ORIGIN}/me`, method: "GET", auth: "Bearer dwp_tok" }]);
+  });
+
+  it("takes an invite for another browser only as a link to this same server", async () => {
+    const ok = answering({ link: `${ORIGIN}/#i=${CODE}`, expires: "2026-11-02T10:10:00.000Z" });
+    expect(await ok.client.selfInvite()).toEqual({ link: `${ORIGIN}/#i=${CODE}`, expires: "2026-11-02T10:10:00.000Z" });
+    expect(ok.sent).toEqual([{ url: `${ORIGIN}/me/invite`, method: "POST", auth: "Bearer dwp_tok" }]);
+    for (const link of [`https://evil.example/#i=${CODE}`, `http://docs.example.com/#i=${CODE}`, `${ORIGIN}/x/#i=${CODE}`, `${ORIGIN}/#i=short`, 42]) {
+      const bad = answering({ link, expires: "2026-11-02T10:10:00.000Z" });
+      await expect(bad.client.selfInvite(), String(link)).rejects.toMatchObject({ code: "garbled", message: "the server's invite isn't a link to itself" });
+    }
+  });
+
+  it("says a token the server no longer takes is to be replaced by a new invite", async () => {
+    const { client } = answering({ error: { code: "unauthorized", message: "a valid bearer token is required" } }, 401);
+    await expect(client.me()).rejects.toMatchObject({ code: "unauthorized", message: "the server no longer takes this browser's token: ask its admin for a new invite" });
   });
 });

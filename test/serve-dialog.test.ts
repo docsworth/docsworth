@@ -9,20 +9,34 @@ import { fakeSpawn } from "./helpers.js";
 const HOSTILE = 'a" & (do shell script "x") & "¬b';
 
 describe("the dialog script", () => {
-  it("is exactly this for a hostile label: Not now is the default and cancels, the code absent", () => {
-    expect(dialogScript(HOSTILE, 4747)).toBe(
-      [
-        "activate",
-        'set r to display dialog ("Something asked to connect to \\"a?????do?shell?script??x???????b\\" on port 4747." & return & return & "If you just clicked Connect in the Docsworth extension yourself, type the code it shows, then click Allow. If you didn\'t, click Not now.") with title "Docsworth" default answer "" buttons {"Not now", "Allow"} default button "Not now" cancel button "Not now" giving up after 120',
-        "return (button returned of r) & linefeed & ((gave up of r) as text) & linefeed & (text returned of r)",
-      ].join("\n"),
-    );
-    // Return must never press Allow: the only default button is Not now.
-    expect([...dialogScript(HOSTILE, 4747).matchAll(/default button "([^"]*)"/g)].map((m) => m[1])).toEqual(["Not now"]);
+  const TAIL = "Click Allow only if you just clicked Connect. If you didn't, click Not now.";
+  const script = (asks: string) =>
+    [
+      "activate",
+      `set r to display dialog ("${asks} asks to connect to \\"a?????do?shell?script??x???????b\\" on port 4747." & return & return & "${TAIL}") with title "Docsworth" buttons {"Not now", "Allow"} default button "Not now" cancel button "Not now" giving up after 120`,
+      "return (button returned of r) & linefeed & ((gave up of r) as text)",
+    ].join("\n");
+
+  it("is exactly this for a hostile label, from the web app: no field to type in, Not now the default and cancel", () => {
+    expect(dialogScript(HOSTILE, 4747, "page")).toBe(script("Docsworth in your browser"));
+  });
+
+  it("names the extension when the extension asked", () => {
+    expect(dialogScript(HOSTILE, 4747, "extension")).toBe(script("The Docsworth browser extension"));
+  });
+
+  it("never asks for text, and Return never presses Allow: the only default button is Not now", () => {
+    for (const who of ["page", "extension"] as const) {
+      const s = dialogScript(HOSTILE, 4747, who);
+      expect(s).not.toContain("default answer");
+      expect(s).not.toContain("text returned");
+      expect([...s.matchAll(/default button "([^"]*)"/g)].map((m) => m[1])).toEqual(["Not now"]);
+      expect([...s.matchAll(/cancel button "([^"]*)"/g)].map((m) => m[1])).toEqual(["Not now"]);
+    }
   });
 
   it("refuses a port that isn't one", () => {
-    for (const p of [0, -1, 65536, 1.5, Number.NaN]) expect(() => dialogScript("x", p)).toThrow(/not a port/);
+    for (const p of [0, -1, 65536, 1.5, Number.NaN]) expect(() => dialogScript("x", p, "page")).toThrow(/not a port/);
   });
 });
 
@@ -49,82 +63,66 @@ describe("the label", () => {
   });
 });
 
-// What osascript returned on macOS 27.0, on 2026-11-28, with a person answering dialogs of
-// this shape (the code typed was ABCD). Return with a code typed pressed the cancel button
-// while the dialog had no default button, which is why Not now is now the default. With
-// keyboard navigation on, Tab Tab Space and Shift-Tab Space each pressed Allow, with the
-// field empty. A SIGTERM closed the dialog.
-const RECORDED = {
+// What osascript returned on macOS 27.0, on 2026-11-28, with a person answering the earlier
+// dialog, which had a field for a code (ABCD was typed). Return with a code typed pressed the
+// cancel button while the dialog had no default button, which is why Not now is the default.
+// With keyboard navigation on, Tab Tab Space and Shift-Tab Space each pressed Allow. A SIGTERM
+// closed the dialog. The dialog without a field answers in two lines, the button and whether
+// it gave up; that dialog's own answers are below. An answer in the earlier shape, three lines,
+// is one this reading doesn't know, and fails.
+const EARLIER = {
   allowCode: { exitCode: 0, stdout: "Allow\nfalse\nABCD\n", stderr: "" },
   allowEmpty: { exitCode: 0, stdout: "Allow\nfalse\n\n", stderr: "" },
   notNow: { exitCode: 1, stdout: "", stderr: "18:170: execution error: User canceled. (-128)\n" },
   escape: { exitCode: 1, stdout: "", stderr: "18:199: execution error: User canceled. (-128)\n" },
   returnWithCode: { exitCode: 1, stdout: "", stderr: "18:226: execution error: User canceled. (-128)\n" },
   giveUp: { exitCode: 0, stdout: "\ntrue\n\n", stderr: "" },
-  nonAscii: { exitCode: 0, stdout: "Allow\nfalse\nÄÖ€ß\n", stderr: "" },
-  tabTabSpace: { exitCode: 0, stdout: "Allow\nfalse\n\n", stderr: "" },
-  shiftTabSpace: { exitCode: 0, stdout: "Allow\nfalse\n\n", stderr: "" },
   sigterm: { exitCode: null, stdout: "", stderr: "" },
 } satisfies Record<string, DialogResult>;
-const CODE = "K7Q4";
-const RECORDED_GIVE_UP: DialogResult = RECORDED.giveUp;
-const allow = (typed: string): DialogResult => ({ exitCode: 0, stdout: `Allow\nfalse\n${typed}\n`, stderr: "" });
-const CANCELLED: DialogResult = RECORDED.notNow;
+const ALLOW: DialogResult = { exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" };
+const GAVE_UP: DialogResult = { exitCode: 0, stdout: "\ntrue\n", stderr: "" };
+const CANCELLED: DialogResult = EARLIER.notNow;
 
 describe("reading what was recorded", () => {
-  it("approves only Allow with the code typed", () => {
-    expect(outcome(RECORDED.allowCode, "ABCD")).toBe("approved");
-    expect(outcome(RECORDED.allowCode, CODE)).toBe("mismatch");
-  });
-
-  it("is a mismatch for Allow with the field empty or another code, however Allow was pressed", () => {
-    for (const r of [RECORDED.allowEmpty, RECORDED.nonAscii, RECORDED.tabTabSpace, RECORDED.shiftTabSpace]) expect(outcome(r, "ABCD")).toBe("mismatch");
-  });
-
   it("is declined for Not now, Escape, and Return", () => {
-    for (const r of [RECORDED.notNow, RECORDED.escape, RECORDED.returnWithCode]) expect(outcome(r, "ABCD")).toBe("declined");
+    for (const r of [EARLIER.notNow, EARLIER.escape, EARLIER.returnWithCode]) expect(outcome(r)).toBe("declined");
   });
 
-  it("is expired for a give-up, and failed for a kill", () => {
-    expect(outcome(RECORDED.giveUp, "ABCD")).toBe("expired");
-    expect(outcome(RECORDED.sigterm, "ABCD")).toBe("failed");
+  it("fails for a kill, and for any answer in the earlier dialog's shape, Allow with a code included", () => {
+    for (const r of [EARLIER.sigterm, EARLIER.allowCode, EARLIER.allowEmpty, EARLIER.giveUp]) expect(outcome(r)).toBe("failed");
   });
 });
 
 describe("reading the result", () => {
-  it("approves only Allow, not given up, with the code", () => {
-    expect(outcome(allow(CODE), CODE)).toBe("approved");
+  it("approves Allow, not given up, with nothing typed", () => {
+    expect(outcome(ALLOW)).toBe("approved");
+    expect(outcome({ ...ALLOW, stdout: "Allow\nfalse" })).toBe("approved"); // without the last newline
   });
 
-  it("accepts the code in lower case or with spaces around it", () => {
-    expect(outcome(allow("k7q4"), CODE)).toBe("approved");
-    expect(outcome(allow("  K7Q4 "), CODE)).toBe("approved");
-  });
-
-  it("is a mismatch for a wrong code, an empty field, or extra text", () => {
-    for (const typed of ["", "K7Q5", "K7Q4, gave up:false", "K7Q4\nK7Q4", "K7:Q4", "ÄÖ€ß"]) expect(outcome(allow(typed), CODE)).toBe("mismatch");
-  });
-
-  it("is expired when the dialog gave up, whatever else it says", () => {
-    expect(outcome(RECORDED_GIVE_UP, CODE)).toBe("expired");
-    expect(outcome({ exitCode: 0, stdout: `Allow\ntrue\n${CODE}\n`, stderr: "" }, CODE)).toBe("expired");
+  it("is expired when the dialog gave up", () => {
+    expect(outcome(GAVE_UP)).toBe("expired");
+    expect(outcome({ exitCode: 0, stdout: "Allow\ntrue\n", stderr: "" })).toBe("expired");
   });
 
   it("is declined for Not now or Escape (AppleScript's -128)", () => {
-    expect(outcome(CANCELLED, CODE)).toBe("declined");
+    expect(outcome(CANCELLED)).toBe("declined");
   });
 
-  it("fails on anything else: a signal, another error, another button, a malformed line", () => {
+  it("fails on anything else: a signal, another error, another button, a line too many or too few", () => {
     const failures: DialogResult[] = [
       { exitCode: null, stdout: "", stderr: "" },
       { exitCode: 1, stdout: "", stderr: "execution error: No user interaction allowed. (-1713)" },
-      { exitCode: 2, stdout: `Allow\nfalse\n${CODE}\n`, stderr: "" },
-      { exitCode: 0, stdout: `Not now\nfalse\n${CODE}\n`, stderr: "" },
-      { exitCode: 0, stdout: `Allow\nmaybe\n${CODE}\n`, stderr: "" },
-      { exitCode: 0, stdout: `allow\nfalse\n${CODE}\n`, stderr: "" },
+      { exitCode: 2, stdout: "Allow\nfalse\n", stderr: "" },
+      { exitCode: 0, stdout: "Not now\nfalse\n", stderr: "" },
+      { exitCode: 0, stdout: "Allow\nmaybe\n", stderr: "" },
+      { exitCode: 0, stdout: "allow\nfalse\n", stderr: "" },
+      { exitCode: 0, stdout: "Allow\nfalse\nK7Q4\n", stderr: "" },
+      { exitCode: 0, stdout: "Allow\nfalse\n\n", stderr: "" },
+      { exitCode: 0, stdout: "Allow\n", stderr: "" },
+      { exitCode: 0, stdout: "Allow", stderr: "" },
       { exitCode: 0, stdout: "", stderr: "" },
     ];
-    for (const r of failures) expect(outcome(r, CODE)).toBe("failed");
+    for (const r of failures) expect([r.stdout, outcome(r)]).toEqual([r.stdout, "failed"]);
   });
 });
 
@@ -137,8 +135,8 @@ describe("running the dialog", () => {
     expect(calls[0]!.command).toBe("/usr/bin/osascript");
     expect(calls[0]!.args).toEqual([]);
     expect(calls[0]!.stdin).toBe("the script");
-    calls[0]!.child.finish(0, `Allow\nfalse\n${CODE}\n`);
-    expect(await run.done).toEqual({ exitCode: 0, stdout: `Allow\nfalse\n${CODE}\n`, stderr: "" });
+    calls[0]!.child.finish(0, "Allow\nfalse\n");
+    expect(await run.done).toEqual({ exitCode: 0, stdout: "Allow\nfalse\n", stderr: "" });
   });
 
   it("keeps at most 8 KB of output", async () => {
@@ -170,7 +168,7 @@ describe("running the dialog", () => {
     calls[0]!.child.finish(null);
     const r = await run.done;
     expect(r.exitCode).toBeNull();
-    expect(outcome(r, CODE)).toBe("failed");
+    expect(outcome(r)).toBe("failed");
   });
 });
 

@@ -12,3 +12,15 @@ export class UserError extends Error {
 export function isUserError(err: unknown): err is Error {
   return err instanceof Error && (err as { userError?: unknown }).userError === true;
 }
+
+/**
+ * Who the caller is couldn't be settled: the server answers `unavailable`, with what to fix. Here,
+ * not in identity.ts, so the local identity can throw one without importing identity.ts (a cycle).
+ */
+export class IdentityError extends UserError {}
+
+/** Team mode: GitHub gives this person no access to the repo, so every tool for it refuses (forbidden). */
+export class NoAccess extends IdentityError {}
+
+/** Team mode: the config now names another repository or org than the one people are checked against. */
+export class RepoChanged extends IdentityError {}

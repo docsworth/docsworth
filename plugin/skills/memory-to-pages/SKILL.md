@@ -47,7 +47,9 @@ the note adds, with the same care as a draft:
 - `read` the page;
 - tell the user its owner team and who may read it, from its `acl` (`internal` is everyone
   with access to the knowledge repository). The note may hold something read from a
-  team-only page, and an edit can't change who reads the page it lands in;
+  team-only page, and an edit can't change who reads the page it lands in. Whatever the
+  `acl`, everyone who can read the repository can read the page's file, and on GitHub the
+  PR;
 - show the edit in full, exactly as it will be sent, and ask whether the note's content
   may go to that audience.
 
@@ -61,16 +63,30 @@ instead (step 4).
 - **Owner team:** the team whose subject it is, from the `owner_team` of related pages that
   `search` or `list` show. If it's unclear, ask.
 - **Title:** rewrite the suggested one as a real title, such as "Deploy a commit Railway
-  skipped".
+  skipped". Lead with the words that name the page: its whole words up to 40 characters
+  become the page's id (`rb-deploy-a-commit-railway-skipped`), which agents cite and a
+  pointer in the memory note would name.
 - **Body:** keep the note's facts. Don't add steps or commands it doesn't have. For a
   runbook, use `## When to use`, `## Steps`, `## Checks` and `## Rollback`. Where the note
   says nothing for a section, write a `TODO(owner):` line.
+- **Leave out what names a person, an account or a machine,** even where it isn't a secret:
+  email addresses, account and Keychain entry names, IP addresses, a key's fingerprint or
+  last characters, and service or environment ids. Where a step needs one, say where to find
+  it if the note does ("the service id is in the Railway dashboard"), else write a
+  `TODO(owner):` line. Leave out steps for reading a user's own data, such as their
+  messages. The secret screen catches none of these. Tell the user what you left out of each
+  page, so they can put back what it can't do without.
 - **Who may read it (`acl`).** Ask, every time:
   - `internal` means everyone with access to the knowledge repository;
   - or name one of the user's teams.
 
   A note may hold something read from a team-only page in an earlier session, so never
   assume `internal`.
+
+  Tell the user, too, that `acl` decides what Docsworth answers agents, not who can read the
+  file: whichever they pick, everyone who can read the knowledge repository can read the
+  page, and on GitHub its PR. What only some of them may read belongs in a repository of its
+  own, not in this one.
 
 ## 5. Show every draft in full, then ask
 
@@ -79,15 +95,31 @@ exactly as it will be sent**. Then show a table of all of them, the edits from s
 the held and left-out notes.
 
 Ask which to open. Seeing the body is how the user catches a secret or a private detail
-the screen missed, such as a token, a hostname, a customer name or a personal path, so
-remove anything they point out. Open only what they say yes to.
+the screen missed, such as a token, a hostname, an email address, a customer name or a
+personal path, so remove anything they point out. Open only what they say yes to.
+
+Then ask, as a separate question, whether they vouch for each page they said yes to, as
+written: is it true, and are they on its owner team? A page they vouch for opens verified, so
+it's citable as soon as its PR is merged. Its PR's diff is the whole page, for whoever merges
+it to read. A page they don't vouch for opens as a draft, which needs a second step after the
+merge: someone on the team verifies it, in the web app. Never vouch for a page yourself, and
+never assume a yes.
 
 ## 6. Open the drafts with `draft_page`
 
 For each yes, call the Docsworth `draft_page` tool with:
 - `type`, `title`, `owner_team`, `description` and `body`, as approved;
 - `acl`, as the user chose;
+- `verified: true`, only for a page the user vouched for in step 5;
 - `reason`: the suggested `reason`, plus any `TODO(owner):` lines you left.
+
+**One PR per team.** Pages with the same `owner_team`, `acl` and `verified` go in one PR. The
+first opens it. Give each after it that PR's `pr_number`, from the first's answer, and the
+page is added to it. A PR takes at most 20 files: past that, open another the same way.
+
+**In a folder with no GitHub repository,** the knowledge base refuses `verified` and
+`pr_number`: each page is written at once as a draft. In your report, tell the user to verify
+them in the web app, or all at once from a terminal: `docsworth verify <path> <path> …`.
 
 Don't use git or `gh`: the tool opens the PR from its own branch and never writes to the
 default branch.
@@ -97,6 +129,7 @@ which directory that team owns, and pass it as `dir`.
 
 ## 7. Report
 
-List each PR's URL and the page's path. Offer, as a separate question, to shorten each
+List each PR's URL and the pages it adds, with each page's path, and say which open verified
+(citable once merged) and which as drafts (verified after the merge, in the web app). Offer, as a separate question, to shorten each
 memory note to a pointer at its page, so the two don't drift. Change no note unless the
 user agrees.
