@@ -1,5 +1,6 @@
 import { applyFormat, detailsOf, EditRefused, fieldChanges, type FormatOp, linkMarkdown, newPagePath, PLACEHOLDER_CHANGED, proposeChange, proposePage, relativeLink } from "@docsworth/ui/edit";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyOf, type DraftInput } from "@docsworth/ui";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { loadConfig } from "../../../src/core/config.js";
@@ -419,6 +420,53 @@ describe("links to pages through the real write path", () => {
     const repo = merged(page.path, branchOf(pr));
     expect(lintRepo(repo, NOW).diagnostics.filter((d) => d.path === page.path)).toEqual([]);
     expect((await alice().uiPage({ id: page.id })).links).toEqual({ [target.path]: "rb-deploy-prod" });
+  });
+
+  /** What the web app does for a copy: the page as this session is shown it, changed by `edit`, its links written for its place. */
+  async function copied(svc: KnowledgeService, id: string, edit: Partial<DraftInput> = {}) {
+    const page = await repoPage(svc, id);
+    const input = { ...copyOf(page as Parameters<typeof copyOf>[0], "knowledge"), reason: "another region", ...edit } as DraftInput;
+    const { body } = await svc.uiCopyLinks({ path: page.path, type: input.type, dir: input.dir, body: input.body });
+    return svc.draftPage({ ...input, body });
+  }
+
+  it("a copy is a new draft: its own id and dates, the page's links read from its folder, and nothing carried that says it was checked", async () => {
+    const source = join(acme.root, DEPLOY);
+    const text = readFileSync(source, "utf8");
+    writeFileSync(source, text.replace("owner_team: platform\n", `owner_team: platform\nsources:\n  - { repo: acme/deploys, path: canary.yaml, commit: ${"a".repeat(40)} }\n`));
+    const at = Object.keys((await alice().uiPage({ id: "rb-deploy-prod" })).links).sort();
+    expect(at.length).toBeGreaterThan(0);
+    // The second is numbered past the first, whose PR is still open.
+    for (const [dir, name] of [["runbooks", "copy-of-deploy-to-production"], ["runbooks/eu", "copy-of-deploy-to-production-2"]] as const) {
+      const d = await copied(alice(), "rb-deploy-prod", { dir });
+      expect([d.id, d.path]).toEqual([`rb-${name}`, `knowledge/${dir}/${name}.md`]);
+      const repo = merged(d.path, branchOf(d));
+      expect(lintRepo(repo, NOW).diagnostics.filter((x) => x.path === d.path), dir).toEqual([]);
+      const copy = repo.byId.get(d.id)!;
+      expect(copy).toMatchObject({ title: "Copy of Deploy to production", status: "draft", owner_team: "platform", last_verified: "2026-11-02", review_every: "90d" });
+      for (const k of ["applies_to", "supersedes", "sources"]) expect(gh.file(d.path, branchOf(d)), k).not.toContain(`${k}:`);
+      // Every page the source links, and no other.
+      expect(Object.keys((await alice().uiPage({ id: d.id })).links).sort(), dir).toEqual(at);
+      rmSync(join(acme.root, d.path));
+    }
+  });
+
+  it("a copy of a team's page can't be made for more readers than it has, and nothing reaches GitHub", async () => {
+    gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform", "security"], push: true } }, acme.root);
+    const SECRET = "rb-rotate-db-creds";
+    const refs = [...gh.branches.keys()];
+    for (const acl of ["internal", "platform"]) {
+      const e = await copied(alice(), SECRET, { acl }).then(() => null, (x: unknown) => x);
+      expect(e, acl).toMatchObject({ code: "forbidden", message: expect.stringContaining("this session read pages restricted to @acme/security") });
+    }
+    expect([...gh.branches.keys()]).toEqual(refs);
+    // For the team itself it can.
+    const d = await copied(alice(), SECRET);
+    expect(gh.file(d.path, branchOf(d))).toContain("acl: security\n");
+    // And one who can't see the page is told what they are of a page that never was.
+    gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
+    const [hidden, unknown] = await Promise.all([SECRET, "rb-no-such-page"].map((id) => copied(alice(), id).then(() => null, (x: unknown) => x as { code: string; message: string })));
+    expect([hidden!.code, hidden!.message.replace(SECRET, "X")]).toEqual([unknown!.code, unknown!.message.replace("rb-no-such-page", "X")]);
   });
 
   // Where each type lands, and who owns it there (acme's CODEOWNERS).

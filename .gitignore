@@ -17,3 +17,7 @@ bench-results/
 *.tgz
 sbom.cdx.json
 
+
+# Swift build output
+packages/desktop/.build/
+packages/desktop/build/

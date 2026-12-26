@@ -12,6 +12,7 @@ import { copyAcme } from "../../../test/helpers.js";
 import { NoToken } from "../src/app.js";
 import { booter, memoryStorage } from "../src/boot.js";
 import { WebConnector } from "../src/pair.js";
+import { leave } from "./leave.js";
 
 // The web app on the login service (R19–R24): each repo's app under /r/<name>/, against the
 // real `docsworth service run` serving two copies of examples/acme; and Connect, end to end,
@@ -20,10 +21,8 @@ import { WebConnector } from "../src/pair.js";
 const setURL = (url: string) => (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL(url);
 
 let container: HTMLElement;
-afterEach(async () => {
-  render(null, container);
-  container.remove();
-  await new Promise((r) => setTimeout(r, 50));
+afterEach(() => {
+  leave(container);
   sessionStorage.clear();
   setAppBase("");
 });

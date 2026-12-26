@@ -6,7 +6,7 @@ import { GitHubClient } from "../src/core/github.js";
 import { IdentityProvider, LOCAL_IDENTITY } from "../src/core/identity.js";
 import { forgetPrFiles, KnowledgeService, type ToolError } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, copyAcme, fixedIdentity, NOW, page } from "./helpers.js";
+import { acmeOnGitHub, copyAcme, fixedIdentity, NOW, page, readAndVerify } from "./helpers.js";
 
 // ui_page_prs: the open Docsworth PRs that change a page, for the web app's edit screen (and any
 // other view of a page). A PR is Docsworth's by check_pr's own test (its branch's shape, this repo, the
@@ -58,7 +58,7 @@ describe("ui_page_prs: which PRs", () => {
     writeFileSync(join(acme.root, DEPLOY), draft);
     gh.push("main", DEPLOY, draft);
     const edit = await service("alice").proposeEdit({ id: "rb-deploy-prod", append: "## Notes\n\nMore.", reason: "r" });
-    const verified = await service("alice").verify({ id: "rb-deploy-prod" });
+    const verified = await readAndVerify(service("alice"), "rb-deploy-prod");
     if (!("pr_number" in verified)) throw new Error("a draft's verify opens a PR");
     await service("alice").proposeEdit({ id: "rb-rollback-deploy", append: "## Notes\n\nElsewhere.", reason: "r" });
     const r = await service("alice").uiPagePrs({ id: "rb-deploy-prod" });

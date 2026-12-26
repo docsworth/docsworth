@@ -21,9 +21,9 @@ import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
 
 const TOKEN = "u".repeat(43);
-const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_capabilities", "ui_gone", "ui_graph", "ui_history", "ui_link_targets", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_search", "ui_sources", "ui_tree"];
+const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_byline", "ui_capabilities", "ui_comment", "ui_comments", "ui_copy_links", "ui_filters", "ui_folder", "ui_for_you", "ui_gone", "ui_graph", "ui_history", "ui_link_targets", "ui_links_out", "ui_move_folder", "ui_my_changes", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_related", "ui_restore", "ui_search", "ui_sources", "ui_tasks", "ui_templates", "ui_titles", "ui_tree"];
 /** The web app's views that answer to `read`, not `list`: a page's own. */
-const UI_READ_TOOLS = ["ui_attachment", "ui_gone", "ui_history", "ui_page", "ui_page_prs", "ui_pr_page", "ui_sources"];
+const UI_READ_TOOLS = ["ui_attachment", "ui_byline", "ui_comments", "ui_for_you", "ui_gone", "ui_history", "ui_links_out", "ui_my_changes", "ui_page", "ui_page_prs", "ui_pr_page", "ui_sources", "ui_tasks"];
 const STDIO_TOOLS = ["check_pr", "draft_page", "list", "propose_edit", "read", "search", "stale", "verify"];
 
 class MemorySink implements AuditSink {
@@ -80,6 +80,24 @@ describe("ui tools: the HTTP surface and its policy (R4)", () => {
     expect((await stdio.listTools()).tools.map((t) => t.name).sort()).toEqual(STDIO_TOOLS);
   });
 
+  it("records of a folder's move the folder it names and its new path, and nothing typed that's neither", async () => {
+    const acme = acmeOnGitHub();
+    cleanups.push(acme.cleanup);
+    const gh = new FakeGitHub("acme/knowledge", "acme", { sam: { login: "sam", teams: ["platform"], push: true } }, acme.root);
+    cleanups.push(() => expect(gh.violations).toEqual([]));
+    const identity = new IdentityProvider(loadConfig(acme.root), new GitHubClient("sam", { fetch: gh.fetch }));
+    const { s, sink } = await serveAt(acme.root, { identity, who: await identity.fresh() });
+    const { call } = await httpClient(s.port);
+    expect((await call("ui_move_folder", { from: "onboarding", to: "people/onboarding" })).data).toMatchObject({ preview: true, ready: true });
+    await call("ui_move_folder", { from: "a-pasted-token", to: "a pasted token" });
+    const moves = sink.events.filter((e) => e.tool === "ui_move_folder" && e.kind === "tool_call");
+    expect(moves.map((e) => [e.outcome, e.args])).toEqual([
+      ["ok", { from: "onboarding", to: "people/onboarding" }],
+      ["error", { from: "<unknown>", to: "<invalid>" }],
+    ]);
+    expect(moves[0]!.returned?.toSorted()).toEqual(["index", "onb-backend", "onb-on-call"]);
+  });
+
   it("ui_page shows a page that isn't citable with its text, labelled, where read leaves it out", async () => {
     const acme = copyAcme();
     cleanups.push(acme.cleanup);
@@ -108,9 +126,13 @@ describe("ui tools: the HTTP surface and its policy (R4)", () => {
     const { client, call } = await httpClient(s.port);
     const names = async () => (await client.listTools()).tools.map((t) => t.name);
     expect(await names()).not.toEqual(expect.arrayContaining(["list"]));
-    for (const ui of UI_TOOLS.filter((t) => !UI_READ_TOOLS.includes(t) && t !== "ui_search")) expect(await names()).not.toContain(ui);
+    for (const ui of UI_TOOLS.filter((t) => !UI_READ_TOOLS.includes(t) && !["ui_search", "ui_restore", "ui_move_folder", "ui_copy_links", "ui_comment"].includes(t))) expect(await names()).not.toContain(ui);
     for (const ui of UI_READ_TOOLS) expect(await names()).toContain(ui); // they answer to read: ui_page, ui_page_prs, a page's history, gone files and sources, its attachments and the caller's PR's version
     expect(await names()).toContain("ui_search"); // and it to search
+    expect(await names()).toContain("ui_restore"); // and it to propose_edit
+    expect(await names()).toContain("ui_move_folder"); // and so does this
+    expect(await names()).toContain("ui_copy_links"); // and it to draft_page
+    expect(await names()).toContain("ui_comment"); // and it to comment, its own
     // Each view by the policy it answers to: `list`'s drop out; `read`'s and `search`'s stay.
     for (const ui of UI_TOOLS) expect(await names()).toEqual(toolSpec(ui)!.policy === "list" ? expect.not.arrayContaining([ui]) : expect.arrayContaining([ui]));
     expect(UI_TOOLS.filter((t) => toolSpec(t)!.policy === "read")).toEqual(UI_READ_TOOLS);

@@ -4,8 +4,12 @@ import { draftSlug, NEW_PAGE_PREFIX } from "../../../../src/core/draft-name.js";
 import { PAGE_TEMPLATES } from "../../../../src/core/templates.js";
 import { draftKey, type DraftStore, DraftKeeper, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
 import { DocsworthError } from "../client.js";
-import type { Capabilities, DiscardResult, DraftResult, PageType, RecordResult, VerifiedSources, VerifyResult, WaitingChange, WriteResult } from "../types.js";
+import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
+import type { Capabilities, DiscardResult, DraftResult, PageTemplate, PageType, RecordResult, VerifiedSources, VerifyResult, WaitingChange, WriteResult } from "../types.js";
 import { ErrorNotice } from "./basics.js";
+import { shortcutAria, shortcutLabel } from "../shortcuts.js";
+import { SaveLine } from "./save-line.js";
+import { WriteError } from "./start-again.js";
 
 export interface DraftInput {
   type: Exclude<PageType, "adr">;
@@ -17,9 +21,15 @@ export interface DraftInput {
   body: string;
   source_url?: string;
   reason: string;
+  /**
+   * The path the body's links are written from, where that isn't where the page will land: a copied
+   * page's, or a template's. The host writes them for the page's own folder as it's sent (`draft_page`
+   * takes no such field).
+   */
+  links_from?: string;
 }
 
-const FIELDS = ["title", "owner_team", "acl", "dir", "description", "body", "source_url", "reason"] as const;
+const FIELDS = ["title", "owner_team", "acl", "dir", "description", "body", "source_url", "reason", "links_from"] as const;
 /** A kept draft over a fresh form: its text fields, and its type if it's one Capture offers. */
 function restored(fresh: DraftInput, kept: Partial<Record<keyof DraftInput, unknown>>): DraftInput {
   const out: DraftInput = { ...fresh };
@@ -28,11 +38,12 @@ function restored(fresh: DraftInput, kept: Partial<Record<keyof DraftInput, unkn
   return out;
 }
 
-/** Each type's template: a body that's still one of these hasn't been written yet. */
-const TEMPLATES: ReadonlySet<string> = new Set(Object.values(PAGE_TEMPLATES));
-/** The body for `type`: its template, unless something of the person's is there already. */
-const bodyFor = (type: DraftInput["type"], body: string) => (!body.trim() || TEMPLATES.has(body) ? PAGE_TEMPLATES[type] : body);
-
+/** What a page's text can start from: one of the repository's own templates, or Docsworth's for a type (its body alone). */
+type Start = Pick<PageTemplate, "body"> & Partial<PageTemplate>;
+const BUILT_IN: readonly Start[] = Object.values(PAGE_TEMPLATES).map((body) => ({ body }));
+/** The template a form's text still is, or undefined once it's the person's. */
+const startOf = (d: DraftInput, own: readonly PageTemplate[]): Start | undefined => (d.links_from ? own.find((t) => t.path === d.links_from && t.body === d.body) : BUILT_IN.find((t) => t.body === d.body));
+const isForType = (t: PageTemplate) => Object.hasOwn(PAGE_TEMPLATES, t.name);
 
 /** Why a write tool can't be used here, or null when it can. */
 export function writeBlocked(caps: Capabilities | null, tool: string): string | null {
@@ -93,6 +104,14 @@ export function PrDone({ result, what, team, waiting }: { result: WriteResult; w
   );
 }
 
+/** The page as it's sent: trimmed, without what's empty or says the default. */
+function asSent(v: DraftInput): DraftInput {
+  const input: DraftInput = { ...v, title: v.title.trim(), reason: v.reason.trim() };
+  for (const k of ["dir", "description", "source_url"] as const) if (!input[k]?.trim()) delete input[k];
+  if (input.acl === "internal") delete input.acl;
+  return input;
+}
+
 /**
  * A new page as a draft PR (draft_page). The server names it and checks every rule again.
  * `bodyEditor` shows the body in an editor of the host's choosing (the web app's Markdown
@@ -109,8 +128,12 @@ export function CaptureForm(props: {
    * restored draft, Cancel), for an editor that reads its text once.
    */
   bodyEditor?: (body: string, setBody: (body: string) => void, input: DraftInput, replaced: number) => ComponentChildren;
+  /** The repository's own templates (`ui_templates`), once they're known. */
+  templates?: readonly PageTemplate[];
   /** Where an unsent page is kept so a reload doesn't lose it (the web app's: this tab's session storage). */
   drafts?: DraftStore | null;
+  /** Which draft this form keeps: "capture", unless it's a page's copy, which keeps one of its own. */
+  draftName?: string;
   /** Cancel: the form is emptied and its draft dropped, then this (the web app leaves the screen). */
   onCancel?: () => void;
   /**
@@ -119,17 +142,34 @@ export function CaptureForm(props: {
    * and none is offered, or kept, before the session is known.
    */
   session?: string | null;
+  /** For a form that is its screen: Cmd-S (Ctrl-S elsewhere) saves, and a line by the button says what that still needs. */
+  saveKey?: boolean;
   /** Whether the form holds writing a reload would lose (the web app keeps its session alive then). */
   onWritten?: (written: boolean) => void;
 }) {
   const { caps, teams } = props;
   const local = caps?.mode === "local";
-  // An empty body starts as the type's template (core's, which lints clean where the page lands).
-  const fresh = (): DraftInput => {
-    const start: DraftInput = { type: "runbook", title: "", owner_team: teams[0] ?? "", body: "", reason: "", acl: "internal", ...props.initial };
-    return { ...start, body: bodyFor(start.type, start.body) };
+  const own = props.templates ?? [];
+  const unwritten = (d: DraftInput) => !d.body.trim() || startOf(d, own) !== undefined;
+  /** What a page of `type` starts from: the repository's template named for it, else Docsworth's (which lints clean where the page lands). */
+  const startFor = (type: DraftInput["type"]): Start => own.find((t) => t.name === type) ?? { body: PAGE_TEMPLATES[type] };
+  /** Is the directory the person's: neither the one the form was opened for, nor the one its template named? */
+  const ownDir = (d: DraftInput) => ![props.initial?.dir ?? "", own.find((t) => t.path === d.links_from)?.dir ?? props.initial?.dir ?? ""].includes((d.dir ?? "").trim());
+  /**
+   * The form with `t` for its text. A directory the person wrote stays (`t`'s links are written for
+   * it as the page is sent). Else the page starts where `t` says, if the person picked it, or where
+   * the form was opened for, and the last template's directory goes with it.
+   */
+  const fill = (d: DraftInput, t: Start, picked = false): DraftInput => {
+    const kept = ownDir(d);
+    return { ...d, type: t.type ?? d.type, body: t.body, links_from: t.path, dir: (kept && d.dir) || (picked && t.dir) || (kept ? "" : props.initial?.dir || t.dir) };
   };
+  /** An unwritten body starts as its type's template. */
+  const started = (d: DraftInput) => (unwritten(d) ? fill(d, startFor(d.type)) : d);
+  const fresh = () => started({ type: "runbook", title: "", owner_team: teams[0] ?? "", body: "", reason: "", acl: "internal", ...props.initial });
   const [v, setV] = useState<DraftInput>(fresh);
+  // What the form opened with: only what differs from it is the person's writing.
+  const [opened] = useState(v);
   // Each time the form replaces the body itself, rather than the person typing it.
   const [replaced, setReplaced] = useState(0);
   const replace = (next: DraftInput | ((cur: DraftInput) => DraftInput)) => {
@@ -139,7 +179,7 @@ export function CaptureForm(props: {
   // The draft: offered back on return, kept while anything's written, gone once the PR opens
   // or the person cancels. Nothing here writes over one that's still on offer.
   const session = props.session ?? null;
-  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<{ input: DraftInput; session: string | null }>(props.drafts, draftKey("capture")) : null));
+  const [keeper] = useState(() => (props.drafts ? new DraftKeeper<{ input: DraftInput; session: string | null }>(props.drafts, draftKey(props.draftName ?? "capture")) : null));
   const [offer, setOffer] = useState<Kept<{ input: DraftInput; session: string | null }> | null>(() => {
     const d = keeper?.read() ?? null;
     return d && d.input && typeof d.input === "object" && typeof d.input.body === "string" ? d : null;
@@ -148,14 +188,25 @@ export function CaptureForm(props: {
   // Only the person's own writing declines an offer, never the form filling itself in (its
   // owner, once the capabilities arrive).
   const wrote = useRef(false);
+  const changed = (...fields: (keyof DraftInput)[]) => fields.some((k) => (v[k] ?? "").trim() !== (opened[k] ?? "").trim());
+  const start = startOf(v, own);
   const written =
-    ["title", "description", "source_url", "dir", "reason"].some((k) => Boolean((v[k as keyof DraftInput] as string | undefined)?.trim())) ||
-    (Boolean(v.body.trim()) && !TEMPLATES.has(v.body)) ||
-    (v.acl ?? "internal") !== "internal";
+    changed("title", "description", "source_url", "reason", "acl") ||
+    ownDir(v) ||
+    // Opened with a page's text, any change is the person's; opened blank, not its template (with
+    // the directory that names), the type that picks one, or the owner it fills in.
+    (props.initial?.body ? changed("type", "owner_team", "body") : !unwritten(v));
+  // The repository's templates arrive after the first render: a form still blank takes its type's,
+  // and one the person has chosen a template for by the time this runs keeps that.
+  useEffect(() => {
+    const chosen = (d: DraftInput) => startOf(d, own)?.path !== undefined;
+    if (startFor(v.type).path && unwritten(v) && !chosen(v)) replace((cur) => (chosen(cur) ? cur : started(cur)));
+  }, [props.templates]);
   useEffect(() => props.onWritten?.(written), [written]);
   // What the last PR opened from: kept no more, though the form still shows it. What's written
   // after it (a second page) is kept as the first was.
   const [sent, setSent] = useState<string | null>(null);
+  const isSent = JSON.stringify(asSent(v)) === sent;
   // Writing instead of answering an offer declines it: the new writing is kept.
   useEffect(() => {
     if (!keeper) return;
@@ -167,12 +218,12 @@ export function CaptureForm(props: {
       return;
     }
     if (session === null) return; // kept once the session is known, with it
-    if (written && JSON.stringify(v) !== sent) keeper.save({ input: v, session });
+    if (written && !isSent) keeper.save({ input: v, session });
     else keeper.clear();
   }, [JSON.stringify(v), offer, sent, session]);
   // What leaving keeps: the form as it is now, unless an offer is still unanswered.
   const latest = useRef<{ input: DraftInput; session: string | null } | null>(null);
-  latest.current = offer || session === null || !written || JSON.stringify(v) === sent ? null : { input: v, session };
+  latest.current = offer || session === null || !written || isSent ? null : { input: v, session };
   useEffect(() => {
     if (!keeper) return;
     const flush = () => keeper.flush();
@@ -188,7 +239,7 @@ export function CaptureForm(props: {
   const blocked = writeBlocked(caps, "draft_page");
   // The teams arrive with the capabilities, after the first render: default to the first then.
   useEffect(() => {
-    if (!v.owner_team && teams[0]) setV((cur) => ({ ...cur, owner_team: teams[0]! }));
+    if (!v.owner_team && teams[0]) setV((cur) => (cur.owner_team ? cur : { ...cur, owner_team: teams[0]! })); // one picked before this ran stays
   }, [teams.join(",")]);
   // From the form as it is now, not as this render saw it: two inputs before a render keep both.
   const set = (k: keyof DraftInput) => (e: TargetedEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
@@ -196,7 +247,24 @@ export function CaptureForm(props: {
     if (session !== null) wrote.current = true; // writing declines only an offer that's on screen
     setV((cur) => ({ ...cur, [k]: value }));
   };
-  const ready = !blocked && v.title.trim() && v.owner_team && v.body.trim() && v.reason.trim();
+  // As Edit never sends it: it stands for a link the person can't see, and a new page would hold it as text.
+  const withheld = (["title", "description", "body"] as const).filter((k) => v[k]?.includes(RESTRICTED_PLACEHOLDER));
+  // Why it can't be saved, if it can't: what the button, Cmd-S and the line beside them all go by.
+  const askWhy = "Say why it's needed.";
+  const missing = blocked
+    ? [`Drafting is off here: ${blocked}.`]
+    : isSent
+      ? [`${local ? "It's saved" : "Its PR is open"}. Change it to ${local ? "save" : "draft"} another page.`]
+      : [
+          ...(withheld.length ? [`Take ${RESTRICTED_PLACEHOLDER} out of the ${withheld.join(" and the ")}.`] : []),
+          ...(v.title.trim() ? [] : ["A title is needed."]),
+          ...(v.owner_team ? [] : ["An owning team is needed."]),
+          ...(v.body.trim() ? [] : ["The page has no text yet."]),
+          ...(v.reason.trim() ? [] : [askWhy]),
+        ];
+  const ready = !missing.length;
+  const whole = useRef<HTMLFormElement>(null);
+  const whyField = useRef<HTMLInputElement>(null);
 
   const submit = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -208,18 +276,15 @@ export function CaptureForm(props: {
     if (latest.current) keeper?.save(latest.current);
     keeper?.flush();
     keeper?.suspend();
-    const sending = JSON.stringify(v);
     try {
-      const input: DraftInput = { ...v, title: v.title.trim(), reason: v.reason.trim() };
-      for (const k of ["dir", "description", "source_url"] as const) if (!input[k]?.trim()) delete input[k];
-      if (input.acl === "internal") delete input.acl;
+      const input = asSent(v);
       const result = await props.onSubmit(input);
       // Opened: that draft goes, and keeping starts again for whatever's written next. What the
       // screen last showed was what was sent: leaving now (the cleanup may run after this) keeps none of it.
       latest.current = null;
       keeper?.clear();
       keeper?.resume();
-      setSent(sending);
+      setSent(JSON.stringify(input));
       setDone(result);
     } catch (err) {
       keeper?.resume();
@@ -238,6 +303,7 @@ export function CaptureForm(props: {
     props.onCancel?.();
   };
 
+  const named = own.filter((t) => !isForType(t));
   const preview = [
     "---",
     `title: ${v.title || "…"}`,
@@ -255,7 +321,7 @@ export function CaptureForm(props: {
   ].join("\n");
 
   return (
-    <form class="dw-form" onSubmit={submit}>
+    <form class="dw-form" onSubmit={submit} ref={whole}>
       {blocked && <div class="dw-note">Drafting is off here: {blocked}.</div>}
       {offer && (restorable || session !== null) && (
         <div class="dw-note dw-draft" role="status">
@@ -266,7 +332,8 @@ export function CaptureForm(props: {
             <button
               type="button"
               onClick={() => {
-                replace(restored(fresh(), offer.input));
+                // Its own directory and links, or none: not the ones this form was opened with.
+                replace(restored({ ...fresh(), dir: undefined, links_from: undefined }, offer.input));
                 setOffer(null);
               }}
             >
@@ -285,6 +352,30 @@ export function CaptureForm(props: {
           </button>
         </div>
       )}
+      {named.length > 0 && (
+        <Field label="Template" hint="your repository's own, or the type's">
+          <select
+            name="template"
+            value={named.find((t) => t === start)?.name ?? ""}
+            onChange={(e) => {
+              const t: Start = named.find((n) => n.name === e.currentTarget.value) ?? startFor(v.type);
+              if (!unwritten(v) && !confirm(`Replace what you've written with the “${t.title}” template?`)) {
+                e.currentTarget.value = "";
+                return;
+              }
+              if (session !== null) wrote.current = true;
+              replace((cur) => fill(cur, t, true));
+            }}
+          >
+            <option value="">{unwritten(v) ? `The ${v.type} template` : "What you've written"}</option>
+            {named.map((t) => (
+              <option value={t.name} key={t.name}>
+                {t.title}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
       <div class="dw-row">
         <Field label="Type">
           <select
@@ -292,7 +383,7 @@ export function CaptureForm(props: {
             onChange={(e) => {
               const type = e.currentTarget.value as DraftInput["type"];
               if (session !== null) wrote.current = true;
-              replace((cur) => ({ ...cur, type, body: bodyFor(type, cur.body) }));
+              replace((cur) => (unwritten(cur) ? fill({ ...cur, type }, startFor(type)) : { ...cur, type }));
             }}
           >
             {(["runbook", "service", "guide", "policy"] as const).map((t) => (
@@ -345,9 +436,9 @@ export function CaptureForm(props: {
           <textarea value={v.body} onInput={set("body")} required />
         </Field>
       )}
-      {TEMPLATES.has(v.body) && (
+      {start && (
         <div class="dw-hint" role="note">
-          The body is still the {v.type} template: replace each section's prompt, and delete the sections that don't apply.
+          The body is still the {start.title && start.name !== v.type ? `“${start.title}”` : v.type} template: replace each section's prompt, and delete the sections that don't apply.
         </div>
       )}
       <div class="dw-row">
@@ -359,7 +450,7 @@ export function CaptureForm(props: {
         </Field>
       </div>
       <Field label="Why it's needed" hint={local ? undefined : "goes in the PR"}>
-        <input value={v.reason} onInput={set("reason")} required />
+        <input ref={whyField} value={v.reason} onInput={set("reason")} required />
       </Field>
       <details>
         <summary>Preview</summary>
@@ -375,11 +466,17 @@ export function CaptureForm(props: {
           </>
         )}
       </div>
-      {error ? <ErrorNotice error={error} /> : null}
+      {withheld.length > 0 && (
+        <div class="dw-note dw-error" role="alert">
+          The {withheld.join(" and the ")} can't hold {RESTRICTED_PLACEHOLDER}, which stands in for a link you can't see. Take it out, or write something in its place.
+        </div>
+      )}
+      {/* A copy reads its page again each time, so a clean session would be refused the same way. */}
+      {error ? props.draftName ? <ErrorNotice error={error} /> : <WriteError error={error} /> : null}
       {error instanceof DocsworthError && error.code === "session_expired" && <div class="dw-note">{SESSION_ENDED_HINT}</div>}
       {done && <PrDone result={done} what={`Drafted ${done.id}`} team={v.owner_team} />}
       <div class="dw-actions">
-        <button type="submit" disabled={!ready || busy}>
+        <button type="submit" disabled={!ready || busy} {...(props.saveKey && { title: `${local ? "Save as a draft" : "Open a draft PR"} (${shortcutLabel("save")})`, "aria-keyshortcuts": shortcutAria("save"), "aria-describedby": "dw-capture-why" })}>
           {local ? (busy ? "Saving…" : "Save as a draft") : busy ? "Opening the PR…" : "Open a draft PR"}
         </button>
         {props.onCancel && (
@@ -388,6 +485,16 @@ export function CaptureForm(props: {
           </button>
         )}
       </div>
+      {props.saveKey && (
+        <SaveLine
+          id="dw-capture-why"
+          line={busy ? "" : missing.join(" ") || `Ready to ${local ? "save" : "open the PR"}.`}
+          // As the button does it: the browser checks the fields first.
+          save={ready ? () => whole.current?.requestSubmit() : null}
+          unmet={() => missing.length === 1 && missing[0] === askWhy && whyField.current?.focus()}
+          came={busy ? null : (error ?? done)}
+        />
+      )}
     </form>
   );
 }
@@ -423,7 +530,7 @@ export function AppendForm(props: { caps: Capabilities | null; pageTitle: string
       <Field label="Why" hint={local ? undefined : "goes in the PR"}>
         <input value={reason} onInput={(e) => setReason(e.currentTarget.value)} />
       </Field>
-      {error ? <ErrorNotice error={error} /> : null}
+      {error ? <WriteError error={error} /> : null}
       {done && <PrDone result={done} what="Proposed" team={props.ownerTeam} />}
       <div>
         <button type="submit" disabled={Boolean(blocked) || busy || !text.trim() || !reason.trim()}>
@@ -570,7 +677,7 @@ export function VerifyAction(props: {
           ) : records ? (
             <>
               Confirm that “{props.page.title}” is still true as it stands. This records that you verified it today, on its own branch, and renews its review date at
-              once: no PR, and nothing on the page changes. Only members of {props.page.owner_team} can do this.{" "}
+              once: no PR, and nothing on the page changes. If someone changed it since you opened it, you'll be asked to read it again first. Only members of {props.page.owner_team} can do this.{" "}
               <button type="button" disabled={busy} onClick={verify}>
                 {busy ? "Recording…" : "Record that it's still true"}
               </button>{" "}

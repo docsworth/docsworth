@@ -17,6 +17,7 @@ import type { Repo } from "../src/core/repo.js";
 // - read as a person would (character references, escapes and percent-encoding
 //   decoded), it still holds a hidden page's path: the repo path anywhere, or the path
 //   under the knowledge root where a path could start
+// - read past every mark but `_`, as an agent reads the markdown, it does
 //
 // Pages that failed to load count as hidden: their ACL can't be read. So does a link to a
 // path under the knowledge root that is no page at all (a link, not a mention in text).
@@ -115,6 +116,8 @@ export function repoUrls(repo: Repo): string[] {
   return host === "github.com" || host === "api.github.com" ? [`github.com/${name}/`, `raw.githubusercontent.com/${name}/`] : [`${host}/${name}/`, `${host}/raw/${name}/`];
 }
 
+/** Whether raw HTML goes on inside a tag after `before`: past the `>` that ends one, an `href=` is text (`<a<br/>href="x">`). */
+const inTag = (before: string) => /<[a-z](?:"[^"]*"|'[^']*'|[^'">])*$/i.test(before.replace(/<\/?[a-z](?:"[^"]*"|'[^']*'|[^'">])*>/gi, ""));
 const ATTR = /\b(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
 
 /** Each way `text`, served as page `fromPath`, still reaches a hidden page; empty when none. */
@@ -134,7 +137,7 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
     if (!e.entering) continue;
     if (node.type === "link" || node.type === "image") check(node.type, node.destination ?? "");
     if (node.type === "html_inline" || node.type === "html_block")
-      for (const m of (node.literal ?? "").matchAll(ATTR)) check("html", decodeHTML(m[1] ?? m[2] ?? m[3] ?? "").replace(/[\t\n\r]/g, ""));
+      for (const m of (node.literal ?? "").matchAll(ATTR)) if (inTag(node.literal!.slice(0, m.index))) check("html", decodeHTML(m[1] ?? m[2] ?? m[3] ?? "").replace(/[\t\n\r]/g, ""));
   }
   // And as a browser reads the HTML commonmark.js writes, the whole page at once: a tag can run
   // across blocks (`<a href="…"`, a blank line, `<p>`), and no one node's literal holds it.
@@ -165,6 +168,8 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
   // And as a browser shows the HTML: raw HTML ends where HTML ends it, which can be sooner
   // than CommonMark's end (`<?>x?>` shows `x?>`). A line break is a space, as above.
   if (text.includes("<")) shown.push(createDocument(new HtmlRenderer().render(new Parser().parse(text))).body.textContent!.replace(/\n/g, " "));
+  // And as a table's reader shows its cells, each read apart: a mark in one pairs with none in the next.
+  shown.push(...cellsShown(text));
   // As a person reads it. A path under the root is a leak where a path could start (not
   // after a letter, digit or `/`: `team/security/x.md` may be another page's path), unless
   // the path it ends, read from this page, is a page the reader can see (from inside
@@ -172,6 +177,9 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
   // A `\` left after the escapes reads as `/`, as it does to a browser.
   const unescaped = decodeHTML(text).replace(/\\([!-/:-@[-`{-~])/g, "$1");
   const read = `${percentDecode(unescaped)}\n${shown.join("\n")}`.replace(/\\/g, "/");
+  // And as an agent reads the markdown: a mark inside a path hides nothing from it, paired or not
+  // (`security/in**dex.md`). Not a `_`, which can be a name's own.
+  const past = read.replace(/[*~`[\]]/g, "");
   const visible = new Set(repo.pages.filter((p) => canSee(p, who)).map((p) => p.path));
   // A GitHub URL into the repo, written out in text, to a path that is no page: every
   // token a browser's URL parser reads as one into the repo (`ｇithub.com` is github.com).
@@ -223,6 +231,10 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
       out.push(`text holds ${h}`);
       continue;
     }
+    if (past.includes(h)) {
+      out.push(`text holds ${h}, its marks aside`);
+      continue;
+    }
     // And the path from this page's directory, which is how a sibling names it in text.
     const fromHere = posix.relative(posix.dirname(fromPath), h);
     for (const spelled of new Set([under, fromHere])) {
@@ -237,6 +249,39 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
       }
     }
     }
+  }
+  return out;
+}
+
+/**
+ * What each cell of `text`'s GFM tables shows, read on its own as commonmark.js reads a paragraph: the lines from
+ * one a delimiter row follows to the next blank one, cut at each `|` that isn't escaped. A `<br>` breaks a cell's
+ * line, and any other tag shows nothing.
+ */
+function cellsShown(text: string): string[] {
+  const out: string[] = [];
+  // (Not in code, which holds no table.)
+  const code = new Set<number>();
+  const blocks = new Parser().parse(text).walker();
+  for (let e = blocks.next(); e; e = blocks.next()) if (e.node.type === "code_block" && e.node.sourcepos) for (let l = e.node.sourcepos[0][0]; l <= e.node.sourcepos[1][0]; l++) code.add(l - 1);
+  const lines = text.split(/\r\n|\r|\n/).map((l, i) => code.has(i) ? "" : l.replace(/^(?:[ \t]*(?:>|[-*+](?=[ \t])|\d{1,9}[.)](?=[ \t])))*[ \t]*/, ""));
+  for (let i = 1; i < lines.length; i++) {
+    if (!lines[i - 1]!.includes("|") || !/^[|: \t]*-[-|: \t]*$/.test(lines[i]!)) continue;
+    let end = i + 1;
+    while (end < lines.length && lines[end]!.trim()) end++;
+    for (const row of [lines[i - 1]!, ...lines.slice(i + 1, end)]) {
+      for (const cell of row.split(/(?<!\\)\|/)) {
+        let shows = "";
+        const walker = new Parser().parse(cell.trim().replace(/\\\|/g, "|")).walker();
+        for (let e = walker.next(); e; e = walker.next()) {
+          if (!e.entering) continue;
+          if (e.node.type === "text" || e.node.type === "code" || e.node.type === "code_block") shows += e.node.literal ?? "";
+          else if (/^<\/?br[\s/>]/i.test(e.node.literal ?? "")) shows += "\n";
+        }
+        out.push(shows);
+      }
+    }
+    i = end;
   }
   return out;
 }
@@ -582,6 +627,20 @@ function form(r: Rng, raw: string): string {
       const [open, close] = pick(r, HTML_GAPS);
       return `${words(r, 2)} ${raw.slice(0, cut)}${open}${raw.slice(cut)}${close} ${words(r, 2)}`;
     },
+    () => {
+      // Marks that cut the path up and pair far off, or cross, or pair with nothing: a renderer
+      // hides those it pairs, however far apart, and an agent reads past the rest.
+      const from = raw.lastIndexOf("/") + 1;
+      const cut = from + 1 + Math.floor(r() * Math.max(1, raw.length - from - 4));
+      const far = pick(r, ["", `${words(r, 80)} `]); // past what `PAIRED` pairs (256)
+      const [head, tail] = [raw.slice(0, cut), raw.slice(cut)];
+      const mark = pick(r, ["**", "*", "~~", "~", "`", "__", "[", "![", "[["]);
+      // (One right before a letter only opens emphasis: this one closes it.)
+      if (mark === "__") return `__${far}${raw.slice(0, from - 1)}__${raw.slice(from - 1)} ${words(r, 1)}`;
+      if (mark === "[[") return `${"[a ".repeat(6)}${far}${head}${"]".repeat(6)}${tail}`;
+      if (mark.endsWith("[")) return `${mark}${far}${head}](#x)${tail}`;
+      return `${pick(r, [mark, `${mark[0]}a `, ""])}${far}${head}${mark}${tail} ${words(r, 1)}`;
+    },
     () => `${words(r, 3)} ${raw} ${words(r, 2)}`,
     () => `| a | [${t}](${d}) |\n| - | - |`,
     () => `*[${t}](${d})*`,
@@ -630,15 +689,39 @@ const HTML_GAPS: readonly (readonly [string, string])[] = [
   ['<span title="<!--">', '<span title="-->">'],
 ];
 
+/**
+ * A snippet in a table: in its header row or one under it, in any cell, its line ends as breaks. Around it, words,
+ * some of them the start of a folder's name, which a path in the next row's first cell doesn't go on. Now and
+ * then one that isn't a table to every reader.
+ */
+function inTable(r: Rng, s: string): string {
+  const cell = s.replace(/\n\s*/g, () => pick(r, ["<br>", "<br/>", " <br /> ", " "]));
+  const columns = 1 + Math.floor(r() * 3);
+  const row = (text?: string) => {
+    const at = Math.floor(r() * columns);
+    return `| ${Array.from({ length: columns }, (_, i) => (i === at && text !== undefined ? text : pick(r, [words(r, 1), words(r, 2), `${words(r, 1)}<br>${words(r, 1)}`, "knowledge/team", "~~old~~", "**b", ""]))).join(" | ")} |`;
+  };
+  const at = Math.floor(r() * 4);
+  const lines = [row(at === 0 ? cell : undefined), `|${` ${pick(r, ["---", ":-:", "-"])} |`.repeat(columns)}`, ...[1, 2, 3].map((k) => row(at === k ? cell : undefined))];
+  if (r() < 0.2) lines.splice(Math.floor(r() * 5), 1, pick(r, ["alpha | bravo", "bravo", "| - |", "<div>", "2. zulu", "    | alpha |", ""]));
+  if (r() < 0.2) lines.unshift(words(r, 3));
+  return lines.join("\n");
+}
+
 /** Wrap a snippet in a container now and then. */
 function contain(r: Rng, s: string): string {
-  switch (Math.floor(r() * 6)) {
+  switch (Math.floor(r() * 8)) {
     case 0:
       return s.replace(/^/gm, "> ");
     case 1:
       return `- ${s.replace(/\n/g, "\n  ")}`;
     case 2:
       return `${words(r, 4)}\n${s}`;
+    case 3:
+    case 4: {
+      const table = inTable(r, s);
+      return pick(r, [table, table, table.replace(/^/gm, "> "), `- ${table.replace(/\n/g, "\n  ")}`]);
+    }
     default:
       return s;
   }

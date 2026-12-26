@@ -56,6 +56,11 @@ export interface AuditEvent {
   applied_path?: string;
   /** The records-branch commit a `verify` wrote (verification records): what it changed, where no PR was opened. */
   record_commit?: string;
+  /** The comment a `ui_comment` added or changed, and the comments-branch commit it made (none in local mode). Never its text. */
+  comment?: string;
+  comment_commit?: string;
+  /** Local mode: an agent's `verify`, which wrote nothing and asked the page's person to. */
+  needs_person?: true;
   detail?: Record<string, unknown>;
 }
 

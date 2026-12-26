@@ -127,6 +127,21 @@ export function registeredAt(dir: string, env: NodeJS.ProcessEnv = process.env):
   return readRegistry(env).repos.find((r) => same(r.path, resolve(dir)));
 }
 
+/**
+ * The web app's address for page `id` of the folder at `dir`, on this machine's login service, or
+ * null: a folder it doesn't serve, a team server (its address is each person's, not this one), or a
+ * registry that can't be read. It holds no token, and doesn't say the service is running.
+ */
+export function pageLinkAt(dir: string, id: string, env: NodeJS.ProcessEnv = process.env): string | null {
+  try {
+    const { port, repos, team } = readRegistry(env);
+    const repo = team ? undefined : repos.find((r) => same(r.path, resolve(dir)));
+    return repo ? `http://127.0.0.1:${port}/r/${repo.name}/p/${encodeURIComponent(id)}` : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The folders macOS keeps background services out of (TCC), unless node is given access. */
 export function privacyProtected(path: string, home = homedir()): boolean {
   return ["Documents", "Desktop", "Downloads", "Library/Mobile Documents"].some((d) => path === resolve(home, d) || path.startsWith(resolve(home, d) + sep));

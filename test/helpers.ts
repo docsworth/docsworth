@@ -7,6 +7,7 @@ import { PassThrough } from "node:stream";
 import { stringify } from "yaml";
 import type { Identity } from "../src/core/acl.js";
 import { loadRepo, type Repo } from "../src/core/repo.js";
+import type { KnowledgeService } from "../src/core/service.js";
 
 /** Pinned clock for every SLA-dependent test (AGENTS.md: tests never use real time). */
 export const NOW = new Date("2026-11-02T12:00:00Z");
@@ -92,6 +93,18 @@ export function acmeOnGitHub(repo = "acme/knowledge"): { root: string; cleanup: 
   const cfg = join(copy.root, ".knowledge/config.yaml");
   writeFileSync(cfg, readFileSync(cfg, "utf8").replace("# repo: acme/knowledge", `repo: ${repo}`));
   return copy;
+}
+
+/** Verify page `id` as an agent does: it reads the page, its text included, then verifies what it read. */
+export async function readAndVerify(service: KnowledgeService, id: string) {
+  await service.read({ id, include_stale: true });
+  return service.verify({ id });
+}
+
+/** `service` as the web app reaches it: over HTTP, where the version it sends is taken (verify). */
+export function overHttp(service: KnowledgeService): KnowledgeService {
+  service.surface = "http";
+  return service;
 }
 
 /** An identity source that always answers with the same identity (no GitHub). */

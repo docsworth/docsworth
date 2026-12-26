@@ -1,7 +1,7 @@
 {
   "name": "docsworth",
   "displayName": "Docsworth",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Team-owned, verified engineering knowledge for Claude Code: an MCP server that cites only canonical pages inside their review SLA, plus skills to draft and update runbooks through PRs, and to verify them.",
   "author": {
     "name": "Docsworth",

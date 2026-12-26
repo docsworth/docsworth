@@ -1,40 +1,54 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { Worker } from "node:worker_threads";
 import { canSee, type Identity, redactLinks, RESTRICTED, visibleMirror, visiblePages } from "./acl.js";
 import { stateDir } from "./audit-log.js";
 import { type MirrorPage, redactHiddenLinks, redactMirror, servedMirror, stillOwned } from "./mirror-view.js";
+import { changedSinceVerified } from "./changed-since.js";
 import { CODEOWNERS_LOCATIONS, resolveTeamOwner } from "./codeowners.js";
+import { commentContext, pagesNamed, textFor } from "./comment-names.js";
+import { EFFORT, findWords, searched, touches, type Words, WORDS_MAX, wordsAt } from "./comment-words.js";
+import { costOf, type ForYou, forYou, RESOLVED_FOR_MS } from "./for-you.js";
+import { applyComment, COMMENT_MAX, type CommentChange, type CommentContext, CommentError, commentReader, COMMENTS_BRANCH, type CommentsFile, type CommentsView, noComments, parseComments, serializeComments, openTo, type StoredComment, viewComments } from "./comments.js";
+import { CommentStore, LOCAL_DIR as LOCAL_COMMENTS, LocalCommentsRefusal } from "./comment-store.js";
 import { CONFIG_PATH, type Config, loadConfig, parseConfig } from "./config.js";
-import { formatDate, utcToday } from "./duration.js";
+import { formatDate, parseDuration, subtractDuration, utcToday } from "./duration.js";
 import { pageStatus } from "./gate.js";
 import { polishChanges, polishSummary } from "./polish.js";
-import { MIRRORED_NOTE, NOT_CITABLE_NOTE, PENDING_NOTE, WITHHELD_BY_POLICY_NOTE, WITHHELD_NOTE } from "./mcp/text.js";
+import { CHANGED_NOTE, changedNote, DRAFT_NOTE, MIRRORED_NOTE, NOT_CITABLE_NOTE, PENDING_NOTE, WITHHELD_BY_POLICY_NOTE, WITHHELD_NOTE } from "./mcp/text.js";
 import { DRAFT_NUMBERS, draftSlug, flatIndex, numbered } from "./draft-name.js";
 import { addTakenOnGitHub, idHeldOnDisk, isTaken, NameTaken, takenInRepo } from "./draft-taken.js";
-import { buildNewPage, NEW_PAGE_PREFIX, type NewPageProblem, type NewPageType, slugify } from "./new-page.js";
+import { ANYONE, pageTemplates } from "./page-templates.js";
+import { buildNewPage, NEW_PAGE_PREFIX, newPagePath, type NewPageProblem, type NewPageType, slugify } from "./new-page.js";
 import { type Policy, toolRefusal } from "./policy.js";
-import { toolSpec, WRITE_TOOLS } from "./tool-registry.js";
-import { assetsDir, attachmentOwner, type AttachmentType, ownsAttachment, besidePages, checkAttachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL, MIME, readAttachment, sniff, typeOfPath } from "./attachments.js";
+import { CHANGED_WITHIN, type ChangedWithin, toolSpec, WRITE_TOOLS } from "./tool-registry.js";
+import { assetsDir, attachmentOwner, type AttachmentType, ownsAttachment, besidePages, checkAttachment, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS, MAX_ATTACHMENTS_TOTAL, MIME, readAttachment, servableSize, sniff, typeOfPath } from "./attachments.js";
 import { BlobTooLargeError, decodeContent, type GitHubClient, GitHubError, type GitTreeEntry, type PullDetail, type PullFile, type PullListed } from "./github.js";
+import { checkFolder, type FolderMove, MAX_MOVE_FILES, type MoveProblem, type MovesOf, MoveStopped, ownerLines, planFolderMove } from "./move-folder.js";
 import { checkDestination, linkingPages, linksTo, planMoves, rewriteLinks, type Rewrite, writeSegment } from "./move.js";
 import { EXTERNAL, linkPath, pageLinks } from "./links.js";
+import { relatedPages } from "./related.js";
 import { extractHeadings, extractLinks, isPage, loadRepo, type Page, pagesStamp, parsePage, type Repo, resolveLink, served, servedCopy } from "./repo.js";
 import { COPIES_DIR, copiesStamp, copyBlobs, copyNow } from "./verified-copies.js";
 import { ACL_INTERNAL, PAGE_TYPES, type PageType, type Source } from "./schema.js";
 import { frontmatterSpan, splitFrontmatter } from "./frontmatter.js";
-import { marksIn, pageSections, parseQuery, plainText, SearchIndex, snippet, snippetAround } from "./search.js";
+import { hiddenWords, shownIn } from "./own-words.js";
+import { marksFor, marksIn, pageSections, parseQuery, type PeopleMatch, plainText, SearchIndex, snippet, snippetAround } from "./search.js";
 import { checkSources, codeSpan, type Pin, type PinChange, type PinLeft, resolvePins, SOURCE_REASONS, SourceCache, type SourceOptions, sourcesClient } from "./sources.js";
-import { coAuthor, type TeamWrites, withCredit } from "./team/writes.js";
+import { coAuthor, COMMENTS_A_MINUTE, type TeamWrites, withCredit } from "./team/writes.js";
 import { RepoChanged } from "./errors.js";
+import { foldersOf, labelCounts } from "./filters.js";
 import { goneFiles } from "./freshness.js";
 import { GIT, type GitRunner } from "./git.js";
-import { changedPaths, checkoutOf, datesOr, type FileCommit, fileLog, listTree, noHistory, overlayAt, readBlobs, versionOf } from "./history.js";
-import { historyGit, LockBusy, oversizedIn, StoreError } from "./store.js";
-import { listStale, type StaleEntry } from "./stale.js";
+import { changedPaths, checkoutOf, datesOr, type FileCommit, fileLog, listTree, noHistory, overlayAt, pageDates, readBlobs, replacedIn, versionOf } from "./history.js";
+import { folderWrite, historyGit, LockBusy, OUTSIDE, oversizedIn, StoreError } from "./store.js";
+import { titleLine } from "./title-line.js";
+import { readRegular } from "./regular-file.js";
+import { listChanged, listStale, type StaleEntry } from "./stale.js";
+import { mayHoldTask, openTasks, type OpenTask } from "./tasks.js";
 import { PIN_CHANGED, type Rewritten, verified } from "./verify-pages.js";
 import {
   applyEdits,
@@ -52,8 +66,10 @@ import {
   PrUpdateError,
   recordsAreDefault,
   recordVerification,
+  writeBranchFile,
   replaceBody,
   setFields,
+  TREE_DIFFERS,
   updatePr,
   WriteError,
 } from "./writes.js";
@@ -80,6 +96,14 @@ export type ToolErrorCode = "not_found" | "forbidden" | "invalid" | "unavailable
 const OWN_PR_WAITS = 5;
 /** A Docsworth PR touches one page; a few more is someone's push, and still checked file by file. */
 const MAX_PR_FILES = 20;
+/** The most files a Docsworth PR of `kind` changes, as check_pr and the lists of open PRs hold it to. */
+const filesBound = (kind: CheckPrResult["kind"]) => (kind === "move" ? MAX_MOVE_FILES : MAX_PR_FILES);
+/** A PR's files, or null where it has more than its kind's bound: GitHub gives 100 a page, and says whether there are others. */
+async function boundedFiles(gh: GitHubClient, repoSlug: string, n: number, kind: CheckPrResult["kind"]): Promise<PullFile[] | null> {
+  const bound = filesBound(kind);
+  const { files, more } = await gh.listPullFiles(repoSlug, n, Math.min(bound + 1, 100));
+  return more || files.length > bound ? null : files;
+}
 
 /**
  * How much of a blob's JSON (ui_attachment at a PR's head) is read: the base64 of the largest file
@@ -101,7 +125,7 @@ function docsworthKind(pr: Pick<PullDetail, "head" | "base">, base: string): Che
 /**
  * Open PRs' files by repo, number, head commit and the base branch's tip, for ui_page_prs. A PR's
  * files are its head against where it meets the base, so both commits name them: a merge into
- * the base can change them without touching the head. Null for a PR with more than MAX_PR_FILES
+ * the base can change them without touching the head. Null for a PR with more than its kind's bound of
  * files, which isn't Docsworth's. Kept to the last PR_FILES_KEPT read.
  */
 const prFiles = new Map<string, readonly PullFile[] | null>();
@@ -110,6 +134,21 @@ const PR_FILES_KEPT = 500;
 export function forgetPrFiles(): void {
   prFiles.clear();
 }
+/** `each` of `xs`, in order, eight at a time: what GitHub is asked at once. */
+async function inEights<T, R>(xs: readonly T[], each: (x: T) => Promise<R>): Promise<R[]> {
+  const done: R[] = [];
+  for (let i = 0; i < xs.length; i += 8) done.push(...(await Promise.all(xs.slice(i, i + 8).map(each))));
+  return done;
+}
+
+/** An open PR of Docsworth's shape, and its files: null for more than its kind's bound. */
+interface OurPull {
+  pr: PullListed;
+  kind: CheckPrResult["kind"];
+  files: readonly PullFile[] | null;
+}
+/** Why no open PR can be listed where there's no GitHub to ask. */
+const NO_PULLS = "open pull requests need github.repo in .knowledge/config.yaml and a GitHub token";
 /** No page is near this; a head blob past it is refused unread. */
 const MAX_PAGE_BYTES = 1024 * 1024;
 
@@ -129,7 +168,7 @@ export interface PrPage {
 export interface CheckPrResult {
   pr_number: number;
   pr_url: string;
-  kind: "propose" | "verify" | "draft";
+  kind: "propose" | "verify" | "draft" | "move";
   state: "open" | "merged" | "closed";
   draft: boolean;
   merged_at: string | null;
@@ -155,6 +194,9 @@ function verifyRecord(message: string): { read?: string; wrote?: string } {
   return { read: blob("Read"), wrote: blob("Wrote") };
 }
 
+/** Of a page's destinations, as CommonMark reads them, the paths: no other site's, no fragment alone. */
+const pagePaths = (dests: readonly string[]): string[] => dests.filter((d) => d && !EXTERNAL.test(d)).map(linkPath);
+
 /** Whether `text` parses as `p` itself: the same id, owner and audience, as a write requires of the file it changes. */
 function samePage(text: string | undefined, p: Pick<Page, "id" | "path" | "owner_team" | "acl">): boolean {
   const parsed = text === undefined ? null : parsePage(p.path, text);
@@ -168,6 +210,21 @@ function samePage(text: string | undefined, p: Pick<Page, "id" | "path" | "owner
 const stalePage = (p: Pick<Page, "id">, lander: Pick<Lander, "kind" | "base">) =>
   new ToolError("unavailable", lander.kind === "folder" ? changedOnDisk(p.id) : `\`${p.id}\` on ${lander.base} no longer matches the server's checkout; update the checkout, then try again`);
 
+type LinkProblem = Extract<MoveProblem, { link: unknown }>;
+/** A link a move refused, as page text: redaction then says how its reader sees it, and whose page it names. */
+const linkProbe = (r: Extract<Rewrite, { refused: unknown }>) => `[x](<${r.refused.dest.replace(/[<>\n]/g, "")}>)`;
+
+/**
+ * Whether `file`, the default branch's, is version `read` of the page: byte for byte, or as git's
+ * `autocrlf` (Git for Windows' default) checks out that same file, LF as CRLF. A page read from such
+ * a checkout is never the branch's bytes, so without this its verify could never be made.
+ */
+const isVersion = (file: { text: string; sha: string }, read: string | undefined): boolean =>
+  read !== undefined && (file.sha === read || (!file.text.includes("\r") && gitBlobSha(Buffer.from(file.text.replace(/\n/g, "\r\n"), "utf8")) === read));
+
+/** The text a verify covers: the version the caller sent, or, sending none, the one their session was last given (none, if it never was). */
+type TextRead = { version: string } | { given: string | undefined };
+
 /** Local mode has no pull requests to add a change to. */
 const NO_PRS = "there are no pull requests in local mode";
 
@@ -177,6 +234,10 @@ const keepsVerified = (before: string, after: string) => statusOf(before) === "c
 /** What a write that kept a page's verified copy says (local mode): who makes the change cited, and that the verified version is cited meanwhile. */
 const waitingNote = (page: Pick<Page, "id" | "path" | "owner_team">) =>
   `\`${page.id}\` is a draft until a person on its owning team (${page.owner_team}) verifies this change, in the web app or with \`docsworth verify ${pathArg(page.path)}\`; until then agents are answered from its last verified version, which stays citable.`;
+
+/** The start of a refusal of an agent's change to a page where one waits already (local mode); `read` says so too, as `pending`. */
+const changeWaits = (page: Pick<Page, "id">) => `\`${page.id}\` has a change waiting for its owning team to verify`;
+const CHANGE_WITHHELD = "this knowledge base's policy (`include_stale: denied`) keeps it from agents";
 
 /** A page's `status` as its text says it, or null. */
 const statusOf = (text: string): string | null => {
@@ -197,6 +258,7 @@ const landChange = (lander: Lander, req: LandChangeRequest) => lander.landChange
 /** How a lander's refusal reaches the caller: the folder's with its code, its lock's as `unavailable`. */
 function landingError(err: unknown): never {
   if (err instanceof WriteError && err.message === EMPTY_CHANGE) throw new ToolError("invalid", EMPTY_CHANGE);
+  if (err instanceof WriteError && err.message === TREE_DIFFERS) throw new ToolError("unavailable", TREE_DIFFERS);
   if (err instanceof FolderRefusal) throw new ToolError(err.code, err.message);
   if (err instanceof LockBusy || err instanceof StoreError) throw new ToolError("unavailable", err.message);
   throw err;
@@ -286,6 +348,8 @@ export interface PageSummary {
    * this is the version they last verified (its verified copy), answered from meanwhile.
    */
   pending?: true;
+  /** GitHub mode: citable, and its text changed since `last_verified`; its owners clear it by verifying it. Never with `pending`. */
+  changed_since_verified?: true;
 }
 
 /**
@@ -364,12 +428,18 @@ require("node:fs").watch(workerData, { recursive: true }, () => parentPort.postM
 
 /** How many recently changed pages the overview lists. */
 export const RECENT_SHOWN = 10;
+/** How many related pages ui_related gives. */
+export const RELATED_SHOWN = 5;
+/** How many of the files a page's text names ui_links_out looks for: each is a walk of the disk. */
+export const ATTACHMENTS_LISTED = 100;
 /** The most commits of a page `ui_history` lists, and the window a `commit` must be in. */
 export const HISTORY_WINDOW = 100;
 /** How many of a page's versions `ui_history` reads at a time. */
 const HISTORY_BATCH = 8;
 /** Past this many pages changed between a commit and today, a version from it isn't shown. */
 export const HISTORY_OVERLAY_MAX = 500;
+/** How many merges that changed a page themselves ui_byline looks behind for who made the change: each is a read of its own. */
+export const MERGES_READ = 10;
 /** GitHub requests one look at a page's sources may make, retries included. */
 export const UI_SOURCE_BUDGET = 200;
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
@@ -418,7 +488,59 @@ type MirrorView = { pages: MirrorPage[]; origin: MirrorPage[]; hidden: MirrorPag
  * Who sees what: repo access and teams, as `canSee` reads them (as given, not lowercased), so
  * two identities with the same key see the same pages and can share what's cached for one.
  */
+/** What one list over every page's comments reads of them, in characters, each comment at least OPEN_COMMENT_WORK of them: on 3,000 pages, about 0.5 s of CPU the first time with a short comment on each, and 3 s with nothing but links in long ones, on a busy machine. The page it's spent on is read whole. */
+const OPEN_COMMENTS_WORK = 512 * 1024;
+/**
+ * The most page text, in characters, one `ui_tasks` call redacts that it hasn't before (about half
+ * a second: 0.05 to 0.2 s a megabyte, by how many pages the reader can't see). Everyone this
+ * process serves waits while it does.
+ */
+export const TASKS_WORK = 2 * 1024 * 1024;
+/** Tasks `ui_tasks` gives of one page; it says how many there are. */
+export const TASKS_A_PAGE = 3;
+/** Rows a list of the overview's gives without a `limit`. */
+const LIST_SHOWN = 20;
+/** Pages `ui_folder` gives without a `limit`. */
+export const FOLDER_SHOWN = 200;
+const OPEN_COMMENT_WORK = 500;
+
 const audience = (who: Identity) => `${who.repoAccess}|${[...who.teams].sort().join(",")}`;
+
+/**
+ * Readers of `page`, who see it as `who` does but for `teams`, all that hide something in the texts compared:
+ * on none of them, on one, on two, and on all but one (nothing is hidden from who's on all). Whichever teams `who` is on: they may have
+ * left one since they were shown its words. A link shows to whoever is on its team, and a line that names
+ * two teams' pages to whoever is on both, so a word shown to anyone anew is shown to one of these: to be
+ * missed, a line must name the pages of three teams, of five or more.
+ */
+function readersOf(page: Pick<Page, "acl">, who: Identity, teams: Iterable<string>): Identity[] {
+  const { commentTeams: _, ...rest } = who;
+  const own = page.acl.toLowerCase();
+  const all = [...new Set([...teams].map((t) => t.toLowerCase()))].filter((t) => t !== own).sort();
+  const sets = [[], ...all.map((t) => [t]), ...all.flatMap((t, i) => all.slice(i + 1).map((u) => [t, u])), ...all.map((t) => all.filter((x) => x !== t))];
+  return [...new Map(sets.map((on) => [on.join(), on])).values()].map((on) => ({ ...rest, teams: new Set(own === ACL_INTERNAL ? on : [own, ...on]) }));
+}
+
+/** Every string in `v`, however deep. */
+function stringsIn(v: unknown, seen = new Set<object>()): string[] {
+  if (typeof v === "string") return [v];
+  if (!v || typeof v !== "object" || seen.has(v)) return [];
+  seen.add(v);
+  return Object.values(v).flatMap((x) => stringsIn(x, seen));
+}
+
+/** What a page shows: `texts`, each redacted alone; `ids`, by whether a reader can see their pages; the rest `raw`, as written. */
+interface Shown {
+  texts: readonly string[];
+  ids: readonly string[];
+  raw: readonly string[];
+}
+function textsIn(file: string): Shown {
+  const { data, body } = splitFrontmatter(file, { quiet: true });
+  if (!data) return { texts: [file], ids: [], raw: [] };
+  const { title, description, supersedes, ...raw } = data;
+  return { texts: [body, ...stringsIn([title, description])], ids: stringsIn(supersedes), raw: stringsIn(raw) };
+}
 type Snapshot = { commit: string | null; dirty: boolean | null; content_sha256: string; records: string | null; records_pending?: string[] };
 
 /**
@@ -440,6 +562,12 @@ interface Loaded {
   readonly titles: Map<string, WeakMap<Page, string>>;
   /** The teams each page's title names where an audience is shown it (`teamsNamed`), by the same key. */
   readonly titleTeams: Map<string, WeakMap<Page, string[]>>;
+  /** Each page's open tasks as an audience is shown them, by the same key: `ui_tasks` reads so much text a call, and goes on from here. */
+  readonly tasks: Map<string, WeakMap<Page, PageTasks>>;
+  /** Whether a template's text reads the same to everyone, by its hash: at their limits, redacting 50 takes about a second. */
+  readonly openTexts: Map<string, boolean>;
+  /** What redaction makes of each comments file's texts, by audience. By the file, so one replaced is let go: anyone with push can replace them for ever. */
+  readonly commentTexts: WeakMap<CommentsFile, Map<string, CommentContext>>;
   /** mtimes of the non-page inputs (config, CODEOWNERS) it was built from, and the records ref's stamp. */
   readonly inputs: string;
   /** The UTC day it was built on (YYYY-MM-DD): records are judged by it. */
@@ -450,6 +578,16 @@ interface Loaded {
   readonly copies: string;
   snap: Snapshot | null;
 }
+
+/** A page's open tasks as one audience is shown them, and the teams whose pages the page names to it. */
+interface PageTasks {
+  readonly tasks: readonly OpenTask[];
+  readonly headings: readonly string[];
+  readonly levels: readonly number[];
+  readonly teams: readonly string[];
+}
+
+const NO_TASKS: PageTasks = { tasks: [], headings: [], levels: [], teams: [] };
 
 /** Loads in a row that saw the pages or copies change while they read them, before one is kept as it is. */
 const UNSETTLED_RELOADS = 3;
@@ -487,6 +625,8 @@ export class RepoLoader {
   afterRecordsStamp: (() => void) | null = null;
   /** Run after a load reads the pages, before the copies (tests). */
   afterPages: (() => void) | null = null;
+  /** People's comments on the repo's pages: no part of a load, so nothing that reads one meets a comment. */
+  readonly comments: CommentStore;
   /** Each page's record write in progress, by id: the next waits for it (`writeRecordOf`). */
   private readonly writing = new Map<string, Promise<void>>();
 
@@ -503,7 +643,9 @@ export class RepoLoader {
   constructor(
     private readonly root: string,
     private readonly opts: { positions?: boolean; now?: () => Date; pin?: { repo: string; org: string } } = {},
-  ) {}
+  ) {
+    this.comments = new CommentStore(root);
+  }
 
   private now(): Date {
     return this.opts.now ? this.opts.now() : new Date();
@@ -639,7 +781,7 @@ export class RepoLoader {
     const agentIndex = repo.verified?.size ? new SearchIndex(repo.pages.map((p) => entry(served(repo, p))), { positions: this.opts.positions }) : index;
     // The snapshot is recomputed on first use, so it always names what is being served.
     // The records' stamp is the one taken before the ref was read: a move after it shows as a change.
-    this.loaded = { repo, index, agentIndex, mirror, mirrorViews: new Map(), titles: new Map(), titleTeams: new Map(), inputs: this.inputsStamp(repo, repo.records?.stamp ?? ""), day: formatDate(utcToday(now)), pages, copies, snap: null };
+    this.loaded = { repo, index, agentIndex, mirror, mirrorViews: new Map(), titles: new Map(), titleTeams: new Map(), tasks: new Map(), openTexts: new Map(), commentTexts: new WeakMap(), inputs: this.inputsStamp(repo, repo.records?.stamp ?? ""), day: formatDate(utcToday(now)), pages, copies, snap: null };
     this.dirty = false;
     this.loads++;
     this.onLoad?.();
@@ -724,6 +866,10 @@ export class RepoLoader {
 export class KnowledgeService {
   /** Where this service is reached: `http` for the web app's sessions (`docsworth serve`), else `stdio` (agents). createMcpServer sets it. */
   surface: "stdio" | "http" = "stdio";
+  /** What one list over every page's comments may read, or a test's. */
+  commentsWork = OPEN_COMMENTS_WORK;
+  /** The web app's address for a page, where the login service serves this folder: what an agent's verify hands its person (local mode). */
+  pageLink: ((id: string) => string | null) | null = null;
   /** Tests: run inside the folder's lock as a change of several files is built (local mode). */
   beforeBuild: (() => void) | null = null;
   /** Tests: run as `draft_page` adds a page to a draft PR, after its head was read and before it moves. */
@@ -744,8 +890,26 @@ export class KnowledgeService {
   private mirror: MirrorPage[] = [];
   private mirrorViews!: Map<string, MirrorView>;
 
-  /** Team ACLs whose content this session has seen (write-path taint check). */
-  private readonly tainted = new Set<string>();
+  /**
+   * Team ACLs whose content this session has seen (write-path taint check), by anything but a page's
+   * own text: a team's page, or a list that shows one.
+   */
+  private readonly seen = new Set<string>();
+
+  /**
+   * The rest of it, by page id: the teams whose pages that page's own text has named, that text (where
+   * the page was, and as this session was shown it), and the pages it goes to, by id and path, with
+   * their teams. Taint for every page but that one, whose text holds as much already; a change to that
+   * one is held to what it keeps from its other readers (`refuseShown`). It only grows: what was once
+   * shown can still be written.
+   */
+  private readonly named = new Map<string, { teams: Set<string>; texts: { path: string; text: string; shown: string }[]; linked: Map<string, string> }>();
+
+  /**
+   * By page id, the version whose text this session was last given: what verify covers when it's sent
+   * none, and what an agent's whole new `body` may replace while a change waits (`refuseUnread`).
+   */
+  private readonly textGiven = new Map<string, string>();
 
   /** How git is read (replaced in tests, to pause a call at its await). */
   private git: GitRunner = GIT;
@@ -757,6 +921,11 @@ export class KnowledgeService {
    */
   private history(): Promise<GitRunner> {
     return historyGit(this.git, this.root, this.current().config);
+  }
+
+  /** When git last changed each page, or why it can't be known, from the history there is now. */
+  private async changeDates() {
+    return datesOr(await this.history(), this.root, this.current().config.knowledge_root);
   }
   
   /** How the records branch is fetched after a verify (replaced in tests). */
@@ -893,8 +1062,8 @@ export class KnowledgeService {
     return loaded.snap;
   }
 
-  /** Every page id, team and applies_to tag the repo uses: what an audited argument may record. */
-  knownValues(): { ids: Set<string>; teams: Set<string>; tags: Set<string> } {
+  /** Every page id, team, applies_to tag and folder the repo uses: what an audited argument may record. */
+  knownValues(): { ids: Set<string>; teams: Set<string>; tags: Set<string>; folders: Set<string> } {
     const repo = this.current();
     return {
       ids: new Set([...repo.pages.map((p) => p.id), ...this.mirror.map((m) => m.id)]),
@@ -905,6 +1074,7 @@ export class KnowledgeService {
         ...repo.codeowners.rules.flatMap((r) => r.owners.filter((o) => o.kind === "team" && o.org?.toLowerCase() === repo.config.github.org).map((o) => o.team!.toLowerCase())),
       ]),
       tags: new Set(repo.pages.flatMap((p) => p.applies_to ?? [])),
+      folders: foldersOf(repo.pages, repo.config.knowledge_root),
     };
   }
 
@@ -951,6 +1121,7 @@ export class KnowledgeService {
       sla_state: s.sla.state,
       citable: s.citable,
       ...(page !== file ? { pending: true as const } : {}),
+      ...(s.citable && changedSinceVerified(this.repo, this.now()).changed.has(page) ? { changed_since_verified: true as const } : {}),
     };
   }
 
@@ -978,7 +1149,7 @@ export class KnowledgeService {
   /** Any restricted page represented in a response (content, snippet or just its title)
    *  taints the session for the write-path check. */
   private taint(pages: Iterable<Pick<Page, "acl">>): void {
-    for (const p of pages) if (p.acl !== ACL_INTERNAL) this.tainted.add(p.acl);
+    for (const { acl } of pages) if (acl !== ACL_INTERNAL) this.seen.add(acl);
   }
 
   /**
@@ -989,8 +1160,37 @@ export class KnowledgeService {
   private taintShown(pages: Iterable<Page>, who: Identity): void {
     for (const p of pages) {
       this.taint([p]);
-      this.taint(this.titleTeams(p, who).map((acl) => ({ acl })));
+      if (this.titleTeams(p, who).length) this.nameOwn(p, who, [[p.title, this.titleOf(p, who)]]);
     }
+  }
+
+  /**
+   * Notes what `page`'s own text names, in `texts` (each as written, and as `who` is shown it), and
+   * `linked`, the pages it goes to, whose ids and paths an answer gives beside the text.
+   */
+  private nameOwn(page: Page, who: Identity, texts: readonly (readonly [text: string, shown: string])[], linked: readonly Page[] = []): void {
+    const own = this.named.get(page.id) ?? { teams: new Set<string>(), texts: [], linked: new Map<string, string>() };
+    for (const { id, path, acl } of linked)
+      if (acl !== ACL_INTERNAL) {
+        own.teams.add(acl);
+        own.linked.set(`${id}\n${path}`, acl);
+      }
+    for (const [text, shown] of texts) {
+      const teams = this.teamsNamed(page, who, text, shown);
+      for (const { acl } of teams) own.teams.add(acl);
+      if (teams.length && !own.texts.some((t) => t.path === page.path && t.shown === shown && t.text === text)) own.texts.push({ path: page.path, text, shown });
+    }
+    if (own.teams.size) this.named.set(page.id, own);
+  }
+
+  /** The teams whose pages this session has seen anything of: but, given `own`, by that page's text alone. */
+  private taintFor(own?: string): string[] {
+    return [...new Set([...this.seen, ...[...this.named].flatMap(([id, n]) => (id === own ? [] : [...n.teams]))])];
+  }
+
+  /** Every one of them. */
+  private get tainted(): ReadonlySet<string> {
+    return new Set(this.taintFor());
   }
 
   /** The teams `page`'s title names where `who` is shown it, kept per load and audience like `titleOf`. */
@@ -1056,6 +1256,7 @@ export class KnowledgeService {
     const results: SearchResult[] = [];
     const excluded: Excluded[] = [];
     let pending = false;
+    let changed = false;
     for (const hit of this.agentIndex.search(args.query, limit * 3, accept)) {
       const page = served(repo, repo.pages[hit.index]!);
       const status = pageStatus(page, repo, now);
@@ -1066,6 +1267,7 @@ export class KnowledgeService {
       if (results.length >= limit) continue;
       const summary = this.summary(page, who, repo.pages[hit.index]!);
       pending ||= Boolean(summary.pending);
+      changed ||= Boolean(summary.changed_since_verified);
       results.push({
         ...summary,
         snippet: cut(this.pageText(page, who)),
@@ -1093,7 +1295,7 @@ export class KnowledgeService {
     }
     this.noteRead("search", results.map((r) => repo.byId.get(r.id)!));
     this.taint(excluded.map((e) => repo.byId.get(e.id)!));
-    const notes = [...(excluded.length ? [NOT_CITABLE_NOTE] : []), ...(pending ? [PENDING_NOTE] : []), ...(mirrored.length ? [MIRRORED_NOTE] : [])];
+    const notes = [...(excluded.length ? [NOT_CITABLE_NOTE] : []), ...(pending ? [PENDING_NOTE] : []), ...(changed ? [CHANGED_NOTE] : []), ...(mirrored.length ? [MIRRORED_NOTE] : [])];
     return { results, excluded, ...(mirrored.length ? { mirrored } : {}), ...(notes.length ? { note: notes.join(" ") } : {}), ...(asText ? { snippets: "text" as const } : {}) };
   }
 
@@ -1149,11 +1351,14 @@ export class KnowledgeService {
       // The change that waits, for an agent to build on: asked for, as any text that isn't citable is.
       ...(pending && args.include_stale && !denied ? { draft_content: this.pageText(file, who) } : {}),
     };
-    const notes = [...(withText ? [] : [args.include_stale && denied ? WITHHELD_BY_POLICY_NOTE : WITHHELD_NOTE]), ...(pending ? [PENDING_NOTE] : [])];
+    const notes = [...(withText ? [] : [args.include_stale && denied ? WITHHELD_BY_POLICY_NOTE : WITHHELD_NOTE]), ...(pending ? [PENDING_NOTE] : []), ...(shown.draft_content !== undefined ? [DRAFT_NOTE] : []), ...(shown.changed_since_verified ? [changedNote(shown.last_verified)] : [])];
     if (notes.length) shown.note = notes.join(" ");
     // The description as `who` may see it, for ui_page: free text, so a link in it to a page
     // they can't see is redacted as the body's is. From this same look at the repo.
     const description = typeof page.description === "string" ? this.pageText(page, who, page.description) : null;
+    // The file's text where the change that waits was given too, else that of the version answered from.
+    const given = shown.draft_content !== undefined ? file : withText ? page : null;
+    if (given?.blob) this.textGiven.set(page.id, given.blob);
     return { kind: "page" as const, shown, page, who, repo, description };
   }
 
@@ -1177,10 +1382,7 @@ export class KnowledgeService {
   private frontmatterHides(page: Page, who: Identity, data: Record<string, unknown>): boolean {
     const supersedes = data.supersedes ?? [];
     if ((Array.isArray(supersedes) ? supersedes : [supersedes]).some((id) => !this.showsId(id, who))) return true;
-    const seen = new Set<object>();
-    const strings = (v: unknown): string[] =>
-      typeof v === "string" ? [v] : v && typeof v === "object" && !seen.has(v) ? (seen.add(v), Object.values(v).flatMap(strings)) : [];
-    return strings(data).some((v) => this.pageText(page, who, v) !== v);
+    return stringsIn(data).some((v) => this.pageText(page, who, v) !== v);
   }
 
   /**
@@ -1188,9 +1390,8 @@ export class KnowledgeService {
    * redacted. The mirrored pages hidden from them are worked out here, not taken from their
    * mirror view: an audience that is only asked about (ui_page's taint) needs no index built.
    */
-  private pageText(page: Page, who: Identity, body = page.body): string {
-    const text = redactLinks(body, page.path, this.repo, who);
-    return this.mirror.length ? redactHiddenLinks(text, this.mirror.filter((m) => !canSee(m, who)), RESTRICTED) : text;
+  private pageText(page: Pick<Page, "path" | "body">, who: Identity, body = page.body): string {
+    return textFor(this.repo, this.mirror, page.path, who, body);
   }
 
   /** A mirrored page, as context: never citable. Hidden and unknown ids read the same. */
@@ -1272,7 +1473,9 @@ export class KnowledgeService {
     // As agents are answered: a draft's verified copy while its change waits, its dates and title.
     const files = visiblePages(repo, who);
     const shown = new Map(files.map((f) => [f.path, served(repo, f)]));
-    const pages = this.titled(listStale([...shown.values()], repo, this.now(), args.owner_team), who, shown).map((e) =>
+    const all = [...shown.values()];
+    const entries = [...listStale(all, repo, this.now(), args.owner_team), ...listChanged(all, repo, this.now(), args.owner_team)];
+    const pages = this.titled(entries, who, shown).map((e) =>
       shown.get(e.path) !== repo.byPath.get(e.path) ? { ...e, pending: true as const } : e,
     );
     return { pages };
@@ -1334,6 +1537,8 @@ export class KnowledgeService {
     return {
       mode: who.mode,
       login: who.login,
+      // What the app keeps a person's own lists by, on a team server: their login can become another's.
+      ...(who.userId === undefined ? {} : { person: who.userId }),
       org: config.github.org,
       repo: config.github.repo ?? null,
       // Where the pages are in the repository, so the app can place a page in the tree.
@@ -1354,10 +1559,10 @@ export class KnowledgeService {
    * first, with `due_soon_total` and `stale_total`. Only the pages returned are named, so only
    * those taint the session; the counts above the lists name no page.
    */
-  async uiOverview(args: { list_limit?: number; recent_all?: boolean; drafts_all?: boolean } = {}) {
+  async uiOverview(args: { list_limit?: number; recent_all?: boolean; drafts_all?: boolean; comments_all?: boolean; changed_all?: boolean } = {}) {
     const who = await this.identity.get();
     this.permit("ui_overview", who);
-    const { dates, why } = await datesOr(await this.history(), this.root, this.current().config.knowledge_root);
+    const { dates, why } = await this.changeDates();
     // The look at the repo after the last await, so a reload during the walk can't mix in.
     const repo = this.current();
     this.permit("ui_overview", who);
@@ -1373,13 +1578,19 @@ export class KnowledgeService {
       due_soon: sla(xs, "due_soon").length,
     });
     const dueSoon = sla(pages, "due_soon").sort((a, b) => (a.s.due ?? "").localeCompare(b.s.due ?? ""));
-    const stale = listStale(visible, repo, this.now());
+    // Changed since they were verified: like recently changed, only those whose audience is
+    // everyone's unless asked, counting the rest, so an edit to a team's page doesn't make the
+    // landing page taint the tab.
+    const changed = listChanged(visible, repo, this.now());
+    const changedListed = args.changed_all ? changed : changed.filter((e) => this.sameAudience(repo.byPath.get(e.path)!, ACL_INTERNAL, who));
+    const stale = [...listStale(visible, repo, this.now()), ...changedListed];
     const first = <T>(xs: T[]) => (args.list_limit === undefined ? xs : xs.slice(0, args.list_limit));
     const dueShown = first(dueSoon);
     const staleShown = first(stale);
     this.taintShown(dueShown.map((x) => x.page), who);
     const recent = this.recentlyChanged(visible, dates, who, args.recent_all === true, why ?? "");
     const drafts = this.draftsOwned(visible, dates, who, args.drafts_all === true, first);
+    const comments = this.openComments(visible, who, args.comments_all === true, first);
     return {
       as_of: formatDate(utcToday(this.now())),
       totals: { ...tally(pages), draft: pages.filter((x) => x.s.status === "draft").length, deprecated: pages.filter((x) => x.s.status === "deprecated").length },
@@ -1388,8 +1599,10 @@ export class KnowledgeService {
       stale: this.titled(staleShown, who),
       due_soon_total: dueSoon.length,
       stale_total: stale.length,
+      changed_others: changed.length - changedListed.length,
       ...recent,
       ...drafts,
+      ...comments,
       // Files under the knowledge root that aren't valid pages, which nothing here serves: a
       // count only, of every audience, never a path or a name (the owner's call, 2026-11-12;
       // anyone this server answers can read the repository's files anyway). It's what
@@ -1420,14 +1633,25 @@ export class KnowledgeService {
       // How many sources it names, so the app asks for their state only where there are some.
       source_count: page.sources?.length ?? 0,
       sources_problem: Boolean(page.sourcesProblem),
-      // Which version of the page this is: verify takes it back, and in local mode refuses another.
-      // There it's the file and its attachments (an agent can add one to a draft without changing
-      // the file); on GitHub, the file's blob, which verify doesn't use.
-      ...(page.blob ? { version: this.localMode() ? pageVersion(this.root, page.path, page.blob) : page.blob } : {}),
+      ...this.versionField(page),
     };
     // Local mode, with a change waiting on the page: the version agents are answered from, and the change.
     const copy = repo.verified?.get(page);
-    return { ...shown, links: this.linksShown(page, page, who, repo, shown), ...(copy ? { verified: this.waitingChange(repo, page, copy, who) } : {}) };
+    const links = this.linksShown(page, page, who, repo, shown);
+    const verified = copy ? { verified: this.waitingChange(repo, page, copy, who) } : {};
+    // Last, with all this answer shows: the teams whose pages this session has seen, for which a
+    // change to this page would be refused. The app says so on opening the editor, not at Save.
+    const blocked = this.taintFor(page.id).filter((acl) => acl !== page.acl);
+    return { ...shown, links, ...verified, ...(blocked.length ? { blocked_by: blocked } : {}) };
+  }
+
+  /**
+   * Which version of `page` this is: verify takes it back, and refuses another. In local mode it's
+   * the file and its attachments (an agent can add one to a draft without changing the file); on
+   * GitHub, the file's blob. A watched page has changed when it differs.
+   */
+  private versionField(page: Page): { version?: string } {
+    return page.blob ? { version: this.localMode() ? pageVersion(this.root, page.path, page.blob) : page.blob } : {};
   }
 
   /**
@@ -1438,10 +1662,14 @@ export class KnowledgeService {
    * `citable` and `gate_reason` are agents' answer from the copy (past its review date, say).
    */
   private waitingChange(repo: Repo, page: Page, copy: Page, who: Identity) {
-    const taint: { acl: string }[] = [];
-    const side = (v: Page) => this.versionShown(repo, page, who, v, [repo], () => [repo], [], [], taint);
+    const side = (v: Page) => this.versionShown(repo, page, who, v, [repo], () => [repo], [], [], []);
     const change = { before: side(copy), after: side(page) };
-    this.taint(taint);
+    // The copy taints as the page does: with its own audience, which may have been narrower, and,
+    // as the page's own text, with what it names. ui_page has done the same for the file.
+    this.taint([copy]);
+    const text = (t: string) => this.pageText(page, who, t);
+    this.linksShown(page, copy, who, repo, { content: text(copy.body), title: text(copy.title), description: typeof copy.description === "string" ? text(copy.description) : null });
+    this.nameOwn(page, who, [], [copy, page].flatMap((v) => (v.supersedes ?? []).map((id) => repo.byId.get(id)).filter((p) => p !== undefined && canSee(p, who)) as Page[]));
     const pins = (p: Page) => JSON.stringify([p.sourcesProblem ?? null, (p.sources ?? []).map((x) => [x.repo, x.path, x.commit])]);
     const gate = pageStatus(copy, repo, this.now());
     return {
@@ -1461,24 +1689,116 @@ export class KnowledgeService {
    */
   private linksShown(page: Page, text: Pick<Page, "path" | "body" | "title" | "description" | "acl">, who: Identity, repo: Repo, shown: { content: string; title: string; description: string | null }): Record<string, string> {
     // The links in what the caller is shown: redaction can drop a whole line, and a link to
-    // a visible page on it with it, which then names nothing and taints nothing.
-    const linked = new Map<string, Page>();
-    // The loader's links, and CommonMark's (link text with brackets in it, say): every page
-    // either names is linked, and taints, as before.
-    const fromCommonMark = pageLinks(shown.content).filter((d) => d && !EXTERNAL.test(d)).map(linkPath);
-    for (const link of new Set([...extractLinks(shown.content), ...fromCommonMark])) {
-      const target = repo.byPath.get(resolveLink(page.path, link));
-      if (target && target !== page && canSee(target, who)) linked.set(target.path, target);
-    }
-    this.taint(linked.values());
+    // a visible page on it with it, which then names nothing and taints nothing. The loader's
+    // links, and CommonMark's (link text with brackets in it, say): every page either names is
+    // linked, and taints, as before.
+    const linked = this.pagesAt(page, [...extractLinks(shown.content), ...pagePaths(pageLinks(shown.content))], who, repo);
     // The body and the description can name a team's page in forms those collectors don't read
     // (an HTML anchor, an absolute URL), and the title and the description get no routes at
     // all: the app shows them as text. Redaction reads every form, so ask it.
-    const source = text as Page;
-    this.taint(this.teamsNamed(source, who, text.body, shown.content));
-    this.taint(this.teamsNamed(source, who, text.title, shown.title));
-    if (typeof text.description === "string") this.taint(this.teamsNamed(source, who, text.description, shown.description!));
-    return Object.fromEntries([...linked].map(([path, p]) => [path, p.id]));
+    this.nameOwn(page, who, [[text.body, shown.content], [text.title, shown.title], ...(typeof text.description === "string" ? [[text.description, shown.description!] as const] : [])], linked);
+    return Object.fromEntries(linked.map((p) => [p.path, p.id]));
+  }
+
+  /** The other pages `who` can see at the paths `links`, as `page`'s text writes them, name. */
+  private pagesAt(page: Pick<Page, "path">, links: readonly string[], who: Identity, repo: Repo): Page[] {
+    const linked = new Set<Page>();
+    for (const link of new Set(links)) {
+      const target = repo.byPath.get(resolveLink(page.path, link));
+      if (target && target !== page && canSee(target, who)) linked.add(target);
+    }
+    return [...linked];
+  }
+
+  /**
+   * What page `id`'s text, as the caller is shown it, points at: the pages it links to, the
+   * attachments ui_attachment would serve of it, and the other sites' hosts, with how many links
+   * each has. As ui_backlinks does, only pages (and attachments beside pages) that are internal or
+   * for this page's audience without `all`; `others` counts the rest. An attachment that isn't
+   * there, or is beside a page the caller can't see, is left out without a word, as ui_attachment
+   * answers both alike. Each page has its description, for a link's preview (this answers to the policy `read`, as
+   * the page does), but, without `all`, not one that names another team's page.
+   */
+  async uiLinksOut(args: { id: string; all?: boolean }) {
+    const who = await this.identity.get();
+    this.permit("ui_links_out", who);
+    const page = this.resolve(args.id, who);
+    const repo = this.repo;
+    const text = this.pageText(page, who);
+    const dests = pageLinks(text);
+
+    // Only the links a reader sees: the loader's scan reads one in a code span too.
+    const linked = this.pagesAt(page, pagePaths(dests), who, repo);
+    const pages = args.all ? linked : linked.filter((p) => this.sameAudience(p, page.acl, who));
+    const rows = pages.map((p) => {
+      const d = this.descriptionOf(p, who);
+      return { page: p, ...(args.all || this.namesOnly(d.teams, page.acl) ? d : { description: null, teams: [] }) };
+    });
+
+    // Each file once, however often and however written; the text decides how many are looked for.
+    const named = new Set<string>();
+    const kr = repo.config.knowledge_root.replace(/\/+$/, "");
+    const files: { name: string; src: string; size: number; beside: Page[] }[] = [];
+    let cut = false;
+    for (const src of new Set(dests)) {
+      const path = this.attachmentPath(page, src);
+      if (!path || named.has(path)) continue;
+      if ((cut = named.size === ATTACHMENTS_LISTED)) break;
+      const beside = this.besideOf(path, who);
+      named.add(path);
+      const size = beside && servableSize(this.root, kr, path);
+      if (beside && size !== null) files.push({ name: posix.basename(path), src, size, beside });
+    }
+    const quiet = (p: Page) => p.acl === ACL_INTERNAL || p.acl.toLowerCase() === page.acl.toLowerCase();
+    const attachments = args.all ? files : files.filter((f) => f.beside.every(quiet));
+
+    const web = new Map<string, number>();
+    for (const d of dests) {
+      const host = /^https?:/i.test(d) && URL.canParse(d) ? new URL(d).host : "";
+      if (host) web.set(host, (web.get(host) ?? 0) + 1);
+    }
+
+    // Its text names what it names in forms the collectors don't read: taint as ui_page does.
+    this.taint([page, ...attachments.flatMap((f) => f.beside)]);
+    this.nameOwn(page, who, [[page.body, text]]);
+    this.taintShown(pages, who);
+    this.taint(rows.flatMap((r) => r.teams));
+    return {
+      pages: rows.map((r) => ({ ...this.summary(r.page, who), ...(r.description === null ? {} : { description: r.description }) })).sort((a, b) => a.title.localeCompare(b.title)),
+      attachments: attachments.map(({ name, src, size }) => ({ name, src, size })),
+      ...(cut ? { attachments_cut: true as const } : {}),
+      web: [...web].map(([host, links]) => ({ host, links })).sort((a, b) => b.links - a.links || a.host.localeCompare(b.host)),
+      others: linked.length - pages.length + files.length - attachments.length,
+    };
+  }
+
+  /**
+   * The first RELATED_SHOWN pages related to page `id`, by `relatedPages`' rule, those with most in
+   * common first, each with why: the labels both carry and how many links they have in common.
+   * Without `all`, only pages that are internal or for this page's audience are read at all, as
+   * results or as what links them; `others` is how many of the first few over every visible page
+   * that leaves out.
+   */
+  async uiRelated(args: { id: string; all?: boolean }) {
+    const who = await this.identity.get();
+    this.permit("ui_related", who);
+    const page = this.resolve(args.id, who);
+    const repo = this.repo;
+    const visible = visiblePages(repo, who);
+    const first = (pool: readonly Page[]) =>
+      relatedPages(page, pool, repo)
+        .sort((a, b) => b.labels.length + b.via.length - a.labels.length - a.via.length || this.titleOf(a.page, who).localeCompare(this.titleOf(b.page, who)))
+        .slice(0, RELATED_SHOWN);
+    // The rest is added to what's shown without asking, never in its place: a wider pool ranks, and counts a list's links, otherwise.
+    const near = first(visible.filter((p) => this.sameAudience(p, page.acl, who)));
+    const rest = first(visible).filter((r) => !near.some((n) => n.page === r.page));
+    const shown = args.all ? [...near, ...rest] : near;
+    this.taint([page, ...shown.flatMap((r) => r.via)]);
+    this.taintShown(shown.map((r) => r.page), who);
+    return {
+      pages: shown.map((r) => ({ ...this.summary(r.page, who), labels: r.labels, links: r.via.length })),
+      others: args.all ? 0 : rest.length,
+    };
   }
 
   /**
@@ -1501,7 +1821,7 @@ export class KnowledgeService {
     const { path, type, beside } = this.attachmentTarget(page, this.pageText(page, who), src, who, notFound);
     const bytes = readAttachment(this.root, repo.config.knowledge_root.replace(/\/+$/, ""), path);
     if (bytes === null) throw notFound();
-    return this.attachmentAnswer(page, src, path, type, bytes === "too big" ? null : bytes, beside.pages);
+    return this.attachmentAnswer(page, src, path, type, bytes === "too big" ? null : bytes, beside);
   }
 
   /**
@@ -1511,15 +1831,26 @@ export class KnowledgeService {
    * didn't load. Any of that wrong is `notFound`, the same as no file.
    */
   private attachmentTarget(page: Page, text: string, src: string, who: Identity, notFound: () => ToolError) {
-    if (!src || EXTERNAL.test(src) || !pageLinks(text).includes(src)) throw notFound();
+    const path = pageLinks(text).includes(src) ? this.attachmentPath(page, src) : null;
+    const beside = path && this.besideOf(path, who);
+    if (!path || !beside) throw notFound();
+    return { path, type: typeOfPath(path)!, beside };
+  }
+
+  /** The path under the knowledge root, of an allowed type and in no dot-directory, that `src` names on `page`; else null. */
+  private attachmentPath(page: Page, src: string): string | null {
+    if (!src || EXTERNAL.test(src)) return null;
     const path = resolveLink(page.path, linkPath(src));
     const root = this.repo.config.knowledge_root.replace(/\/+$/, "");
-    const type = typeOfPath(path);
     // Under the root is checked where the file is read (readAttachment; at a PR head, the same here).
-    if (!type || !path.startsWith(`${root}/`) || path.slice(root.length + 1).split("/").some((seg) => seg === "" || seg.startsWith("."))) throw notFound();
+    if (!typeOfPath(path) || !path.startsWith(`${root}/`) || path.slice(root.length + 1).split("/").some((seg) => seg === "" || seg.startsWith("."))) return null;
+    return path;
+  }
+
+  /** The pages the file at `path` sits beside; null when `who` can't see one, or one failed to load (it has no ACL to trust). */
+  private besideOf(path: string, who: Identity): Page[] | null {
     const beside = besidePages(this.repo, path);
-    if (beside.unreadable || beside.pages.some((p) => !canSee(p, who))) throw notFound();
-    return { path, type, beside };
+    return beside.unreadable || beside.pages.some((p) => !canSee(p, who)) ? null : beside.pages;
   }
 
   /** ui_attachment's answer, once the file is read: refused past the cap, or when it isn't what its name says. */
@@ -1555,7 +1886,7 @@ export class KnowledgeService {
       else if (err instanceof GitHubError && err.status === 404) throw notFound();
       else throw new ToolError("unavailable", `GitHub didn't answer while reading \`${src}\` from PR #${n}; try again`);
     }
-    return this.attachmentAnswer(page, src, path, type, bytes, beside.pages);
+    return this.attachmentAnswer(page, src, path, type, bytes, beside);
   }
 
   /**
@@ -1622,6 +1953,41 @@ export class KnowledgeService {
       root: repo.config.knowledge_root,
       pages: shown.map(({ page, title }) => ({ id: page.id, title, path: page.path })).sort((a, b) => a.title.localeCompare(b.title) || a.path.localeCompare(b.path)),
     };
+  }
+
+  /**
+   * The team's own page templates, for Capture. The same for everyone, since each names only what
+   * everyone can see, so offering them taints nothing. Read from the disk as it is now. `links`: the
+   * path and id of each page a template links to, as ui_page gives a page's, for the preview.
+   */
+  async uiTemplates() {
+    this.permit("ui_templates", await this.identity.get());
+    const repo = this.current();
+    const templates = this.templatesNow(repo);
+    return { templates: templates.map((t) => ({ ...t, links: Object.fromEntries(this.pagesAt(t, pagePaths(pageLinks(t.body)), ANYONE, repo).map((p) => [p.path, p.id])) })) };
+  }
+
+  /**
+   * The text of a copy (`body`), its links written for where a new page of `type` in `dir` lands:
+   * until it's sent they're written from `path`, where its source was when it was read (it may have
+   * moved since). As a move writes them, with nothing moved. It answers with the text it's given, and
+   * reads no page.
+   */
+  async uiCopyLinks(args: { path: string; type: NewPageType; dir?: string; body: string }) {
+    this.permit("ui_copy_links", await this.identity.get());
+    if (args.body.length > DRAFT_MAX_CHARS) throw new ToolError("invalid", `\`body\` is over ${DRAFT_MAX_CHARS / 1024} KB`);
+    // Its name isn't known yet, and a service's names its folder: one no file can have, so no link is into it.
+    const to = newPagePath(this.repo.config.knowledge_root, args.type, args.dir, "\0");
+    if (to === null) throw this.badDir();
+    const r = rewriteLinks(args.body, args.path, to, new Map());
+    if ("refused" in r)
+      throw new ToolError("invalid", `the link to \`${r.refused.dest.slice(0, 300)}\` can't be written from the copy's folder: take it out, or keep the copy in ${posix.dirname(args.path)}/`);
+    return { body: r.body };
+  }
+
+  /** A new page's `dir` that would leave the knowledge root. */
+  private badDir(): ToolError {
+    return new ToolError("invalid", `\`dir\` must be a relative path under ${this.repo.config.knowledge_root}/ without . or .. segments`);
   }
 
   /**
@@ -1711,6 +2077,18 @@ export class KnowledgeService {
     return (p.acl === ACL_INTERNAL || p.acl.toLowerCase() === a) && this.titleTeams(p, who).every((t) => t.toLowerCase() === a);
   }
 
+  /** `page`'s description as `who` is shown it, or null where it has none, and the teams whose pages it names there. */
+  private descriptionOf(page: Page, who: Identity): { description: string | null; teams: { acl: string }[] } {
+    if (!page.description) return { description: null, teams: [] };
+    const description = this.pageText(page, who, page.description);
+    return { description, teams: this.teamsNamed(page, who, page.description, description) };
+  }
+
+  /** Can text that names `teams`' pages be shown beside an `acl` page without tainting any more than that page does? */
+  private namesOnly(teams: readonly { acl: string }[], acl: string): boolean {
+    return teams.every((t) => t.acl.toLowerCase() === acl.toLowerCase());
+  }
+
   /** A folder under the knowledge root, as `list` reads one: normalised, refused if it leaves the root. */
   private folder(path: string | undefined, repo: Repo): { rel: string; dir: string } {
     const rel = posix.normalize((path ?? "").replace(/^\/+|\/+$/g, "") || ".");
@@ -1747,20 +2125,146 @@ export class KnowledgeService {
    * `first` is the overview's list_limit. A merged draft had nowhere to be found (round 6's owner).
    */
   private draftsOwned(visible: Page[], dates: Map<string, string> | null, who: Identity, all: boolean, first: <T>(xs: T[]) => T[]) {
+    const { shown, total, others } = this.draftsWhere(visible, dates, who, all, first, (p) => who.teams.has(p.owner_team.toLowerCase()));
+    return { drafts: shown.map((d) => d.row), drafts_total: total, drafts_others: others };
+  }
+
+  /** The visible drafts `keep` keeps, in `draftsOwned`'s order and by its rule for what's listed unasked. Taints with those shown. */
+  private draftsWhere(visible: Page[], dates: Map<string, string> | null, who: Identity, all: boolean, first: <T>(xs: T[]) => T[], keep: (p: Page) => boolean) {
     const changed = (p: Page) => dates?.get(p.path);
     const mine = visible
-      .filter((p) => p.status === "draft" && who.teams.has(p.owner_team.toLowerCase()))
+      .filter((p) => p.status === "draft" && keep(p))
       .sort((a, b) => (changed(b) ?? "").localeCompare(changed(a) ?? "") || this.titleOf(a, who).localeCompare(this.titleOf(b, who)) || a.path.localeCompare(b.path));
     const listed = all ? mine : mine.filter((p) => this.sameAudience(p, ACL_INTERNAL, who));
     const shown = first(listed);
     this.taintShown(shown, who);
     return {
-      drafts: shown.map((p) => {
-        const date = changed(p);
-        return { ...this.summary(p, who), ...(date ? { changed: date } : {}) };
+      shown: shown.map((page) => {
+        const date = changed(page);
+        return { page, row: { ...this.summary(page, who), ...(date ? { changed: date } : {}) } };
       }),
-      drafts_total: listed.length,
-      drafts_others: mine.length - listed.length,
+      total: listed.length,
+      others: mine.length - listed.length,
+    };
+  }
+
+  /** `commentContext` for `file`, page's comments, asked of each text once a load: a page is looked at again and again while its comments are fetched, and by the overview. */
+  private commentsOf(file: CommentsFile, page: Page, reader: Identity): CommentContext {
+    const kept = this.loaded.commentTexts.get(file) ?? new Map<string, CommentContext>();
+    this.loaded.commentTexts.set(file, kept);
+    const key = audience(reader);
+    const ctx = kept.get(key) ?? commentContext(this.repo, this.mirror, page, reader);
+    kept.set(key, ctx);
+    return { ...ctx, who: reader }; // its texts are an audience's; whose comment is whose isn't
+  }
+
+  /**
+   * The comments on `pages` (visible ones) a list is made from, for `who`: each page's open threads, and
+   * those written in or resolved `since`, as they may see all of them and as they're shown them unasked, the page last
+   * written on first. Unasked is nothing of a page that isn't everyone's: its name would taint.
+   *
+   * Up to so much work, since anyone with push can fill the branch, and everyone this process serves waits
+   * meanwhile. How much is reckoned by what they're shown alone: were it by what's written, a list cut
+   * short would tell of comments, or of a text, they can't see. So a text that isn't shown counts as the
+   * longest there is, and one longer than Docsworth writes isn't read, and is as one that isn't shown.
+   */
+  private threadsOver(pages: Page[], who: Identity, since?: number) {
+    const slug = this.repo.config.github.repo ?? null;
+    const reader = commentReader(who);
+    const byId = new Map(pages.map((p) => [p.id, p]));
+    const store = this.loader.comments;
+    const { files, short: unread } = store.readAll((id) => byId.has(id), slug);
+    store.refresh(slug);
+    const newest = (file: CommentsFile) => file.comments.reduce((at, c) => Math.max(at, Date.parse(c.at)), 0);
+    const waiting = [...files]
+      .map(([id, file]) => ({ page: byId.get(id)!, file, some: openTo(file, byId.get(id)!.acl, reader, since) }))
+      .filter((f) => f.some.comments.length)
+      .sort((a, b) => newest(b.some) - newest(a.some) || a.page.path.localeCompare(b.page.path));
+    let left = this.commentsWork;
+    let short = unread;
+    const read: { page: Page; full: CommentsView; quiet: CommentsView; ctx: CommentContext }[] = [];
+    for (const { page, file, some } of waiting) {
+      if (some.comments.length * OPEN_COMMENT_WORK > left) {
+        short = true;
+        continue;
+      }
+      const known = this.commentsOf(file, page, reader);
+      const ctx = { ...known, shown: (text: string) => (text.length > COMMENT_MAX ? null : known.shown(text)) };
+      const full = viewComments(some, ctx, true);
+      left -= costOf(full, OPEN_COMMENT_WORK, COMMENT_MAX);
+      read.push({ page, full, quiet: this.sameAudience(page, ACL_INTERNAL, who) ? viewComments(some, ctx, false) : { threads: [], others: 0, audiences: [] }, ctx });
+    }
+    return { read, short, checking: store.state().checking };
+  }
+
+  /**
+   * The pages with an open thread, the last written in first: how many are open, and who wrote last.
+   * No comment's text. Without `all`, only internal pages', counting only comments that add nothing
+   * to them, so the landing page taints nothing; `open_comments_others` counts the open threads left
+   * out. A deprecated page's leave the list. Whoever the policy refuses `read` gets none.
+   */
+  private openComments(visible: Page[], who: Identity, all: boolean, first: <T>(xs: T[]) => T[]) {
+    const { config } = this.repo;
+    if (toolRefusal(config.policy, config.github.org, "ui_comments", who)) return { open_comments: [], open_comments_total: 0, open_comments_others: 0 };
+    const { read, short, checking } = this.threadsOver(visible.filter((p) => p.status !== "deprecated"), who);
+    let others = 0;
+    const rows: { page: Page; open: number; last: { by: string; at: string }; audiences: string[] }[] = [];
+    for (const { page, full, quiet } of read) {
+      const shown = all ? full : quiet;
+      const listed = new Set(shown.threads.filter((t) => t.open).map((t) => t.id));
+      others += full.threads.filter((t) => t.open && !listed.has(t.id)).length;
+      const open = shown.threads.filter((t) => t.open);
+      if (!open.length) continue;
+      const last = open.flatMap((t) => [t, ...t.replies]).reduce((a, b) => (b.deleted || (!a.deleted && a.at >= b.at) ? a : b));
+      rows.push({ page, open: open.length, last: { by: last.by, at: last.at }, audiences: shown.audiences });
+    }
+    rows.sort((a, b) => b.last.at.localeCompare(a.last.at) || a.page.path.localeCompare(b.page.path));
+    const kept = first(rows);
+    this.taintShown(kept.map((r) => r.page), who);
+    this.taint(kept.flatMap((r) => r.audiences.map((acl) => ({ acl }))));
+    return {
+      open_comments: kept.map((r) => ({ ...this.summary(r.page, who), open: r.open, last: r.last })),
+      open_comments_total: rows.length,
+      open_comments_others: others,
+      // Some couldn't be read, or were more than are, so the list may be missing pages.
+      ...(short ? { open_comments_short: true as const } : {}),
+      ...(short && checking ? { open_comments_checking: true as const } : {}),
+    };
+  }
+
+  /**
+   * The comments that are for the caller (`forYou`), by page, the newest first, over the pages they can
+   * see: no comment's text. Without `all`, only what may be drawn unasked, by `openComments`' rule, which
+   * taints nothing; the rest are their marks alone (`others`), for a browser to say how many it hasn't
+   * shown. Which it has, only the browser knows. It asks GitHub nothing, and starts a fetch as
+   * `uiComments` does.
+   */
+  async uiForYou(args: { all?: boolean } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_for_you", who);
+    const visible = visiblePages(this.current(), who);
+    const now = this.now();
+    const { read, short, checking } = this.threadsOver(visible, who, now.getTime() - RESOLVED_FOR_MS);
+    const others: string[] = [];
+    const rows: { page: Page; items: ForYou[]; audiences: string[] }[] = [];
+    for (const { page, full, quiet, ctx } of read) {
+      const theirs = page.status !== "deprecated" && who.teams.has(page.owner_team.toLowerCase());
+      const [whole, unasked] = [full, quiet].map((v) => forYou(v.threads, who, theirs, now, ctx.mentions)) as [ForYou[], ForYou[]];
+      const less = (a: ForYou[], b: ForYou[]) => a.filter((i) => !b.some((o) => o.id === i.id));
+      // All of it holds what was drawn unasked too, which the app has counted: a thread that a team of theirs alone has resolved.
+      const items = args.all ? [...whole, ...less(unasked, whole).map((i) => ({ ...i, resolved: true as const }))] : unasked;
+      if (!args.all) others.push(...less(whole, unasked).map((i) => i.mark));
+      if (items.length) rows.push({ page, items: items.sort((a, b) => b.at.localeCompare(a.at)), audiences: (args.all ? full : quiet).audiences });
+    }
+    rows.sort((a, b) => b.items[0]!.at.localeCompare(a.items[0]!.at) || a.page.path.localeCompare(b.page.path));
+    this.taintShown(rows.map((r) => r.page), who);
+    this.taint(rows.flatMap((r) => r.audiences.map((acl) => ({ acl }))));
+    return {
+      pages: rows.map((r) => ({ ...this.summary(r.page, who), items: r.items })),
+      others: others.sort(),
+      // Some couldn't be read, or were more than are, so something may be missing.
+      ...(short ? { short: true as const } : {}),
+      ...(checking ? { checking: true as const } : {}),
     };
   }
 
@@ -1777,29 +2281,10 @@ export class KnowledgeService {
     // The page being read stays in its folder whatever the filter: reading it tainted the tab
     // with its audience and its title's teams already. Hidden or unknown, the same not_found.
     const pinned = args.current === undefined ? null : this.resolve(args.current, who);
-    const visible = visiblePages(repo, who);
-    const { rel, dir } = this.folder(args.path, repo);
-    const inDir = visible.filter((p) => posix.dirname(p.path) === dir);
-    // Each subfolder holding a visible page, as `list` (a team-only folder isn't revealed to
-    // others), with the pages below it.
-    const below = new Map<string, Page[]>();
-    for (const p of visible)
-      if (p.path.startsWith(`${dir}/`) && posix.dirname(p.path) !== dir) {
-        const d = p.path.slice(dir.length + 1).split("/")[0]!;
-        below.set(d, [...(below.get(d) ?? []), p]);
-      }
-    if (inDir.length === 0 && below.size === 0) throw new ToolError("not_found", `no directory \`${rel}\``);
+    const { rel, inDir, below } = this.inFolder(args.path, visiblePages(repo, who), repo);
     const quiet = (p: Page) => args.with_acl === undefined || p === pinned || this.sameAudience(p, args.with_acl, who);
     const kept = inDir.filter(quiet);
-    // A folder's name comes from the pages in it. Filtered, only folders holding a page the filter
-    // keeps are listed (the rest counted).
-    const dirs = [...below].filter(([, ps]) => ps.some(quiet)).map(([d]) => d).sort();
-    // A folder listed for a team's pages alone taints with them, whoever asked: the server can't
-    // know the tab already read that audience (filtered, it adds nothing to one that did).
-    for (const d of dirs) {
-      const ps = below.get(d)!;
-      if (!ps.some((p) => this.sameAudience(p, ACL_INTERNAL, who))) this.taint(ps.filter(quiet));
-    }
+    const dirs = this.dirsShown(below, quiet, who);
     const index = kept.find((p) => posix.basename(p.path) === "index.md");
     this.taintShown(kept, who);
     return {
@@ -1812,30 +2297,173 @@ export class KnowledgeService {
   }
 
   /**
+   * One folder's visible pages, and each subfolder holding one, as `list` (a team-only folder isn't
+   * revealed to others), with the pages below it. A folder with neither is `not_found`, whether it
+   * holds hidden pages or was never there.
+   */
+  private inFolder(path: string | undefined, visible: Page[], repo: Repo): { rel: string; inDir: Page[]; below: Map<string, Page[]> } {
+    const { rel, dir } = this.folder(path, repo);
+    const inDir = visible.filter((p) => posix.dirname(p.path) === dir);
+    const below = new Map<string, Page[]>();
+    for (const p of visible)
+      if (p.path.startsWith(`${dir}/`) && posix.dirname(p.path) !== dir) {
+        const d = p.path.slice(dir.length + 1).split("/")[0]!;
+        const ps = below.get(d);
+        if (ps) ps.push(p);
+        else below.set(d, [p]);
+      }
+    if (inDir.length === 0 && below.size === 0) throw new ToolError("not_found", `no directory \`${rel}\``);
+    return { rel, inDir, below };
+  }
+
+  /**
+   * The subfolders of `below` to list, by name. A folder's name comes from the pages in it, so
+   * filtered, only those holding a page `quiet` keeps. One listed for a team's pages alone taints
+   * with them, whoever asked: the server can't know the tab already read that audience (filtered,
+   * it adds nothing to one that did).
+   */
+  private dirsShown(below: ReadonlyMap<string, Page[]>, quiet: (p: Page) => boolean, who: Identity): string[] {
+    const dirs = [...below].filter(([, ps]) => ps.some(quiet)).map(([d]) => d).sort();
+    for (const d of dirs) {
+      const ps = below.get(d)!;
+      if (!ps.some((p) => this.sameAudience(p, ACL_INTERNAL, who))) this.taint(ps.filter(quiet));
+    }
+    return dirs;
+  }
+
+  /**
+   * A folder's page: its index page, its subfolders, and its other pages by title, each with its
+   * description. The index is given wherever the caller can see it (opening the folder asks for it;
+   * the app reads its text with `ui_page`). Of the rest, without `all`, only what adds nothing to
+   * what the index's audience is: internal pages and that audience's, whose titles and descriptions
+   * name no other team's page. `others` counts the pages and folders left out. A description is page
+   * text, so one the policy refuses `read` gets none.
+   */
+  async uiFolder(args: { path?: string; all?: boolean; limit?: number } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_folder", who);
+    const repo = this.current();
+    const { rel, inDir, below } = this.inFolder(args.path, visiblePages(repo, who), repo);
+    const index = inDir.find((p) => posix.basename(p.path) === "index.md");
+    const acl = index?.acl ?? ACL_INTERNAL;
+    const reads = !toolRefusal(repo.config.policy, repo.config.github.org, "ui_page", who);
+    const rows = inDir
+      .filter((p) => p !== index)
+      .map((page) => ({ page, ...(reads ? this.descriptionOf(page, who) : { description: null, teams: [] }) }));
+    const same = (p: Page) => args.all === true || this.sameAudience(p, acl, who);
+    const kept = rows
+      .filter((r) => same(r.page) && (args.all === true || this.namesOnly(r.teams, acl)))
+      .sort((a, b) => this.titleOf(a.page, who).localeCompare(this.titleOf(b.page, who)) || a.page.path.localeCompare(b.page.path));
+    const dirs = this.dirsShown(below, same, who);
+    const shown = kept.slice(0, args.limit ?? FOLDER_SHOWN);
+    this.taintShown([...(index ? [index] : []), ...shown.map((r) => r.page)], who);
+    this.taint(shown.flatMap((r) => r.teams));
+    return {
+      path: rel,
+      index: index ? this.summary(index, who) : null,
+      pages: shown.map((r) => ({ ...this.summary(r.page, who), ...(r.description === null ? {} : { description: r.description }) })),
+      total: kept.length,
+      dirs: dirs.map((d) => (rel === "." ? d : `${rel}/${d}`)),
+      others: rows.length - kept.length + (below.size - dirs.length),
+    };
+  }
+
+  /**
+   * The open tasks across the caller's visible pages: the unticked boxes the page view draws, read
+   * from each page as the caller is shown it, the page last changed first. A deprecated page's are
+   * left out. They're page text, so they taint as their page does. Without `all`, only pages whose
+   * reading would add nothing: internal, with a title, a description and a text that name no team's
+   * page; `others` counts the pages left out.
+   *
+   * What a page's tasks are is kept for the load. A call reads TASKS_WORK of text it hasn't before,
+   * and at least a page; `unread` counts the pages left, which the next call goes on with.
+   */
+  async uiTasks(args: { all?: boolean; limit?: number } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_tasks", who);
+    const { dates } = await this.changeDates();
+    // The look at the repo after the last await, as uiOverview's.
+    const repo = this.current();
+    this.permit("ui_tasks", who);
+    const changed = (p: Page) => dates?.get(p.path);
+    const pages = visiblePages(repo, who)
+      .filter((p) => p.status !== "deprecated" && mayHoldTask(p.body))
+      .sort((a, b) => (changed(b) ?? "").localeCompare(changed(a) ?? "") || a.path.localeCompare(b.path));
+    let work = 0;
+    let unread = 0;
+    const found: { page: Page; its: PageTasks }[] = [];
+    for (const page of pages) {
+      const its = this.tasksOf(page, who, work < TASKS_WORK, (n) => (work += n));
+      if (!its) unread++;
+      else if (its.tasks.length) found.push({ page, its });
+    }
+    const listed = args.all ? found : found.filter(({ page, its }) => this.sameAudience(page, ACL_INTERNAL, who) && its.teams.length === 0);
+    const shown = listed.slice(0, args.limit ?? LIST_SHOWN);
+    this.taintShown(shown.map((r) => r.page), who);
+    this.taint(shown.flatMap((r) => r.its.teams.map((acl) => ({ acl }))));
+    return {
+      pages: shown.map(({ page, its }) => {
+        const date = changed(page);
+        const tasks = its.tasks.slice(0, TASKS_A_PAGE).map((t) => {
+          // The page view gives an h2–h6 an id; the app makes it from the headings through it.
+          const linked = t.heading >= 0 && t.heading < MAX_LINKED_HEADINGS && its.levels[t.heading]! >= 2;
+          return { text: t.text, ...(linked ? { heading: t.heading } : {}) };
+        });
+        const last = Math.max(-1, ...tasks.map((t) => t.heading ?? -1));
+        return { ...this.summary(page, who), ...(date ? { changed: date } : {}), open: its.tasks.length, tasks, headings: its.headings.slice(0, last + 1) };
+      }),
+      total: listed.length,
+      others: found.length - listed.length,
+      unread,
+    };
+  }
+
+  /** `page`'s open tasks as `who` is shown it, kept per load and audience like `titleOf`; null if they'd have to be read and `may` is false. `spent` hears of the text read. */
+  private tasksOf(page: Page, who: Identity, may: boolean, spent: (chars: number) => void): PageTasks | null {
+    const key = audience(who);
+    let known = this.loaded.tasks.get(key);
+    if (!known) this.loaded.tasks.set(key, (known = new WeakMap()));
+    const kept = known.get(page);
+    if (kept || !may) return kept ?? null;
+    const shown = this.pageText(page, who);
+    const { tasks, headings, levels } = openTasks(shown, this.titleOf(page, who));
+    spent(page.body.length);
+    let teams: string[] = [];
+    if (tasks.length && who.teams.size) {
+      // What ui_page taints with beyond the page and its title (linksShown): one redaction a team.
+      const text = page.description;
+      const named = [...this.teamsNamed(page, who, page.body, shown), ...(text ? this.teamsNamed(page, who, text, this.pageText(page, who, text)) : [])];
+      teams = [...new Set(named.map((t) => t.acl))];
+      spent(page.body.length * who.teams.size);
+    }
+    const its = tasks.length ? { tasks, headings, levels, teams } : NO_TASKS;
+    known.set(page, its);
+    return its;
+  }
+
+  /**
    * The visible pages, for the app's index: filtered, sorted, and each with the date git last
    * changed it. Only the pages returned are named, so only those taint; `teams` counts every
    * team's visible pages and names none.
    */
-  async uiPages(args: { type?: PageType; owner_team?: string; status?: string; path?: string; sort?: string; limit?: number } = {}) {
+  async uiPages(args: { type?: PageType; owner_team?: string; applies_to?: string; status?: string; path?: string; sort?: string; limit?: number } = {}) {
     const who = await this.identity.get();
     this.permit("ui_pages", who);
     if (args.type !== undefined && !PAGE_TYPES.includes(args.type)) throw new ToolError("invalid", `unknown type \`${args.type}\``);
     if (args.status !== undefined && !UI_STATUSES.includes(args.status)) throw new ToolError("invalid", `unknown status \`${args.status}\``);
     if (args.sort !== undefined && !UI_SORTS.includes(args.sort)) throw new ToolError("invalid", `unknown sort \`${args.sort}\``);
-    const { dates, why } = await datesOr(await this.history(), this.root, this.current().config.knowledge_root);
+    const { dates, why } = await this.changeDates();
     // The look at the repo after the last await.
     const repo = this.current();
     this.permit("ui_pages", who);
     const visible = visiblePages(repo, who);
-    const where = args.path === undefined ? null : this.folder(args.path, repo);
+    const matches = this.matching({ ...args, folder: args.path }, repo);
     const status = (p: Page) => {
       const s = pageStatus(p, repo, this.now());
       if (args.status === "overdue" || args.status === "due_soon") return p.status !== "deprecated" && s.sla.state === args.status;
       return !args.status || p.status === args.status;
     };
-    const chosen = visible.filter(
-      (p) => (!args.type || p.type === args.type) && (!args.owner_team || p.owner_team === args.owner_team) && (!where || where.rel === "." || p.path.startsWith(`${where.dir}/`)) && status(p),
-    );
+    const chosen = visible.filter((p) => matches(p) && status(p));
     const rows = chosen.map((p) => ({ page: p, s: { ...this.summary(p, who), changed: dates?.get(p.path) ?? null } }));
     const last = (a: string | null, b: string | null, dir: 1 | -1) => (a === b ? 0 : a === null ? 1 : b === null ? -1 : dir * a.localeCompare(b));
     // By the title shown: a sort by the written one could place a page by a hidden page's name.
@@ -1850,6 +2478,73 @@ export class KnowledgeService {
       total: rows.length,
       teams: [...teams].sort(([a], [b]) => a.localeCompare(b)).map(([team, pages]) => ({ team, pages })),
       ...(dates ? {} : { changed_why: why }),
+    };
+  }
+
+  /** The filters the index and people's search share: each exact, and a folder with all that's below it. */
+  private matching(args: { type?: PageType; owner_team?: string; applies_to?: string; folder?: string }, repo: Repo): (p: Page) => boolean {
+    const where = args.folder === undefined ? null : this.folder(args.folder, repo);
+    return (p) =>
+      (!args.type || p.type === args.type) &&
+      (!args.owner_team || p.owner_team === args.owner_team) &&
+      (!args.applies_to || (p.applies_to ?? []).includes(args.applies_to)) &&
+      (!where || where.rel === "." || p.path.startsWith(`${where.dir}/`));
+  }
+
+  /**
+   * What the app's filters offer: the visible pages' labels, each with how many pages carry it, the
+   * folders they're in (filters.ts), and why there are no change dates, if there are none. Unless `all`, only
+   * internal pages are read, so a view that asks by itself taints nothing; `others` counts what that
+   * leaves out of each. It taints with every page read: a label or a folder's name is theirs.
+   */
+  async uiFilters(args: { all?: boolean } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_filters", who);
+    const { why } = await this.changeDates();
+    // The look at the repo after the last await.
+    const repo = this.current();
+    this.permit("ui_filters", who);
+    const visible = visiblePages(repo, who);
+    const read = args.all ? visible : visible.filter((p) => p.acl === ACL_INTERNAL);
+    this.taint(read);
+    const offered = (pages: Page[]) => ({ labels: labelCounts(pages), folders: foldersOf(pages, repo.config.knowledge_root) });
+    const { labels, folders } = offered(read);
+    const every = offered(visible);
+    return {
+      labels: [...labels].map(([label, pages]) => ({ label, pages })).sort((a, b) => a.label.localeCompare(b.label)),
+      folders: [...folders].sort(),
+      others: { labels: every.labels.size - labels.size, folders: every.folders.size - folders.size },
+      ...(why === null ? {} : { changed_why: why }),
+    };
+  }
+
+  /**
+   * The titles and paths of `ids`, the pages this browser kept (recent, starred, watched), or of every
+   * page, for the tree's filter. Only the visible ones: an id the caller can't see and one that never
+   * was are both absent, and nothing says so. `with_acl` and `current` are `ui_tree`'s, with `others`
+   * counting the visible pages they leave out. `changes` adds when git last changed each page, and
+   * its version as `ui_page` gives it, which is how a watched page is known to have changed.
+   */
+  async uiTitles(args: { ids?: string[]; with_acl?: string; current?: string; changes?: boolean } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_titles", who);
+    const dates = args.changes ? await pageDates(await this.history(), this.root, this.current().config.knowledge_root) : null;
+    // The look at the repo after the last await.
+    const repo = this.current();
+    this.permit("ui_titles", who);
+    const pinned = args.current === undefined ? null : this.resolve(args.current, who);
+    const wanted = args.ids && new Set(args.ids);
+    const found = visiblePages(repo, who).filter((p) => !wanted || wanted.has(p.id));
+    const kept = found.filter((p) => args.with_acl === undefined || p === pinned || this.sameAudience(p, args.with_acl, who));
+    this.taintShown(kept, who);
+    return {
+      pages: kept.map((p) => ({
+        id: p.id,
+        title: this.titleOf(p, who),
+        path: p.path,
+        ...(args.changes ? { changed: dates?.get(p.path) ?? null, ...this.versionField(p) } : {}),
+      })),
+      others: found.length - kept.length,
     };
   }
 
@@ -1870,6 +2565,234 @@ export class KnowledgeService {
       pages: kept.map((p) => this.summary(p, who)).sort((a, b) => a.title.localeCompare(b.title)),
       others: from.length - kept.length,
     };
+  }
+
+  /**
+   * What people wrote under page `id`, as the caller may see it (`viewComments`), from the clone and
+   * this server's own writes, or the folder. It asks GitHub nothing: a fetch starts in the background,
+   * so asking again soon may show more (`checking`). A file or branch that couldn't be read is said to
+   * be (`unread`), never shown as no comments. Taints with the page and all that's shown.
+   *
+   * A thread on words of the page has them as the caller's own view of it has them, and nothing of
+   * what was stored: words that aren't there may be edited away, or a link's the caller can't see, and
+   * the two read the same.
+   */
+  async uiComments(args: { id: string; all?: boolean }) {
+    const who = await this.identity.get();
+    this.permit("ui_comments", who);
+    return (await this.stable("ui_comments", args.id, who, async (page) => this.commentsFor(page, who, args.all === true))).out;
+  }
+
+  private async commentsFor(page: Page, who: Identity, all: boolean) {
+    const repo = this.repo;
+    const slug = repo.config.github.repo ?? null;
+    const store = this.loader.comments;
+    const read = store.read(page.id, slug);
+    store.refresh(slug);
+    const file = ("unread" in read ? null : read.file) ?? noComments(page.id);
+    const view = viewComments(file, { ...this.commentsOf(file, page, commentReader(who)), find: this.finder(page, who) }, all);
+    this.taint([page, ...view.audiences.map((acl) => ({ acl }))]);
+    // Words of the page's text: they may name a team's page, as ui_page's do, and taint as they do.
+    if (view.threads.some((t) => t.on && "words" in t.on)) this.nameOwn(page, who, [[page.body, this.pageText(page, who)]]);
+    const links = view.threads.flatMap((t) => [t, ...t.replies]).flatMap((c) => (c.text ? [...extractLinks(c.text), ...pagePaths(pageLinks(c.text))] : []));
+    const answer = {
+      id: page.id,
+      // What a link in a comment is read from: the page's own place.
+      path: page.path,
+      threads: view.threads,
+      others: view.others,
+      links: Object.fromEntries(this.pagesAt(page, links, who, repo).map((p) => [p.path, p.id])),
+      ...("unread" in read ? { unread: read.unread } : {}),
+      ...(slug ? store.state() : {}),
+    };
+    if (!view.versions) return answer;
+    const left = await this.commitsThatLeft(page, who, new Set(view.versions.values()));
+    return {
+      ...answer,
+      threads: view.threads.map((t) => {
+        const at = left.get(view.versions!.get(t.id) ?? "");
+        return at ? { ...t, on: { gone: true as const, at } } : t;
+      }),
+    };
+  }
+
+  /** `page` as the page view shows it to `who`, to look for a comment's words in: the text ui_page gives, less the title line the view shows apart. */
+  private wordsOn(page: Page, who: Identity) {
+    const content = this.pageText(page, who);
+    const line = titleLine(content, this.titleOf(page, who));
+    return searched(plainText(line === null ? content : content.slice(line.length), " "));
+  }
+
+  /** Finds words in `page` as `who` is shown it, and cuts them from there. The page is read once, if anything's looked for. */
+  private finder(page: Page, who: Identity): (on: Words) => Words | null {
+    const effort = { left: EFFORT };
+    let text: ReturnType<typeof searched> | undefined;
+    return (on) => {
+      const place = findWords((text ??= this.wordsOn(page, who)), on, effort);
+      return place === null || place === "several" ? null : wordsAt(text.text, place.start, place.end);
+    };
+  }
+
+  /** For each of `blobs`, versions of `page`'s file, the newest commit that left it so, of those its history lists `who` (who may ask for it: it answers to the policy ui_comments does); none where git can't say. It reads what ui_history does at most: HISTORY_WINDOW commits, whatever versions a comments file names. */
+  private async commitsThatLeft(page: Page, who: Identity, blobs: ReadonlySet<string>): Promise<Map<string, string>> {
+    try {
+      const git = await this.history();
+      const at = await checkoutOf(git, this.root);
+      const log = at && (await this.pageLog(git, page, at.head));
+      if (!log) return new Map();
+      const { window } = await this.listed(git, page, who, log, (w) => [...blobs].every((b) => w.some((c) => c.after === b)));
+      return new Map(window.flatMap((c) => (c.after && blobs.has(c.after) ? [[c.after, c.sha] as const] : [])).reverse());
+    } catch {
+      return new Map(); // a link less, not a page's comments
+    }
+  }
+
+  /**
+   * The words of `page` the caller chose, as they're stored: found in their own view of it and cut from
+   * there, whatever the browser sent. Refused where that view hasn't them, or can't tell which are meant.
+   */
+  private wordsChosen(page: Page, who: Identity, on: Words & { version: string }): StoredComment["on"] {
+    const refuse = (why: string, code: "invalid" | "unavailable" = "invalid") => new ToolError(code, `${why}, or comment on the page instead`);
+    if (!page.blob || on.version !== this.versionField(page).version) throw refuse("the page has changed since you chose those words: reload it and choose them again", "unavailable");
+    const text = this.wordsOn(page, who);
+    const place = findWords(text, on, { left: EFFORT });
+    if (place === "several") throw refuse("those words are on the page more than once, with the same text around them: choose more of it");
+    if (!place) throw refuse("those words aren't on the page as you see it: choose others");
+    const words = wordsAt(text.text, place.start, place.end);
+    if (words.exact.length > WORDS_MAX) throw refuse(`a comment is on at most ${WORDS_MAX} characters of a page, and those are ${words.exact.length}: choose fewer`);
+    if (touches(text.text, RESTRICTED, place)) throw refuse(`those words run into \`${RESTRICTED}\`, where someone who can see that link reads something else: choose the words beside it`);
+    return { version: page.blob, ...words };
+  }
+
+  /**
+   * One change to page `id`'s comments, by the caller: added, edited, deleted, resolved or reopened
+   * (`applyComment`, which says whose each is). It lands with no PR, as a verification record does:
+   * one commit on COMMENTS_BRANCH that changes the page's one file, never the default branch; or, in
+   * local mode, the page's file in `.knowledge/comments/`. The change is made to the file as it is
+   * when written, at each try.
+   *
+   * The page must still be the one the caller sees here (id, owner, audience) at the default branch's
+   * head, or on disk: a stale checkout can't let its former owner delete comments, or file one under
+   * an audience it no longer has. Text is held to the taint check every write of text is. A delete, a
+   * resolve and a reopen carry none, as a verify doesn't: held to it, one written while the page was a
+   * team's could never be taken back once the page is everyone's, since seeing it taints the tab.
+   *
+   * `on`, for a new thread: words of the page it's on, with what's around them, and the version of the
+   * page they were read in (ui_page's). What's kept is the server's own reading of them (`wordsChosen`).
+   */
+  async uiComment(args: { id: string; action: CommentChange["action"]; text?: string; reply_to?: string; comment?: string; seen?: string; on?: Words & { version: string } }) {
+    const { action } = args;
+    const invalid = (why: string) => new ToolError("invalid", why);
+    const words = action === "add" || action === "edit";
+    const text = (args.text ?? "").replace(/\r\n?/g, "\n").replace(/^(?:[ \t]*\n)+/, "").trimEnd();
+    if (words) {
+      if (!text) throw invalid("a comment needs some text");
+      if (text.length > COMMENT_MAX) throw invalid(`a comment is at most ${COMMENT_MAX} characters, and this one is ${text.length}`);
+      if (text.includes(RESTRICTED)) throw invalid(`a comment can't hold \`${RESTRICTED}\`, which stands in place of a link someone can't see`);
+    } else if (args.text !== undefined) throw invalid(`\`${action}\` takes no \`text\``);
+    if (action === "add" ? args.comment !== undefined || args.seen !== undefined : args.comment === undefined || args.seen === undefined || args.reply_to !== undefined)
+      throw invalid(action === "add" ? "`add` takes `text`, `reply_to` and `on` alone" : `\`${action}\` needs \`comment\` and \`seen\`, as \`ui_comments\` gave them, and no \`reply_to\``);
+    if (args.on !== undefined && (action !== "add" || args.reply_to !== undefined)) throw invalid("only a new thread is on words of the page: a reply is where its thread is, and an edit doesn't move it");
+    // Before GitHub is asked anything, who's calling included.
+    const wait = this.team?.takeComment() ?? 0;
+    if (wait) throw new ToolError("unavailable", `that's ${COMMENTS_A_MINUTE} comments in a minute, the most one person can make here; try again in ${wait} s`);
+
+    const { who, page, lander } = await this.writeContext("ui_comment", args.id);
+    if (words) {
+      this.refuseLeak("ui_comment", page.acl, "comment on pages with the same audience", page.id);
+      this.refuseShown(page, who, { texts: [text] });
+    }
+    // One look at the repo for all of it, whatever reloads meanwhile.
+    const { repo, mirror } = this;
+    const named = () => {
+      // Hidden from its author, not there, or not loading: one answer, given before anything looks for the page.
+      const names = textFor(repo, mirror, page.path, who, text) === text ? pagesNamed(text, page.path, repo) : null;
+      if (!names) throw invalid("one of this comment's links names no page you can see: fix it or take it out");
+      return names;
+    };
+    const change: CommentChange =
+      action === "add"
+        ? { action, text, names: named(), ...(args.reply_to === undefined ? {} : { reply_to: args.reply_to }), ...(args.on === undefined ? {} : { on: this.wordsChosen(page, who, args.on) }) }
+        : action === "edit"
+          ? { action, comment: args.comment!, seen: args.seen!, text, names: named() }
+          : { action, comment: args.comment!, seen: args.seen! };
+    const ctx = commentContext(repo, mirror, page, commentReader(who));
+    const apply = (file: CommentsFile | null) => {
+      if (!file) throw new ToolError("unavailable", `\`${page.id}\`'s comments file can't be read, and Docsworth won't write over it; a newer Docsworth may have written it`);
+      try {
+        return applyComment(file, change, ctx, this.now());
+      } catch (err) {
+        if (err instanceof CommentError) throw new ToolError(err.why === "changed" ? "unavailable" : err.why, err.message);
+        throw err;
+      }
+    };
+    return lander instanceof GitHubLander ? this.commentOnBranch(page, lander, action, apply) : this.commentInFolder(page, lander, who, action, apply);
+  }
+
+  private async commentOnBranch(page: Page, lander: GitHubLander, action: CommentChange["action"], apply: (file: CommentsFile | null) => { file: CommentsFile; comment: string }) {
+    const { gh, repo: slug, base } = lander;
+    const store = this.loader.comments;
+    // The default branch by every name it goes by, GitHub's read now: the comments branch is never it.
+    const defaults = [...new Set([base, (await gh.getRepo(slug)).default_branch])];
+    const head = await gh.getBranchSha(slug, base);
+    const there = await gh.getFile(slug, page.path, head).then(decodeContent, (err: unknown) => (err instanceof GitHubError && err.status === 404 ? undefined : Promise.reject(err)));
+    if (!samePage(there, page)) throw stalePage(page, lander);
+    // One at a time in this server, each remembered as soon as it lands: the next builds on it.
+    return store.inTurn(async () => {
+      let done!: ReturnType<typeof apply>;
+      try {
+        const { commit } = await writeBranchFile(gh, {
+          repo: slug,
+          defaults,
+          kind: "comments",
+          id: page.id,
+          content: (existing, at) => {
+            const file = existing ? parseComments(existing, page.id) : noComments(page.id);
+            try {
+              done = apply(file);
+            } catch (err) {
+              // Refused over what someone wrote elsewhere: what's there is shown from now on, and not
+              // when the next fetch brings it, or trying again would be refused the same way.
+              if (file && at) store.remember(page.id, file, at);
+              throw err;
+            }
+            return serializeComments(done.file);
+          },
+          // The page's id alone: a commit's message outlives a comment taken back.
+          message: withCredit(`comment(${page.id})`, lander.credit),
+          says: {
+            isDefault: `${COMMENTS_BRANCH} is this repository's default branch: comments are kept only on a branch of their own`,
+            moving: "other comments kept landing while this one was written; try again",
+            uncertain: "this may or may not have been saved: GitHub didn't say. Look again in a minute before trying once more",
+          },
+        });
+        store.remember(page.id, done.file, commit);
+        return { id: page.id, action, comment: done.comment, commit };
+      } catch (err) {
+        if (err instanceof WriteError) throw new ToolError("unavailable", err.message);
+        throw err;
+      } finally {
+        store.refresh(slug);
+      }
+    });
+  }
+
+  private async commentInFolder(page: Page, lander: Lander, who: Identity, action: CommentChange["action"], apply: (file: CommentsFile | null) => { file: CommentsFile; comment: string }) {
+    const store = this.loader.comments;
+    let done!: ReturnType<typeof apply>;
+    try {
+      // Under the folder's lock, like every write to it. Its history keeps pages alone, so no comment.
+      await folderWrite(this.root, this.repo.config, who.login!, async () => {
+        if (!samePage(readRegular(join(this.root, page.path))?.bytes?.toString("utf8"), page)) throw stalePage(page, lander);
+        const read = store.read(page.id, null);
+        done = apply("unread" in read ? null : (read.file ?? noComments(page.id)));
+        store.writeLocal(page.id, done.file);
+      });
+    } catch (err) {
+      if (err instanceof LocalCommentsRefusal) throw new ToolError("unavailable", err.message);
+      landingError(err);
+    }
+    return { id: page.id, action, comment: done.comment, applied: true as const, path: `${LOCAL_COMMENTS}/${page.id}.json` };
   }
 
   /**
@@ -1907,62 +2830,164 @@ export class KnowledgeService {
     return this.mirror.length ? redactHiddenLinks(shown, this.mirror.filter((m) => !canSee(m, who)), RESTRICTED) : shown;
   }
 
+  /** Git reads under way, by what they read. */
+  private readonly reading = new Map<string, Promise<unknown>>();
+
+  /**
+   * `read`, or the same one already under way: a page view asks for its byline and its history at
+   * once, and both read these. `key` names what's read exactly (a commit, blobs by their ids), so
+   * whoever shares it gets what their own read would have given.
+   */
+  private sharedRead<T>(key: string, read: () => Promise<T>): Promise<T> {
+    const under = this.reading.get(key) as Promise<T> | undefined;
+    if (under) return under;
+    const started = read().finally(() => this.reading.delete(key));
+    this.reading.set(key, started);
+    return started;
+  }
+
+  /** The newest HISTORY_WINDOW commits that changed `page`'s file, as of commit `head`; null where git can't say. */
+  private pageLog(git: GitRunner, page: Page, head: string): Promise<FileCommit[] | null> {
+    return this.sharedRead(`log ${head} ${page.path}`, () => fileLog(git, this.root, page.path, HISTORY_WINDOW, { range: head }));
+  }
+
+  /**
+   * The commits of `log` that are this page's to show `who`, newest first: it stops at the first
+   * whose version is another page, one they can't see, or the page for another audience than
+   * today's (`cut`), since listing that version's commits would draw what its audience saw,
+   * untainted. The versions are read a few at a time, and only until `enough`.
+   */
+  private async listed(git: GitRunner, page: Page, who: Identity, log: readonly FileCommit[], enough: (window: readonly FileCommit[]) => boolean = () => false): Promise<{ window: FileCommit[]; cut: boolean }> {
+    const window: FileCommit[] = [];
+    for (let at = 0; at < log.length && !enough(window); at += HISTORY_BATCH) {
+      const batch = log.slice(at, at + HISTORY_BATCH);
+      const blobs = batch.map((c) => c.after ?? c.before ?? "");
+      const versions = await this.sharedRead(`blobs ${blobs.join(" ")}`, () => readBlobs(git, this.root, blobs, MAX_PAGE_BYTES));
+      for (const c of batch) {
+        const v = versionOf(page.path, versions.get(c.after ?? c.before ?? ""));
+        if (!v || !isPage(v) || v.id !== page.id || !canSee(v, who) || v.acl.toLowerCase() !== page.acl.toLowerCase()) return { window, cut: true };
+        window.push(c);
+      }
+    }
+    return { window, cut: false };
+  }
+
+  /**
+   * Who commit `c` is by: its author; in team mode, for a commit the server's account made, the
+   * people it was made for (its trailers), never the account.
+   */
+  private peopleOf(c: FileCommit): string[] {
+    if (this.team?.isServer(c)) return c.credits.filter((login) => login.toLowerCase() !== this.team!.serverLogin.toLowerCase()).map((login) => `@${login}`);
+    return c.author ? [c.author] : [];
+  }
+
+  /** A commit as the app lists it. `merged`: its author merged the change, and may not have written it. */
+  private entry(c: FileCommit) {
+    return { sha: c.sha, date: c.date, author: this.peopleOf(c).join(", "), ...(c.merge ? { merged: true as const } : {}) };
+  }
+
+  /**
+   * What page `id`'s history says of it, for the byline: when it last changed and by whom, when it
+   * was created, and who has changed it. Only what ui_history's list supports: `created` is null
+   * unless the list reaches the commit that made the page, and `more_people` says the list was cut.
+   */
+  async uiByline(args: { id: string }) {
+    const who = await this.identity.get();
+    this.permit("ui_byline", who);
+    const git = await this.history();
+    const { page, out } = await this.stable("ui_byline", args.id, who, async (page) => {
+      const at = await checkoutOf(git, this.root);
+      const log = at && (await this.pageLog(git, page, at.head));
+      if (!log) return { why: await noHistory(git, this.root) };
+      const { window, cut } = await this.listed(git, page, who, log);
+      const newest = window[0];
+      if (!newest) return { changed: null, created: null, people: [], more_people: cut, uncommitted: false };
+      const oldest = window[window.length - 1]!;
+      // A merge names who merged it, so who wrote what is read from the commits on the branches, and
+      // from those this list covers alone: a branch can reach back past where it stops.
+      const writers = async (range: string) => this.listed(git, page, who, (await fileLog(git, this.root, page.path, HISTORY_WINDOW, { range, writers: true })) ?? []);
+      const all = window.some((c) => c.merge) ? await writers(oldest.root ? at.head : `${oldest.sha}^1..${at.head}`) : { window, cut: false };
+      // What a merge left is its maker's own only where no commit it brought changed the page.
+      const brought = async (merge: FileCommit) => (await writers(`${merge.sha}^1..${merge.sha}`)).window.filter((c) => !c.merge);
+      const last = newest.merge ? await brought(newest) : [];
+      const wrote: FileCommit[] = [];
+      let merges = 0;
+      for (const c of all.window) {
+        // Past the first few it goes unnamed, and there may be more people than are named.
+        if (c.merge && ++merges > MERGES_READ) continue;
+        if (!c.merge || !(c.sha === newest.sha ? last : await brought(c)).length) wrote.push(c);
+      }
+      const full = window.length === HISTORY_WINDOW;
+      return {
+        changed: { date: newest.date, by: this.peopleIn(last.length ? last : [newest]) },
+        created: cut || full ? null : await this.createdIn(git, page, oldest),
+        people: this.peopleIn(wrote),
+        more_people: cut || full || all.cut || all.window.length === HISTORY_WINDOW || merges > MERGES_READ,
+        // The file on disk isn't the newest commit's: by blob, then by git, which knows the
+        // checkout's line endings. A store was just made to match the disk, unless it says otherwise.
+        uncommitted: page.blob !== newest.after && (git.store ? Boolean(git.note) : (await changedPaths(git, this.root, at.head, page.path))?.size !== 0),
+      };
+    });
+    this.taint([page]);
+    return "why" in out ? { checked: false as const, why: String(out.why) } : { checked: true as const, ...out };
+  }
+
+  /** The people of `commits`, newest first, each name once; a snapshot of an outside edit is nobody's. */
+  private peopleIn(commits: readonly FileCommit[]): string[] {
+    return [...new Set(commits.filter((c) => c.author !== OUTSIDE).flatMap((c) => this.peopleOf(c)))];
+  }
+
+  /**
+   * The date `oldest`, the first commit of `page`'s whole list, created it; null where it didn't:
+   * it changed a file already there, it's a folder's first snapshot (which holds pages of any
+   * age), or it took a page with this id from another path, so the page was moved here.
+   */
+  private async createdIn(git: GitRunner, page: Page, oldest: FileCommit): Promise<string | null> {
+    if (oldest.before !== null || (git.store && oldest.root)) return null;
+    if (oldest.root) return oldest.date;
+    const were = await replacedIn(git, this.root, oldest.sha, this.repo.config.knowledge_root);
+    if (!were || were.length > HISTORY_OVERLAY_MAX) return null;
+    const texts = await readBlobs(git, this.root, were, MAX_PAGE_BYTES);
+    // One that can't be read can't say it wasn't this page.
+    return were.every((blob) => texts.has(blob) && versionOf(page.path, texts.get(blob))?.id !== page.id) ? oldest.date : null;
+  }
+
   /**
    * Page `id`'s history: the commits that changed its file, newest first, each a date, an author
    * and a sha, never a subject (a subject can name a page the reader can't see). The list stops
    * where an older version is another page, one the reader can't see, or the page for another
-   * audience than today's. With `commit` (one of
-   * the newest HISTORY_WINDOW listed), that change's two sides instead.
+   * audience than today's. Instead of the list, of the newest HISTORY_WINDOW commits it would hold:
+   *  - with `commit`, that change's two sides;
+   *  - with `from` as well, the page as `from` left it, and as `commit` did;
+   *  - with `at`, the page as `at` left it, and where its links lead now; and, for a restore, the
+   *    page's version today, the links that lead nowhere or elsewhere now, and whether the caller
+   *    isn't shown all of it, today's page says the same, or it has changes no commit holds.
    */
-  async uiHistory(args: { id: string; commit?: string; limit?: number }) {
-    const who = await this.identity.get();
-    this.permit("ui_history", who);
-    const asked = this.resolve(args.id, who);
-    const missing = () => new ToolError("not_found", `no change \`${String(args.commit)}\` to \`${asked.id}\``);
-    if (args.commit !== undefined && (typeof args.commit !== "string" || !SHA.test(args.commit))) throw missing();
-    const limit = args.limit ?? HISTORY_WINDOW;
-    const git = await this.history();
-    const { page, out } = await this.stable("ui_history", args.id, who, async (page) => {
-      // Before anything reads an object: a clone git can't read without fetching isn't read.
-      if (!(await checkoutOf(git, this.root))) return { why: await noHistory(git, this.root) };
-      const log = await fileLog(git, this.root, page.path, HISTORY_WINDOW);
-      if (!log) return { why: await noHistory(git, this.root) };
-      // The versions are read a few at a time, and only as far as the answer needs: one more than
-      // the list shows, or the asked commit. The list stops at the first that isn't this page.
-      const window: FileCommit[] = [];
-      let cut = false;
-      for (let at = 0; at < log.length && !cut; at += HISTORY_BATCH) {
-        const batch = log.slice(at, at + HISTORY_BATCH);
-        const versions = await readBlobs(git, this.root, batch.map((c) => c.after ?? c.before ?? ""), MAX_PAGE_BYTES);
-        for (const c of batch) {
-          const v = versionOf(page.path, versions.get(c.after ?? c.before ?? ""));
-          // Another page, one the reader can't see, or the page for another audience than today's:
-          // listing that version's commits would draw what its audience saw, untainted.
-          if (!v || !isPage(v) || v.id !== page.id || !canSee(v, who) || v.acl.toLowerCase() !== page.acl.toLowerCase()) {
-            cut = true;
-            break;
-          }
-          window.push(c);
-        }
-        if (args.commit === undefined ? window.length > limit : window.some((x) => x.sha === args.commit)) break;
+  async uiHistory(args: { id: string; commit?: string; from?: string; at?: string; limit?: number }) {
+    const { page, out, git, limit } = await this.readHistory(args);
+    if ("why" in out) return { checked: false, commits: [], more: false, why: String(out.why) };
+    if ("read" in out && out.read) {
+      const [first, second] = out.read.shown;
+      // A view of its own, not a panel on the page: where the page is, and for whom, for its sidebar.
+      const where = { path: page.path, acl: page.acl };
+      if (args.at !== undefined) {
+        const broken = first!.broken();
+        return {
+          checked: true,
+          commit: this.entry(out.commit!),
+          version: first!.side,
+          links: first!.links,
+          attachments: first!.attachments,
+          broken: broken.links,
+          ...(broken.cut ? { broken_cut: true as const } : {}),
+          ...(first!.whole ? {} : { redacted: true as const }),
+          ...(first!.same ? { same: true as const } : {}),
+          ...(out.read.uncommitted ? { uncommitted: true as const } : {}),
+          ...(page.blob ? { now: this.versionNow(page, page.blob) } : {}),
+          ...where,
+        };
       }
-      if (args.commit === undefined) return { window, full: !cut && window.length === HISTORY_WINDOW };
-      const c = window.find((x) => x.sha === args.commit);
-      // Said once `stable` has checked the policy and the page again, not from here.
-      if (!c) return { missing: true as const };
-      return { window, full: false, sides: await this.historySides(git, page, who, c) };
-    });
-    if ("why" in out) {
-      const why = String(out.why);
-      // A change asked for where history can't be read is refused, not answered in the list's shape.
-      if (args.commit !== undefined) throw new ToolError("unavailable", why);
-      return { checked: false, commits: [], more: false, why };
-    }
-    if ("missing" in out) throw missing();
-    this.taint([page]);
-    if ("sides" in out && out.sides) {
-      this.taint(out.sides.taint);
-      return { checked: true, before: out.sides.before, after: out.sides.after };
+      return { checked: true, before: first!.side, after: second!.side, ...(args.from !== undefined ? where : {}) };
     }
     // The hidden store keeps no attachment over the limit: say which of this page's it doesn't, from
     // the page's own `.assets/` as it is now (never a snapshot's list, which may name another's).
@@ -1970,28 +2995,100 @@ export class KnowledgeService {
     const leftOut = git.store ? oversizedIn(this.root, dir).filter((rel) => ownsAttachment(page.path, `${dir}/${rel}`)) : [];
     return {
       checked: true,
-      commits: out.window.slice(0, limit).map((c) => ({ sha: c.sha, date: c.date, author: c.author })),
+      commits: out.window.slice(0, limit).map((c) => this.entry(c)),
       more: out.window.length > limit || out.full,
       ...(leftOut.length ? { left_out: leftOut } : {}),
       ...(git.note ? { note: git.note } : {}),
     };
   }
 
+  /** `page`'s version with its file as `blob`: what ui_page gives, and a write that names one is held to. */
+  private versionNow(page: Pick<Page, "path">, blob: string): string {
+    return this.localMode() ? pageVersion(this.root, page.path, blob) : blob;
+  }
+
+  /** What ui_history answers from, under its policy and checks, tainting with what it holds. */
+  private async readHistory(args: { id: string; commit?: string; from?: string; at?: string; limit?: number }) {
+    const who = await this.identity.get();
+    this.permit("ui_history", who);
+    const asked = this.resolve(args.id, who);
+    const missing = (sha: unknown) => new ToolError("not_found", `no change \`${String(sha)}\` to \`${asked.id}\``);
+    const shas = [args.at, args.from, args.commit].filter((x) => x !== undefined);
+    for (const sha of shas) if (typeof sha !== "string" || !SHA.test(sha)) throw missing(sha);
+    if (args.at !== undefined ? shas.length > 1 : args.from !== undefined && args.commit === undefined) throw new ToolError("invalid", "`at` goes alone, and `from` with `commit`");
+    const limit = args.limit ?? HISTORY_WINDOW;
+    const git = await this.history();
+    const { page, out } = await this.stable("ui_history", args.id, who, async (page) => {
+      // Before anything reads an object: a clone git can't read without fetching isn't read.
+      const at = await checkoutOf(git, this.root);
+      const log = at && (await this.pageLog(git, page, at.head));
+      if (!log) return { why: await noHistory(git, this.root) };
+      const { window, cut } = await this.listed(git, page, who, log, (w) => (shas.length ? shas.every((sha) => w.some((c) => c.sha === sha)) : w.length > limit));
+      if (!shas.length) return { window, full: !cut && window.length === HISTORY_WINDOW };
+      const commits = shas.map((sha) => window.find((c) => c.sha === sha));
+      const gone = commits.indexOf(undefined);
+      // Said once `stable` has checked the policy and the page again, not from here.
+      if (gone >= 0) return { missing: shas[gone]! };
+      const [c, d] = commits as FileCommit[];
+      const left = (x: FileCommit) => ({ blob: x.after, commit: x.sha });
+      const versions = args.at !== undefined ? [left(c!)] : args.from !== undefined ? [left(c!), left(d!)] : [{ blob: c!.before, commit: `${c!.sha}^` }, left(c!)];
+      return { window, full: false, commit: c!, read: await this.versionsOf(git, page, who, versions) };
+    });
+    if ("why" in out) {
+      const why = String(out.why);
+      // A change asked for where history can't be read is refused, not answered in the list's shape.
+      if (shas.length) throw new ToolError("unavailable", why);
+      return { page, out: { why }, git, limit };
+    }
+    if ("missing" in out) throw missing(out.missing);
+    this.taint([page]);
+    if ("read" in out && out.read) this.taint(out.read.taint);
+    return { page, out, git, limit };
+  }
+
   /**
-   * The two sides of change `c` to `page`: its file before (at the first parent) and after. Each
-   * is redacted against the pages as they were at its commit as well as today (`overlayAt`), and
-   * says what it shows to taint with. Withheld, one value whatever the reason, where it isn't
-   * this page, `who` couldn't see it, it's too large, or too much has changed since.
+   * Page `id` put back to what commit `at` left: proposed through propose_edit, so under its policy,
+   * its checks and its lander (a pull request; in local mode, a draft), and never a verification.
+   * What comes back is what the page said: its text, title and description. Its id, owner, audience,
+   * status and dates stay today's. `version` is the page's as the caller was shown it (ui_history's
+   * `now`): a page changed since is refused, or the restore would undo a change nobody saw. So is a
+   * version the caller isn't shown whole: they'd publish text they never read.
    */
-  private async historySides(git: GitRunner, page: Page, who: Identity, c: FileCommit) {
+  async uiRestore(args: { id: string; at: string; reason: string; version: string }) {
+    const { page, out } = await this.readHistory({ id: args.id, at: args.at });
+    // A list's answer, which `at` never has.
+    if (!("read" in out) || !out.read) throw new ToolError("invalid", "restore needs `at`: the version to put back");
+    const read = out.read.shown[0]!;
+    if (!("body" in read.side)) throw new ToolError("invalid", `the version of \`${page.id}\` that \`${args.at}\` left can't be shown, so it can't be restored`);
+    if (!read.whole)
+      throw new ToolError("invalid", `the version of \`${page.id}\` that \`${args.at}\` left links to pages you can't see, or that aren't there, so it can't be restored from your view; ask someone on ${page.owner_team}`);
+    const { title, body, fields } = read.side;
+    const frontmatter: FieldChanges = {
+      ...(title !== page.title ? { title } : {}),
+      ...(fields.description !== (page.description ?? null) ? { description: fields.description } : {}),
+    };
+    return this.proposeEdit(
+      { id: args.id, body, ...(Object.keys(frontmatter).length ? { frontmatter } : {}), reason: args.reason },
+      { version: args.version, sha: args.at, date: out.commit.date, broken: read.broken() },
+    );
+  }
+
+  /**
+   * `versions` of `page` as `who` is shown them: each its file's blob (none where the file wasn't
+   * there) and a commit that holds it. Each is redacted against the pages as they were at its commit
+   * as well as today (`overlayAt`), and says what it shows to taint with. Withheld, one value
+   * whatever the reason, where it isn't this page, `who` couldn't see it, it's too large, or too
+   * much has changed since. With each, where its links lead now, and how many attachments it names.
+   */
+  private async versionsOf(git: GitRunner, page: Page, who: Identity, versions: readonly { blob: string | null; commit: string }[]) {
     const kr = this.repo.config.knowledge_root;
     const at = await checkoutOf(git, this.root);
     // Today as git has it: one named commit, and the working tree against that same commit.
     const head = at && (await listTree(git, this.root, at.head, kr));
     const dirty = at && (await changedPaths(git, this.root, at.head, kr));
-    const blobs = await readBlobs(git, this.root, [c.before ?? "", c.after ?? ""], MAX_PAGE_BYTES);
+    const blobs = await readBlobs(git, this.root, versions.map((v) => v.blob ?? ""), MAX_PAGE_BYTES);
     const taint: { acl: string }[] = [];
-    const side = async (blob: string | null, commit: string) => {
+    const side = async ({ blob, commit }: (typeof versions)[number]) => {
       if (!blob) return ABSENT;
       const v = versionOf(page.path, blobs.get(blob));
       if (!v || !isPage(v) || v.id !== page.id || !canSee(v, who) || !head || !dirty) return WITHHELD;
@@ -2022,8 +3119,8 @@ export class KnowledgeService {
       if (pages.some((p) => !texts.has(then.get(p)!))) return WITHHELD;
       return { v, then: new Map(pages.map((p) => [p, versionOf(p, texts.get(then.get(p)!))] as const)), config };
     };
-    const before = await side(c.before, `${c.sha}^`);
-    const after = await side(c.after, c.sha);
+    const sides: Awaited<ReturnType<typeof side>>[] = [];
+    for (const v of versions) sides.push(await side(v));
     // Built from the repo as it is after the awaits; `stable` checks the page didn't change since.
     const repo = this.current();
     /**
@@ -2035,15 +3132,77 @@ export class KnowledgeService {
       const routing = (c: Config) => JSON.stringify([c.site_url ?? null, c.knowledge_root, c.github.repo ?? null, c.github.api_url ?? null]);
       return routing(config) === routing(repo.config) ? [overlay] : [overlay, { ...overlay, config: { ...repo.config, site_url: config.site_url, knowledge_root: config.knowledge_root, github: { ...repo.config.github, repo: config.github.repo, api_url: config.github.api_url } } }];
     };
-    const shown = (s: typeof before) => {
-      if (!("v" in s)) return s;
+    const shown = (s: (typeof sides)[number]) => {
+      if (!("v" in s)) return { side: s, links: {}, attachments: 0, broken: () => ({ links: [], cut: false }), whole: true, same: false };
       const { v, then, config } = s;
       const { repo: overlay, kept } = overlayAt(repo, who, then);
       const passesFor = (w: Identity) => overlays(overlayAt(repo, w, then).repo, config);
       const thenPages = [...then.values()].filter((x): x is Page => Boolean(x && isPage(x)));
-      return this.versionShown(repo, page, who, v, overlays(overlay, config), passesFor, kept, thenPages, taint);
+      const side = this.versionShown(repo, page, who, v, overlays(overlay, config), passesFor, kept, thenPages, taint);
+      const dests = pageLinks(side.body);
+      // Compared, not read off the placeholder: a hidden reference definition leaves none.
+      const whole = side.title === v.title && side.body === v.body && side.fields.description === (v.description ?? null);
+      return {
+        side,
+        links: this.linksNow(repo, page, who, dests, kept),
+        attachments: new Set(dests.map((d) => this.attachmentPath(page, d)).filter(Boolean)).size,
+        // Asked for by a version being opened or restored, not by a comparison: it looks at files.
+        broken: () => this.brokenNow(repo, page, who, dests, kept),
+        whole,
+        same: whole && v.title === page.title && v.body === page.body && (v.description ?? null) === (page.description ?? null),
+      };
     };
-    return { before: shown(before), after: shown(after), taint };
+    // The hidden store holds the folder as it is; a checkout's commits may not.
+    return { shown: sides.map(shown), taint, uncommitted: !git.store && Boolean(dirty?.has(page.path)) };
+  }
+
+  /**
+   * Where the links of an old version of `page` lead now, as ui_page's `links` (by path): to the
+   * page that was at the path then (`kept`), by its id, wherever it is now; to the page there now
+   * where none was, or it's the same one. A link whose page is gone leads nowhere: never to another
+   * page that took its path. All the pages it names have tainted already, by today's audience too:
+   * `versionShown` taints with the page at each link's path now, the one there then, and the page
+   * with that one's id now.
+   */
+  private linksNow(repo: Repo, page: Page, who: Identity, dests: readonly string[], kept: readonly Page[]): Record<string, string> {
+    const then = new Map(kept.map((k) => [k.path, k.id]));
+    const links: Record<string, string> = {};
+    for (const link of new Set(pagePaths(dests))) {
+      const path = resolveLink(page.path, link);
+      const id = then.get(path);
+      const target = id === undefined ? repo.byPath.get(path) : repo.byId.get(id);
+      if (target && target !== page && canSee(target, who)) links[path] = target.id;
+    }
+    return links;
+  }
+
+  /**
+   * Of an old version's links to pages and attachments, those that would lead nowhere today, or to
+   * another page than then, each as the text writes it. A page `who` can't see and one that isn't
+   * there are alike, and so are attachments (ui_attachment's rule).
+   */
+  private brokenNow(repo: Repo, page: Page, who: Identity, dests: readonly string[], kept: readonly Page[]): { links: string[]; cut: boolean } {
+    const then = new Map(kept.map((k) => [k.path, k.id]));
+    const kr = repo.config.knowledge_root.replace(/\/+$/, "");
+    // Each file once, however its links are written, and as many as ui_links_out looks for.
+    const files = new Map<string, boolean>();
+    let cut = false;
+    const links = [...new Set(dests)].filter((d) => {
+      const file = this.attachmentPath(page, d);
+      if (file) {
+        if (!files.has(file)) {
+          if (files.size === ATTACHMENTS_LISTED) return void (cut = true);
+          files.set(file, !this.besideOf(file, who) || servableSize(this.root, kr, file) === null);
+        }
+        return files.get(file);
+      }
+      const [link] = pagePaths([d]);
+      const path = link && resolveLink(page.path, link);
+      if (!path || !path.endsWith(".md")) return false;
+      const target = repo.byPath.get(path);
+      return !target || !canSee(target, who) || (then.has(path) && then.get(path) !== target.id);
+    });
+    return { links, cut };
   }
 
   /**
@@ -2073,7 +3232,7 @@ export class KnowledgeService {
     // kept, as they were then), the pages its supersedes names, and teams its text names.
     taint.push({ acl: v.acl });
     const keptAt = new Map(kept.map((k) => [k.path, k]));
-    for (const link of new Set([...extractLinks(body), ...pageLinks(body).filter((d) => d && !EXTERNAL.test(d)).map(linkPath)])) {
+    for (const link of new Set([...extractLinks(body), ...pagePaths(pageLinks(body))])) {
       const target = resolveLink(page.path, link);
       const now = repo.byPath.get(target);
       if (now && canSee(now, who)) taint.push({ acl: now.acl });
@@ -2129,7 +3288,7 @@ export class KnowledgeService {
     // A file's name can come from text only a team sees (a link's label to its page): taint as
     // ui_page does, with the teams whose pages the text names.
     this.taint([page]);
-    this.taint(this.teamsNamed(page, who, page.body, this.pageText(page, who)));
+    this.nameOwn(page, who, [[page.body, this.pageText(page, who)]]);
     return out;
   }
 
@@ -2183,23 +3342,41 @@ export class KnowledgeService {
    * h2–h6, `heading`: the text of every heading from the page's start through that one, which the
    * app turns into that heading's id as the page view does. No score: IDF counts every page.
    * Taints with every page it returns, as `search` does; nothing goes in the agents' usage log.
+   * The filters say which pages are searched, never their order: a typo is forgiven where none of those
+   * holds the word as typed. `changed_within` reads git's dates: a page it has none for is in no
+   * window, and with none at all the search is refused, saying why.
    */
-  async uiSearch(args: { query: string; type?: PageType; owner_team?: string; include_stale?: boolean; limit?: number; offset?: number }) {
+  async uiSearch(args: {
+    query: string;
+    type?: PageType;
+    owner_team?: string;
+    applies_to?: string;
+    folder?: string;
+    changed_within?: ChangedWithin;
+    include_stale?: boolean;
+    limit?: number;
+    offset?: number;
+  }) {
     if (!args.query?.trim()) throw new ToolError("invalid", "query is empty");
+    const window = args.changed_within;
+    if (window !== undefined && !Object.hasOwn(CHANGED_WITHIN, window)) throw new ToolError("invalid", `unknown changed_within \`${window}\``);
     const who = await this.identity.get();
     this.permit("ui_search", who);
+    const changed = window === undefined ? null : await this.changeDates();
+    // The look at the repo after the last await.
     const repo = this.current();
+    this.permit("ui_search", who);
+    if (changed && !changed.dates) throw new ToolError("unavailable", `no change dates: ${changed.why}`);
+    const since = window === undefined ? "" : formatDate(subtractDuration(utcToday(this.now()), parseDuration(CHANGED_WITHIN[window])!));
     const index = this.index;
     const denied = repo.config.policy.include_stale === "denied";
     const includeStale = Boolean(args.include_stale) && !denied;
     const limit = Math.min(Math.max(args.limit ?? 25, 1), 100);
     const offset = Math.max(args.offset ?? 0, 0);
     const now = this.now();
-    const visible = new Set(visiblePages(repo, who));
-    const accept = (i: number) => {
-      const p = repo.pages[i]!;
-      return visible.has(p) && (!args.type || p.type === args.type) && (!args.owner_team || p.owner_team === args.owner_team);
-    };
+    const matches = this.matching(args, repo);
+    const among = new Set(visiblePages(repo, who).filter((p) => matches(p) && (!changed?.dates || (changed.dates.get(p.path) ?? "") >= since)));
+    const accept = (i: number) => among.has(repo.pages[i]!);
     const query = parseQuery(args.query);
     if (query.phrases.length && !index.hasPositions) throw new ToolError("unavailable", "phrase search needs docsworth serve");
     const found = index.match(query, accept);
@@ -2217,11 +3394,11 @@ export class KnowledgeService {
     const results = shown.map((page) => {
       const status = pageStatus(page, repo, now);
       const title = this.titleOf(page, who);
-      const { snippet, heading, section } = this.whereMatched(page, who, title, found);
+      const { snippet, heading, section, marked } = this.whereMatched(page, who, title, found);
       return {
         ...this.summary(page, who),
         snippet,
-        marks: { title: marksIn(title, found), snippet: marksIn(snippet, found) },
+        marks: { title: marksIn(title, marked), snippet: marksIn(snippet, marked) },
         ...(heading ? { heading, section } : {}),
         ...(status.citable ? {} : { gate: status.gate_reason }),
       };
@@ -2231,7 +3408,7 @@ export class KnowledgeService {
       results,
       excluded: excluded.map(({ page, reason }) => {
         const title = this.titleOf(page, who);
-        return { id: page.id, title, owner_team: page.owner_team, reason, marks: { title: marksIn(title, found) } };
+        return { id: page.id, title, owner_team: page.owner_team, reason, marks: { title: marksIn(title, marksFor(found, [title])) } };
       }),
       total: rows.length,
       ...(offset + limit < rows.length ? { next_offset: offset + limit } : {}),
@@ -2246,22 +3423,40 @@ export class KnowledgeService {
    * title line split off by `titleLine` and parsed apart (its heading still counts toward the ids
    * after it). `heading` is the text of every heading through the section's, for an h2–h6 among
    * the first MAX_LINKED_HEADINGS, and `section` the headings it sits under, from its h2 down.
+   * `marked`: what to mark in it.
    */
-  private whereMatched(page: Page, who: Identity, title: string, found: { terms: ReadonlySet<string>; phrases: readonly string[][] }): { snippet: string; heading?: string[]; section?: string[] } {
+  private whereMatched(page: Page, who: Identity, title: string, found: PeopleMatch): { snippet: string; marked: ReturnType<typeof marksFor>; heading?: string[]; section?: string[] } {
     const { headings, levels, sections } = pageSections(this.pageText(page, who), title);
+    const marked = marksFor(found, [title, ...sections.map((s) => s.text)]);
     let best: (typeof sections)[number] | null = null;
     let most = 0;
-    for (const s of sections) {
-      const marked = marksIn(s.text, found).length;
-      if (marked > most) [best, most] = [s, marked];
+    // By every match where no section holds a marked one: "back" is in the title, "backend" in the text.
+    let by = marked;
+    for (by of [marked, found]) {
+      for (const s of sections) {
+        const n = marksIn(s.text, by).length;
+        if (n > most) [best, most] = [s, n];
+      }
+      if (best) break;
     }
-    const terms = new Set([...found.terms, ...found.phrases.flat()]);
+    const terms = new Set([...by.terms, ...by.phrases.flat()]);
     const snippet = snippetAround(best ? best.text : sections.map((s) => s.text).join(" "), terms);
-    if (best === null || best.heading < 0 || best.level < 2 || best.heading >= MAX_LINKED_HEADINGS) return { snippet };
+    if (best === null || best.heading < 0 || best.level < 2 || best.heading >= MAX_LINKED_HEADINGS) return { snippet, marked };
     // The headings it sits under, h2 down, for the app to name it by: `Rollback > Steps`.
     const section = [best.heading];
     for (let i = best.heading - 1; i >= 0 && levels[section[0]!]! > 2; i--) if (levels[i]! < levels[section[0]!]! && levels[i]! >= 2) section.unshift(i);
-    return { snippet, heading: headings.slice(0, best.heading + 1), section: section.map((i) => headings[i]!) };
+    return { snippet, marked, heading: headings.slice(0, best.heading + 1), section: section.map((i) => headings[i]!) };
+  }
+
+  /** The templates on offer now, whether each reads the same to everyone kept for the load. */
+  private templatesNow(repo: Repo) {
+    const { openTexts } = this.loaded;
+    return pageTemplates(repo, (body, path) => {
+      const key = createHash("sha256").update(`${path}\0${body}`).digest("base64");
+      let open = openTexts.get(key);
+      if (open === undefined) openTexts.set(key, (open = this.pageText({ path, body }, ANYONE) === body));
+      return open;
+    }).templates;
   }
 
   /** What every write needs first: the policy, a live identity, a GitHub repo. */
@@ -2364,9 +3559,13 @@ export class KnowledgeService {
     return { who, lander: await this.landerFor(who, gh, repoSlug) };
   }
 
-  /** The taint check: a session that saw team-only pages writes only into pages with that audience. */
-  private refuseLeak(tool: string, acl: string, what: string): void {
-    const leaking = [...this.tainted].filter((a) => a !== acl);
+  /**
+   * The taint check: a session that saw team-only pages writes only into pages with that audience.
+   * `own`, the page written, may itself name a team's pages: its text holds that much already. A
+   * caller that passes it holds what it writes to `refuseShown`.
+   */
+  private refuseLeak(tool: string, acl: string, what: string, own?: string): void {
+    const leaking = this.taintFor(own).filter((a) => a !== acl);
     if (leaking.length)
       throw new ToolError(
         "forbidden",
@@ -2374,6 +3573,95 @@ export class KnowledgeService {
       );
   }
 
+  /**
+   * Refuses writing `next` on `page` where a reader would be shown words that its own text has kept
+   * from them in this session, or keeps from them `now`, and that `now` doesn't show them.
+   * `next`: what it will show, where it will be (`path`). A line of `texts` that `who` isn't shown as written
+   * counts as shown, unless it's `known`: it may be hidden only because it names a page that isn't
+   * there, and would show once one is, or one that others can see. (A `known` line shows more where a
+   * reference it uses is defined anew: words `who` was never shown there, so not this session's to keep.)
+   * Every version of the page this session was shown is read, for each reader: a long session's check is
+   * a longer one.
+   */
+  private refuseShown(
+    page: Page,
+    who: Identity,
+    next: Partial<Shown> & { path?: string; known?: ReadonlySet<string | undefined> },
+    now: Shown = { texts: [page.title, page.body, ...stringsIn(page.description)], ids: page.supersedes ?? [], raw: page.applies_to ?? [] },
+  ): void {
+    const own = this.named.get(page.id);
+    if (!own) return;
+    const { texts = [], ids = [], raw = [], path = page.path, known = new Set() } = next;
+    // Each text is read for each reader once: a long page takes a while, and everyone this process serves waits.
+    const views = new Map<string, string>();
+    const shown = (reader: Identity, at: string, text: string) => {
+      const key = `${audience(reader)}\n${at}\n${text}`;
+      const view = views.get(key) ?? textFor(this.repo, this.mirror, at, reader, text);
+      views.set(key, view);
+      return view;
+    };
+    const kept = [...own.texts];
+    for (const text of now.texts) {
+      const t = { path: page.path, text, shown: shown(who, page.path, text) };
+      if (!kept.some((k) => k.path === t.path && k.text === text && k.shown === t.shown)) kept.push(t);
+    }
+    const unseen = texts.flatMap((t) => this.unseen(who, t, path).map((n) => t.split("\n")[n])).filter((line) => !known.has(line));
+    const named = (at: string, ts: readonly string[]) => ts.flatMap((t) => this.teamsNamed({ ...page, path: at }, who, t, shown(who, at, t)).map(({ acl }) => acl));
+    // The teams its text hides something by: as this session was shown it, and as it is now.
+    const hides = [...new Set([...own.teams, ...named(page.path, now.texts)])];
+    const { repo: slug } = this.repo.config.github;
+    const address = (p: Page) => `${slug ? `https://github.com/${slug}/blob/${this.defaultBranch ?? "main"}/` : ""}${p.path}`;
+    for (const reader of readersOf(page, who, [...hides, ...named(path, texts)])) {
+      const hidden = [
+        ...kept.map((t) => hiddenWords(t.shown, shown(reader, t.path, t.text))),
+        ...[...own.linked].filter(([, acl]) => !canSee({ acl }, reader)).map(([names]) => hiddenWords(names, "")),
+      ];
+      const words = new Set(hidden.flatMap((w) => [...w]));
+      const shows = (at: string, v: Shown) => [...v.texts.map((t) => shown(reader, at, t)), ...v.ids.filter((id) => this.showsId(id, reader)), ...v.raw];
+      // Each text alone: words that end one and start the next aren't running.
+      const added = new Set([...shows(path, { texts, ids, raw }), unseen.join("\n")].flatMap((text) => [...shownIn(words, text)]));
+      const take = (texts: readonly string[]) => added.size && texts.forEach((text) => shownIn(added, text).forEach((run) => added.delete(run)));
+      if (added.size) take(shows(page.path, now));
+      // Nor are words hidden that they can read in the title, id or address of a page they can see.
+      for (const p of added.size ? visiblePages(this.repo, reader) : []) take([this.titleOf(p, reader), p.id, address(p)]);
+      for (const m of added.size ? visibleMirror(this.mirror, reader) : []) take([m.url]);
+      if (added.size)
+        throw new ToolError(
+          "forbidden",
+          `this would show people not on ${this.teamList(hides.filter((t) => t !== page.acl && !reader.teams.has(t)))} words that \`${page.id}\` hides from them: ${[...added].slice(0, 3).map((run) => `\`${run}\``).join(", ")}; take them out, or link to the page they come from instead`,
+        );
+    }
+  }
+
+  /**
+   * The same for a change to `page`'s file, `current` as the branch has it: an edit could take the
+   * link off words there that this session wasn't shown. `moved`: where the page goes, since a link
+   * hides by where it leads, and `current` with its links rewritten for there.
+   */
+  private refuseShownIn(page: Page, who: Identity, current: string, next: string, moved = { path: page.path, text: current }): void {
+    if (!this.named.has(page.id)) return;
+    const [now, there] = [textsIn(current), textsIn(moved.text)];
+    // The lines they aren't shown now, as they'll stand where the page goes.
+    const known = new Set(now.texts.flatMap((t, i) => this.unseen(who, t, page.path).map((n) => there.texts[i]?.split("\n")[n])));
+    this.refuseShown(page, who, { ...textsIn(next), path: moved.path, known }, now);
+  }
+
+  /** The teams `page`'s own text has named in this session, but its own audience, for a refusal to name. */
+  private teamsNamedBy(page: Page): string {
+    return this.teamList([...(this.named.get(page.id)?.teams ?? [])].filter((t) => t !== page.acl));
+  }
+
+  private teamList(teams: readonly string[]): string {
+    return teams.map((t) => `@${this.repo.config.github.org}/${t}`).join(", ");
+  }
+
+  /** The lines of `text` that `who` isn't shown as they're written, at `path`, by number. */
+  private unseen(who: Identity, text: string, path: string): number[] {
+    const mine = new Set(this.pageText({ path, body: "" }, who, text).split("\n"));
+    return text.split("\n").flatMap((line, n) => (mine.has(line) ? [] : [n]));
+  }
+
+  /** `restore`: ui_restore's, never a tool's argument: the version to put back, and the page's it was asked for over. */
   async proposeEdit(args: {
     id: string;
     edits?: Edit[];
@@ -2391,7 +3679,7 @@ export class KnowledgeService {
     attachments?: { name: string; data: string }[];
     /** Add the change to this open Docsworth PR of the caller's, instead of opening one. */
     pr_number?: number;
-  }) {
+  }, restore?: { version: string; sha: string; date: string; broken: { links: string[]; cut: boolean } }) {
     if (!args.reason?.trim()) throw new ToolError("invalid", "a reason is required");
     const modes = (args.edits ? 1 : 0) + (args.body !== undefined ? 1 : 0) + (args.content !== undefined ? 1 : 0) + (args.append !== undefined ? 1 : 0);
     if (modes > 1) throw new ToolError("invalid", "give exactly one of `edits`, `body`, `content` or `append`");
@@ -2432,7 +3720,13 @@ export class KnowledgeService {
 
     // Taint check: once this session has seen a team-only page, refuse to write into a
     // page with a different (broader) audience, which could carry that content out.
-    this.refuseLeak("propose_edit", page.acl, "target pages with the same audience");
+    this.refuseLeak("propose_edit", page.acl, "target pages with the same audience", page.id);
+    // What the page's own text named may be written only where it's hidden as it is now: the text is
+    // checked as it's built, and what goes beside it here, as typed. A file can't be read for it.
+    this.refuseShown(page, who, { raw: [args.reason, args.move_to ?? ""] });
+    const teams = this.teamsNamedBy(page);
+    if (uploads.length && teams)
+      throw new ToolError("forbidden", `this page names pages only ${teams} can see, and a file can't be checked for what it says of them: leave it out, or have someone not on ${teams} attach it`);
     if (args.move_to !== undefined || args.attachments !== undefined || args.pr_number !== undefined) return this.proposeChange(args, ctx, fields, uploads);
 
     let checked: string | undefined;
@@ -2453,20 +3747,25 @@ export class KnowledgeService {
         // to it: an audience narrowed there since the load isn't written into from this view, and
         // whether an edit matched says nothing of what it holds.
         if (!samePage(current, page)) throw stalePage(page, lander);
-        const r = this.applyProposal(page, who, args, fields, current);
+        // Against the file being replaced, with no await between this and the write: checked any
+        // earlier, a change could land in between and be undone unseen.
+        if (restore && this.versionNow(page, gitBlobSha(Buffer.from(current, "utf8"))) !== restore.version)
+          throw new ToolError("unavailable", `\`${page.id}\` changed since you opened this version: reload it, and look at what changed before restoring over it${lander.kind === "folder" ? "" : `. If it reads the same, the server's checkout is behind ${lander.base}: update that first`}`);
+        const r = this.applyProposal(page, who, args, fields, current, Boolean(restore));
         changedFields = r.changedFields;
         checked = r.checked;
         // Locally no one merges: a changed canonical page is a draft until a person verifies it,
         // and agents are answered from the version a person verified meanwhile.
         if (lander.kind === "github") this.refuseNewCanonical(current, r.next, page);
+        this.refuseShownIn(page, who, current, r.next);
         written = lander.kind === "folder" ? this.drafted(current, r.next) : r.next;
         keep = lander.kind === "folder" && keepsVerified(current, written);
         return written;
       },
       ...(lander.kind === "folder" ? { copies: () => (keep ? [{ id: page.id, keep: page.path }] : []) } : {}),
       // Worked out after the transform, which finds what the fields change.
-      commitMessage: () => `docs(${page.id}): ${args.polish ? "polish" : retiring() ? "retire" : args.append !== undefined ? "proposed addition" : "proposed edit"}\n\n${args.reason.trim()}`,
-      title: () => (args.polish ? `polish(${page.id}): ${page.title}` : retiring() ? `Retire: ${page.title}` : args.append !== undefined ? `Proposed addition: ${page.title}` : `Proposed edit: ${page.title}`),
+      commitMessage: () => `docs(${page.id}): ${restore ? `restore the version of ${restore.date} (${restore.sha.slice(0, 7)})` : args.polish ? "polish" : retiring() ? "retire" : args.append !== undefined ? "proposed addition" : "proposed edit"}\n\n${args.reason.trim()}`,
+      title: () => (restore ? `Restore the version of ${restore.date}: ${page.title}` : args.polish ? `polish(${page.id}): ${page.title}` : retiring() ? `Retire: ${page.title}` : args.append !== undefined ? `Proposed addition: ${page.title}` : `Proposed edit: ${page.title}`),
       body: () => [
         `**Page:** \`${page.id}\` (${page.path}), owned by @${this.repo.config.github.org}/${page.owner_team}`,
         "",
@@ -2475,17 +3774,27 @@ export class KnowledgeService {
         "**Reason given:**",
         "",
         args.reason.trim(),
+        ...(restore ? ["", `**Restores:** the page's text, title and description as commit ${restore.sha} left them, on ${restore.date}. Everything else stays as it is.`] : []),
+        ...(restore?.broken.links.length ? ["", `**Links that lead nowhere now, or to another page:** ${restore.broken.links.length}. They come back as they were.`] : []),
+        ...(restore?.broken.cut ? ["", `Only the first ${ATTACHMENTS_LISTED} files it links were looked for.`] : []),
         // The names only: the diff shows the values, and page text here would render, mentions included.
         ...(changedFields.length ? ["", `**Fields changed:** ${changedFields.join(", ")}`] : []),
         ...(checked
           ? [
               "",
               "**Polish guard:** " + checked + ".",
-              "The guard compares structure only. It can't tell when a reworded sentence now means something else, so please read the diff before approving.",
+              "",
+              "The guard compares structure. It refuses a change of order only where the page states one (numbered steps, \"A, then B\", \"if C, X\") and the words still match. It can't tell:",
+              "",
+              "- whether bullets or plain sentences changed order, a step that was also reworded or taken out of its numbered list, or steps that share most of their words;",
+              "- whether a condition written after its action (\"X if C\") moved to another;",
+              "- when a reworded sentence now means something else.",
+              "",
+              "So please read the diff before approving, the order of the steps above all.",
             ]
           : []),
         "",
-        `_Opened by Docsworth \`propose_edit\` on behalf of @${who.login}. Nothing merges without owner review._`,
+        `_Opened by Docsworth \`${restore ? "ui_restore" : "propose_edit"}\` on behalf of @${who.login}. Nothing merges without owner review._`,
       ].join("\n"),
       draft: args.draft,
     });
@@ -2498,9 +3807,10 @@ export class KnowledgeService {
    * A text change applied to `current`, the page as the branch it goes on has it: the caller's
    * `edits`, `body`, `content` or `append`, then `frontmatter`, with every check that reads the
    * text (hidden links, the frontmatter, the placeholder, the polish guard). Returns the new text,
-   * the fields it changed, and the polish guard's summary.
+   * the fields it changed, and the polish guard's summary. `seen`: the caller was held to the version
+   * they were shown, and it's `current` (a restore), so what it replaces isn't unread.
    */
-  private applyProposal(page: Page, who: Identity, args: ProposalText, fields: FieldChanges | undefined, current: string): { next: string; changedFields: string[]; checked: string | undefined } {
+  private applyProposal(page: Page, who: Identity, args: ProposalText, fields: FieldChanges | undefined, current: string, seen = false): { next: string; changedFields: string[]; checked: string | undefined } {
     // A link the caller can't see shows in `read` as a placeholder. Checked before
     // anything is applied, so neither a refusal nor whether an edit matched can tell
     // the caller anything about it. On such a page no whole new body or file is taken,
@@ -2540,6 +3850,7 @@ export class KnowledgeService {
     const title = data?.title;
     if (fields && "title" in fields && typeof title === "string" && this.pageText(page, who, title) !== title)
       throw new ToolError("invalid", "this page's title links to a page you can't see, so it can't be replaced from your view");
+    if (!seen) this.refuseUnread(page, args, current);
     let next = current;
     let changedFields: string[] = [];
     let checked: string | undefined;
@@ -2561,7 +3872,10 @@ export class KnowledgeService {
       assertProtectedFieldsUnchanged(current, next);
     } catch (err) {
       // An agent reads a page with a change waiting as its verified version, which the file isn't.
-      const waiting = args.edits && this.repo.verified?.has(page) ? `; \`${page.id}\` has a change waiting for its owning team to verify, so its file isn't the verified version \`read\` returns: \`read\` it with \`include_stale\` for the file's text (\`draft_content\`), and edit that` : "";
+      const denied = this.repo.config.policy.include_stale === "denied";
+      const waiting = !args.edits || !this.repo.verified?.has(page) ? "" : denied
+        ? `; ${changeWaits(page)}, and ${CHANGE_WITHHELD}, so its file isn't the verified version \`read\` returns: use \`append\`, or ask someone on its owning team (${page.owner_team}) to make the change in the web app`
+        : `; ${changeWaits(page)}, so its file isn't the verified version \`read\` returns: \`read\` it with \`include_stale\` for the file's text (\`draft_content\`), and edit that`;
       throw new ToolError("invalid", `${(err as Error).message}${waiting}`);
     }
     // An edit that writes the placeholder would leave it where a reader expects a link.
@@ -2577,6 +3891,31 @@ export class KnowledgeService {
       checked = polishSummary(current);
     }
     return { next, changedFields, checked };
+  }
+
+  /**
+   * Local mode: refuses an agent's whole new text over `current`, the page's file, where a change
+   * waits in it that the text wasn't written from. `read` gives an agent the verified version, so
+   * the change would go unseen, and over a draft nothing keeps what a write replaces. A `body` may
+   * replace the file's text this session was last given (`draft_content`). A `content` never: it
+   * replaces the frontmatter too, and `read` doesn't show the file's. Whether one waits is read from
+   * the disk, under the write's lock: another agent's write may have landed since the load. A copy
+   * that doesn't stand for the page (`servedCopy`) counts: the file still holds a change nobody verified.
+   */
+  private refuseUnread(page: Page, args: ProposalText, current: string): void {
+    const whole = args.content !== undefined ? "content" : args.body !== undefined ? "body" : null;
+    if (!whole || !this.localMode() || this.surface === "http") return;
+    if (statusOf(current) !== "draft" || !("bytes" in copyNow(this.root, page.id))) return;
+    if (whole === "body" && this.textGiven.get(page.id) === gitBlobSha(Buffer.from(current, "utf8"))) return;
+    if (this.repo.config.policy.include_stale === "denied")
+      throw new ToolError("invalid", `${changeWaits(page)}, and ${CHANGE_WITHHELD}, so a whole new text can't be written over it: use \`append\`, or \`edits\`, which keep the rest of the page, or ask someone on its owning team (${page.owner_team}) to rewrite it in the web app`);
+    const how = (text: string) => `\`read\` it with \`include_stale: true\` and write ${text} from its \`draft_content\`, the file's text as it is now, or use \`edits\` or \`append\`, which keep the rest of the page`;
+    throw new ToolError(
+      "invalid",
+      whole === "body"
+        ? `${changeWaits(page)}, and a whole new \`body\` would replace it: ${how("the `body`")}`
+        : `${changeWaits(page)}, and a whole new \`content\` would replace it and the frontmatter, which \`read\` doesn't show: ${how("a `body` (and set fields with `frontmatter`)")}`,
+    );
   }
 
   /** `attachments` checked before GitHub is asked anything: each file as it will be committed. */
@@ -2649,6 +3988,13 @@ export class KnowledgeService {
       // Where a move takes each file: the page's links, the linking pages' and the copies' follow it.
       let moves: Map<string, string> | undefined;
       let moveCopies: CopyOp[] = [];
+      const follow = (text: string, to: string, by: ReadonlyMap<string, string>) => {
+        const head = text.slice(0, frontmatterSpan(text)?.bodyStart ?? 0);
+        const r = rewriteLinks(text.slice(head.length), page.path, to, by);
+        return "refused" in r ? r : { text: head + r.body };
+      };
+      // The page as it was, its links rewritten for where a move takes it.
+      let followed: ReturnType<typeof follow> = { text: current };
       if (dest) {
         const assets = await this.attachmentsAt(tree, ref, page);
         await this.destinationFree(tree, ref, base, dest, args.move_to!);
@@ -2660,7 +4006,7 @@ export class KnowledgeService {
           throw new ToolError("invalid", `\`${posix.basename(assetsDir(page.path))}/${u.name}\` already exists; give the file another name`);
         });
         moves = planMoves(page.path, dest, assets.map((a) => a.path), uploads.map((u) => u.name));
-        const linkers = linkingPages(repo, who, moves, page);
+        const linkers = linkingPages(repo, who, moves);
         // The linking pages come from the checkout, the move from commit `ref`: where the two differ,
         // a visible page that links to a moved file at `ref` joins them. A page the checkout doesn't
         // have can't be judged (its audience isn't known), so the move waits for the checkout; a
@@ -2678,14 +4024,19 @@ export class KnowledgeService {
           if (linksTo(f.text.slice(frontmatterSpan(f.text)?.bodyStart ?? 0), v.path, moves)) linkers.push(v);
         }
         // The verified copies follow the move as the pages do (local mode).
-        moveCopies = lander.kind === "folder" ? this.copiesForMove(repo, who, page, dest, moves) : [];
+        if (lander.kind === "folder") {
+          const { ops, refused } = this.copiesForMove(repo, who, moves, page.id);
+          const [stop] = refused;
+          if (stop) throw new ToolError("invalid", "link" in stop ? `${this.linkRefused(stop, who)}: change it first, or move the page by hand` : stop.text);
+          moveCopies = ops;
+        }
         const files = 2 + 2 * assets.length + uploadsLeft.length + linkers.length + moveCopies.length;
         if (files > MAX_PR_FILES) throw new ToolError("invalid", `this move would change ${files} files, and a Docsworth PR changes at most ${MAX_PR_FILES}: move it by hand`);
         // The page's own links, for its new place.
-        const head = next.slice(0, frontmatterSpan(next)?.bodyStart ?? 0);
-        const own = rewriteLinks(next.slice(head.length), page.path, dest, moves);
+        const own = follow(next, dest, moves);
+        followed = follow(current, dest, moves);
         if ("refused" in own) throw new ToolError("invalid", `a link on \`${page.id}\` (${this.linkShown(page, who, own)}) can't be rewritten for its new place: change it first, or move the page by hand`);
-        next = head + own.body;
+        next = own.text;
         changes.push({ path: page.path, delete: true }, { path: dest, bytes: Buffer.from(next, "utf8"), from: page.path });
         // Moved as the same blobs, an executable bit kept (in a folder, the file's permissions).
         for (const a of assets) changes.push({ path: a.path, delete: true }, { path: moves.get(a.path)!, blob: a.sha, mode: a.mode, from: a.path });
@@ -2745,10 +4096,8 @@ export class KnowledgeService {
         if (keepsVerified(current, ruled)) {
           if (!dest) done.copies.push({ id: page.id, keep: page.path });
           else {
-            const head = current.slice(0, frontmatterSpan(current)?.bodyStart ?? 0);
-            const r = rewriteLinks(current.slice(head.length), page.path, dest, moves!);
-            if ("refused" in r) throw new ToolError("invalid", `a link on \`${page.id}\` (${this.linkShown(page, who, r)}) can't be rewritten for its new place: change it first, or move the page by hand`);
-            done.copies.push({ id: page.id, fresh: Buffer.from(head + r.body, "utf8") });
+            if ("refused" in followed) throw new ToolError("invalid", `a link on \`${page.id}\` (${this.linkShown(page, who, followed)}) can't be rewritten for its new place: change it first, or move the page by hand`);
+            done.copies.push({ id: page.id, fresh: Buffer.from(followed.text, "utf8") });
           }
         }
       }
@@ -2760,6 +4109,7 @@ export class KnowledgeService {
       }
       // And the status, against the default branch's too: a PR head made canonical earlier included.
       if (lander.kind === "github") this.refuseNewCanonical(main, next, page);
+      this.refuseShownIn(page, who, current, next, { path: finalPath, text: "refused" in followed ? current : followed.text });
       if (!changes.length) throw new ToolError("invalid", EMPTY_CHANGE);
       return changes;
     };
@@ -2846,36 +4196,267 @@ export class KnowledgeService {
   }
 
   /**
-   * The verified copies a move rewrites (local mode): the moved page's, for its new place, and each
+   * Move folder `from` to `to` (move-folder.ts): every page in it the caller can see, with its
+   * attachments, and the links to them, in one pull request, or in the folder. Without `seen`, or
+   * where what it names isn't what would move now, or something stops it, nothing is written and the
+   * answer is the preview. The preview names internal pages alone, and counts the rest, unless `all`,
+   * which taints with what it adds. It never says that a folder holds a page the caller can't see:
+   * one holding only those isn't there.
+   */
+  async uiMoveFolder(args: { from: string; to: string; reason?: string; all?: boolean; seen?: string }): Promise<
+    | (ReturnType<KnowledgeService["movePreview"]> & { changed?: true })
+    | ((ReturnType<typeof prAnswer> | { applied: true; history: string | null }) & { to: string; moved: { pages: number; attachments: number; linking: number } })
+  > {
+    const { who, lander } = await this.newWriteContext("ui_move_folder");
+    const repo = this.current();
+    const root = repo.config.knowledge_root;
+    const { rel, dir: from } = this.folder(args.from, repo);
+    if (rel === ".") throw new ToolError("invalid", "the knowledge root itself can't be moved");
+    // Hidden and unknown alike, before anything is said of `to`.
+    if (!visiblePages(repo, who).some((p) => p.path.startsWith(`${from}/`))) throw new ToolError("not_found", `no directory \`${rel}\``);
+    const dest = checkFolder(root, from, args.to);
+    if ("refused" in dest) throw new ToolError("invalid", dest.refused);
+    const to = dest.path;
+    const reason = args.reason?.trim();
+    if (args.seen !== undefined && !reason) throw new ToolError("invalid", "a reason is required");
+
+    const local = lander.kind === "folder";
+    // The copies (local mode) are chosen from this load, which must say which there are.
+    if (local && repo.copiesUnsettled) throw new ToolError("unavailable", changedOnDisk(rel));
+    let copies: CopyOp[] = [];
+    const plan = async (ref: string, tree: RepoTree): Promise<FolderMove> => {
+      let move: FolderMove;
+      try {
+        move = await planFolderMove({
+          repo,
+          who,
+          from,
+          to,
+          tree,
+          ref,
+          base: lander.base,
+          local,
+          same: samePage,
+          templates: this.templatesNow(repo),
+          ...(local
+            ? {
+                copies: (moves: ReadonlyMap<string, string>, movesOf: MovesOf) => {
+                  const c = this.copiesForMove(repo, who, moves, rel, movesOf);
+                  copies = c.ops;
+                  return { changed: c.changed, problems: c.refused };
+                },
+              }
+            : {}),
+        });
+      } catch (err) {
+        if (err instanceof MoveStopped) throw new ToolError("unavailable", err.message);
+        throw err;
+      }
+      return move;
+    };
+
+    if (args.seen === undefined) {
+      const [move, prs] = await Promise.all([local ? lander.look(plan, rel).catch(landingError) : lander.look(plan), this.prsOn(who, repo, from)]);
+      return this.movePreview(repo, who, { rel, to, move, prs, all: args.all === true });
+    }
+
+    // What stops the write once its commit is known: shown, not thrown.
+    const built: { move?: FolderMove; stopped?: true } = {};
+    const slug = args.to.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
+    const n = (count: number, what: string) => `${count} ${what}${count === 1 ? "" : "s"}`;
+    let landed: Landed;
+    try {
+      landed = await this.landMany(lander, {
+        verb: "move",
+        // In a folder, only a refusal names it.
+        pageId: local ? rel : slug,
+        changes: async (at, tree) => {
+          this.beforeBuild?.();
+          const move = (built.move = await plan(at, tree));
+          // Who sees a page and who owns it are as the load it was planned from says: another by now may say otherwise. A folder's is held by its lock.
+          if (!local && this.current() !== repo) throw new ToolError("unavailable", "the pages changed while this was read; try again");
+          if (move.seen !== args.seen || move.problems.length || move.disowned.length) {
+            built.stopped = true;
+            throw new Error("not what was shown");
+          }
+          const leaking = this.leaksInto([...move.pages.map((m) => m.page), ...move.linking]);
+          if (leaking.length)
+            throw new ToolError("forbidden", `this tab read pages restricted to ${leaking.map((a) => `@${repo.config.github.org}/${a}`).join(", ")}, so it can't move pages that others read, or change the links in them: reload it, then move the folder`);
+          return move.changes;
+        },
+        ...(local ? { copies: () => copies } : {}),
+        how: { inline: true, tree: () => built.move!.tree() },
+        commitMessage: () => `docs: move ${rel} to ${args.to}\n\n${reason}`,
+        // GitHub refuses a title of more than 256 characters; the body has both paths whole.
+        title: () => {
+          const title = [...`Move folder: ${rel} → ${args.to}`];
+          return title.length > 250 ? `${title.slice(0, 249).join("")}…` : title.join("");
+        },
+        body: () => {
+          const { pages, attachments, linking } = built.move!;
+          const org = repo.config.github.org;
+          return [
+            `**Moved:** ${codeSpan(from)} → ${codeSpan(to)}: ${n(pages.length, "page")}${attachments ? ` and ${n(attachments, "attachment")}` : ""}`,
+            "",
+            ...pages.map((m) => `- \`${m.page.id}\`, owned by @${org}/${m.page.owner_team}: ${codeSpan(m.page.path)} → ${codeSpan(m.to)}`),
+            ...(linking.length ? ["", `**Links updated in:** ${linking.map((p) => codeSpan(p.path)).join(", ")}`] : []),
+            "",
+            // The same words whatever the folder holds: a count would say it holds a hidden page.
+            `Only pages @${who.login} can see in Docsworth move, with their attachments; anything else in the folder stays. Links written as raw HTML or as docs-site URLs, and links in pages @${who.login} can't see, aren't rewritten here; \`docsworth lint\` reports any left broken.`,
+            "",
+            "**Reason given:**",
+            "",
+            reason,
+            "",
+            `_Opened by Docsworth on behalf of @${who.login}. Nothing merges without owner review._`,
+          ].join("\n");
+        },
+      });
+    } catch (err) {
+      if (!built.stopped) throw err;
+      // Read again from the start: in a folder, taking the lock may itself have recorded a change made by hand.
+      const now = await this.uiMoveFolder({ from: args.from, to: args.to, all: args.all });
+      return { ...now, ...("preview" in now && now.seen !== args.seen ? { changed: true as const } : {}) };
+    }
+    // Counts alone: an answer that named a team's page would taint the tab that moved it.
+    const { pages, attachments, linking } = built.move!;
+    const moved = { pages: pages.length, attachments, linking: linking.length };
+    return { ...(landed.kind === "applied" ? { applied: true as const, history: landed.history } : prAnswer(landed)), to: args.to, moved };
+  }
+
+  /** The teams whose pages this session read that not every one of `pages` is for: what a write to them all would carry. */
+  private leaksInto(pages: readonly Page[]): string[] {
+    const acls = new Set(pages.map((p) => p.acl));
+    return [...this.tainted].filter((t) => [...acls].some((a) => a !== t));
+  }
+
+  /** The open Docsworth PRs on the pages in `from` that the caller can see, by the pages each touches, as `ui_page_prs` lists them; null in local mode. */
+  private async prsOn(who: Identity, repo: Repo, from: string): Promise<null | { checked: false; why: string } | { checked: true; found: { pr: OurPull; pages: Page[] }[]; truncated: boolean }> {
+    const gh = this.identity.github;
+    const repoSlug = repo.config.github.repo;
+    if (!gh || !repoSlug) return null;
+    let ours: Awaited<ReturnType<typeof this.openOurs>>;
+    try {
+      ours = await this.openOurs(gh, repoSlug, await this.baseBranch(gh, repoSlug), () => true);
+    } catch (err) {
+      try {
+        return { checked: false, why: this.pullsRefused(err, repoSlug, "ui_move_folder") };
+      } catch (e) {
+        if (e instanceof ToolError) return { checked: false, why: e.message };
+        throw e;
+      }
+    }
+    const inside = new Map(visiblePages(repo, who).filter((p) => p.path.startsWith(`${from}/`)).map((p) => [p.path, p]));
+    const found = ours.found.flatMap((pr) => {
+      const paths = (pr.files ?? []).flatMap((f) => [f.filename, ...(f.previous_filename ? [f.previous_filename] : [])]);
+      const pages = new Set(paths.flatMap((p) => inside.get(p) ?? (this.besideVisible(p, who) ? (inside.get(attachmentOwner(p) ?? "") ?? []) : [])));
+      return pages.size ? [{ pr, pages: [...pages] }] : [];
+    });
+    return { checked: true, found, truncated: ours.more };
+  }
+
+  /** What a folder's move would do, as the caller may be told: internal pages by name, or, with `all`, every page they can see. */
+  private movePreview(
+    repo: Repo,
+    who: Identity,
+    { rel, to, move, prs, all }: { rel: string; to: string; move: FolderMove; prs: Awaited<ReturnType<KnowledgeService["prsOn"]>>; all: boolean },
+  ) {
+    // After the last await: who may see a page is as the repo is now, or nothing is said of it.
+    if (this.current() !== repo) throw new ToolError("unavailable", "the pages changed while this was read; try again");
+    const root = repo.config.knowledge_root;
+    const quiet = (p: Page) => all || this.sameAudience(p, ACL_INTERNAL, who);
+    const pages = move.pages.filter((m) => quiet(m.page));
+    const linking = move.linking.filter(quiet);
+    const problems = move.problems.map((p) => {
+      const named = "link" in p ? this.teamsNamed(p.page, who, linkProbe(p.link), this.pageText(p.page, who, linkProbe(p.link))) : [];
+      return { text: "link" in p ? `${this.linkRefused(p, who)}: change it first` : p.text, named, shown: p.page === null || (quiet(p.page) && (all || !named.length)) };
+    });
+    const told = problems.filter((p) => p.shown);
+    const disowned = move.disowned.filter(quiet);
+    // Every other page they can see, where it will be. One not told of can only make the lines below one for each page.
+    const others = [...visiblePages(repo, who).filter((p) => !move.moves.has(p.path)).map((page) => ({ page, to: page.path })), ...move.pages.filter((m) => !quiet(m.page))];
+    const listed = prs?.checked ? prs.found.filter((f) => f.pages.some(quiet)) : [];
+    this.taintShown([...pages.map((m) => m.page), ...linking], who);
+    this.taint(told.flatMap((p) => p.named));
+    return {
+      preview: true as const,
+      from: rel,
+      to: posix.relative(root, to),
+      ready: !move.problems.length && !move.disowned.length,
+      // Whether this tab has read what some of these pages' readers may not: then it can't move them.
+      reload: this.leaksInto([...move.pages.map((m) => m.page), ...move.linking]).length > 0,
+      seen: move.seen,
+      pages: pages.map((m) => ({ id: m.page.id, title: this.titleOf(m.page, who), path: posix.relative(root, m.page.path), to: posix.relative(root, m.to) })),
+      others: move.pages.length - pages.length,
+      attachments: move.attachments,
+      linking: linking.map((p) => ({ id: p.id, title: this.titleOf(p, who) })),
+      linking_others: move.linking.length - linking.length,
+      files: move.files,
+      teams: [...new Set([...pages.map((m) => m.page), ...linking].map((p) => p.owner_team))].sort(),
+      problems: told.map((p) => p.text),
+      problems_others: problems.length - told.length,
+      owners: move.disowned.length
+        ? {
+            file: repo.codeowners.path,
+            pages: disowned.length,
+            others: move.disowned.length - disowned.length,
+            lines: disowned.length ? ownerLines(repo, to, pages, others) : [],
+          }
+        : null,
+      left: { links: move.left, templates: move.templates },
+      prs: !prs?.checked
+        ? prs
+        : {
+            checked: true as const,
+            list: listed.map(({ pr: { pr, kind } }) => ({ number: pr.number, url: /^https:\/\//.test(pr.html_url) ? pr.html_url : null, kind, yours: this.opener(pr, who) })),
+            others: prs.found.length - listed.length,
+            truncated: prs.truncated,
+          },
+    };
+  }
+
+  /**
+   * The verified copies a move rewrites (local mode): each moved page's, for its new place, and each
    * of the caller's visible pages whose copy links to a moved file, whether or not its draft does.
    * Run inside the folder's lock: the copies on disk must still be the ones the load chose from,
    * every visible page's, or the move is refused as changed on disk and the next load chooses
-   * again. A hidden page's copy is neither read nor rewritten, as a hidden page isn't.
+   * again. A hidden page's copy is neither read nor rewritten, as a hidden page isn't. `refused`: the
+   * links in a copy that can't be kept, or a copy that isn't text. `changed`: every page whose copy is either, with that copy's
+   * blob. `what` is what moves, for a refusal to name; `movesOf`, a folder's move's reading of a text's links.
    */
-  private copiesForMove(repo: Repo, who: Identity, page: Page, dest: string, moves: ReadonlyMap<string, string>): CopyOp[] {
+  private copiesForMove(repo: Repo, who: Identity, moves: ReadonlyMap<string, string>, what: string, movesOf: MovesOf = () => moves): { ops: CopyOp[]; refused: MoveProblem[]; changed: { page: Page; blob: string }[] } {
     const visible = visiblePages(repo, who);
     const now = copyBlobs(this.root);
-    for (const v of visible) if (now.get(v.id) !== repo.copyBlobs?.get(v.id)) throw new ToolError("unavailable", changedOnDisk(page.id));
+    for (const v of visible) if (now.get(v.id) !== repo.copyBlobs?.get(v.id)) throw new ToolError("unavailable", changedOnDisk(what));
     const ops: CopyOp[] = [];
+    const refused: MoveProblem[] = [];
+    const changed: { page: Page; blob: string }[] = [];
     for (const v of visible) {
       if (!repo.verified?.has(v)) continue;
       const there = copyNow(this.root, v.id);
-      if (!("bytes" in there)) throw new ToolError("unavailable", changedOnDisk(page.id));
+      if (!("bytes" in there)) throw new ToolError("unavailable", changedOnDisk(what));
       const text = there.bytes.toString("utf8");
       const head = text.slice(0, frontmatterSpan(text)?.bodyStart ?? 0);
       const body = text.slice(head.length);
-      if (v !== page && !linksTo(body, v.path, moves)) continue;
-      const r = rewriteLinks(body, v.path, v === page ? dest : v.path, moves);
-      if ("refused" in r)
-        throw new ToolError("invalid", `a link in \`${v.id}\`'s verified version (${this.linkShown(v, who, r)}) can't be rewritten to follow the move: change it first, or move the page by hand`);
-      if (r.rewritten) ops.push({ id: v.id, rewrite: Buffer.from(head + r.body, "utf8"), expect: there.seen });
+      if (!moves.has(v.path) && !linksTo(body, v.path, moves)) continue;
+      const r = rewriteLinks(body, v.path, moves.get(v.path) ?? v.path, movesOf(v, body));
+      if ("refused" in r) refused.push({ page: v, link: r, copy: true });
+      // Read as UTF-8 and written back, any other bytes would be lost.
+      else if (r.rewritten && gitBlobSha(Buffer.from(text, "utf8")) !== there.seen) refused.push({ page: v, text: `\`${v.id}\`'s verified version isn't UTF-8 text, so its links can't be rewritten: verify the page first` });
+      else if (r.rewritten) ops.push({ id: v.id, rewrite: Buffer.from(head + r.body, "utf8"), expect: there.seen });
+      if ("refused" in r || r.rewritten) changed.push({ page: v, blob: there.seen });
     }
-    return ops;
+    return { ops, refused, changed };
+  }
+
+  /** Which link a move can't keep, and where it is, as its page shows it to the caller. */
+  private linkRefused({ page, link, copy }: LinkProblem, who: Identity): string {
+    return `a link in \`${page.id}\`${copy ? "'s verified version" : ""} (${this.linkShown(page, who, link)}) can't be rewritten to follow the move`;
   }
 
   /** How a refusal names a link: as written, or as `[restricted page]` where the caller sees that. */
   private linkShown(page: Page, who: Identity, r: Extract<Rewrite, { refused: unknown }>): string {
-    const probe = `[x](<${r.refused.dest.replace(/[<>\n]/g, "")}>)`;
+    const probe = linkProbe(r);
     return this.pageText(page, who, probe) === probe ? `\`${r.refused.dest}\`` : `\`${RESTRICTED}\``;
   }
 
@@ -3015,8 +4596,7 @@ export class KnowledgeService {
 
   /** Whether every page a file sits beside is one `who` can see, and none failed to load (ui_attachment's rule). */
   private besideVisible(path: string, who: Identity): boolean {
-    const beside = besidePages(this.repo, path);
-    return !beside.unreadable && beside.pages.every((p) => canSee(p, who));
+    return this.besideOf(path, who) !== null;
   }
 
   /**
@@ -3180,7 +4760,7 @@ export class KnowledgeService {
           n = 0;
           continue;
         }
-        if (p.kind === "bad_dir") throw new ToolError("invalid", `\`dir\` must be a relative path under ${repo.config.knowledge_root}/ without . or .. segments`);
+        if (p.kind === "bad_dir") throw this.badDir();
         if (p.kind === "owner_mismatch") {
           // Name the directory the page would go in (a service gets its own directory under
           // it), the team its rule gives it to, and the prefix that was tried there.
@@ -3362,13 +4942,15 @@ export class KnowledgeService {
 
   /**
    * `version`: the page's version as the caller read it (`ui_page`). Local mode needs it. On GitHub
-   * it defaults to the server's checkout as loaded, and a draft's verify PR is refused unless the
-   * default branch's file is exactly that: the PR's diff shows only the status and date it changes,
-   * so it must not make citable a text nobody read.
+   * only the web app's is taken, over HTTP: `read` gives an agent none to send, so one it sent was
+   * worked out from git, not read. Without one it's the text this session was last given when this
+   * call was made: a `read` still running then wasn't checked before it.
+   * Verify is refused unless the default branch's file is exactly that (`requireRead`): a record
+   * shows nobody the text it vouches for, and a draft's PR shows only the status and date it
+   * changes, so neither may make citable a text nobody read.
    */
   async verify(args: { id: string; version?: string }) {
-    // R6: in local mode a person verifies, in the web app or with `docsworth verify`, never an agent.
-    if (!this.current().config.github.repo && this.surface !== "http") throw new ToolError("forbidden", "in local mode a person verifies a page: in the web app, or with `docsworth verify`");
+    const read: TextRead = args.version === undefined || this.surface !== "http" ? { given: this.textGiven.get(args.id) } : { version: args.version };
     const { who, page, lander } = await this.writeContext("verify", args.id);
     if (!who.teams.has(page.owner_team.toLowerCase())) {
       // Local mode: the person's teams come from their own file, and the CLI's verify needs none.
@@ -3376,10 +4958,64 @@ export class KnowledgeService {
       const local = file ? `: add ${page.owner_team.toLowerCase()} to this folder's teams in ${file}, or verify it from a terminal in the folder: docsworth verify ${pathArg(page.path)}` : "";
       throw new ToolError("forbidden", `only members of @${this.repo.config.github.org}/${page.owner_team} can verify \`${page.id}\`${local}`);
     }
-    if (lander.kind === "folder") return this.verifyInFolder(who, lander, page, args.version);
+    // In local mode a person verifies, in the web app or with `docsworth verify`, never an agent.
+    if (lander.kind === "folder") return this.surface === "http" ? this.verifyInFolder(who, lander, page, args.version) : this.askPerson(lander, page);
     // A canonical page is verified by a record, with no PR. Anything else keeps its PR: a draft
     // made citable is a change to what agents cite, and its owners review it.
-    return page.status === "canonical" ? this.verifyByRecord(who, lander, page) : this.verifyByPr(who, lander, page, args.version);
+    return page.status === "canonical" ? this.verifyByRecord(who, lander, page, read) : this.verifyByPr(who, lander, page, read);
+  }
+
+  /**
+   * Refuse to verify `page` on GitHub unless `file`, the default branch's, is the text the caller
+   * read. The refusal says what brings the two together: reading the page again where this server
+   * has the new text already, else its checkout brought up to date first, which in team mode isn't
+   * the person's to do. A session given no text of the page is refused too, never answered from the
+   * checkout: a server that restarted has forgotten what it gave, and looks the same.
+   */
+  private requireRead(page: Page, base: string, file: { text: string; sha: string }, read: TextRead): void {
+    const version = "version" in read ? read.version : read.given;
+    if (isVersion(file, version)) return;
+    if ("given" in read && isVersion(file, page.blob)) {
+      // How an agent gets the text: `read` leaves out that of a page that isn't citable.
+      const citable = pageStatus(page, this.repo, this.now()).citable;
+      if (!citable && this.repo.config.policy.include_stale === "denied")
+        throw new ToolError("unavailable", `verify covers only the text you read, and this knowledge base's policy (\`include_stale: denied\`) withholds \`${page.id}\`'s from agents while it isn't citable; ask someone on @${this.repo.config.github.org}/${page.owner_team} to read it and verify it in the web app`);
+      const how = citable ? "" : " with `include_stale: true`";
+      throw new ToolError(
+        "unavailable",
+        version
+          ? `\`${page.id}\` changed since you read it; \`read\` it again${how}, and have the change checked before you verify it`
+          : `verify covers only the text you read, and this session hasn't read \`${page.id}\`; \`read\` it${how}, have it checked, then verify`,
+      );
+    }
+    if (isVersion(file, page.blob)) throw new ToolError("unavailable", `\`${page.id}\` changed since you opened it; reload it and read the change before verifying`);
+    const then = this.team ? "ask whoever runs this server to update its checkout, then read the page again and verify" : "update the checkout (a change it has to the page must be merged first), read it again, then verify";
+    throw new ToolError("unavailable", `\`${page.id}\` on ${base} isn't the text you read; ${then}`);
+  }
+
+  /**
+   * An agent's verify in local mode: writes nothing, and answers with where the page's person can
+   * read the change and verify it. A page their verify would refuse is refused here, the same way.
+   */
+  private async askPerson(lander: FolderLander, page: Page): Promise<{ id: string; path: string; verified: false; needs_person: true; url?: string; command: string; message: string; sources?: undefined }> {
+    const file = await lander.tree.file(page.path, lander.base);
+    if (!file || !samePage(file.text, page)) throw stalePage(page, lander);
+    const out = verified(file.text, formatDate(utcToday(this.now())), []);
+    if ("reason" in out) throw new ToolError("invalid", `can't verify \`${page.id}\`: ${out.reason}`);
+    const root = resolve(this.root);
+    const url = this.pageLink?.(page.id) ?? null;
+    const how = url
+      ? "Give the user `url`, which opens the page in the web app, where they read it and click Verify. If it doesn't open, `docsworth service status` says whether the login service runs."
+      : `The user can run \`docsworth serve ${pathArg(root)}\`, open the page and click Verify.`;
+    return {
+      id: page.id,
+      path: page.path,
+      verified: false,
+      needs_person: true,
+      ...(url ? { url } : {}),
+      command: `docsworth verify --dir ${pathArg(root)} ${pathArg(join(root, page.path))}`,
+      message: `Not verified: here a person on ${page.owner_team} verifies a page, once they've read it. ${how} \`command\` verifies it from their terminal, without showing it: it's theirs to run, not yours. Until they verify it, don't say it's verified.`,
+    };
   }
 
   /**
@@ -3484,10 +5120,12 @@ export class KnowledgeService {
    * Verify by a record on RECORDS_BRANCH (recordVerification), never the default branch: who, for
    * which team, on which day, at the default branch's head, and the source pins it moved. The page
    * is read at that head, pinned, and must still be the page the caller sees here (id, owner,
-   * audience) and canonical. This server counts the record from its next answer on, and fetches
-   * the branch in the background so the clone, and the other servers reading it, have it too.
+   * audience), canonical, and the text they read (`requireRead`), or the record would vouch for
+   * text nobody read. The head may have moved since, for other files. This server counts the record
+   * from its next answer on, and fetches the branch in the background so the clone, and the other
+   * servers reading it, have it too.
    */
-  private async verifyByRecord(who: Identity, lander: GitHubLander, page: Page) {
+  private async verifyByRecord(who: Identity, lander: GitHubLander, page: Page, read: TextRead) {
     const { gh, repo: repoSlug, base } = lander;
     const today = formatDate(utcToday(this.now()));
     // A record no reviewer reads: never dated after the real day (`--as-of` set ahead), which every
@@ -3498,9 +5136,10 @@ export class KnowledgeService {
     const defaults = [...new Set([base, info.default_branch])];
     if (defaults.includes(RECORDS_BRANCH)) throw new ToolError("unavailable", recordsAreDefault);
     const head = await gh.getBranchSha(repoSlug, base);
-    const there = parsePage(page.path, decodeContent(await gh.getFile(repoSlug, page.path, head)));
-    if (!isPage(there) || there.id !== page.id || there.owner_team !== page.owner_team || there.acl !== page.acl || there.status !== "canonical")
-      throw new ToolError("unavailable", `\`${page.id}\` on ${base} no longer matches the server's checkout; update the checkout, then try again`);
+    const file = await lander.tree.file(page.path, head);
+    const there = file && parsePage(page.path, file.text);
+    if (!there || !isPage(there) || there.id !== page.id || there.owner_team !== page.owner_team || there.acl !== page.acl || there.status !== "canonical") throw stalePage(page, lander);
+    this.requireRead(page, base, file, read);
     // Pins come from the page as loaded, which the caller may see: resolved from the pins in
     // effect (a record's, if one moved them), stored from the commits the file names.
     const plan = page.sources?.length ? await resolvePins(page.sources, gh, { knowledgeRepo: repoSlug, ...this.readGate() }) : { pins: [], left: [] };
@@ -3552,7 +5191,7 @@ export class KnowledgeService {
    * Verify by a PR that makes the page canonical, sets last_verified to today and moves the sources'
    * pins: a page that isn't canonical (a deprecated one is refused, as in a folder).
    */
-  private async verifyByPr(who: Identity, lander: GitHubLander, page: Page, version: string | undefined) {
+  private async verifyByPr(who: Identity, lander: GitHubLander, page: Page, read: TextRead) {
     const { gh, repo: repoSlug, base } = lander;
     // One verify PR per page at a time: a second press of Verify opened a second, identical PR. The
     // refusal says what to do with the open one: merge it while main's page is still the text it
@@ -3592,15 +5231,13 @@ export class KnowledgeService {
         const now = parsePage(page.path, current);
         if (!isPage(now) || now.id !== page.id || now.owner_team !== page.owner_team || now.acl !== page.acl)
           throw new ToolError("unavailable", `\`${page.id}\` on ${base} no longer matches the server's checkout; update the checkout, then try again`);
-        // The text the caller read, byte for byte: what the web app sent, else the checkout as loaded.
-        const read = version ?? page.blob;
         done.read = gitBlobSha(Buffer.from(current, "utf8"));
-        if (read && done.read !== read)
-          throw new ToolError("unavailable", `\`${page.id}\` on ${base} isn't the text you read; update the checkout, read it again, then verify`);
         // What verify writes in a folder and from the CLI: canonical, reviewed today, refused for a
-        // deprecated page. A draft's verify PR is how its owners make it citable.
+        // deprecated page (before it's asked to be read, which wouldn't help). A draft's verify PR is
+        // how its owners make it citable.
         const out = verified(current, today, plan.pins);
         if ("reason" in out) throw new ToolError("invalid", `can't verify \`${page.id}\`: ${out.reason}`);
+        this.requireRead(page, base, { text: current, sha: done.read }, read);
         done.out = out;
         done.wrote = gitBlobSha(Buffer.from(out.text, "utf8"));
         return out.text;
@@ -3646,7 +5283,7 @@ export class KnowledgeService {
       if (docsworthKind(pr, base) !== "verify") continue;
       let files: readonly PullFile[] | null;
       try {
-        files = await this.filesOf(gh, repoSlug, pr);
+        files = await this.filesOf(gh, repoSlug, pr, "verify");
       } catch (err) {
         unread(`read the files of #${pr.number}`, err, "passing over it");
         continue;
@@ -3673,29 +5310,18 @@ export class KnowledgeService {
     const gh = this.identity.github;
     const repoSlug = this.current().config.github.repo;
     // Where there's no GitHub to ask, the answer says why, for the page rail to show.
-    if (who.mode !== "github" || !gh || !repoSlug) return { id: args.id, checked: false as const, why: "open pull requests need github.repo in .knowledge/config.yaml and a GitHub token" };
-    let found: { pr: PullListed; kind: CheckPrResult["kind"]; files: readonly PullFile[] | null }[];
+    if (who.mode !== "github" || !gh || !repoSlug) return { id: args.id, checked: false as const, why: NO_PULLS };
+    let found: OurPull[];
     let more: boolean;
     // The page's verify PRs, by number: whether each would make citable text nobody read.
     const outdated = new Map<number, boolean>();
     try {
       const base = await this.baseBranch(gh, repoSlug);
-      const listed = await gh.listOpenPulls(repoSlug, base, 100);
-      more = listed.more;
-      const ours = listed.pulls.flatMap((pr) => {
-        const kind = docsworthKind(pr, base);
-        return kind ? [{ pr, kind }] : [];
-      });
-      found = [];
-      for (let i = 0; i < ours.length; i += 8)
-        found.push(...(await Promise.all(ours.slice(i, i + 8).map(async (o) => ({ ...o, files: await this.filesOf(gh, repoSlug, o.pr) })))));
+      ({ found, more } = await this.openOurs(gh, repoSlug, base, () => true));
       for (const f of found)
         if (f.kind === "verify" && f.files?.some((file) => file.filename === asked.path)) outdated.set(f.pr.number, await this.verifyOutdated(gh, repoSlug, base, f.pr.head.sha, f.files));
     } catch (err) {
-      if (err instanceof GitHubError && err.status === 403 && !err.rateLimited && !err.headers?.has("x-github-sso"))
-        return { id: args.id, checked: false as const, why: `your token can't read pull requests in ${repoSlug}: grant it Pull requests: read` };
-      if (!(err instanceof GitHubError)) process.stderr.write(`docsworth: ui_page_prs: ${(err as Error)?.stack ?? String(err)}\n`);
-      throw new ToolError("unavailable", "GitHub didn't answer while listing open pull requests; try again");
+      return { id: args.id, checked: false as const, why: this.pullsRefused(err, repoSlug, "ui_page_prs") };
     }
     // After the last await: the page as the repo is now.
     const page = this.resolve(args.id, who);
@@ -3719,6 +5345,138 @@ export class KnowledgeService {
       }));
     this.taint([page]);
     return { id: page.id, checked: true as const, prs, truncated: more };
+  }
+
+  /** The open PRs of Docsworth's shape into `base` that `keep` keeps, among the newest 100, each with its files; `more` when GitHub has others. */
+  private async openOurs(gh: GitHubClient, repoSlug: string, base: string, keep: (pr: PullListed) => boolean): Promise<{ found: OurPull[]; more: boolean }> {
+    const listed = await gh.listOpenPulls(repoSlug, base, 100);
+    const ours = listed.pulls.flatMap((pr) => {
+      const kind = docsworthKind(pr, base);
+      return kind && keep(pr) ? [{ pr, kind }] : [];
+    });
+    return { found: await inEights(ours, async (o) => ({ ...o, files: await this.filesOf(gh, repoSlug, o.pr, o.kind) })), more: listed.more };
+  }
+
+  /** Why the token may not list PRs, or read what one adds (`needs`: the permission), for a view to say; any other failure is thrown as GitHub's not answering. */
+  private pullsRefused(err: unknown, repoSlug: string, tool: string, needs: "Pull requests" | "Contents" = "Pull requests"): string {
+    if (err instanceof GitHubError && err.status === 403 && !err.rateLimited && !err.headers?.has("x-github-sso")) return `your token can't read ${needs.toLowerCase()} in ${repoSlug}: grant it ${needs}: read`;
+    if (!(err instanceof GitHubError)) process.stderr.write(`docsworth: ${tool}: ${(err as Error)?.stack ?? String(err)}\n`);
+    throw new ToolError("unavailable", "GitHub didn't answer while listing open pull requests; try again");
+  }
+
+  /**
+   * The caller's changes that aren't in yet, for the app's overview. On GitHub, the open Docsworth
+   * PRs they opened (`opener`: on a team server, by its ledger), each by the page it's about, its
+   * kind, number, link and date: no PR title, branch or file, which are other people's text and
+   * could name a page the caller can't see. A PR with no page the caller can see is neither listed
+   * nor counted. Without `all`, only PRs every visible page of which is everyone's; `others` counts
+   * the rest. Without GitHub to ask it says so (`checked: false`), as ui_page_prs does.
+   *
+   * In a folder a change waits as a draft: those the caller's own teams don't own, since
+   * ui_overview lists the ones they do. A folder doesn't record whose a change is, so these are
+   * whoever's; `waiting` says whether one is a change to a verified page or a page never verified.
+   */
+  async uiMyChanges(args: { all?: boolean; limit?: number } = {}) {
+    const who = await this.identity.get();
+    this.permit("ui_my_changes", who);
+    const all = args.all === true;
+    const first = <T>(xs: T[]) => xs.slice(0, args.limit ?? LIST_SHOWN);
+    if (this.localMode()) {
+      const { dates } = await this.changeDates();
+      const repo = this.current();
+      this.permit("ui_my_changes", who);
+      const { shown, total, others } = this.draftsWhere(visiblePages(repo, who), dates, who, all, first, (p) => !who.teams.has(p.owner_team.toLowerCase()));
+      const drafts = shown.map(({ page, row }) => ({ ...row, waiting: repo.verified?.has(page) ? ("change" as const) : ("new" as const) }));
+      return { checked: true as const, folder: true as const, drafts, total, others };
+    }
+    const gh = this.identity.github;
+    const repoSlug = this.current().config.github.repo;
+    if (who.mode !== "github" || !gh || !repoSlug) return { checked: false as const, why: NO_PULLS };
+    let reading: "Pull requests" | "Contents" = "Pull requests";
+    let mine: OurPull[];
+    let added: Map<PullFile, Page>;
+    let more: boolean;
+    try {
+      const base = await this.baseBranch(gh, repoSlug);
+      const listed = await this.openOurs(gh, repoSlug, base, (pr) => this.opener(pr, who));
+      more = listed.more;
+      mine = listed.found;
+      reading = "Contents";
+      added = await this.pagesAdded(gh, repoSlug, mine.flatMap((f) => f.files ?? []));
+    } catch (err) {
+      return { checked: false as const, why: this.pullsRefused(err, repoSlug, "ui_my_changes", reading) };
+    }
+    // After the last await: the pages, and who may see them, as the repo is now.
+    const repo = this.current();
+    this.permit("ui_my_changes", who);
+    const visible = new Map(visiblePages(repo, who).map((p) => [p.path, p]));
+    const rows = mine
+      .map((f) => ({ ...f, pages: this.pagesOf(f.files ?? [], added, visible, repo, who) }))
+      .filter((f) => f.pages.length);
+    const listed = all ? rows : rows.filter((f) => f.pages.every((p) => this.sameAudience(p, ACL_INTERNAL, who)));
+    const shown = first(listed);
+    // The page named, and those only counted: how many a PR changes is told of them too.
+    this.taintShown(shown.flatMap((f) => f.pages), who);
+    return {
+      checked: true as const,
+      changes: shown.map(({ pr, kind, pages }) => {
+        const page = pages[0]!;
+        return {
+          number: pr.number,
+          url: /^https:\/\//.test(pr.html_url) ? pr.html_url : null,
+          kind,
+          opened: pr.created_at,
+          draft: Boolean(pr.draft),
+          // Its id only where it's on the default branch: a head can claim any id, a hidden page's included.
+          page: { ...(visible.get(page.path) === page ? { id: page.id } : {}), title: this.titleOf(page, who) },
+          more: pages.length - 1,
+        };
+      }),
+      total: listed.length,
+      others: rows.length - listed.length,
+      truncated: more,
+    };
+  }
+
+  /** The pages among PRs' `files` that they add, each as its head has it: by blob, through the loader's own parser. One that can't be read, or is no page, is left out. */
+  private async pagesAdded(gh: GitHubClient, repoSlug: string, files: readonly PullFile[]): Promise<Map<PullFile, Page>> {
+    const root = this.current().config.knowledge_root;
+    const added = files.filter((f) => f.status === "added" && f.filename.endsWith(".md") && f.filename.startsWith(`${root}/`) && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(f.sha));
+    const pages = new Map<PullFile, Page>();
+    await inEights(added, async (f) => {
+      try {
+        const page = parsePage(f.filename, await gh.getBlob(repoSlug, f.sha, MAX_PAGE_BYTES));
+        if (isPage(page)) pages.set(f, page);
+      } catch (err) {
+        if (!(err instanceof BlobTooLargeError || (err instanceof GitHubError && err.status === 404))) throw err;
+      }
+    });
+    return pages;
+  }
+
+  /**
+   * The pages a PR's `files` are about that `who` can see: those it adds, then those it moves, then
+   * those it changes, then those whose attachments it changes. `added` holds its new files' pages as
+   * its head has them. One is a new page only when nothing says it's a page the caller can't be told
+   * about: its path is no page's (nor one's that didn't load), no page has its id, and every page the
+   * PR takes away or changes, or whose attachment it does, is one they can see now. A page of a team
+   * they left, moved (or copied, its original cut to a stub) and opened up by their own PR, is none,
+   * nor is it once the original has left the default branch, where nothing says any longer whose it was.
+   */
+  private pagesOf(files: readonly PullFile[], added: ReadonlyMap<PullFile, Page>, visible: ReadonlyMap<string, Page>, repo: Repo, who: Identity): Page[] {
+    const invalid = new Set(repo.invalid.map((p) => p.path));
+    const taken = files.flatMap((f) => [...(f.status === "removed" ? [f.filename] : []), ...(f.previous_filename ? [f.previous_filename] : [])]);
+    const touched = files.flatMap((f) => (f.status === "added" ? [] : [f.previous_filename ?? f.filename])).map((p) => attachmentOwner(p) ?? p);
+    const unknowable = touched.some((p) => /\.md$/i.test(p) && !visible.has(p));
+    const fresh = files.flatMap((f) => added.get(f) ?? []).filter((p) => !unknowable && !repo.byPath.has(p.path) && !invalid.has(p.path) && !repo.byId.has(p.id) && !repo.invalid.some((i) => i.id === p.id) && canSee(p, who));
+    const at = (paths: readonly string[]) => paths.flatMap((p) => visible.get(p) ?? []);
+    const beside = files
+      .flatMap((f) => [f.filename, ...(f.previous_filename ? [f.previous_filename] : [])])
+      .flatMap((p) => {
+        const page = visible.get(attachmentOwner(p) ?? "");
+        return page && this.besideVisible(p, who) ? [page] : [];
+      });
+    return [...new Set([...fresh, ...at(taken), ...at(files.map((f) => f.filename)), ...beside])];
   }
 
   /**
@@ -3745,14 +5503,13 @@ export class KnowledgeService {
     return now !== record.read;
   }
 
-  /** A PR's files against its base (one page of them), or null past MAX_PR_FILES; a PR gone since is none. */
-  private async filesOf(gh: GitHubClient, repoSlug: string, pr: PullListed): Promise<readonly PullFile[] | null> {
+  /** A PR's files against its base (one page of them), or null past its kind's bound; a PR gone since is none. */
+  private async filesOf(gh: GitHubClient, repoSlug: string, pr: PullListed, kind: CheckPrResult["kind"]): Promise<readonly PullFile[] | null> {
     const key = `${repoSlug}#${pr.number}@${pr.head.sha}^${pr.base.sha}`;
     if (prFiles.has(key)) return prFiles.get(key)!;
     let files: readonly PullFile[] | null;
     try {
-      const page = await gh.listPullFiles(repoSlug, pr.number, MAX_PR_FILES + 1);
-      files = page.more || page.files.length > MAX_PR_FILES ? null : page.files;
+      files = await boundedFiles(gh, repoSlug, pr.number, kind);
     } catch (err) {
       if (err instanceof GitHubError && err.status === 404) return [];
       throw err;
@@ -3812,10 +5569,10 @@ export class KnowledgeService {
     // Docsworth's shape (docsworthKind), and a few files.
     const kind = docsworthKind(pr, base);
     if (!kind) throw notFound();
-    if (!(pr.changed_files >= 1 && pr.changed_files <= MAX_PR_FILES)) throw notFound();
+    if (!(pr.changed_files >= 1 && pr.changed_files <= filesBound(kind))) throw notFound();
     // One page, not paginated: a push between the two calls can't grow it past the cap.
-    const { files, more } = await gh.listPullFiles(repoSlug, n, MAX_PR_FILES + 1);
-    if (more || files.length < 1 || files.length > MAX_PR_FILES) throw notFound();
+    const files = await boundedFiles(gh, repoSlug, n, kind);
+    if (!files?.length) throw notFound();
 
     const repo = this.current();
     const root = repo.config.knowledge_root;
@@ -3828,12 +5585,22 @@ export class KnowledgeService {
     // A path the caller can't be told about: a page that didn't load (no trustworthy ACL), or one they can't see.
     const unknowable = (p: string) => invalid.has(p) || (repo.byPath.has(p) && !visible.has(p));
     // A page as the PR has it, by blob sha (no path lookup to follow), through the loader's own parser.
-    const pageAt = async (path: string, sha: string) => {
+    // Each is read once: a move's removed page is compared with every page added.
+    const reads = new Map<string, Promise<Page>>();
+    const readAt = async (path: string, sha: string) => {
       if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(sha)) throw notFound();
       const p = parsePage(path, await gh.getBlob(repoSlug, sha, MAX_PAGE_BYTES));
       if (!isPage(p) || !canSee(p, who)) throw notFound();
       return p;
     };
+    const pageAt = (path: string, sha: string) => {
+      const key = `${path}\0${sha}`;
+      let page = reads.get(key);
+      if (!page) reads.set(key, (page = readAt(path, sha)));
+      return page;
+    };
+    /** A page renamed as it is, where that's the very text the checkout has for it: read already, so not again. */
+    const unchanged = (f: PullFile) => (f.status === "renamed" ? [f.previous_filename, f.filename].flatMap((p) => visible.get(p ?? "") ?? []).find((p) => p.blob === f.sha) : undefined);
     // Pages first, a file being one by its name on either side of a rename; attachments after,
     // owned through the pages the PR changes. Docsworth adds, modifies and moves pages; it
     // removes one only as the old side of a move, which GitHub lists as removed plus added when
@@ -3844,14 +5611,15 @@ export class KnowledgeService {
     const carriers = new Set<string>(); // page paths whose `.assets/` this PR may change
     for (const f of pageFiles) {
       if (!underRoot(f.filename) || !isMd(f.filename)) throw notFound();
+      if (f.status !== "added" && f.status !== "modified" && f.status !== "renamed" && f.status !== "removed") throw notFound();
+      if (f.status === "renamed" && (!underRoot(f.previous_filename) || !isMd(f.previous_filename))) throw notFound();
+    }
+    // The texts it's told by, a few at a time: a folder's move has up to 50 pages, each on two sides.
+    await inEights(pageFiles.filter((f) => !unchanged(f)), (f) => pageAt(f.filename, f.sha));
+    for (const f of pageFiles) {
       if (f.status === "removed") continue;
-      if (f.status !== "added" && f.status !== "modified" && f.status !== "renamed") throw notFound();
-      let from: string | null = null;
-      if (f.status === "renamed") {
-        if (!underRoot(f.previous_filename) || !isMd(f.previous_filename)) throw notFound();
-        from = f.previous_filename;
-      }
-      const head = await pageAt(f.filename, f.sha);
+      let from: string | null = f.status === "renamed" ? f.previous_filename! : null;
+      const head = unchanged(f) ?? (await pageAt(f.filename, f.sha));
       if (f.status === "added")
         for (const r of removed) {
           if (paired.has(r)) continue;

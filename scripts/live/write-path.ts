@@ -1,7 +1,7 @@
 // Live check for the write path's moves, attachments and PR updates: the real `docsworth serve`,
 // over HTTP as the web app calls it, against the real GitHub scratch repo that `live:github`
 // seeds. It moves a page (with an attachment and the pages that link to it), adds to its own PR,
-// reads each PR back with check_pr, serves an attachment from the checkout, and proves on real
+// moves a folder, reads each PR back with check_pr, serves an attachment from the checkout, and proves on real
 // GitHub that an update built on a stale head is refused. Then draft_page: `verified` from the
 // scratch account, which is on no team (refused), and a second page added to its own draft PR. Then it closes every PR it opened and
 // deletes their branches: scratch PRs are never merged. main is never written.
@@ -119,6 +119,25 @@ try {
     const c = await call("check_pr", { pr_number: move.data.pr_number });
     check("check_pr reads the move", !c.isError && c.data.pages.some((p: any) => p.id === "rb-deploy-prod" && p.change === "moved"), c.isError ? JSON.stringify(c.data) : "");
   }
+  // A whole folder: previewed, then moved in one PR, its texts sent in the tree request.
+  const folder = { from: "onboarding", to: "people/onboarding" };
+  const shown = await call("ui_move_folder", folder);
+  check("ui_move_folder previews a folder's move", !shown.isError && shown.data.preview === true && shown.data.ready === true && shown.data.pages.length === 2, JSON.stringify(shown.isError ? shown.data : { pages: shown.data.pages.length, linking: shown.data.linking.length, problems: shown.data.problems, owners: shown.data.owners }));
+  if (!shown.isError && shown.data.ready) {
+    const sent = await call("ui_move_folder", { ...folder, reason: "live:write-path: a folder", seen: shown.data.seen });
+    check("and moves it in one PR", !sent.isError && typeof sent.data.pr_number === "number", sent.isError ? JSON.stringify(sent.data) : `#${sent.data.pr_number}, ${JSON.stringify(sent.data.moved)}`);
+    if (!sent.isError && sent.data.pr_number) {
+      opened.push({ number: sent.data.pr_number, branch: sent.data.branch });
+      const [was, now] = await Promise.all([fileAt("knowledge/onboarding/on-call.md", "main"), fileAt("knowledge/people/onboarding/on-call.md", sent.data.branch)]);
+      check("each page is at its new path, gone from the old one", now !== null && was !== null && now.toString("utf8").includes("id: onb-on-call") && (await fileAt("knowledge/onboarding/on-call.md", sent.data.branch)) === null);
+      const home = (await fileAt("knowledge/index.md", sent.data.branch))?.toString("utf8") ?? "";
+      check("the links to them follow", home.includes("](people/onboarding/on-call.md)") && !home.includes("](onboarding/"));
+      check("one commit", (await commitsOf(sent.data.pr_number)) === 1);
+      const c = await call("check_pr", { pr_number: sent.data.pr_number });
+      check("check_pr reads the folder's move", !c.isError && c.data.kind === "move" && c.data.pages.filter((p: any) => p.change === "moved").length === 2, c.isError ? JSON.stringify(c.data) : JSON.stringify(c.data.pages.map((p: any) => [p.id, p.change])));
+    }
+  }
+
   // A move with the page rewritten: GitHub no longer sees a rename, and lists the old file removed
   // and the new one added. check_pr reads it from the removed blob's id and the added page's.
   const rewrite = await call("propose_edit", {

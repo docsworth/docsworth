@@ -4,6 +4,8 @@
 
 import { Node } from "commonmark";
 import { Parser } from "./commonmark.js";
+import { boxAlerts, custom, foldSections, markTasks } from "./gfm-blocks.js";
+import { type InlineParser, readGfmInlines } from "./gfm-inlines.js";
 
 // commonmark.js reads a table as a paragraph of pipes. A paragraph's text is kept as it was
 // written (container prefixes gone, reference definitions taken out) until its inlines are
@@ -34,7 +36,6 @@ import { Parser } from "./commonmark.js";
 // (packages/ui's markdown and admonition tests) fail loudly on an upgrade.
 
 type Align = "left" | "center" | "right" | null;
-type InlineParser = { parse(block: Node): void; parseReference?: (s: string, refmap: Record<string, unknown>) => number };
 type BlockParser = {
   inlineParser?: InlineParser;
   addLine?: () => void;
@@ -65,7 +66,7 @@ function startsBlock(line: string, indent: number): boolean {
 type RawBlock = Node & { _string_content: string | null };
 
 /** A row's cells: outer pipes optional, `\|` is a pipe inside a cell (in code too, as GFM). */
-function cellsOf(line: string): string[] {
+export function cellsOf(line: string): string[] {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
   if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
@@ -73,7 +74,7 @@ function cellsOf(line: string): string[] {
 }
 
 /** The alignments a delimiter row (`| :--- | ---: |`) sets, or null if the line isn't one. */
-function delimiterRow(line: string): Align[] | null {
+export function delimiterRow(line: string): Align[] | null {
   if (!line.includes("|")) return null;
   const cells = cellsOf(line);
   if (!cells.every((c) => /^:?-+:?$/.test(c))) return null;
@@ -99,14 +100,6 @@ function shiftLines(root: Node, by: number): void {
     const p = (e.node as Positioned)._sourcepos;
     if (e.entering && p) (e.node as Positioned)._sourcepos = [[p[0][0] + by, p[0][1]], [p[1][0] + by, p[1][1]]];
   }
-}
-
-/** A node that renders as the given fixed tags around its children. Blocks get their own line. */
-function custom(type: "custom_block" | "custom_inline", onEnter: string, onExit: string): Node {
-  const n = new Node(type);
-  n.onEnter = onEnter;
-  n.onExit = onExit;
-  return n;
 }
 
 /**
@@ -170,6 +163,14 @@ function rebuildTable(block: Node, text: string, info: readonly LineInfo[], unde
   }
 }
 
+/** Core's parser, its text read as GitHub reads it: strikethrough and bare URLs too (./gfm-inlines.ts). */
+function gfmParser(): Parser {
+  const parser = new Parser();
+  const { inlineParser } = parser as unknown as BlockParser;
+  if (inlineParser) readGfmInlines(inlineParser);
+  return parser;
+}
+
 /**
  * commonmark.js's tree, with GFM tables as tables. `refmap`: link definitions from the page
  * this text was cut from (the blocks after a table), which its own may add to. `budget.left`:
@@ -180,7 +181,7 @@ function rebuildTable(block: Node, text: string, info: readonly LineInfo[], unde
  * (its tables as text). Real pages chain a table or two.
  */
 function parse(markdown: string, refmap?: Record<string, unknown>, budget: Budget = { left: 8 * markdown.length, cells: markdown.length }, depth = 0): Node {
-  const parser = new Parser();
+  const parser = gfmParser();
   const internals = parser as unknown as BlockParser;
   const inline = internals.inlineParser;
   const { addLine, processInlines } = internals;
@@ -232,7 +233,7 @@ function parse(markdown: string, refmap?: Record<string, unknown>, budget: Budge
     const base = block.sourcepos ? endLine - (block.type === "heading" ? 1 : 0) - lines + 1 : null;
     const underline = block.type === "heading" ? (/([=-]+)\s*$/.exec(source[endLine - 1]?.slice(0, endCol) ?? "")?.[1] ?? "") : "";
     const blocks = (rest: string) => {
-      if (rest.length > budget.left || depth >= 16) return new Parser().parse(rest);
+      if (rest.length > budget.left || depth >= 16) return gfmParser().parse(rest);
       budget.left -= rest.length;
       return parse(rest, internals.refmap, budget, depth + 1);
     };
@@ -288,6 +289,9 @@ export function parseGfm(markdown: string): Node {
     n.insertBefore(text);
     n.unlink();
   }
+  markTasks(doc);
+  foldSections(doc);
+  boxAlerts(doc);
   return doc;
 }
 

@@ -140,7 +140,7 @@ describe("docsworth mcp (local-only repo)", () => {
     expect((await s.call("stale")).data.pages.map((p: { id: string }) => p.id)).toEqual(["onb-on-call", "rb-scale-cluster"]);
   });
 
-  it("errors are structured; hidden == unknown; no pull requests, and no verify by an agent, without GitHub", async () => {
+  it("errors are structured; hidden == unknown; no pull requests, and no verify for someone on no team, without GitHub", async () => {
     const hidden = await s.call("read", { id: "rb-rotate-db-creds" });
     const unknown = await s.call("read", { id: "zzz" });
     expect(hidden).toMatchObject({ isError: true, data: { error: { code: "not_found" } } });
@@ -149,7 +149,7 @@ describe("docsworth mcp (local-only repo)", () => {
     const update = await s.call("propose_edit", { id: "rb-deploy-prod", append: "x", reason: "r", pr_number: 1 });
     expect(update.data.error).toEqual({ code: "invalid", message: "there are no pull requests in local mode" });
     const verify = await s.call("verify", { id: "rb-deploy-prod" });
-    expect(verify.data.error).toEqual({ code: "forbidden", message: "in local mode a person verifies a page: in the web app, or with `docsworth verify`" });
+    expect(verify.data.error).toMatchObject({ code: "forbidden", message: expect.stringMatching(/^only members of @acme\/platform can verify `rb-deploy-prod`/) });
   });
 });
 

@@ -4,8 +4,9 @@ import { isAlias, isMap, isNode, isScalar, type Node, parseDocument, type Scalar
 import { DURATION_RE } from "./duration.js";
 import { type Edit as OffsetEdit, applyEdits as applyOffsets } from "./edits.js";
 import { FRONTMATTER_MAX, frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
-import { decodeContent, type GitHubClient, GitHubError } from "./github.js";
+import { decodeContent, type GitHubClient, GitHubError, type TreeEntry } from "./github.js";
 import { EDITABLE_FIELDS, OPTIONAL_FIELDS, PAGE_TYPES, REQUIRED_FIELDS, STATUSES, validateFrontmatter } from "./schema.js";
+import { COMMENTS_BRANCH, commentsPath } from "./comments.js";
 import { RECORDS_BRANCH, recordPath } from "./verifications.js";
 
 export interface Edit {
@@ -268,7 +269,7 @@ export function branchName(verb: string, pageId: string, at: Date, nonce = rando
  * What `branchName` builds, for `check_pr` to recognize a Docsworth PR by. Only the shape:
  * anyone with push can name a branch this way, so it never says which page a PR touches.
  */
-export const DOCSWORTH_BRANCH = /^docsworth\/(propose|verify|draft)\/.+-\d{8}T\d{6}-[0-9a-f]{6}$/;
+export const DOCSWORTH_BRANCH = /^docsworth\/(propose|verify|draft|move)\/.+-\d{8}T\d{6}-[0-9a-f]{6}$/;
 
 /** Is `branch` exactly the shape `branchName("propose", pageId, …)` gives: this page's, not one whose id starts the same? */
 export function isProposeBranch(branch: string, pageId: string): boolean {
@@ -341,12 +342,61 @@ async function withCleanup(gh: GitHubClient, repo: string, branch: string, base:
  * or its removal. `from`: the file a moved one was, whose permissions a folder keeps (git keeps none
  * but the executable bit).
  */
-export type FileChange = { path: string; bytes: Buffer; from?: string } | { path: string; blob: string; mode?: "100644" | "100755"; from?: string } | { path: string; delete: true };
+export type FileChange = { path: string; bytes: Buffer; mode?: "100644" | "100755"; from?: string } | { path: string; blob: string; mode?: "100644" | "100755"; from?: string } | { path: string; delete: true };
 
 /** A blob's id as git computes it: GitHub reports a file's this way, so the same bytes are known without reading them. */
 export function gitBlobSha(bytes: Buffer): string {
   return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
+
+/** One entry of a git tree: its own name, not a path. */
+export interface TreeItem {
+  name: string;
+  mode: string;
+  sha: string;
+}
+
+/** A tree's id as git computes it: its entries by name, a directory's sorted as if it ended with `/`. */
+export function gitTreeSha(items: readonly TreeItem[]): string {
+  const dir = (i: TreeItem) => /^0?40000$/.test(i.mode);
+  const sorted = items.map((i) => ({ ...i, key: Buffer.from(dir(i) ? `${i.name}/` : i.name, "utf8") })).sort((a, b) => Buffer.compare(a.key, b.key));
+  const body = Buffer.concat(sorted.flatMap((i) => [Buffer.from(`${i.mode.replace(/^0/, "")} ${i.name}\0`, "utf8"), Buffer.from(i.sha, "hex")]));
+  return createHash("sha1").update(`tree ${body.length}\0`).update(body).digest("hex");
+}
+
+/** The id of the tree holding `files` (by path, each a blob, a link or a submodule), and nothing else. */
+export function gitTreeOf(files: ReadonlyMap<string, { mode: string; sha: string }>): string {
+  type Dir = Map<string, Dir | { mode: string; sha: string }>;
+  const root: Dir = new Map();
+  for (const [path, f] of files) {
+    const parts = path.split("/");
+    const name = parts.pop()!;
+    let at = root;
+    for (const p of parts) {
+      const next = at.get(p);
+      if (next instanceof Map) at = next;
+      else at.set(p, (at = new Map()));
+    }
+    at.set(name, f);
+  }
+  const idOf = (d: Dir): string => gitTreeSha([...d].map(([name, v]) => (v instanceof Map ? { name, mode: "40000", sha: idOf(v) } : { name, ...v })));
+  return idOf(root);
+}
+
+/** How a change's commit is made, where it isn't as an edit's. */
+export interface CommitHow {
+  /** Send each changed text with the tree, not as a blob of its own: one request, however many. */
+  inline?: boolean;
+  /**
+   * The id the commit's tree must have, asked for once the change is built. Git makes a tree's id
+   * from everything in it, so one that differs holds something this change didn't mean, and no
+   * commit is made of it.
+   */
+  tree?: () => string;
+}
+
+/** The tree GitHub made isn't the change that was asked for. */
+export const TREE_DIFFERS = "GitHub didn't store the change as it was sent, so nothing was opened; try again";
 
 /**
  * One commit of `changes` on commit `parent`, through the Git Data API: a blob per file (bytes,
@@ -354,20 +404,28 @@ export function gitBlobSha(bytes: Buffer): string {
  * commit. It creates objects only: no ref reaches them until `openChangePr` creates one or
  * `updatePr` moves one, so a failure part-way changes no branch.
  */
-export async function commitFiles(gh: GitHubClient, repo: string, parent: string, changes: readonly FileChange[], message: string): Promise<string> {
+export async function commitFiles(gh: GitHubClient, repo: string, parent: string, changes: readonly FileChange[], message: string, how: CommitHow = {}): Promise<string> {
   if (!changes.length) throw new WriteError(EMPTY_CHANGE);
   if (new Set(changes.map((c) => c.path)).size !== changes.length) throw new WriteError("a change names one path twice");
   const { tree } = await gh.getCommit(repo, parent);
-  const entries: { path: string; sha: string | null; mode?: "100644" | "100755" }[] = [];
-  for (const c of changes)
-    entries.push({ path: c.path, sha: "delete" in c ? null : "blob" in c ? c.blob : await gh.createBlob(repo, c.bytes), ...("blob" in c && c.mode ? { mode: c.mode } : {}) });
-  return gh.createCommit(repo, message, await gh.createTree(repo, tree.sha, entries), parent);
+  const entries: TreeEntry[] = [];
+  for (const c of changes) {
+    const mode = !("delete" in c) && c.mode ? { mode: c.mode } : {};
+    const text = how.inline && "bytes" in c ? c.bytes.toString("utf8") : null;
+    // Text only where it's the file's very bytes: anything else is a blob.
+    if (text !== null && Buffer.from(text, "utf8").equals((c as { bytes: Buffer }).bytes)) entries.push({ path: c.path, content: text, ...mode });
+    else entries.push({ path: c.path, sha: "delete" in c ? null : "blob" in c ? c.blob : await gh.createBlob(repo, c.bytes), ...mode });
+  }
+  const made = await gh.createTree(repo, tree.sha, entries);
+  if (how.tree && made !== how.tree()) throw new WriteError(TREE_DIFFERS);
+  return gh.createCommit(repo, message, made, parent);
 }
 
 export interface ChangeRequest {
   repo: string;
   baseBranch: string;
-  verb: "propose";
+  verb: "propose" | "move";
+  /** What the branch is named for: the page's id, or the folder's new path in letters, digits and dashes. */
   pageId: string;
   /** The files to commit, from the default branch's head commit (`base`), which every read is pinned to. */
   changes: (base: string) => Promise<FileChange[]>;
@@ -376,6 +434,7 @@ export interface ChangeRequest {
   title: string | (() => string);
   body: string | (() => string);
   draft?: boolean;
+  how?: CommitHow;
   /** Injected for tests; defaults to now. */
   timestamp?: Date;
 }
@@ -389,7 +448,7 @@ export async function openChangePr(gh: GitHubClient, req: ChangeRequest): Promis
   const branch = branchName(req.verb, req.pageId, req.timestamp ?? new Date());
   if (branch === req.baseBranch || !branch.startsWith("docsworth/")) throw new WriteError(`refusing to write to ${branch}`);
   const base = await gh.getBranchSha(req.repo, req.baseBranch);
-  const commit = await commitFiles(gh, req.repo, base, await req.changes(base), textOf(req.commitMessage));
+  const commit = await commitFiles(gh, req.repo, base, await req.changes(base), textOf(req.commitMessage), req.how);
   await gh.createBranch(req.repo, branch, commit);
   return withCleanup(gh, req.repo, branch, req.baseBranch, async () => {
     const pr = await gh.createPull(req.repo, { title: textOf(req.title), head: branch, base: req.baseBranch, body: textOf(req.body), draft: req.draft });
@@ -447,75 +506,107 @@ export async function updatePr(gh: GitHubClient, req: UpdateRequest): Promise<{ 
   }
 }
 
-/** The bytes of page `id`'s record at records-branch commit `head`, or null where it has none. */
-async function recordAt(gh: GitHubClient, repo: string, id: string, head: string): Promise<Buffer | null> {
-  return gh.getFile(repo, recordPath(id), head).then(
+/** The bytes of `path` at commit `head`, or null where it isn't there. */
+async function fileAt(gh: GitHubClient, repo: string, path: string, head: string): Promise<Buffer | null> {
+  return gh.getFile(repo, path, head).then(
     (f) => Buffer.from(f.content, "base64"),
     (err: unknown) => (err instanceof GitHubError && err.status === 404 ? null : Promise.reject(err)),
   );
 }
 
-/** recordVerification's answer when the records branch moved under every try: `unavailable` to the caller. */
+/** writeBranchFile's answer when the branch moved under every try: `unavailable` to the caller. */
 export class RecordRaceError extends WriteError {}
 
-/** recordVerification's refusal when the records branch is the default branch. */
-export const recordsAreDefault = `${RECORDS_BRANCH} is this repository's default branch: verify writes records only on a branch of their own`;
+/** writeBranchFile's answer when GitHub never said whether the branch moved: the write may have landed. */
+export class UncertainWriteError extends WriteError {}
 
-export interface RecordRequest {
+/**
+ * The branches Docsworth writes to with no PR, each a history of its own with one file per page.
+ * A write names which of the two it's for, never a branch or a path.
+ */
+// Read when a write asks, not as this module loads: comments.js and this one are in one import
+// cycle (through acl.js), so either may load first.
+const ownBranch = (kind: BranchFileRequest["kind"]) => (kind === "records" ? { branch: RECORDS_BRANCH, path: recordPath } : { branch: COMMENTS_BRANCH, path: commentsPath });
+
+export interface BranchFileRequest {
   repo: string;
   /** Every name the default branch goes by: the configured one and GitHub's own, read just before. */
   defaults: readonly string[];
-  /** The page whose record this is: its file is `pages/<id>.json`. */
+  kind: "records" | "comments";
+  /** The page whose file it is: `pages/<id>.json`, the one file the commit changes. */
   id: string;
   /**
-   * The record file's text, or how to make it from the page's record on the branch's head as it is
-   * at each try (its bytes, or null where there's none): so a write keeps what that one carried.
+   * The file's text, or how to make it from the file on the branch's head as it is at each try
+   * (its bytes, or null where there's none, and the head it was read at): so a write keeps what that
+   * one carried. What it throws ends the write, with nothing created for that try.
    */
-  content: string | ((existing: Buffer | null) => string);
+  content: string | ((existing: Buffer | null, head: string | null) => string);
   message: string;
   /** Tries before a moving branch is given up on (3). */
   tries?: number;
+  /** What its refusals say: the branch is the default one, it kept moving, or no one knows whether it moved. */
+  says: { isDefault: string; moving: string; uncertain: string };
 }
 
 /**
- * Write one verification record: the only write that lands without a PR, and only ever on
- * RECORDS_BRANCH. Refused before anything is created when that branch is the default branch, by
- * either name, or would read as a PR's branch. Then: the branch's head (none the first time),
- * one blob, a tree on the head's tree (or of the file alone), one commit on the head (or a root
- * commit, so the branch shares no history with the default branch), and the one ref this changes:
- * created at that commit, or moved to it fast-forward only. GitHub refuses (422) a move the head
- * no longer allows, or a branch someone created first: then it's all built again on the head as
- * it is, up to `tries` times. Returns the commit the branch now names.
+ * Write one file on one of Docsworth's own branches: the only writes that land without a PR.
+ * Refused before anything is created when that branch is the default branch, by either name, or
+ * would read as a PR's branch. Then: the branch's head (none the first time), one blob, a tree on
+ * the head's tree (or of the file alone), one commit on the head (or a root commit, so the branch
+ * shares no history with the default branch), and the one ref this changes: created at that
+ * commit, or moved to it fast-forward only. GitHub refuses (422) a move the head no longer allows,
+ * or a branch someone created first: then it's all built again on the head as it is, up to `tries`
+ * times. Returns the commit the branch now names.
  */
-export async function recordVerification(gh: GitHubClient, req: RecordRequest): Promise<{ commit: string }> {
-  if (req.defaults.includes(RECORDS_BRANCH)) throw new WriteError(recordsAreDefault);
-  if (DOCSWORTH_BRANCH.test(RECORDS_BRANCH) || !RECORDS_BRANCH.startsWith("docsworth/")) throw new WriteError(`refusing to write to ${RECORDS_BRANCH}`);
+export async function writeBranchFile(gh: GitHubClient, req: BranchFileRequest): Promise<{ commit: string }> {
+  const { repo } = req;
+  const { branch, path: pathOf } = ownBranch(req.kind);
+  const path = pathOf(req.id);
+  if (req.defaults.includes(branch)) throw new WriteError(req.says.isDefault);
+  if (DOCSWORTH_BRANCH.test(branch) || !branch.startsWith("docsworth/")) throw new WriteError(`refusing to write to ${branch}`);
+  const headNow = () => gh.getBranchSha(repo, branch).catch((err: unknown) => (err instanceof GitHubError && err.status === 404 ? null : Promise.reject(err)));
   const tries = req.tries ?? 3;
   for (let i = 0; i < tries; i++) {
-    const head = await gh.getBranchSha(req.repo, RECORDS_BRANCH).catch((err: unknown) => (err instanceof GitHubError && err.status === 404 ? null : Promise.reject(err)));
-    const base = head === null ? null : (await gh.getCommit(req.repo, head)).tree.sha;
-    const content = typeof req.content === "string" ? req.content : req.content(head === null ? null : await recordAt(gh, req.repo, req.id, head));
-    const blob = await gh.createBlob(req.repo, Buffer.from(content, "utf8"));
-    const commit = await gh.createCommit(req.repo, req.message, await gh.createTree(req.repo, base, [{ path: recordPath(req.id), sha: blob }]), head);
+    const head = await headNow();
+    const base = head === null ? null : (await gh.getCommit(repo, head)).tree.sha;
+    const content = typeof req.content === "string" ? req.content : req.content(head === null ? null : await fileAt(gh, repo, path, head), head);
+    const blob = await gh.createBlob(repo, Buffer.from(content, "utf8"));
+    const commit = await gh.createCommit(repo, req.message, await gh.createTree(repo, base, [{ path, sha: blob }]), head);
     try {
-      if (head === null) await gh.createBranch(req.repo, RECORDS_BRANCH, commit);
-      else await gh.updateRef(req.repo, RECORDS_BRANCH, commit);
+      if (head === null) await gh.createBranch(repo, branch, commit);
+      else await gh.updateRef(repo, branch, commit);
       return { commit };
     } catch (err) {
       if (!(err instanceof GitHubError)) throw err;
-      const read = () => gh.getBranchSha(req.repo, RECORDS_BRANCH).catch((e: unknown) => (e instanceof GitHubError && e.status === 404 ? null : Promise.reject(e)));
       // No answer, or a 5xx: the move may have landed. Only this commit there proves it did, and
       // anything else may still be a request that lands later (as updatePr's prUncertain).
       if (err.status === 0 || err.status >= 500) {
-        if ((await read().catch(() => null)) === commit) return { commit };
-        throw new WriteError(`the record of \`${req.id}\` may or may not be on ${RECORDS_BRANCH}: GitHub didn't say it moved the branch; check the branch before verifying again`);
+        if ((await headNow().catch(() => null)) === commit) return { commit };
+        throw new UncertainWriteError(req.says.uncertain);
       }
       if (err.status !== 422) throw err;
       // A race only if the branch moved off the head this was built on (or was created meanwhile).
       // Else GitHub refused the move itself: a ruleset, say. Trying again won't change that.
-      const now = await read();
-      if (now === head) throw new WriteError(`GitHub refused to move ${RECORDS_BRANCH}, which hadn't moved (a ruleset on the branch may not let you update it): ${err.message}`);
+      if ((await headNow()) === head) throw new WriteError(`GitHub refused to move ${branch}, which hadn't moved (a ruleset on the branch may not let you update it): ${err.message}`);
     }
   }
-  throw new RecordRaceError(`${RECORDS_BRANCH} kept moving while the record was written; try again`);
+  throw new RecordRaceError(req.says.moving);
+}
+
+/** recordVerification's refusal when the records branch is the default branch. */
+export const recordsAreDefault = `${RECORDS_BRANCH} is this repository's default branch: verify writes records only on a branch of their own`;
+
+export type RecordRequest = Omit<BranchFileRequest, "kind" | "says">;
+
+/** Write one verification record, on RECORDS_BRANCH (`writeBranchFile`). */
+export function recordVerification(gh: GitHubClient, req: RecordRequest): Promise<{ commit: string }> {
+  return writeBranchFile(gh, {
+    ...req,
+    kind: "records",
+    says: {
+      isDefault: recordsAreDefault,
+      moving: `${RECORDS_BRANCH} kept moving while the record was written; try again`,
+      uncertain: `the record of \`${req.id}\` may or may not be on ${RECORDS_BRANCH}: GitHub didn't say it moved the branch; check the branch before verifying again`,
+    },
+  });
 }

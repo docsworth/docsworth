@@ -200,18 +200,17 @@ export function besidePages(repo: Repo, path: string): { pages: Page[]; unreadab
 }
 
 /**
- * An attachment's bytes from the checkout, for `ui_attachment`: `path` (repo-relative, under
- * `knowledgeRoot`) read without following a symbolic link anywhere below the knowledge root, as
- * the loader reads no page through one. Each directory below the root and the file itself are
- * checked with lstat, and the file is opened with O_NOFOLLOW. Null for anything else (missing,
- * a link, not a regular file); "too big" past the cap, unread.
+ * Where the attachment at `path` (repo-relative, under `knowledgeRoot`) is in the checkout, with no
+ * symbolic link followed anywhere below the knowledge root, as the loader reads no page through
+ * one: each directory below the root and the file itself are checked with lstat. Null for anything
+ * else (missing, a link, not a regular file).
  *
  * And each segment must be a name its directory lists, byte for byte, as the loader names pages
  * (readdir): macOS's file system ignores case and Unicode normalization, so `Vault.assets` or a
  * `cafe` with a combining accent would otherwise open a hidden page's file while matching none of the page
  * paths `besidePages` compared (the security review, 2026-12-10).
  */
-export function readAttachment(repoRoot: string, knowledgeRoot: string, path: string): Buffer | "too big" | null {
+function attachmentFile(repoRoot: string, knowledgeRoot: string, path: string): string | null {
   const root = knowledgeRoot.replace(/\/+$/, "");
   if (!path.startsWith(`${root}/`)) return null;
   const below = path.slice(root.length + 1).split("/");
@@ -234,6 +233,13 @@ export function readAttachment(repoRoot: string, knowledgeRoot: string, path: st
     // lstat reads a link as itself: neither a directory nor a file, so it ends here.
     if (i < below.length - 1 ? !st.isDirectory() : !st.isFile()) return null;
   }
+  return abs;
+}
+
+/** `use` on the attachment at `path`, opened by `attachmentFile`'s rule and with O_NOFOLLOW; null where there's none. */
+function withAttachment<T>(repoRoot: string, knowledgeRoot: string, path: string, use: (fd: number, size: number) => T): T | null {
+  const abs = attachmentFile(repoRoot, knowledgeRoot, path);
+  if (!abs) return null;
   let fd: number;
   try {
     fd = openSync(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -242,17 +248,33 @@ export function readAttachment(repoRoot: string, knowledgeRoot: string, path: st
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile()) return null;
-    if (st.size > MAX_ATTACHMENT_BYTES) return "too big";
-    const buf = Buffer.alloc(st.size);
-    let got = 0;
-    while (got < st.size) {
-      const n = readSync(fd, buf, got, st.size - got, got);
-      if (n === 0) break;
-      got += n;
-    }
-    return buf.subarray(0, got);
+    return st.isFile() ? use(fd, st.size) : null;
   } finally {
     closeSync(fd);
   }
+}
+
+/** The first `size` bytes of `fd`, or what there is of them. */
+function readUpTo(fd: number, size: number): Buffer {
+  const buf = Buffer.alloc(size);
+  let got = 0;
+  while (got < size) {
+    const n = readSync(fd, buf, got, size - got, got);
+    if (n === 0) break;
+    got += n;
+  }
+  return buf.subarray(0, got);
+}
+
+/** The bytes `sniff` needs to tell a type. */
+const SNIFFED = 16;
+
+/** The size of the attachment at `path` where `ui_attachment` would serve it: within the cap, and what its name says. Else null. */
+export function servableSize(repoRoot: string, knowledgeRoot: string, path: string): number | null {
+  return withAttachment(repoRoot, knowledgeRoot, path, (fd, size) => (size <= MAX_ATTACHMENT_BYTES && sniff(readUpTo(fd, Math.min(size, SNIFFED))) === typeOfPath(path) ? size : null));
+}
+
+/** An attachment's bytes from the checkout, for `ui_attachment`: null where there's none, "too big" past the cap, unread. */
+export function readAttachment(repoRoot: string, knowledgeRoot: string, path: string): Buffer | "too big" | null {
+  return withAttachment(repoRoot, knowledgeRoot, path, (fd, size) => (size > MAX_ATTACHMENT_BYTES ? ("too big" as const) : readUpTo(fd, size)));
 }

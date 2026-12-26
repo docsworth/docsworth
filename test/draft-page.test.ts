@@ -387,12 +387,14 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
 
 describe("ui_capabilities and the write tools", () => {
   it("lists the write tools the policy allows, and says writes are off when it allows none", async () => {
-    expect(await service("alice").uiCapabilities()).toMatchObject({ mode: "github", writes: true, write_tools: ["draft_page", "propose_edit", "verify"] });
+    expect(await service("alice").uiCapabilities()).toMatchObject({ mode: "github", writes: true, write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_move_folder", "ui_restore", "verify"] });
     const cfg = join(acme.root, ".knowledge/config.yaml");
     const original = readFileSync(cfg, "utf8");
     writeFileSync(cfg, `${original}\npolicy:\n  tools:\n    draft_page: { teams: [] }\n`);
-    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["propose_edit", "verify"] });
+    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["propose_edit", "ui_comment", "ui_move_folder", "ui_restore", "verify"] });
     writeFileSync(cfg, `${original}\npolicy:\n  tools:\n    draft_page: { teams: [] }\n    propose_edit: { teams: [] }\n    verify: { teams: [] }\n`);
+    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["ui_comment"] }); // comments answer to a name of their own
+    writeFileSync(cfg, `${original}\npolicy:\n  tools:\n    draft_page: { teams: [] }\n    propose_edit: { teams: [] }\n    verify: { teams: [] }\n    comment: { teams: [] }\n`);
     const none = await service("alice").uiCapabilities();
     expect(none).toMatchObject({ writes: false, write_tools: [], writes_off: "the policy allows you none of the write tools" });
     expect(await service("viewer").uiCapabilities()).toMatchObject({ writes: false, write_tools: [], writes_off: "your token has no push access to acme/knowledge" });

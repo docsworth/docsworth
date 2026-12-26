@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { acceptCompletion, completionStatus, currentCompletions } from "@codemirror/autocomplete";
 import { undo } from "@codemirror/commands";
 import { EditorView, runScopeHandlers } from "@codemirror/view";
@@ -5,6 +7,7 @@ import { render } from "preact";
 import { useState } from "preact/hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownEditor } from "../src/components/editor.js";
+import { ON_ITS_SIDE, SMALL_TOUCH, TOUCH } from "../src/touch.js";
 
 // The Markdown editor: CodeMirror 6, loaded on demand, inside a shadow root (where its styles are
 // adopted stylesheets, which serve's CSP allows; on the document it would insert a <style>
@@ -49,6 +52,17 @@ describe("MarkdownEditor", () => {
     expect(root.querySelector("textarea")).toBeNull();
     v.dispatch({ changes: { from: 9, to: 14, insert: "hi there" } });
     expect(onChange).toHaveBeenLastCalledWith("# Title\n\nhi there\n");
+  });
+
+  it("asks of a phone's screen what theme.css asks, so the layout and the editor agree", () => {
+    const css = readFileSync(join(import.meta.dirname, "../src/theme.css"), "utf8");
+    for (const query of [TOUCH, SMALL_TOUCH, ON_ITS_SIDE]) expect(css.split(`@media ${query} {`).length, query).toBeGreaterThan(1);
+  });
+
+  it("turns off what a phone's keyboard changes as you type: `--` stays two hyphens", async () => {
+    const at = mount(<MarkdownEditor value="text" onChange={() => {}} label="Page text" />);
+    const v = await view(at);
+    expect(["spellcheck", "autocorrect", "autocapitalize"].map((a) => v.contentDOM.getAttribute(a))).toEqual(["false", "off", "off"]);
   });
 
   it("can be made read-only, and editable again", async () => {
@@ -103,6 +117,11 @@ describe("MarkdownEditor", () => {
     area.value = "text, edited";
     area.dispatchEvent(new Event("input", { bubbles: true }));
     expect(onChange).toHaveBeenLastCalledWith("text, edited");
+    // Its toolbar, with the insert menu, went with it, and a slash or a tab is only text.
+    expect(root.querySelector('[role="toolbar"]')).toBeNull();
+    area.value = "/table\nName\tAge\nAda\t36\n";
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(onChange).toHaveBeenLastCalledWith("/table\nName\tAge\nAda\t36\n");
   });
 
   it("has a formatting toolbar once CodeMirror is ready, whose buttons format the selection", async () => {
@@ -114,7 +133,7 @@ describe("MarkdownEditor", () => {
     const focus = vi.spyOn(v, "focus").mockImplementation(() => {});
     const bar = root.querySelector('[role="toolbar"]')!;
     const names = [...bar.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
-    expect(names).toEqual(["Bold", "Italic", "Heading", "Bulleted list", "Checklist", "Code", "Link", "Table", "Note box (admonition)"]);
+    expect(names).toEqual(["Bold", "Italic", "Heading", "Bulleted list", "Checklist", "Code", "Link", "Table", "Note box (admonition)", "Insert"]);
     v.dispatch({ selection: { anchor: 2, head: 6 } });
     bar.querySelector<HTMLButtonElement>('[aria-label="Bold"]')!.click();
     expect(v.state.doc.toString()).toBe("a **word** here\n");

@@ -61,11 +61,17 @@ export async function downloadAttachment(src: string, load: LoadAttachment, doc:
   const r = await load(src).catch(() => null);
   if (!r || r.data.length % 4 !== 0 || !BASE64.test(r.data)) return false;
   const bytes = Uint8Array.from(atob(r.data), (c) => c.charCodeAt(0));
-  const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
+  saveBlob(new Blob([bytes], { type: "application/octet-stream" }), r.path.split("/").pop() || "attachment", doc);
+  return true;
+}
+
+/** Saves `blob` as a file named `name`, through the browser's own download. */
+export function saveBlob(blob: Blob, name: string, doc: Document = document): void {
+  const url = URL.createObjectURL(blob);
   try {
     const a = doc.createElement("a");
     a.href = url;
-    a.download = r.path.split("/").pop() || "attachment";
+    a.download = name;
     a.rel = "noopener";
     doc.body.appendChild(a);
     a.click();
@@ -73,5 +79,4 @@ export async function downloadAttachment(src: string, load: LoadAttachment, doc:
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 0);
   }
-  return true;
 }

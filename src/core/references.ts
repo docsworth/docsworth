@@ -4,6 +4,8 @@ import { join, posix } from "node:path";
 import { HtmlRenderer, type Node } from "commonmark";
 import { decodeHTML, decodeHTMLStrict } from "entities";
 import { Parser } from "./commonmark.js";
+import { cellsOf, delimiterRow } from "./gfm.js";
+import { isBreakTag } from "./gfm-blocks.js";
 import { pageLinks, pageRoute } from "./links.js";
 import type { Page, Repo } from "./repo.js";
 
@@ -114,18 +116,62 @@ const UNSHOWN = /<!--|<\?|<!\[CDATA\[|<![A-Za-z]|<[A-Za-z][A-Za-z0-9-]*(?:\s+[A-
  * so a run of non-ASCII characters split by markup is one run.
  */
 const foldRendered = (s: string) => fold(unmark(s.replace(INVISIBLE, "")));
+/**
+ * The marks that can stand inside a word and not show, gone, paired or not. `unmark` pairs them
+ * within a bound, one kind at a time; a renderer pairs them however far apart and however they
+ * cross, and takes only part of a run (`___ke~~ys~~/…/x__` shows `_keys/…/x`: merge gate, PR 210).
+ * And an agent is sent the markdown, and reads past any mark. So a path is read with none too.
+ */
+const MARKS = "~*_`[]";
+const anyOf = (marks: string) => `[${marks.replace(/[[\]]/g, "\\$&")}]`;
+const without = (marks: string) => {
+  const each = new RegExp(String.raw`\\?${anyOf(marks)}`, "g");
+  return (s: string) => s.replace(each, "");
+};
+const unmarked = without(MARKS);
+/** But each `_`, which is a name's own wherever it can't be a mark (`looseLines`): `on_call.md` is no `oncall.md`. */
+const MARKS_BUT_UNDERSCORE = "~*`[]";
+/** A page's name with no `marks`: a folder named only with them (`_/x.md`) leaves no empty segment. */
+const foldWithout = (marks: string) => {
+  const each = new RegExp(anyOf(marks), "g");
+  return (s: string) => fold(s.replace(INVISIBLE, "").replace(each, "")).replace(/\/{2,}/g, "/").replace(/^\//, "");
+};
+
+/** A line as it shows: what renders as nothing gone (`untagged`), then paired markup. */
+const unshown = (line: string, shortest = false, breaks = false) => unmark(untagged(line, shortest, breaks));
+
+// A line break written as HTML, which GitHub and the page view draw (a browser reads a `</br>` as one).
+const BREAK_TAG = /<\/?br(?=[\s/>])/i;
+// Stands where one stood, until `drawn` breaks the line there. (A page's own NUL, which CommonMark shows as another
+// character, is read as a break too, beside the readings that keep it.)
+const BREAK = "\0";
+/** An address is read over as many lines as this, drawn by breaks, with other words above and below it. */
+const DRAWN_OVER = 4;
+/**
+ * A line as its breaks draw it: each run of up to `DRAWN_OVER` of the lines it's drawn over, joined, as an
+ * address broken to fit a table's cell reads, and a space between runs (`a<br>security/<br>x.md<br>b` holds
+ * `security/x.md`). Each line alone comes last, so the text's next line follows the last of them, and
+ * the longest run first, so the one before runs on into the first. Beside the reading where every break is dropped.
+ */
+function drawn(line: string): string {
+  if (!line.includes(BREAK)) return line;
+  const lines = line.split(BREAK);
+  const runs: string[] = [];
+  for (let n = Math.min(DRAWN_OVER, lines.length); n > 0; n--) for (let i = 0; i + n <= lines.length; i++) runs.push(lines.slice(i, i + n).join(""));
+  return runs.join(" ");
+}
 
 /**
- * A line as it shows: what renders as nothing gone (a link's tail leaves its `]`, so the
- * text pairs), then paired markup. A comment, processing instruction, CDATA section or
+ * A line with what renders as nothing gone (a link's tail leaves its `]`, so the
+ * text pairs), its marks as written. A comment, processing instruction, CDATA section or
  * declaration goes however long it is (merge gate, PR 13: one over a bound of 999 was
  * kept, and its spaces cut the path in two), and only where CommonMark reads one: one with
  * no end is text. Where it ends: CommonMark's end, or with `shortest`, a browser's, which
  * can be sooner (a comment at `--!>`, a processing instruction or CDATA, bogus comments in
  * HTML, at its first `>`), so the rest shows. Linear: each end is found by `indexOf`, and
- * reused while the scan hasn't passed it.
+ * reused while the scan hasn't passed it. With `breaks`, a line break's tag leaves a `BREAK` (`drawn`).
  */
-function unshown(line: string, shortest = false): string {
+function untagged(line: string, shortest: boolean, breaks = false): string {
   const l = line.replace(INVISIBLE, "");
   const found = new Map<string, [number, number]>();
   const find = (needle: string, from: number): number => {
@@ -149,10 +195,10 @@ function unshown(line: string, shortest = false): string {
       }
       UNSHOWN.lastIndex = end;
     }
-    out += l.slice(at, i) + (m[0].startsWith("]") ? "]" : "");
+    out += l.slice(at, i) + (m[0].startsWith("]") ? "]" : breaks && m[0].search(BREAK_TAG) === 0 ? BREAK : "");
     at = end;
   }
-  return unmark(out + l.slice(at));
+  return out + l.slice(at);
 }
 
 /** Where the span `open` starts at `i` ends (see `unshown`), or -1 if it has no end. */
@@ -244,12 +290,12 @@ const startsAfter = (D: string, k: number) => {
   return c === 0x1a || !PATH_CODE[c];
 };
 /** Whether `v` holds, as written, a character no URL holds, between `i` and `j`. */
-const writtenDelimiter = (v: View, i: number, j: number) => {
+const writtenDelimiter = (v: ScanView, i: number, j: number) => {
   for (let k = i; k < j; k++) if (v.raw(k) && " \t\n\r\f\v\"'<>[]`".includes(v.text[k]!)) return true;
   return false;
 };
 /** Whitespace as written (not decoded from something else): it ends a plain path. */
-const writtenSpace = (v: View, k: number) => {
+const writtenSpace = (v: ScanView, k: number) => {
   const c = v.text.charCodeAt(k);
   return (c === 32 || (c >= 9 && c <= 13)) && v.raw(k);
 };
@@ -306,15 +352,49 @@ export interface PageNames {
   urlDirs: Map<string, string[]>;
   /** `site_url`'s host (port included), path prefix (no trailing slash), host name, and where that name starts a token's URL. */
   site?: { host: string; prefix: string; name: string; at: RegExp };
+  /** How a URL's path is read before `fold`, where these names have marks gone (`BareNames`): one into the repo, and one on the site. */
+  strip?: (s: string) => string;
+  read?: (s: string) => string;
   /** Whether a repo path, as written (not folded), is a file or directory in the repo. */
   exists: (repoPath: string) => boolean;
   /** The same, folded as rendered text (`foldRendered`), for the rendered view. */
   rendered?: PageNames;
+  /** The same with no marks, for a path cut up by them: built when first read. */
+  readonly unmarked?: BareNames;
+  /** The same, each `_` kept, for where none can be a mark (`looseLines`). */
+  readonly underscored?: BareNames;
+}
+
+/** Page names with marks gone, and how a text is read with the same ones gone. */
+interface BareNames extends PageNames {
+  marks: string;
+  strip: (s: string) => string;
+  fold: (path: string) => string;
+  /** For the site's address and a URL on it: as `strip`, but for an IPv6 host's own brackets. */
+  read: (s: string) => string;
 }
 
 export function pageNames(repo: Repo, hidden: (page: Page) => boolean): PageNames {
   const exists = existsIn(repo.root);
-  return { ...buildNames(repo, hidden, fold, exists), rendered: buildNames(repo, hidden, foldRendered, exists) };
+  const bare = (marks: string): BareNames => {
+    const [strip, foldName] = [without(marks), foldWithout(marks)];
+    // The site's own address can hold a mark too (`/~team/`), and the text's has none left.
+    const read = siteOf(repo, strip) ? strip : without(marks.replace("[]", ""));
+    const names = buildNames(repo, hidden, foldName, exists);
+    return { ...names, marks, strip, fold: foldName, read, site: siteOf(repo, read), repoUrls: names.repoUrls.map(strip) };
+  };
+  let all: BareNames | undefined;
+  let but: BareNames | undefined;
+  return {
+    ...buildNames(repo, hidden, fold, exists),
+    rendered: buildNames(repo, hidden, foldRendered, exists),
+    get unmarked() {
+      return (all ??= bare(MARKS));
+    },
+    get underscored() {
+      return (but ??= bare(MARKS_BUT_UNDERSCORE));
+    },
+  };
 }
 
 /** `exists` for a repo at `root`, memoized: false for a path that leaves it. */
@@ -373,13 +453,13 @@ function buildNames(repo: Repo, hidden: (page: Page) => boolean, fold: (s: strin
   return { root, paths, under, names, spelled, spelledUnder, depth, repoUrls: repoUrls(repo), routes, stems, urlDirs, site: siteOf(repo), exists };
 }
 
-/** `site_url`'s host (with any port) and its path prefix without a trailing slash. */
-function siteOf(repo: Repo): PageNames["site"] {
-  const at = repo.config.site_url ? webParse(repo.config.site_url) : undefined;
+/** `site_url`'s host (with any port) and its path prefix without a trailing slash, each read through `read`. */
+function siteOf(repo: Repo, read = (s: string) => s): PageNames["site"] {
+  const at = repo.config.site_url ? webParse(read(repo.config.site_url)) : undefined;
   // Where a host can start: not inside another (`www.docs.example.com`).
   // Every regex metacharacter escaped (code review, round 7: an IPv6 host's brackets).
   const name = at?.hostname.replace(/\.$/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return at && { host: hostOf(at), prefix: fold(decodedPath(at)).replace(/\/+$/, ""), name: at.hostname.replace(/\.$/, ""), at: new RegExp(`(?<![a-z0-9.-])${name}`, "gi") };
+  return at && { host: hostOf(at), prefix: fold(read(decodedPath(at))).replace(/\/+$/, ""), name: at.hostname.replace(/\.$/, ""), at: new RegExp(`(?<![a-z0-9.-])${name}`, "gi") };
 }
 
 /**
@@ -398,7 +478,7 @@ function siteRouteOf(url: string, names: PageNames): string | undefined {
   if (!names.site) return undefined;
   const at = webParse(url);
   if (!at || hostOf(at) !== names.site.host) return undefined;
-  const path = fold(decodedPath(at));
+  const path = fold(names.read ? names.read(decodedPath(at)) : decodedPath(at));
   const p = names.site.prefix;
   if (path !== p && !path.startsWith(`${p}/`)) return undefined;
   return path.slice(p.length) || "/";
@@ -731,6 +811,20 @@ function plainView(lines: string[], joined: boolean, rendered: Show | false = fa
   // (Looked up by line, only where a reader asks: most views are never asked.)
   return { text: cased.toLowerCase(), cased, lineOf, raw: () => true, opaque: [], wide: (k) => wides[lineOf(k)]![k - starts[lineOf(k)]!] };
 }
+
+/** What `scan` reads of a view. */
+type ScanView = Pick<View, "text" | "lineOf" | "raw">;
+/** A view with the `marks` decoded into it gone, and the characters a mark split one SUB again. */
+function bareView(v: View, marks: string): ScanView {
+  const at: number[] = [];
+  for (let k = 0; k < v.text.length; k++) {
+    const c = v.text[k]!;
+    if (marks.includes(c) || (c === SUB && at.length && v.text[at[at.length - 1]!] === SUB)) continue;
+    at.push(k);
+  }
+  return { text: at.map((k) => v.text[k]).join(""), lineOf: (k) => v.lineOf(at[k]!), raw: (k) => v.raw(at[k]!) };
+}
+
 // Anything a reader might decode. Any `&` or `%`, not only a whole reference or `%XX`:
 // joining lines can complete one (`index%2` then `emd` on the next line).
 const ENCODED = /[&%\\]/;
@@ -776,7 +870,7 @@ export function destinationHides(dest: string, from: string, names: PageNames, h
   // Another reading where it differs (`/%2Fgithub.com/x` is a path, kept so: the liberal
   // reading's `//github.com/x` is a URL).
   const other = cm.folded && cm.folded !== path ? cm : undefined;
-  const confirmed = (p: string) => html || !links || links.has(p);
+  const confirmed = (p: string) => html || !links || isLink(links, p);
   const byCommonMark = () =>
     !!other && (other.url ? urlHides(other.cased, fromKey, names, false, confirmed(other.folded)) : readingHides(other.folded, fromKey, names, confirmed(other.folded) ? repoPathOf(other.cased, from) : undefined, false));
   // `%2F` as written: a hidden page that way hides it; naming nothing doesn't.
@@ -869,10 +963,16 @@ export function linkPaths(text: string): Set<string> {
   if (!text.includes("]") && !text.includes("<")) return out; // a link has a `]`, an autolink a `<`
   for (const dest of pageLinks(text)) {
     const { folded } = commonmarkPath(dest);
-    if (folded) out.add(folded);
+    if (folded) out.add(folded).add(fold(percentDecoded(folded)));
   }
   return out;
 }
+
+/**
+ * Whether `path`, as the text writes it (`commonmarkPath`), is one of `links`. A URL is compared decoded too: a link
+ * writes it percent-encoded where the text may not be (`…/café`, `…/a<b`).
+ */
+const isLink = (links: ReadonlySet<string>, path: string) => links.has(path) || links.has(fold(percentDecoded(path)));
 
 /** A destination as a repo path, with its case and characters as written (for `exists`). */
 function writtenPath(d: string, html: boolean, from: string): string {
@@ -1917,6 +2017,9 @@ const LEADING = /^[ \t>]*/;
 // GFM may open there and commonmark.js not (an empty list item, one from `2.`, a tag alone).
 const ROW_TEXT = /^[^\d\-*+<]/;
 
+// A `|` with nothing after it: a row of one empty cell to the page view, and none on GitHub.
+const BARE = /^\|[ \t]*$/;
+
 /** What a GFM renderer may read otherwise than commonmark.js, which has no tables (`gfmTableLines`). */
 export type GfmTables = {
   /** Whether offsets `a` to `b` touch a line from a table's header row to the next line blank in its block quotes (or to the end). */
@@ -1927,6 +2030,8 @@ export type GfmTables = {
   defines: boolean;
   /** Whether offsets `a` to `b` touch a line from the first that isn't a plain row on (to the end), if any. */
   tail: (a: number, b: number) => boolean;
+  /** Each table before that line, holding only plain rows: its header row's line, and the one after its last (`tableRows`). */
+  plain: [number, number][];
 };
 
 /**
@@ -1962,6 +2067,7 @@ export function gfmTableLines(text: string): GfmTables | undefined {
   let defines = false;
   // The first line past a delimiter row that isn't a plain row, if any.
   let tail = Infinity;
+  const plain: [number, number][] = [];
   // A line with its container markers aside (a list's too: `* |---|` is the row `|---|`). With no
   // pipe or colon in it, and no pipe in the line before, it's a setext heading's underline, `---`.
   const delimits = (line: string, header: string) => {
@@ -1982,6 +2088,7 @@ export function gfmTableLines(text: string): GfmTables | undefined {
         break;
       }
     }
+    if (tail === Infinity) plain.push([l - 1, end]);
     let first = l - 1;
     // (Back to a blank line, as the span before ended at one: each line read once.)
     while (first > 0 && !BLANK_IN_QUOTES.test(lines[first - 1]!)) first--;
@@ -2003,7 +2110,38 @@ export function gfmTableLines(text: string): GfmTables | undefined {
   for (const m of text.matchAll(/\r\n|\r|\n/g)) starts.push(m.index + m[0].length);
   const touches = (sums: Int32Array) => (a: number, b: number) => sums[lineAt(starts, Math.max(a, b)) + 1]! - sums[lineAt(starts, Math.min(a, b))]! > 0;
   const tailAt = tail < lines.length ? starts[tail]! : Infinity;
-  return { held: touches(held), around: touches(around), defines, tail: (a, b) => Math.max(a, b) >= tailAt };
+  return { held: touches(held), around: touches(around), defines, tail: (a, b) => Math.max(a, b) >= tailAt, plain };
+}
+
+/**
+ * The lines of `text` (ending at `\n`) every reader takes for a row of a table, each from the `|` that starts it: a
+ * header row's, with its number of cells, and the rows' under it, each with 0. Of `gfmTableLines`'s tables, read
+ * loosely to miss none, only one that's a table to any renderer: of plain rows alone; its delimiter row of as many
+ * cells as its header row, counted as each counts them; in a paragraph (not code or raw HTML), whose first line, its
+ * header row and each row stand in the containers of the delimiter row, at its column. The rows end at one that
+ * doesn't (GitHub reads one indented four more as code), and at a `|` alone, which ends the table there too.
+ */
+export function tableRows(text: string): Map<number, number> {
+  const rows = new Map<number, number>();
+  // (A lone `\r` ends CommonMark's lines, and not these.)
+  const tables = text.includes("|") && !/\r(?!\n)/.test(text) ? (gfmTableLines(text)?.plain ?? []) : [];
+  if (!tables.length) return rows;
+  const lines = text.split(/\r?\n/);
+  const blocks = leafBlocks(text);
+  // A list item's first line holds its marker, and the lines after it as many spaces.
+  const lead = (l: number) => CONTAINER.exec(lines[l]!)![0].replace(/[^\s>]/g, " ");
+  for (const [head, end] of tables) {
+    const block = blocks.get(head);
+    const at = LEADING.exec(lines[head + 1]!)![0];
+    const header = lines[head]!.slice(lead(head).length);
+    if (block?.type !== "paragraph" || lead(head) !== at || lead(block.span[0]) !== at) continue;
+    // An escaped `\` before a `|` ends a cell on GitHub alone, and it trims fewer characters as spaces.
+    const cells = header.startsWith("|") && !BARE.test(header) && !header.includes("\\\\|") && !/[^\S \t]$/.test(header) ? cellsOf(header).length : 0;
+    if (!cells || !lines[head + 1]!.startsWith("|", at.length) || delimiterRow(lines[head + 1]!.slice(at.length))?.length !== cells) continue;
+    rows.set(head, cells);
+    for (let l = head + 2; l < end && LEADING.exec(lines[l]!)![0] === at && !BARE.test(lines[l]!.slice(at.length)); l++) rows.set(l, 0);
+  }
+  return rows;
 }
 
 /**
@@ -3377,7 +3515,8 @@ function namesNoPage(url: string, names: PageNames, markdown = false): boolean {
 function namesNoPageAs(url: string, names: PageNames): boolean {
   const web = webUrl(url);
   if (!web) return false;
-  const u = fold(`${web.host}${web.path}`);
+  // Decoded by now, so a mark percent-encoded in it (`%5Bslug%5D.md`) goes as from the names.
+  const u = fold(`${web.host}${names.strip ? names.strip(web.path) : web.path}`);
   const prefix = names.repoUrls.find((p) => u.startsWith(p));
   if (!prefix) return false;
   let noPage = false;
@@ -3418,14 +3557,8 @@ function webParse(url: string): URL | undefined {
   }
 }
 
-/** A parsed URL's path, percent-decoded (as written where an escape is malformed). */
-function decodedPath(at: URL): string {
-  try {
-    return decodeURIComponent(at.pathname);
-  } catch {
-    return at.pathname;
-  }
-}
+/** A parsed URL's path, percent-decoded: each run of escapes on its own, so a malformed one leaves the rest read (`100%/x%2Fy.md`). */
+const decodedPath = (at: URL): string => percentDecoded(at.pathname);
 
 /**
  * A URL as written, read as the one it stands for, so two ways of writing one compare equal:
@@ -3465,7 +3598,7 @@ export function decodeText(s: string, escapes: boolean, strict = false): string 
  * repo that names no page (`namesNoPage`), however it's written: a bare URL, an autolink,
  * in code. Destinations are `destinationLines`', but a URL needs no link around it.
  */
-function repoUrlLines(text: string, names: PageNames, links?: ReadonlySet<string>): Set<number> {
+function repoUrlLines(text: string, names: PageNames, loose: () => boolean[], links?: ReadonlySet<string>): Set<number> {
   const marked = new Set<number>();
   if (!names.repoUrls.length && !names.site) return marked;
   const lines = text.split("\n");
@@ -3485,21 +3618,31 @@ function repoUrlLines(text: string, names: PageNames, links?: ReadonlySet<string
       // Not normalized here: the parser maps a host itself, and NFKC would change a path
       // (`𝔄.md` is `A.md` to it).
       const line = read(l, i);
-      if (folded.repoUrls.length) {
-        for (const token of line.split(/[\s"'<>`|[\]()]+/)) {
-          if (!urlish(token)) continue;
-          if (namesNoPage(token.replace(/[).,;:!*_~]+$/, ""), folded)) {
-            marked.add(i);
-            return;
-          }
-        }
+      if (repoUrlNamesNoPage(line, folded)) {
+        marked.add(i);
+        return;
       }
       // And percent-decoded, as a hidden page's path is read in text (`…%2Fdocs/moved%2Fsecret`):
       // there a hidden page's route hides it, naming nothing doesn't (no link reads it so).
       if (folded.site && (siteUrlsHide(line, folded, links) || (line.includes("%") && siteUrlsHide(percentDecoded(line), folded, NO_LINKS)))) marked.add(i);
     });
   }
+  // And with no mark at all, as `namingLines` reads a path. There a docs site's route hides only a
+  // hidden page's: one a mark cut short names nothing.
+  for (const { bare, only } of bareReadings(names, lines, loose)) {
+    for (const shown of bareRenderings(text, bare.marks)) {
+      lines.forEach((l, i) => {
+        if (marked.has(i) || !only[i]) return;
+        const line = decodeText(shown(l), true);
+        if (repoUrlNamesNoPage(bare.strip(line), bare) || (bare.site && siteUrlsHide(bare.read(line), bare, NO_LINKS))) marked.add(i);
+      });
+    }
+  }
   return marked;
+}
+/** Whether a line holds a URL into the repo that names no page (`namesNoPage`). */
+function repoUrlNamesNoPage(line: string, names: PageNames): boolean {
+  return names.repoUrls.length > 0 && line.split(/[\s"'<>`|[\]()]+/).some((token) => urlish(token) && namesNoPage(token.replace(/[).,;:!*_~]+$/, ""), names));
 }
 /**
  * Whether a line names a hidden page by a URL on the docs site, however it's written: an
@@ -3563,7 +3706,7 @@ function siteUrlsHide(line: string, names: PageNames, links?: ReadonlySet<string
         if (scheme && from - 2 > scheme[0].length) starts.push(from - 2 - scheme[0].length);
       }
       for (const u of [piece, ...starts.map((at) => piece.slice(at))]) {
-        if (urlish(u) && siteUrlHides([u, paired(u)], names, !links || links.has(commonmarkPath(u).folded))) return true;
+        if (urlish(u) && siteUrlHides([u, paired(u)], names, !links || isLink(links, commonmarkPath(u).folded))) return true;
       }
     }
   }
@@ -3688,8 +3831,11 @@ function namesHidden(tokens: string[], from: string, names: PageNames, memo?: Me
  * span, say), leaving the label's start a block above, and a definition it blanks can make
  * the rest of its paragraph a raw HTML block that hides a reference (an `<img>` alone on the
  * next line). The sweep took those from a hidden name below, and there it still does.
+ * A table's row is a block of its own (`block.rows`), wherever that pass changed the text: it's read as one in what
+ * that left, and a path runs through no `|` that starts one.
+ * With `only`, a name none of whose lines it holds is passed over.
  */
-function scan(v: View, from: string, names: PageNames, marked: Set<number>, block: Blocks): void {
+function scan(v: ScanView, from: string, names: PageNames, marked: Set<number>, block: Blocks, only?: boolean[]): void {
   const D = v.text;
   const memo: Memo = { to: new Map(), tail: new Map(), junk: new Map() };
   // Each hidden page with a file name, as a path from this page's directory.
@@ -3716,8 +3862,11 @@ function scan(v: View, from: string, names: PageNames, marked: Set<number>, bloc
   // or of the first block holding raw HTML, unless the pass in place changed a line above that.
   const mark = (i: number, j: number, name: number) => {
     let first = v.lineOf(i);
-    const top = Math.min(block.start[v.lineOf(name)] ?? 0, block.html);
-    if (first < top && block.changed >= top) first = top;
+    const at = v.lineOf(name);
+    const row = first < at && block.rows().has(at);
+    const top = Math.min(row ? at : (block.start[at] ?? 0), block.html);
+    if (first < top && (row || block.changed >= top)) first = top;
+    if (only && !only.slice(first, v.lineOf(j) + 1).includes(true)) return;
     for (let l = first; l <= v.lineOf(j); l++) marked.add(l);
   };
   for (let e = D.indexOf(".md"); e >= 0; e = D.indexOf(".md", e + 1)) {
@@ -3725,15 +3874,28 @@ function scan(v: View, from: string, names: PageNames, marked: Set<number>, bloc
     // The hidden file names ending here that start a segment; s, the rightmost start.
     let s = -1;
     const ending: string[] = [];
+    // Where one is spelled out right after a character of a path that may be none: a `~`, a folder's own
+    // (`ops~old/x.md`) or a mark, which may show or not (`old~~x/y.md~~`); or one decoded, which code and a bare
+    // URL show as written (`old&#45;x/y.md`). Each is read apart from the rest, so a visible page it names from
+    // here says nothing of the path it may be the end of.
+    const after: number[] = [];
+    const maybe = (k: number) => D[k] === "~" || (D[k] !== "/" && !v.raw(k));
     for (const [len, set] of names.names) {
       const at = end - len;
       if (at < 0 || !set.has(D.slice(at, end))) continue;
       if (at === 0 || D[at - 1] === "/" || startsAfter(D, at - 1)) {
         ending.push(D.slice(at, end));
         s = Math.max(s, at);
-      }
+      } else if (maybe(at - 1)) after.push(at);
     }
-    if (s < 0) continue;
+    const apart = () => {
+      const j = after.find((j) => namesHidden([D.slice(j, end)], from, names, memo, () => false));
+      if (j !== undefined) mark(j, end - 1, Math.max(s, j));
+    };
+    if (s < 0) {
+      apart();
+      continue;
+    }
     // Where the reference could start: after any character a path can't hold, back to
     // whitespace as written; then after the nearest `<`, `"` and `'`.
     const starts: number[] = [];
@@ -3781,6 +3943,7 @@ function scan(v: View, from: string, names: PageNames, marked: Set<number>, bloc
         else break;
       }
       if (j === 0 || startsAfter(D, j - 1)) starts.push(j);
+      else if (maybe(j - 1)) after.push(j);
     }
     const isJunk = (j: number) => memoized(memo.junk, D.slice(j, end), () => cancelsJunk(D.slice(j, end)));
     const read = starts.filter((j) => !isJunk(j));
@@ -3789,10 +3952,11 @@ function scan(v: View, from: string, names: PageNames, marked: Set<number>, bloc
     // "URL" spanning those is two things read as one (`…/a.md "title"[b](c/x.md`).
     const urls = new Set(read.filter((j) => isUrl(D.slice(j, end)) && !writtenDelimiter(v, j, end)).map((j) => D.slice(j, end)));
     if (namesHidden(read.map((j) => D.slice(j, end)), from, names, memo, (t) => urls.has(t), junk.map((j) => D.slice(j, end)))) mark(Math.min(...starts), end - 1, s);
+    else apart();
   }
 }
 
-type Blocks = { start: number[]; changed: number; html: number };
+type Blocks = { start: number[]; changed: number; html: number; rows: () => ReadonlyMap<number, number> };
 /**
  * For each line of `text`, the first line of the CommonMark leaf block that holds it (a
  * paragraph, heading, code or HTML block, thematic break): one a blank line doesn't end (a
@@ -3800,7 +3964,8 @@ type Blocks = { start: number[]; changed: number; html: number };
  * definitions only, which leaves none) takes the first of its run of lines up to a blank one.
  * And `html`, the first line of the leaf block holding the first raw HTML, a block or inline
  * (a browser ends a processing instruction, CDATA or a comment sooner than CommonMark, and
- * reads on what's after as a tag): `Infinity` with none.
+ * reads on what's after as a tag): `Infinity` with none. A bare `<br>` leaves nothing to read on, so it's none.
+ * And `rows`, the lines that are a table's row to every reader (`tableRows`), read where one is asked for.
  */
 function blockStarts(text: string, lines: string[], changed: number): Blocks {
   const out = lines.map(() => -1);
@@ -3809,7 +3974,7 @@ function blockStarts(text: string, lines: string[], changed: number): Blocks {
   for (let e = walker.next(); e; e = walker.next()) {
     const n = e.node;
     if (!e.entering) continue;
-    if (html === Infinity && (n.type === "html_block" || n.type === "html_inline")) {
+    if (html === Infinity && (n.type === "html_block" || n.type === "html_inline") && !isBreakTag(n)) {
       let b: Node | null = n;
       while (b && !(b.sourcepos && LEAF_BLOCKS.has(b.type))) b = b.parent;
       html = b?.sourcepos ? b.sourcepos[0][0] - 1 : 0;
@@ -3823,15 +3988,75 @@ function blockStarts(text: string, lines: string[], changed: number): Blocks {
     if (!l.slice(CONTAINER.exec(l)![0].length).trim()) run = i + 1;
     else if (out[i] === -1) out[i] = run;
   });
-  return { start: out, changed, html };
+  return { start: out, changed, html, rows: once(() => tableRows(text)) };
 }
 const LEAF_BLOCKS = new Set(["paragraph", "heading", "code_block", "html_block", "thematic_break"]);
 
-/** How a line shows: as CommonMark ends what renders as nothing and, where it differs, as a browser does. */
+/** How a line shows: as CommonMark ends what renders as nothing and, where it differs, as a browser does; and where a `<br>` breaks one, as it's `drawn` too. */
 type Show = (line: string) => string;
-const renderings = (text: string): Show[] => (SHORTER.test(text) ? [unshown, (l) => unshown(l, true)] : [unshown]);
+const shows = (text: string, show: (line: string, shortest: boolean, breaks: boolean) => string): Show[] =>
+  (SHORTER.test(text) ? [false, true] : [false]).flatMap((shortest): Show[] => [(l) => show(l, shortest, false), ...(BREAK_TAG.test(text) ? [(l: string) => drawn(show(l, shortest, true))] : [])]);
+const renderings = (text: string): Show[] => shows(text, unshown);
+/**
+ * The same for a reading with `marks` gone (`strip`), both once paired ones are (a code span's edge
+ * spaces go with it) and from the marks as written (`unmark` may take an escaped one for a closer,
+ * and leave its `\`). A `\` before a mark escapes it, and goes with it; it may be a path's `/` too
+ * (`knowledge\~ops`), so where there is one, each is also read with it kept.
+ */
+function bareRenderings(text: string, marks: string): Show[] {
+  const bare = [...shows(text, unshown), ...shows(text, untagged)];
+  const after = String.raw`(?<=\\)${anyOf(marks)}+`;
+  if (!new RegExp(after).test(text)) return bare;
+  const each = new RegExp(after, "g");
+  return [...bare, ...bare.map((show): Show => (l) => show(l).replace(each, ""))];
+}
 
-/** The lines of `text`, on page `from`, that name a hidden page: see the module comment. */
+// Where a run of `_` may open emphasis, and where it may close it (CommonMark): with a letter or digit
+// on both sides it does neither.
+const OPENS = /(?<![\p{L}\p{N}_])_+(?=[^\s_])/gu;
+const CLOSES = /(?<=[^\s_])_+(?![\p{L}\p{N}_])/gu;
+/**
+ * The lines where a `_` may be a mark, and not show: those holding one, in a block where one may open
+ * emphasis and a later one close it. Anywhere else each shows, and is the text's own.
+ */
+function looseLines(lines: string[], blocks: () => Blocks): boolean[] {
+  const loose = lines.map(() => false);
+  if (!lines.some((l) => l.includes("_"))) return loose;
+  const block = blocks();
+  for (let from = 0, to; from < lines.length; from = to) {
+    to = from + 1;
+    while (to < lines.length && block.start[to] === block.start[from]) to++;
+    // Escaped, one is no mark, and stands beside the next as punctuation does.
+    const text = lines.slice(from, to).join("\n").replace(/\\[^]/g, "..");
+    if (!text.includes("_")) continue;
+    const open = text.search(OPENS);
+    let close = -1;
+    for (const m of text.matchAll(CLOSES)) close = m.index;
+    if (open >= 0 && close > open) for (let l = from; l < to; l++) loose[l] = lines[l]!.includes("_");
+  }
+  return loose;
+}
+
+/**
+ * The names with marks gone, and the lines each is read on: those with a mark but `_`, or where one
+ * may be encoded, and those where a `_` may be one (`looseLines`). Any other line is as it was read
+ * before (a visible `ab.md` there is no hidden `a~b.md`).
+ */
+function bareReadings(names: PageNames, lines: string[], loose: () => boolean[]): { bare: BareNames; only: boolean[] }[] {
+  if (!names.underscored || !names.unmarked) return [];
+  const marky = lines.map((l) => MARKED.test(l));
+  return [...(marky.includes(true) ? [{ bare: names.underscored, only: marky }] : []), ...(loose().includes(true) ? [{ bare: names.unmarked, only: loose() }] : [])];
+}
+const MARKED = new RegExp(`${anyOf(MARKS_BUT_UNDERSCORE)}|${ENCODED.source}`);
+
+const once = <T>(f: () => T): (() => T) => {
+  let got: { value: T } | undefined;
+  return () => (got ??= { value: f() }).value;
+};
+
+/**
+ * The lines of `text`, on page `from`, that name a hidden page: see the module comment.
+ */
 export function namingLines(text: string, from: string, names: PageNames, depth = 0, inherited: string[] = [], liberal = false, gone?: Set<string>, changed = Infinity): Set<number> {
   // CommonMark ends a line at `\r\n` and at a lone `\r` too, and so does a browser reading
   // HTML; the sweep reads lines ending at `\n`, and a `\r` before one ended a destination
@@ -3857,35 +4082,47 @@ export function namingLines(text: string, from: string, names: PageNames, depth 
   const links = depth === 0 ? linkPaths(text) : new Set<string>();
   const ds = destinations(text);
   const marked = destinationLines(text, ds, from, names, bases, liberal ? undefined : links);
-  for (const l of repoUrlLines(text, names, liberal ? undefined : depth === 0 ? links : new Set())) marked.add(l);
-  for (const l of srcdocLines(text, depth, (doc) => namingLines(doc, from, names, depth + 1, bases).size > 0)) marked.add(l);
-  if (!names.names.size) return withLinked(text, marked, gone, ds);
   const lines = text.split("\n");
   // CommonMark ends a line at a lone `\r` too, and the sweep's lines end only at `\n`, so with
   // one its blocks' lines aren't the sweep's (Codex, on the block clamp: a block's first line
   // came out late, inside a label). There it takes its lines as it did before the clamp.
-  const block = blockStarts(text, lines, /\r(?!\n)/.test(text) ? 0 : changed);
+  const block = once(() => blockStarts(text, lines, /\r(?!\n)/.test(text) ? 0 : changed));
+  const loose = once(() => looseLines(lines, block));
+  for (const l of repoUrlLines(text, names, loose, liberal ? undefined : depth === 0 ? links : new Set())) marked.add(l);
+  for (const l of srcdocLines(text, depth, (doc) => namingLines(doc, from, names, depth + 1, bases).size > 0)) marked.add(l);
+  if (!names.names.size) return withLinked(text, marked, gone, ds);
   const fromKey = fold(from);
   // Read with CommonMark's escapes and without (as raw HTML reads `\`); the same text
   // when there's no backslash, and as written when there's nothing to decode at all.
   const encoded = ENCODED.test(text);
   for (const escapes of text.includes("\\") ? [true, false] : [true]) {
-    scan(encoded ? readerView(lines, false, escapes) : plainView(lines, false), fromKey, names, marked, block);
-    scan(encoded ? readerView(lines, true, escapes) : plainView(lines, true), fromKey, names, marked, block);
+    scan(encoded ? readerView(lines, false, escapes) : plainView(lines, false), fromKey, names, marked, block());
+    scan(encoded ? readerView(lines, true, escapes) : plainView(lines, true), fromKey, names, marked, block());
     // Joined again with every line as written: inside a value broken across lines, what
     // looks like a list marker is part of it (`href="../x/` then `1. secret.md">`).
-    scan(encoded ? readerView(lines, true, escapes, false, true) : plainView(lines, true, false, true), fromKey, names, marked, block);
+    scan(encoded ? readerView(lines, true, escapes, false, true) : plainView(lines, true, false, true), fromKey, names, marked, block());
   }
+  // As written, but for what renders as nothing: a mark beside that may show, though `unmark` pairs it
+  // (`a~~ b~~c~~x/y<b></b>.md, then a~~`). With no mark, that's the reading as rendered, below.
+  if (/[<\]]/.test(text) && MARKED.test(text)) for (const show of shows(text, untagged)) scan(encoded ? readerView(lines, false, true, show) : plainView(lines, false, show), fromKey, names, marked, block());
   // As rendered prose: markup inside a path (`team/**secret.md**`) is gone on screen.
   if (names.rendered) {
-    for (const show of renderings(text)) scan(encoded ? readerView(lines, false, true, show) : plainView(lines, false, show), foldRendered(from), names.rendered, marked, block);
+    for (const show of renderings(text)) scan(encoded ? readerView(lines, false, true, show) : plainView(lines, false, show), foldRendered(from), names.rendered, marked, block());
+  }
+  // And with no mark at all, paired or not, a `_` gone only where it may be one.
+  for (const { bare, only } of bareReadings(names, lines, loose)) {
+    for (const shown of bareRenderings(text, bare.marks)) {
+      const show = (l: string) => bare.strip(shown(l));
+      // Those decoded (`&#42;`, `%2A`) show, and are the name's own: gone too, as from the names.
+      scan(encoded ? bareView(readerView(lines, false, true, show), bare.marks) : plainView(lines, false, show), bare.fold(from), bare, marked, block(), only);
+    }
   }
   return withLinked(text, marked, gone, ds);
 }
 
 /**
  * The lines of `text` where `find`, run over each view the sweep reads (as prose and
- * joined, with and without CommonMark's escapes, and as rendered), reports a span. For
+ * joined, with and without CommonMark's escapes, as rendered, and with no marks), reports a span. For
  * names that aren't paths: a mirrored page's id, say. `opaque`, where a character was
  * decoded from percent-encoding, and `wide`, what a SUB stands for (`View`). The lines that go with them are `withLinked`'s.
  */
@@ -3902,7 +4139,8 @@ export function linesWhere(text: string, find: (view: string, cased: string, opa
       views.push(encoded ? readerView(lines, true, escapes, false, false, legacy) : plainView(lines, true));
       views.push(encoded ? readerView(lines, true, escapes, false, true, legacy) : plainView(lines, true, false, true));
     }
-    for (const show of renderings(text)) views.push(encoded ? readerView(lines, false, true, show, false, legacy) : plainView(lines, false, show));
+    // As rendered, and with no mark at all (`unmarked`), as `namingLines` reads a path.
+    for (const show of [...renderings(text), ...bareRenderings(text, MARKS).map((shown): Show => (l) => unmarked(shown(l)))]) views.push(encoded ? readerView(lines, false, true, show, false, legacy) : plainView(lines, false, show));
   }
   for (const v of views) for (const [i, j] of find(v.text, v.cased, v.opaque, v.wide)) for (let l = v.lineOf(i); l <= v.lineOf(Math.max(i, j - 1)); l++) marked.add(l);
   // A destination resolved against a `<base href>` (a relative `pages/900` under a wiki's
@@ -3927,11 +4165,21 @@ export function linesWhere(text: string, find: (view: string, cased: string, opa
   return marked;
 }
 
-/** `text` with each line in `lines` replaced by its container markers and `placeholder`. */
+/**
+ * `text` with each line in `lines` replaced by its container markers and `placeholder`; a table's row, by a row
+ * of it (`tableRows`), and a header row by one of as many cells, or its table would be none.
+ */
 export function replaceLines(text: string, lines: Set<number>, placeholder: string): string {
   if (!lines.size) return text;
+  const rows = tableRows(text);
+  let holds = false; // whether the table a row is in does: not with its delimiter row gone
   return text
     .split("\n")
-    .map((l, i) => (lines.has(i) ? `${CONTAINER.exec(l)![0]}${placeholder}` : l))
+    .map((l, i) => {
+      const cells = rows.get(i);
+      if (cells) holds = !lines.has(i + 1);
+      if (!lines.has(i)) return l;
+      return `${CONTAINER.exec(l)![0]}${cells === undefined || !holds ? placeholder : `| ${placeholder} |${" |".repeat(Math.max(0, cells - 1))}`}`;
+    })
     .join("\n");
 }

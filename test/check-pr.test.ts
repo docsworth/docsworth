@@ -10,7 +10,7 @@ import { KnowledgeService, ToolError } from "../src/core/service.js";
 import { toolSpec } from "../src/core/tool-registry.js";
 import { branchName, DOCSWORTH_BRANCH } from "../src/core/writes.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, asPr, NOW } from "./helpers.js";
+import { acmeOnGitHub, asPr, NOW, readAndVerify } from "./helpers.js";
 
 let acme: ReturnType<typeof acmeOnGitHub>;
 let gh: FakeGitHub;
@@ -113,7 +113,7 @@ describe("check_pr: a PR Docsworth opened, as the caller may see it", () => {
     const asDraft = onDisk(DEPLOY).replace("status: canonical", "status: draft");
     writeFileSync(join(acme.root, DEPLOY), asDraft);
     gh.push("main", DEPLOY, asDraft);
-    const v = asPr(await service("alice").verify({ id: "rb-deploy-prod" }));
+    const v = asPr(await readAndVerify(service("alice"), "rb-deploy-prod"));
     if (!("pr_number" in v)) throw new Error("a draft's verify opens a PR");
     const d = asPr(await service("alice").draftPage({ type: "runbook", title: "Drain a Kafka partition", owner_team: "platform", body: "# Drain\n\n## Steps\n\n1. Pause.\n", reason: "r" }));
     const s = service("alice");

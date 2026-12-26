@@ -10,16 +10,17 @@ export type Navigate = (href: string) => void;
 
 /**
  * An anchor with a real href that the host app routes itself (new-tab clicks still work).
- * `current`: the page the reader is on (true), or the place in it ("location").
+ * `current`: the page the reader is on (true), or the place in it ("location"). `label`: its name,
+ * where its text says too little on its own (a "+").
  */
-export function Link(props: { href: string; navigate: Navigate; children: ComponentChildren; class?: string; current?: boolean | "location" }) {
+export function Link(props: { href: string; navigate: Navigate; children: ComponentChildren; class?: string; current?: boolean | "location"; label?: string }) {
   const onClick = (e: TargetedMouseEvent<HTMLAnchorElement>) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
     props.navigate(props.href);
   };
   return (
-    <a href={appPath(props.href)} class={props.class} onClick={onClick} aria-current={props.current === true ? "page" : props.current || undefined}>
+    <a href={appPath(props.href)} class={props.class} onClick={onClick} aria-current={props.current === true ? "page" : props.current || undefined} aria-label={props.label} title={props.label}>
       {props.children}
     </a>
   );
@@ -46,7 +47,8 @@ export function CitableBadge({ page }: { page: Pick<PageSummary, "citable" | "st
   return <span class="dw-badge warn">{page.status === "canonical" ? "not citable" : page.status}</span>;
 }
 
-export function PageMeta({ page, navigate }: { page: PageSummary; navigate: Navigate }) {
+/** A page's state, type, team and verified date. Without `navigate`, its team is text. */
+export function PageMeta({ page, navigate }: { page: PageSummary; navigate?: Navigate }) {
   return (
     <div class="dw-meta">
       <CitableBadge page={page} />
@@ -54,11 +56,18 @@ export function PageMeta({ page, navigate }: { page: PageSummary; navigate: Navi
       <span>{page.type}</span>
       <span>
         owned by{" "}
-        <Link href={`/t/${encodeURIComponent(page.owner_team)}`} navigate={navigate}>
-          {page.owner_team}
-        </Link>
+        {navigate ? (
+          <Link href={`/t/${encodeURIComponent(page.owner_team)}`} navigate={navigate}>
+            {page.owner_team}
+          </Link>
+        ) : (
+          page.owner_team
+        )}
       </span>
-      <span class="dw-num">verified {page.last_verified}</span>
+      <span class="dw-num">
+        verified {page.last_verified}
+        {page.changed_since_verified && ", changed since"}
+      </span>
     </div>
   );
 }
@@ -127,7 +136,7 @@ export function TeamBars({ teams, navigate }: { teams: (Tally & { team: string }
 }
 
 export function StaleTable({ entries, navigate }: { entries: StaleEntry[]; navigate: Navigate }) {
-  if (entries.length === 0) return <p class="dw-muted">Nothing is past its review date.</p>;
+  if (entries.length === 0) return <p class="dw-muted">Nothing is past its review date, or changed since it was verified.</p>;
   return (
     <div class="dw-scroll">
       <table class="dw-table">
@@ -155,6 +164,15 @@ export function StaleTable({ entries, navigate }: { entries: StaleEntry[]; navig
     </div>
   );
 }
+
+/** A page's description: one line of text, whose `code` alone is drawn as code. Every piece is a text node. */
+export function Description({ text }: { text: string }) {
+  // Split by a group, so every second piece is what stood between backticks.
+  return <p>{text.split(/`([^`]+)`/).map((piece, i) => (i % 2 ? <code key={i}>{piece}</code> : piece))}</p>;
+}
+
+/** Whether the focus is somewhere to write or choose: nothing that arrives by itself may take it from there. */
+export const isWriting = () => Boolean(document.activeElement?.closest("input, textarea, select, [contenteditable]"));
 
 export function ErrorNotice({ error }: { error: unknown }) {
   const message = error instanceof DocsworthError || error instanceof Error ? error.message : String(error);

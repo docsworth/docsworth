@@ -44,7 +44,7 @@ function host(name: string): RepoHost {
 const USERS: Record<string, number> = { alice: 101, bob: 202, carol: 303 };
 const ACCESS: Record<number, Record<string, RepoAccess>> = { 101: { alpha: "write" }, 202: { alpha: "read", beta: "read" } };
 
-async function teamServer(opts: { repos?: string[]; idleDays?: number; failStep?: TeamStep; holdStep?: TeamStep; failAccess?: string } = {}) {
+async function teamServer(opts: { repos?: string[]; idleDays?: number; failStep?: TeamStep; holdStep?: TeamStep; failAccess?: string; socketOnStdin?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "docsworth-team-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const clock = { now: Date.parse("2026-12-13T10:00:00Z") };
@@ -76,7 +76,7 @@ async function teamServer(opts: { repos?: string[]; idleDays?: number; failStep?
   };
   // What the server's log says, as `service run` prints it.
   const logs: string[] = [];
-  const s = await startServer({ repos: (opts.repos ?? ["alpha", "beta"]).map(host), port: 0, token: SERVER_TOKEN, extensions: new Set([EXT]), webRoot: null, log: (m) => logs.push(m), pairing: { ask }, team });
+  const s = await startServer({ repos: (opts.repos ?? ["alpha", "beta"]).map(host), port: 0, socketOnStdin: opts.socketOnStdin, token: SERVER_TOKEN, extensions: new Set([EXT]), webRoot: null, log: (m) => logs.push(m), pairing: { ask }, team });
   cleanups.push(() => s.close());
   return { port: s.port, people, steps, clock, dir, held, logs };
 }
@@ -403,5 +403,12 @@ describe("the admin's routes (R11, R12, R14)", () => {
       ["alpha", "ready"],
       ["beta", "ready"],
     ]);
+  });
+
+  it("tells the admin whether macOS holds the port, and nobody else", async () => {
+    const { port } = await teamServer({ socketOnStdin: true }); // a test's standard input is no such socket
+    expect((await admin(port, "/admin/repos")).json.port_held).toBe(false);
+    const theirs = await call(port, { path: "/repos", token: await connect(port, "alice") });
+    expect([theirs.status, theirs.json]).toEqual([200, { repos: [{ name: "alpha", state: "ready", access: "write" }] }]);
   });
 });

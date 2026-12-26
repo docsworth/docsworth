@@ -5,6 +5,7 @@ import { pageRoute } from "../markdown.js";
 import { headingIdFor, usableMarks } from "../search.js";
 import type { PageType, UiSearchResponse, UiSearchResult } from "../types.js";
 import { ErrorNotice, Link, type Navigate, PageMeta } from "./basics.js";
+import { Choice, type Filters, MoreChoices, plain } from "./filters.js";
 
 // The web app's search page: people's search (`ui_search`) as the person types, with filters held
 // in the URL, matched words marked, each result linked to the heading it matched under, and more
@@ -28,22 +29,39 @@ export function Highlighted({ text, marks }: { text: string; marks?: unknown }) 
   return <>{out}</>;
 }
 
-/** What the search page is asked for: in its URL, `/search?q=…&type=…&team=…&stale=1`. */
+export type ChangedWithin = "week" | "month" | "quarter" | "year";
+/** `ui_search`'s `changed_within` values, and what each is called. */
+export const CHANGED_WITHIN: readonly (readonly [ChangedWithin, string])[] = [
+  ["week", "Past week"],
+  ["month", "Past month"],
+  ["quarter", "Past 3 months"],
+  ["year", "Past year"],
+];
+
+/** What the search page is asked for: in its URL, `/search?q=…&type=…&team=…&label=…&folder=…&changed=…&stale=1`. */
 export interface SearchParams {
   q: string;
   type: PageType | "";
   team: string;
+  /** An `applies_to` value, exactly. */
+  label: string;
+  /** A folder under the knowledge root, with all below it. */
+  folder: string;
+  changed: ChangedWithin | "";
   stale: boolean;
 }
 
 export const PAGE_TYPES: readonly PageType[] = ["runbook", "guide", "service", "policy", "adr"];
 
 /** The search page's address for `p`, only what's set. */
-export function searchHref(p: SearchParams): string {
+export function searchHref(p: Partial<SearchParams>): string {
   const u = new URLSearchParams();
   if (p.q) u.set("q", p.q);
   if (p.type) u.set("type", p.type);
   if (p.team) u.set("team", p.team);
+  if (p.label) u.set("label", p.label);
+  if (p.folder) u.set("folder", p.folder);
+  if (p.changed) u.set("changed", p.changed);
   if (p.stale) u.set("stale", "1");
   const s = u.toString();
   return s ? `/search?${s}` : "/search";
@@ -52,8 +70,16 @@ export function searchHref(p: SearchParams): string {
 /** A search page's parameters from its URL's query string. */
 export function searchParams(search: string): SearchParams {
   const u = new URLSearchParams(search);
-  const type = u.get("type") ?? "";
-  return { q: u.get("q") ?? "", type: (PAGE_TYPES as readonly string[]).includes(type) ? (type as PageType) : "", team: u.get("team") ?? "", stale: u.get("stale") === "1" };
+  const text = (name: string) => u.get(name) ?? "";
+  return {
+    q: text("q"),
+    type: PAGE_TYPES.find((t) => t === text("type")) ?? "",
+    team: text("team"),
+    label: text("label"),
+    folder: text("folder"),
+    changed: CHANGED_WITHIN.find(([v]) => v === text("changed"))?.[0] ?? "",
+    stale: text("stale") === "1",
+  };
 }
 
 /** Where a result goes: its page, at the heading it matched under when it has one the app can name. */
@@ -73,6 +99,7 @@ type Shown = { gen: number; results: UiSearchResult[]; excluded: UiSearchRespons
 export function SearchPage(props: {
   params: SearchParams;
   teams: readonly string[];
+  offered: Filters;
   search: (args: Record<string, unknown>) => Promise<UiSearchResponse>;
   navigate: Navigate;
   replace: (href: string) => void;
@@ -93,6 +120,9 @@ export function SearchPage(props: {
     query: p.q,
     ...(p.type ? { type: p.type } : {}),
     ...(p.team ? { owner_team: p.team } : {}),
+    ...(p.label ? { applies_to: p.label } : {}),
+    ...(p.folder ? { folder: p.folder } : {}),
+    ...(p.changed ? { changed_within: p.changed } : {}),
     ...(p.stale ? { include_stale: true } : {}),
     limit: pageSize,
     offset,
@@ -127,7 +157,7 @@ export function SearchPage(props: {
       );
     }, wait);
     return () => clearTimeout(timer);
-  }, [p.q, p.type, p.team, p.stale]);
+  }, [searchHref(p)]);
 
   const more = () => {
     // Nothing to add to once a newer search is on its way.
@@ -154,32 +184,24 @@ export function SearchPage(props: {
 
   const set = <K extends keyof SearchParams>(k: K, v: SearchParams[K]) => setP((was) => ({ ...was, [k]: v }));
   const staleDenied = shown?.staleDenied ?? false;
+  const { labels, folders, others, dated, showAll } = props.offered;
   return (
     <>
       <h1>Search</h1>
       <form class="dw-search dw-search-live" role="search" onSubmit={(e) => e.preventDefault()}>
         <input type="search" value={p.q} placeholder="Search the knowledge base" aria-label="Search" autoFocus onInput={(e) => set("q", e.currentTarget.value)} />
         <div class="dw-filters">
-          <select aria-label="Type" value={p.type} onChange={(e) => set("type", e.currentTarget.value as SearchParams["type"])}>
-            <option value="">All types</option>
-            {PAGE_TYPES.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-          <select aria-label="Team" value={p.team} onChange={(e) => set("team", e.currentTarget.value)}>
-            <option value="">All teams</option>
-            {[...new Set([...props.teams, ...(p.team ? [p.team] : [])])].map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
+          <Choice name="Type" any="All types" value={p.type} options={plain(PAGE_TYPES)} onChange={(v) => set("type", v)} />
+          <Choice name="Team" any="All teams" value={p.team} options={plain(props.teams)} onChange={(v) => set("team", v)} />
+          {(labels.length > 0 || p.label) && <Choice name="Label" any="Any label" value={p.label} options={plain(labels.map((l) => l.label))} onChange={(v) => set("label", v)} />}
+          {(folders.length > 0 || p.folder) && <Choice name="Folder" any="Any folder" value={p.folder} options={plain(folders)} onChange={(v) => set("folder", v)} />}
+          {/* Not offered where git can't date the pages; a link that asks for it anyway can be cleared. */}
+          {(dated || p.changed) && <Choice name="Changed" any="Changed any time" value={p.changed} options={CHANGED_WITHIN} onChange={(v) => set("changed", v)} />}
           <label title={staleDenied ? "The policy keeps drafts and pages past review out of search" : undefined}>
             <input type="checkbox" checked={p.stale && !staleDenied} disabled={staleDenied} onChange={(e) => set("stale", e.currentTarget.checked)} /> Include drafts and pages past
             review
           </label>
+          <MoreChoices count={others.labels + others.folders} one="label or folder" many="labels and folders" onShow={showAll} />
         </div>
       </form>
       {error ? <ErrorNotice error={error} /> : null}

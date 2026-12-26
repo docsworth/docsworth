@@ -177,7 +177,7 @@ export function assignHeadingIds(doc: Node, opts: { before?: Node; slug?: Slug }
 
 /** Where a navigation asks a page to scroll: a heading's id, or "" for the top of the page. */
 export interface Target {
-  /** The id of the page the target belongs to: no other page may take it. */
+  /** The page the target belongs to, by its id (an old version, by `versionTarget`): no other may take it. */
   page: string;
   fragment: string;
   /** New for each navigation that sets a target, so the same `#x` twice scrolls twice. */
@@ -185,6 +185,19 @@ export interface Target {
   /** Move focus to the heading too, as a browser does for a link within the page. */
   focus?: boolean;
 }
+
+/** `Target.page` for page `id` as commit `sha` left it: no page's id, so today's page never takes it. */
+export const versionTarget = (id: string, sha: string) => `${id}@${sha}`;
+
+/** `Target.page` for the index page's text as folder `path`'s page shows it: no page's id, so that page's own view never takes it. */
+export const folderTarget = (path: string) => `folder:${path}`;
+
+/** `Target.page` for the overview, whose "For you" a link can go to: no page's id. */
+export const OVERVIEW_TARGET = "overview:";
+
+/** The fragment, on its page, that goes to comment `id`; and the comment one goes to, or null. */
+export const commentFragment = (id: string) => `comment-${id}`;
+export const commentIn = (fragment: string): string | null => /^comment-([0-9a-f]{16})$/.exec(fragment)?.[1] ?? null;
 
 /**
  * What an href's fragment asks the page to scroll to: "" for a bare `#`, the decoded fragment if

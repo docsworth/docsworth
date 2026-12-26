@@ -8,7 +8,7 @@ import { forgetPrFiles, KnowledgeService } from "../src/core/service.js";
 import { rewriteFrontmatter } from "../src/core/verify-pages.js";
 import { applyEdits, commitFiles, gitBlobSha } from "../src/core/writes.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, asPr, NOW } from "./helpers.js";
+import { acmeOnGitHub, asPr, NOW, overHttp, readAndVerify } from "./helpers.js";
 
 let acme: ReturnType<typeof acmeOnGitHub>;
 let gh: FakeGitHub;
@@ -209,7 +209,7 @@ describe("verify", () => {
     const draft = gh.file(path)!.replace("status: canonical", "status: draft");
     writeFileSync(join(acme.root, path), draft);
     gh.push("main", path, draft);
-    const r = asPr(await service("alice").verify({ id: "rb-scale-cluster" }));
+    const r = asPr(await readAndVerify(service("alice"), "rb-scale-cluster"));
     if (!("pr_number" in r)) throw new Error("a draft's verify opens a PR");
     const after = gh.file(path, r.branch)!;
     expect(r.last_verified).toBe("2026-11-02");
@@ -222,6 +222,7 @@ describe("verify", () => {
     const deprecated = gh.file(path)!.replace("status: canonical", "status: deprecated");
     writeFileSync(join(acme.root, path), deprecated);
     gh.push("main", path, deprecated);
+    // Not read either, which isn't what it's told: reading it wouldn't help.
     await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject({
       code: "invalid",
       message: "can't verify `rb-scale-cluster`: it's deprecated: verify doesn't make it citable again",
@@ -239,27 +240,31 @@ describe("verify", () => {
       draft = gh.file(path)!.replace("status: canonical", "status: draft");
       writeFileSync(join(acme.root, path), draft);
     });
-    const unread = { code: "unavailable", message: "`rb-scale-cluster` on main isn't the text you read; update the checkout, read it again, then verify" };
+    const unread = { code: "unavailable", message: "`rb-scale-cluster` on main isn't the text you read; update the checkout (a change it has to the page must be merged first), read it again, then verify" };
 
     it("refuses where main's file has changed since the checkout, and opens nothing", async () => {
       const changed = draft.replace("## Steps", "## Steps\n\nA step merged on main that this checkout hasn't read.");
       expect(changed).not.toBe(draft);
       gh.push("main", path, changed);
-      await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject(unread);
+      await expect(readAndVerify(service("alice"), "rb-scale-cluster")).rejects.toMatchObject(unread);
       expect(gh.createdBranches.size).toBe(0);
       expect(gh.pulls).toEqual([]);
     });
 
+    // The checkout has main's text already, so reading the page again is all there is to do.
     it("refuses a version the caller read before, though main is the checkout's", async () => {
       gh.push("main", path, draft);
       const before = gitBlobSha(Buffer.from(gh.file(path)!.replace("status: draft", "status: draft\n"), "utf8"));
-      await expect(service("alice").verify({ id: "rb-scale-cluster", version: before })).rejects.toMatchObject(unread);
+      await expect(overHttp(service("alice")).verify({ id: "rb-scale-cluster", version: before })).rejects.toMatchObject({
+        code: "unavailable",
+        message: "`rb-scale-cluster` changed since you opened it; reload it and read the change before verifying",
+      });
       expect(gh.createdBranches.size).toBe(0);
     });
 
     it("opens the PR for the version read", async () => {
       gh.push("main", path, draft);
-      const r = asPr(await service("alice").verify({ id: "rb-scale-cluster", version: gitBlobSha(Buffer.from(draft, "utf8")) }));
+      const r = asPr(await overHttp(service("alice")).verify({ id: "rb-scale-cluster", version: gitBlobSha(Buffer.from(draft, "utf8")) }));
       if (!("pr_number" in r)) throw new Error("a draft's verify opens a PR");
       expect(gh.file(path, r.branch)).toContain("status: canonical");
     });
@@ -277,7 +282,7 @@ describe("verify", () => {
       beforeEach(async () => {
         forgetPrFiles();
         gh.push("main", path, draft);
-        const r = asPr(await service("alice").verify({ id: "rb-scale-cluster" }));
+        const r = asPr(await readAndVerify(service("alice"), "rb-scale-cluster"));
         if (!("pr_number" in r)) throw new Error("a draft's verify opens a PR");
         pr = r;
       });
@@ -419,14 +424,14 @@ describe("verify", () => {
         }[state],
     });
     const verifyPr = async () => {
-      const r = asPr(await service("alice").verify({ id: "rb-scale-cluster" }));
+      const r = asPr(await readAndVerify(service("alice"), "rb-scale-cluster"));
       if (!("pr_number" in r)) throw new Error("a draft's verify opens a PR");
       return r;
     };
 
     it("refuses a second verify, naming the open PR, and opens nothing", async () => {
       const first = await verifyPr();
-      await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject(open(first.pr_number, "current"));
+      await expect(readAndVerify(service("alice"), "rb-scale-cluster")).rejects.toMatchObject(open(first.pr_number, "current"));
       expect(gh.pulls).toHaveLength(1);
       expect(gh.createdBranches.size).toBe(1);
     });
@@ -436,7 +441,7 @@ describe("verify", () => {
     it("says the open PR is outdated once the page changed on main, and to close it", async () => {
       const first = await verifyPr();
       gh.push("main", path, gh.file(path)!.replace("## Steps", "## Steps\n\nA step merged on main after the verify PR opened."));
-      await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject(open(first.pr_number, "outdated"));
+      await expect(readAndVerify(service("alice"), "rb-scale-cluster")).rejects.toMatchObject(open(first.pr_number, "outdated"));
       expect(gh.createdBranches.size).toBe(1);
     });
 
@@ -446,7 +451,7 @@ describe("verify", () => {
       gh.faults.push({ method: "GET", path: new RegExp(`/git/commits/${gh.head(first.branch)}$`), when: "before", status: 403 });
       const said = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
       try {
-        await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject(open(first.pr_number, "unread"));
+        await expect(readAndVerify(service("alice"), "rb-scale-cluster")).rejects.toMatchObject(open(first.pr_number, "unread"));
         expect(said.mock.calls.map((c) => String(c[0])).join("")).toMatch(new RegExp(`^docsworth: verify: couldn't tell whether #${first.pr_number} is outdated \\(.*403.*\\)\\n$`, "m"));
       } finally {
         said.mockRestore();
@@ -471,7 +476,7 @@ describe("verify", () => {
       gh.push(other, path, "this page\n");
       const n = gh.rawPull({ head: other, files: [{ filename: path, status: "modified", content: "this page\n" }] });
       // So nothing vouches for it.
-      await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject(open(n, "outdated"));
+      await expect(readAndVerify(service("alice"), "rb-scale-cluster")).rejects.toMatchObject(open(n, "outdated"));
       expect(gh.createdBranches.size).toBe(0);
     });
 
@@ -493,7 +498,7 @@ describe("verify", () => {
       gh.faults.push({ method: "GET", path: new RegExp(`/pulls/${n}/files`), when: "before", status: 403 });
       const said = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
       try {
-        await expect(service("alice").verify({ id: "rb-scale-cluster" })).rejects.toMatchObject(open(first.pr_number, "current"));
+        await expect(readAndVerify(service("alice"), "rb-scale-cluster")).rejects.toMatchObject(open(first.pr_number, "current"));
         expect(said.mock.calls.map((c) => String(c[0])).join("")).toMatch(new RegExp(`^docsworth: verify: couldn't read the files of #${n} to look for a verify PR of \`rb-scale-cluster\` \\(.*403.*\\); passing over it\\n$`, "m"));
       } finally {
         said.mockRestore();
@@ -516,12 +521,11 @@ describe("verify", () => {
     });
   });
 
-  // In local mode a person verifies, never an agent (stdio), whoever the identity is; on HTTP an
-  // identity that can't write (one built without the folder) still can't.
-  it("is a person's in local-only mode, and unavailable to an identity that can't write", async () => {
+  // An identity that can't write (one built without the folder) isn't handed a page to verify either.
+  it("in local-only mode is unavailable to an identity that can't write, on either surface", async () => {
     const id = { mode: "local" as const, login: null, teams: new Set<string>(), repoAccess: true, canWrite: false };
     const local = new KnowledgeService("examples/acme", { get: async () => id, fresh: async () => id, github: null }, () => NOW);
-    await expect(local.verify({ id: "rb-deploy-prod" })).rejects.toMatchObject({ code: "forbidden", message: "in local mode a person verifies a page: in the web app, or with `docsworth verify`" });
+    await expect(local.verify({ id: "rb-deploy-prod" })).rejects.toMatchObject({ code: "unavailable", message: "writes need github.repo in .knowledge/config.yaml and a GitHub token" });
     local.surface = "http";
     await expect(local.verify({ id: "rb-deploy-prod" })).rejects.toMatchObject({ code: "unavailable", message: "writes need github.repo in .knowledge/config.yaml and a GitHub token" });
     local.close();

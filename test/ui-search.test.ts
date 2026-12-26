@@ -190,6 +190,32 @@ describe("ui_search: what it returns", () => {
     expect(hit).not.toHaveProperty("score");
   });
 
+  it("marks what the last word could become only in a result that doesn't show it, and finds the section by the same words", async () => {
+    const repo = makeRepo({
+      ...INDEX,
+      "knowledge/a.md": page({ id: "both", title: "Release" }, "# Release\n\n## Backlog\n\nThe backend, the backlog and the backends.\n\n## Undo\n\nRoll it back.\n"),
+      "knowledge/b.md": page({ id: "only", title: "Services" }, "# Services\n\nRoll the backend.\n"),
+      "knowledge/c.md": page({ id: "titled", title: "Back office" }, `# Back office\n\nRoll the backend.\n\n${"Words. ".repeat(60)}\n\n## Services\n\nRestart the backend, then the other backend.\n`),
+      "knowledge/old.md": page({ id: "old", title: "Backend, and back", last_verified: "2020-01-01" }, "# Backend, and back\n\nRoll.\n"),
+    });
+    cleanups.push(repo.cleanup);
+    const r = await service(repo.root).uiSearch({ query: "roll back" });
+    const shown = (id: string) => {
+      const hit = r.results.find((x) => x.id === id)!;
+      return { section: hit.section, marked: hit.marks.snippet.map(([a, b]) => hit.snippet.slice(a, b)) };
+    };
+    expect(shown("both")).toEqual({ section: ["Undo"], marked: ["Roll", "back"] });
+    expect(shown("only").marked).toEqual(["Roll", "backend"]);
+    // Shown in the title is shown.
+    expect(shown("titled").marked).toEqual(["Roll"]);
+    // It was still found where it says "backend", when nothing else says where.
+    const back = (await service(repo.root).uiSearch({ query: "office back" })).results.find((x) => x.id === "titled")!;
+    expect(back).toMatchObject({ section: ["Services"], marks: { snippet: [] } });
+    expect(back.snippet).toContain("Restart the backend");
+    const old = r.excluded.find((x) => x.id === "old")!;
+    expect(old.marks.title.map(([a, b]) => old.title.slice(a, b))).toEqual(["back"]);
+  });
+
   it("links a heading among a page's first hundred, and not one past them", async () => {
     const body = Array.from({ length: 120 }, (_, i) => `## Part ${i}\n\nText ${i === 5 ? "early" : i === 110 ? "late" : "plain"}word.\n`).join("\n");
     const repo = makeRepo({ ...INDEX, "knowledge/long.md": page({ id: "long", title: "Long" }, `# Long\n\n${body}`) });

@@ -5,8 +5,8 @@ import { applyEdits, type Edit } from "./edits.js";
 import { EXTERNAL, linkPath, linkSpans, pageLinks, readDestination } from "./links.js";
 import { extractLinks, type Page, type Repo, resolveLink } from "./repo.js";
 
-// Moving a page: its file, its attachments, and the links that name them, so every link still
-// names the same file afterwards. A link is rewritten where CommonMark reads it (`linkSpans`, as
+// Moving a page, or a folder of them (move-folder.ts): its file, its attachments, and the links that
+// name them, so every link still names the same file afterwards. A link is rewritten where CommonMark reads it (`linkSpans`, as
 // adopt rewrites links), and the result is checked by parsing it whole: if any link would name
 // another file, or lose its query or fragment, nothing is rewritten and the move is refused. Only
 // the body: frontmatter bytes never pass through here. Links written as raw HTML, as docs-site
@@ -114,11 +114,14 @@ function browserTarget(from: string, path: string): string | null {
   return decoded === null ? null : posix.normalize(decoded);
 }
 
+/** A path as `moves` keys one: a link to a directory may end with `/`, and names the same one without. */
+const bare = (path: string) => path.replace(/\/+$/, "");
+
 /** Where a link in a text that moves from `from` to `to` names, as its file and its query and fragment, the moves applied. */
 function readingOf(dest: string, from: string, moves: ReadonlyMap<string, string>): string {
   const path = dest && !EXTERNAL.test(dest) ? linkPath(dest) : "";
   if (!path) return `as written: ${dest}`;
-  const target = resolveLink(from, path).replace(/\/+$/, "");
+  const target = bare(resolveLink(from, path));
   // A directory (`x/`, `x/.`) and the file `x` are two URLs to a browser.
   return `${moves.get(target) ?? target}${endsAsDirectory(path) ? "/" : ""}${suffixOf(dest)}`;
 }
@@ -136,7 +139,7 @@ export function rewriteLinks(body: string, from: string, to: string, moves: Read
   for (const span of linkSpans(body)) {
     const path = span.dest && !EXTERNAL.test(span.dest) ? linkPath(span.dest) : "";
     if (!path) continue;
-    const target = resolveLink(from, path);
+    const target = bare(resolveLink(from, path));
     const refuse = { refused: { dest: span.dest, target: target === ".." || target.startsWith("../") ? null : target } };
     const moved = moves.get(target);
     const rootRelative = path.startsWith("/");
@@ -145,7 +148,7 @@ export function rewriteLinks(body: string, from: string, to: string, moves: Read
     // the text doesn't either; else which one it should follow depends on who reads it.
     if (!oneReading(path)) {
       const other = browserTarget(from, path);
-      if (moved || other === null || moves.has(other) || !stays) return refuse;
+      if (moved || other === null || moves.has(bare(other)) || !stays) return refuse;
       continue;
     }
     // Unchanged: a root-relative link to a file that stays, and a relative one from a text whose
@@ -154,8 +157,12 @@ export function rewriteLinks(body: string, from: string, to: string, moves: Read
     // A relative link out of the repo names something this can't map: its meaning would change.
     if (refuse.refused.target === null) return refuse;
     const goal = moved ?? target;
-    const rel = rootRelative ? `/${goal}` : posix.relative(posix.dirname(to), goal);
-    if (!rel) return refuse;
+    // Right already from where the text goes (two files of one folder moved together): left as written.
+    if (bare(resolveLink(to, path)) === goal) continue;
+    const near = posix.relative(posix.dirname(to), goal) || ".";
+    // `.` and `..` are directories to a browser, so a link with no slash names the text's own directory,
+    // or one above it, from the one over that: `../ops`.
+    const rel = rootRelative ? `/${goal}` : endsAsDirectory(near) && !endsAsDirectory(path) ? posix.join(near, "..", posix.basename(goal)) : near;
     const segments = rel.split("/").map((s, i) => (rootRelative && i === 0 ? "" : writeSegment(s)));
     if (segments.some((s) => s === null)) return refuse;
     let written = segments.join("/") + (endsAsDirectory(path) && !rel.endsWith("/") ? "/" : "");
@@ -164,7 +171,6 @@ export function rewriteLinks(body: string, from: string, to: string, moves: Read
     const dest = readDestination(raw, span.angle);
     // CommonMark must read it back as naming the file, with the query and fragment it had.
     // As a file: a trailing slash is the whole-parse check's to compare (`readingOf`).
-    const bare = (p: string) => p.replace(/\/+$/, "");
     if (EXTERNAL.test(dest) || bare(resolveLink(to, linkPath(dest))) !== bare(goal) || suffixOf(dest) !== suffixOf(span.dest)) return refuse;
     if (raw !== span.raw) edits.push({ start: span.start, end: span.end, insert: raw });
   }
@@ -185,15 +191,15 @@ export function rewriteLinks(body: string, from: string, to: string, moves: Read
 }
 
 /**
- * The pages `who` can see, other than the moved one, whose links (as CommonMark or the loader
+ * The pages `who` can see, other than those that move, whose links (as CommonMark or the loader
  * reads them, by Docsworth's reading or a browser's) name a file that moves. Only those: a page
  * they can't see is never read here, so it can't change what a move says or does. A link only a
  * browser reads as a moved file (`a%23b.md` for `a#b.md`) brings its page in too, so that
  * `rewriteLinks` refuses it rather than the move leaving it broken.
  */
-export function linkingPages(repo: Repo, who: Identity, moves: ReadonlyMap<string, string>, moved: Page): Page[] {
-  // By path: the page may come from another load of the repo than this one.
-  return visiblePages(repo, who).filter((p) => p.path !== moved.path && linksTo(p.body, p.path, moves));
+export function linkingPages(repo: Repo, who: Identity, moves: ReadonlyMap<string, string>): Page[] {
+  // By path: a page that moves may come from another load of the repo than this one.
+  return visiblePages(repo, who).filter((p) => !moves.has(p.path) && linksTo(p.body, p.path, moves));
 }
 
 /** Whether a page's body, at `from`, links (as CommonMark or the loader reads it, either reading) to a file that moves. */
@@ -201,8 +207,8 @@ export function linksTo(body: string, from: string, moves: ReadonlyMap<string, s
   const dests = [...extractLinks(body), ...pageLinks(body).filter((d) => d && !EXTERNAL.test(d)).map(linkPath)];
   return dests.some((d) => {
     if (!d) return false;
-    if (moves.has(resolveLink(from, d))) return true;
+    if (moves.has(bare(resolveLink(from, d)))) return true;
     const other = browserTarget(from, d);
-    return other !== null && moves.has(other);
+    return other !== null && moves.has(bare(other));
   });
 }

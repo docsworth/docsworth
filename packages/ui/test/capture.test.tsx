@@ -1,15 +1,20 @@
-import { render } from "preact";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { type ComponentProps, render } from "preact";
+import { act } from "preact/test-utils";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { PAGE_TEMPLATES } from "../../../src/core/templates.js";
-import { CaptureForm } from "../src/components/forms.js";
-import type { Capabilities } from "../src/types.js";
+import { CaptureForm, type DraftInput } from "../src/components/forms.js";
+import { RESTRICTED_PLACEHOLDER } from "../src/page-copy.js";
+import { MAC } from "../src/shortcuts.js";
+import type { Capabilities, DraftResult } from "../src/types.js";
 
 // Capture's templates: an empty body starts as the type's template (core's), and changing the
 // type swaps it, but never what the person has written.
 
 let root: HTMLElement;
+/** Takes the form off, its effects' cleanups run now: Preact puts them off a frame, and till then it still has the key. */
+const leave = () => void act(() => render(null, root));
 afterEach(() => {
-  render(null, root);
+  leave();
   root.remove();
 });
 function mount(node: preact.ComponentChildren) {
@@ -28,12 +33,187 @@ const pick = async (type: string) => {
   await new Promise((r) => setTimeout(r, 0));
 };
 
+describe("Capture's owner", () => {
+  it("is the first team once the teams arrive, and one picked as they do stays", async () => {
+    const form = (teams: string[]) => <CaptureForm caps={CAPS} teams={teams} onSubmit={vi.fn()} />;
+    const owner = () => root.querySelectorAll("select")[1]!;
+    mount(form([]));
+    await new Promise((r) => setTimeout(r, 50)); // Preact runs effects after a frame
+    render(form(["devex", "platform"]), root);
+    await vi.waitFor(() => expect(owner().value).toBe("devex"));
+    render(null, root);
+    render(form([]), root);
+    await new Promise((r) => setTimeout(r, 50));
+    render(form(["devex", "platform"]), root);
+    owner().value = "platform";
+    owner().dispatchEvent(new Event("change", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(owner().value).toBe("platform");
+  });
+});
+
 describe("Capture's preview", () => {
   it("shows the id the server tries first: the title's whole words, no random end", () => {
     mount(<CaptureForm caps={CAPS} teams={["platform"]} initial={{ type: "runbook", title: "Deploy a commit Railway skipped and check its status afterwards" }} onSubmit={vi.fn()} />);
     const preview = root.querySelector(".dw-preview")!.textContent!;
     expect(preview).toContain("id: rb-deploy-a-commit-railway-skipped  # -2, -3 if a page has it\n");
     expect(preview).not.toMatch(/hex/);
+  });
+});
+
+describe("Capture, Cmd-S", () => {
+  const PR: DraftResult = { id: "rb-drain", pr_number: 7, pr_url: "https://github.com/acme/knowledge/pull/7", branch: "docsworth/draft/rb-drain", path: "runbooks/drain.md" } as unknown as DraftResult;
+  const WRITTEN = { title: "Drain a partition", body: "Drain it.", reason: "It pages people." };
+  const line = () => root.querySelector<HTMLElement>("#dw-capture-why")!;
+  const button = () => root.querySelector<HTMLButtonElement>("button[type=submit]")!;
+  const field = (label: string) => [...root.querySelectorAll("label")].find((l) => l.textContent!.startsWith(label))!.querySelector("input")!;
+  const fill = (label: string, value: string) => {
+    field(label).value = value;
+    field(label).dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  /** Presses it; whether the page kept it from the browser. */
+  const press = () => !document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "s", ctrlKey: !MAC, metaKey: MAC, bubbles: true, cancelable: true }));
+  const form = (props: Partial<ComponentProps<typeof CaptureForm>> = {}) => {
+    const submit = vi.fn(async (_: DraftInput) => PR);
+    mount(<CaptureForm caps={CAPS} teams={["platform"]} initial={WRITTEN} onSubmit={submit} saveKey {...props} />);
+    return submit;
+  };
+  /** The key is listened for from an effect, after the first paint. */
+  const listening = () => vi.waitFor(() => expect(press()).toBe(true));
+
+  it("says what's missing by the button, and as an alert at a press, and sends nothing", async () => {
+    const submit = form({ initial: {}, teams: [] });
+    const all = "A title is needed. An owning team is needed. Say why it's needed.";
+    expect([line().textContent, line().getAttribute("role"), button().disabled]).toEqual([all, null, true]);
+    expect([button().getAttribute("aria-describedby"), button().getAttribute("aria-keyshortcuts")]).toEqual([line().id, MAC ? "Meta+S" : "Control+S"]);
+    await listening();
+    await vi.waitFor(() => expect([line().textContent, line().getAttribute("role")]).toEqual([all, "alert"]));
+    root.querySelector("textarea")!.value = "";
+    root.querySelector("textarea")!.dispatchEvent(new Event("input", { bubbles: true }));
+    await vi.waitFor(() => expect(line().textContent).toBe("A title is needed. An owning team is needed. The page has no text yet. Say why it's needed."));
+    fill("Title", `About ${RESTRICTED_PLACEHOLDER}`);
+    await vi.waitFor(() => expect(line().textContent).toContain(`Take ${RESTRICTED_PLACEHOLDER} out of the title.`));
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("goes to the reason once that's all that's missing", async () => {
+    form({ initial: { ...WRITTEN, title: "", reason: "" } });
+    await listening();
+    expect(document.activeElement).not.toBe(field("Why"));
+    fill("Title", "Drain a partition");
+    await vi.waitFor(() => expect(line().textContent).toBe("Say why it's needed."));
+    press();
+    expect(document.activeElement).toBe(field("Why"));
+  });
+
+  it("sends the page once, and not again until it's changed, by the key or the button", async () => {
+    let finish!: (r: DraftResult) => void;
+    const submit = vi.fn((_: DraftInput) => new Promise<DraftResult>((r) => (finish = r)));
+    form({ onSubmit: submit });
+    expect([line().textContent, button().disabled]).toEqual(["Ready to open the PR.", false]);
+    await listening(); // this press sends it
+    await vi.waitFor(() => expect(button().textContent).toBe("Opening the PR\u2026"));
+    expect([press(), line().textContent]).toEqual([true, ""]);
+    finish(PR);
+    await vi.waitFor(() => expect(line().textContent).toBe("Its PR is open. Change it to draft another page."));
+    expect([press(), button().disabled]).toEqual([true, true]);
+    await vi.waitFor(() => expect(line().getAttribute("role")).toBe("alert"));
+    expect(submit).toHaveBeenCalledOnce();
+    // The same page still, as it would be sent.
+    fill("Description", "x");
+    await vi.waitFor(() => expect(button().disabled).toBe(false));
+    fill("Description", "");
+    await vi.waitFor(() => expect(button().disabled).toBe(true));
+    fill("Title", "Drain another");
+    await vi.waitFor(() => expect(line().textContent).toBe("Ready to open the PR."));
+    press();
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    expect(submit.mock.calls.map(([d]) => d.title)).toEqual(["Drain a partition", "Drain another"]);
+  });
+
+  it("brings the form's end into view once a refusal or the page's PR is there, and typing after it moves nothing", async () => {
+    const into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    try {
+      let refuse!: (e: Error) => void;
+      const submit = vi.fn(async (_: DraftInput) => PR).mockImplementationOnce(() => new Promise<DraftResult>((_, no) => (refuse = no)));
+      form({ onSubmit: submit });
+      await listening();
+      await vi.waitFor(() => expect(line().textContent).toBe(""));
+      expect(into).not.toHaveBeenCalled(); // nothing to show yet
+      refuse(new Error("another team's folder"));
+      await vi.waitFor(() => expect(into.mock.contexts).toEqual([line()]), 2_000);
+      expect(root.textContent).toContain("another team's folder");
+      fill("Title", "");
+      await vi.waitFor(() => expect(line().textContent).toBe("A title is needed."));
+      await new Promise((r) => setTimeout(r, 100)); // past where an effect would have scrolled
+      expect(into).toHaveBeenCalledOnce();
+      fill("Title", "Drain a partition");
+      await vi.waitFor(() => expect(button().disabled).toBe(false));
+      press();
+      await vi.waitFor(() => expect(into.mock.contexts).toEqual([line(), line()]), 2_000);
+      expect(root.textContent).toContain("Its PR is open.");
+    } finally {
+      into.mockRestore();
+    }
+  });
+
+  it("stays where it is while a refused page is sent again, an earlier page's result still there", async () => {
+    const into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    onTestFinished(() => into.mockRestore());
+    const submit = vi.fn((_: DraftInput) => new Promise<DraftResult>(() => {}));
+    submit.mockResolvedValueOnce(PR).mockRejectedValueOnce(new Error("another team's folder"));
+    form({ onSubmit: submit });
+    await listening();
+    await vi.waitFor(() => expect(into).toHaveBeenCalledTimes(1), 2_000);
+    fill("Title", "Drain another");
+    await vi.waitFor(() => expect(line().textContent).toBe("Ready to open the PR."));
+    press();
+    await vi.waitFor(() => expect(into).toHaveBeenCalledTimes(2), 2_000);
+    press();
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(3));
+    await new Promise((r) => setTimeout(r, 100)); // past where an effect would have scrolled
+    expect([line().textContent, into.mock.calls.length]).toEqual(["", 2]);
+  });
+
+  it("has the browser check the fields first, as the button does, and leaves the page where that took it", async () => {
+    const into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    onTestFinished(() => into.mockRestore());
+    const submit = form({ initial: { ...WRITTEN, source_url: "not a link" } });
+    await listening();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(submit).not.toHaveBeenCalled();
+    fill("Title", "");
+    await vi.waitFor(() => expect(line().textContent).toBe("A title is needed."));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(into).not.toHaveBeenCalled();
+    fill("Title", "Drain a partition");
+    fill("Source", "https://example.com/");
+    await vi.waitFor(() => expect(field("Source").validity.valid).toBe(true));
+    press();
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+  });
+
+  it("is in local mode's words there, and says when drafting is off", async () => {
+    form({ caps: { ...CAPS, mode: "local" }, onSubmit: async () => ({ ...PR, applied: true }) as unknown as DraftResult });
+    expect(line().textContent).toBe("Ready to save.");
+    await listening();
+    await vi.waitFor(() => expect(line().textContent).toBe("It's saved. Change it to save another page."));
+    leave();
+    form({ caps: { ...CAPS, writes: false } as Capabilities });
+    expect(line().textContent).toMatch(/^Drafting is off here: .+\.$/);
+  });
+
+  it("is the browser's own where the form isn't the whole screen: the extension's panel", async () => {
+    const submit = form({ saveKey: undefined });
+    await new Promise((r) => setTimeout(r, 100)); // past where an effect would have listened
+    expect([press(), line(), button().title]).toEqual([false, null, ""]);
+    expect(submit).not.toHaveBeenCalled();
+    // Its button doesn't send a page twice either.
+    button().click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Drafted rb-drain"));
+    await vi.waitFor(() => expect(button().disabled).toBe(true));
+    fill("Title", "Drain another");
+    await vi.waitFor(() => expect(button().disabled).toBe(false));
   });
 });
 
@@ -188,5 +368,75 @@ describe("Capture's templates", () => {
     render(<CaptureForm caps={CAPS} teams={["platform"]} onSubmit={vi.fn()} drafts={drafts} session="s1" />, root);
     await vi.waitFor(() => expect(root.textContent).toContain("You were writing a page here at"));
     expect(JSON.parse(store.get("docsworth-draft:capture")!).input.title).toBe("Kept title");
+  });
+});
+
+describe("Capture opened from a page's copy", () => {
+  const COPY = { type: "runbook", title: "Copy of Deploy", owner_team: "platform", acl: "platform", dir: "runbooks", description: "Ship it.", body: "Step.\n" } as const;
+  const storage = () => {
+    const store = new Map<string, string>();
+    return { store, drafts: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) } };
+  };
+  const field = (label: string) => [...root.querySelectorAll("label")].find((l) => l.textContent?.startsWith(label))!.querySelector("input")!;
+  const type = (el: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+    el.value = value;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  const OWN = "docsworth-draft:copy:knowledge/a.md";
+  const open = (drafts: Pick<Storage, "getItem" | "setItem" | "removeItem">, onWritten?: (written: boolean) => void) =>
+    mount(<CaptureForm caps={CAPS} teams={["platform", "sre"]} initial={COPY} onSubmit={vi.fn()} drafts={drafts} draftName="copy:knowledge/a.md" session="s1" onWritten={onWritten} />);
+
+  it("is nobody's writing as it opens, and leaves the draft Capture itself keeps alone", async () => {
+    const { store, drafts } = storage();
+    const kept = JSON.stringify({ v: 1, saved: new Date().toISOString(), session: "s1", input: { type: "guide", title: "Half written", owner_team: "platform", body: "## Mine\n", reason: "" } });
+    store.set("docsworth-draft:capture", kept);
+    const written = vi.fn();
+    open(drafts, written);
+    await new Promise((r) => setTimeout(r, 600)); // past the draft's own delay
+    expect(root.textContent).not.toContain("You were writing a page here");
+    expect(Object.fromEntries(store)).toEqual({ "docsworth-draft:capture": kept });
+    expect(written.mock.calls).toEqual([[false]]);
+  });
+
+  // Each field a copy fills in: changed, it's kept as a draft of its own; changed back, it isn't.
+  const FIELDS: [string, () => HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement, string][] = [
+    ["title", () => field("Title"), "changed"],
+    ["description", () => field("Description"), "changed"],
+    ["directory", () => field("Directory"), "changed"],
+    ["audience", () => field("Audience"), "changed"],
+    ["text", body, "changed"],
+    ["text, emptied", body, ""],
+    ["type", () => root.querySelectorAll("select")[0]!, "guide"],
+    ["owner", () => root.querySelectorAll("select")[1]!, "sre"],
+  ];
+  it.each(FIELDS)("keeps a draft of its own while its %s is changed", async (_, get, to) => {
+    const { store, drafts } = storage();
+    open(drafts);
+    const el = get();
+    const from = el.value;
+    for (const value of [to, from]) {
+      el.value = value;
+      el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+      await vi.waitFor(() => expect([...store.keys()], JSON.stringify(value)).toEqual(value === to ? [OWN] : []), { timeout: 2000 });
+    }
+  });
+
+  it("can't be sent while it holds the placeholder for a link its reader can't see", async () => {
+    const onSubmit = vi.fn(async () => ({ id: "rb-x", path: "p", applied: true }) as never);
+    mount(<CaptureForm caps={CAPS} teams={["platform"]} initial={{ ...COPY, description: "See [restricted page].", body: "See [restricted page].\n" }} onSubmit={onSubmit} />);
+    type(field("Why"), "another region");
+    const submit = root.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    await vi.waitFor(() => expect(root.querySelector("[role=alert]")?.textContent).toContain("The description and the body can't hold [restricted page], which stands in for a link you can't see."));
+    root.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(submit.disabled).toBe(true);
+    type(field("Description"), "See the vault.");
+    await vi.waitFor(() => expect(root.querySelector("[role=alert]")?.textContent).toContain("The body can't hold"));
+    type(body(), "See the vault.\n");
+    await vi.waitFor(() => expect(submit.disabled).toBe(false));
+    expect(root.querySelector("[role=alert]")).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+    submit.click();
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
   });
 });

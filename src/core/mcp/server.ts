@@ -5,9 +5,10 @@ import { GitHubError } from "../github.js";
 import { NoAccess } from "../errors.js";
 import { IdentityError } from "../identity.js";
 import type { Identity } from "../acl.js";
+import { COMMENT_ACTIONS } from "../comments.js";
 import { toolRefusal } from "../policy.js";
 import { PAGE_TYPES, STATUSES } from "../schema.js";
-import { WRITE_TOOLS } from "../tool-registry.js";
+import { CHANGED_WITHIN, type ChangedWithin, MAX_TITLE_IDS, WRITE_TOOLS } from "../tool-registry.js";
 import { type KnowledgeService, ToolError } from "../service.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, polishPrompt, readDescription, searchDescription } from "./text.js";
@@ -106,7 +107,7 @@ export function createMcpServer(
         owner_team: z.string().optional().describe("Only pages owned by this team slug"),
         applies_to: z.string().optional().describe("Only pages that apply to this, e.g. `service:payments`"),
         include_stale: z.boolean().optional().describe("Also return non-citable pages inline, labeled with `gate`"),
-        limit: z.number().int().min(1).max(25).optional(),
+        limit: z.number().int().min(1).max(25).optional().describe("How many results at most; 8 by default"),
         snippets: z.enum(["markdown", "text"]).optional().describe("`text`: snippets as a reader sees the page, without markup. Default `markdown`"),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -136,10 +137,10 @@ export function createMcpServer(
     {
       title: "List pages",
       description:
-        "Browse the knowledge tree from the root map (index.md) down. Give `path`, a directory relative to the knowledge root, for its index page, its pages and its subdirectories; or `type` for every page of that type, wherever it is (given both, `type` is used). With no arguments, lists the root. Returns each page's id, title, owner and whether it's `citable`, not its text: `read` an id for that. To find pages by what they say, use `search`.",
+        "Browse the knowledge tree, one directory at a time, from the root map (index.md) down. Give `path` for a directory's index page, its own pages and its subdirectories, or `type` for every page of that type, wherever it is. With neither, lists the root. It isn't paged: every match you can see comes back at once, as its id, title, owner and whether it's `citable`, not its text: `read` an id for that. To find pages by what they say, use `search`; for those past their review date, `stale`.",
       inputSchema: {
         path: z.string().optional().describe("Directory under the knowledge root, e.g. `runbooks` or `services/payments`"),
-        type: z.enum(PAGE_TYPES).optional(),
+        type: z.enum(PAGE_TYPES).optional().describe("Every page of this type, from every directory; `path` is then ignored"),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -149,10 +150,10 @@ export function createMcpServer(
   registered.set("stale", server.registerTool(
     "stale",
     {
-      title: "Stale or unowned pages",
+      title: "Pages that need their owners",
       description:
-        "List the pages that need their owners: past their review SLA, never verified, or without a resolvable team owner, oldest due date first, each with its owning team and the reason. Use it to find what to re-verify, or which team to ask about a page; `owner_team` narrows it to one team. None of these can be cited, so `search` and `read` leave their text out; retired (deprecated) pages aren't listed. The owning team confirms a page with `verify`, or changes it with `propose_edit`.",
-      inputSchema: { owner_team: z.string().optional().describe("Only this team's pages") },
+        "List the pages that need their owners, to find what to re-verify or which team to ask about a page. First come the pages past their review SLA, never verified, or without a resolvable team owner, oldest due date first, each with its owning team and the reason: these can't be cited, so `search` and `read` leave their text out. Then come the pages whose text changed since they were verified (`reason: \"changed\"`), which can still be cited. Retired (deprecated) pages aren't listed. The owning team confirms a page with `verify`, or changes it with `propose_edit`. For pages on a subject, use `search` instead.",
+      inputSchema: { owner_team: z.string().optional().describe("Only this team's pages: its slug exactly as pages give it, e.g. `platform`, not `@acme/platform`. An empty list means it has none you can see, or that no page has that slug") },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     (args) => after(run(() => service.stale(args))),
@@ -163,16 +164,16 @@ export function createMcpServer(
     writeText("propose_edit", {
       title: "Propose an edit (opens a PR)",
       description:
-        "Propose a change to a page by opening a pull request against the knowledge repo for the owning team to review. Never writes to the default branch. Give one of: `edits` (exact old→new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`; every other byte of the frontmatter is kept. id, owner_team, acl and last_verified cannot be changed here, and a page that isn't canonical can't be made canonical: only `verify`, by a member of its owning team, does that. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it. To rename or move the page, give `move_to`; to add images or PDFs, `attachments`; to add the change to an open PR you opened for this page, its `pr_number`.",
+        "Propose a change to a page by opening a pull request against the knowledge repo for the owning team to review. Never writes to the default branch. For a page that doesn't exist yet, use `draft_page`. To change a page's text, give one of: `edits` (exact old→new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`. id, owner_team, acl and last_verified cannot be changed here, and a page that isn't canonical can't be made canonical: only `verify`, by a member of its owning team, does that. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it. To rename or move the page, give `move_to`; to add images or PDFs, `attachments`; to add the change to an open PR you opened for this page, its `pr_number`.",
       inputSchema: {
         id: idArg,
         edits: z
           .array(z.object({ old: z.string().min(1), new: z.string() }))
           .optional()
           .describe("Exact replacements, applied in order"),
-        body: z.string().optional().describe("Full replacement body: the page as `read` returns it in `content`, edited. The frontmatter is kept as it is"),
+        body: z.string().optional().describe("Full replacement body: the page as `read` returns it in `content` (in `draft_content`, for a page marked `pending`), edited. The frontmatter is kept as it is"),
         content: z.string().optional().describe("Full replacement file content, frontmatter included"),
-        append: z.string().optional().describe("Markdown added at the end of the page as it is on the default branch; the rest of the page is left as it is"),
+        append: z.string().optional().describe("Markdown added at the end of the page as it is now (on GitHub, on the default branch); the rest of the page is left as it is"),
         // Loose: a key outside the five reaches the service, which refuses it by name
         // (`acl` among them), rather than being dropped or refused with zod's own words.
         frontmatter: z
@@ -184,29 +185,29 @@ export function createMcpServer(
             description: z.string().nullable().optional().describe("One line; null removes it"),
           })
           .optional()
-          .describe("Fields to set in the page's frontmatter, as it is on the default branch. Only these five; the rest of the frontmatter is kept byte for byte"),
-        reason: z.string().min(1).describe("Why this change is needed; goes in the PR description"),
-        draft: z.boolean().optional().describe("Open as a draft PR"),
+          .describe("Fields to set in the page's frontmatter as it is now (on GitHub, on the default branch). Only these five; the rest of the frontmatter is kept byte for byte"),
+        reason: z.string().min(1).describe("Why this change is needed; goes in the PR description. A folder with no GitHub repository doesn't keep it"),
+        draft: z.boolean().optional().describe("Open as a draft PR. Changes nothing in a folder with no GitHub repository"),
         move_to: z
           .string()
           .optional()
-          .describe("A new path for the page under the knowledge root, e.g. `runbooks/database/failover.md`. One PR moves its file and its attachments and rewrites the links to them in pages you can see; the page keeps its id. Alone or with a change to the text"),
+          .describe("A new path for the page under the knowledge root, e.g. `runbooks/database/failover.md`. One change moves its file and its attachments and rewrites the links to them in pages you can see; the page keeps its id. Alone or with a change to the text"),
         attachments: z
           .array(z.object({ name: z.string(), data: z.string() }))
           .optional()
-          .describe("Images or PDFs committed in the page's `<stem>.assets/` directory in the same PR, each linked from the page as it will be: `name` (lowercase letters, digits, `-` and `_`, ending .png, .jpg, .jpeg, .gif, .webp or .pdf) and `data` (base64). At most 10, 5 MiB each and 10 MiB in all. No SVG; a JPEG or WebP carrying location metadata is refused"),
+          .describe("Images or PDFs saved in the page's `<stem>.assets/` directory in the same change, each linked from the page as it will be: `name` (lowercase letters, digits, `-` and `_`, ending .png, .jpg, .jpeg, .gif, .webp or .pdf) and `data` (base64). At most 10, 5 MiB each and 10 MiB in all. No SVG; a JPEG or WebP carrying location metadata is refused"),
         pr_number: z
           .number()
           .int()
           .min(1)
           .max(1e9)
           .optional()
-          .describe("Add this change as a new commit to an open PR you opened with propose_edit for this page (and nothing else), instead of opening another"),
+          .describe("On GitHub: add this change as a new commit to an open PR you opened with propose_edit for this page (and nothing else), instead of opening another"),
         polish: z
           .boolean()
           .optional()
           .describe(
-            "A polish: restructure and reword only. The server refuses it if the frontmatter, any code block, inline code, link, URL, number with its unit, or count of not/never/must/should/only changes",
+            "A polish: restructure and reword only. The server refuses it if the frontmatter, any code block, inline code, link, URL, number with its unit, or count of not/never/must/should/only changes, or, where it can match the words, if numbered steps, \"A, then B\" or a condition's action change order",
           ),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
@@ -220,10 +221,10 @@ export function createMcpServer(
     writeText("verify", {
       title: "Verify a page (owner only)",
       description:
-        "For members of the page's owning team: confirm the page is still true, as it stands. For a canonical page it records the verification at once, with no PR, on the `docsworth/verifications` branch (never the default branch): who, today's date and the default branch's commit. The page's review date is renewed from then on, and `recorded` links the record. For a draft it opens a PR that makes it canonical and sets last_verified to today, so agents can cite it once that PR is merged; it looks first for a verify PR open on the page, and where it finds one it opens no other and names that one; a deprecated page is refused. Either way it moves each of the page's `sources` (the files it describes in other repositories) to the commit its repository's default branch is at now, and says whether each file changed since. Nothing else on the page changes. Use it once someone on the team has checked the page against what it describes. If anything in it is wrong, use `propose_edit` instead (it can't set last_verified), and verify once that's merged. Anyone else is refused: `read` and `stale` name the team to ask.",
+        "For members of the page's owning team: confirm the page is still true, as you read it: `read` it in this session first (with include_stale where it isn't citable), since on GitHub only that text is verified. For a canonical page it records the verification at once, with no PR, on the `docsworth/verifications` branch (never the default branch): who, today's date and the default branch's commit. The page's review date is renewed from then on, and `recorded` links the record. For a draft it opens a PR that makes it canonical and sets last_verified to today, so agents can cite it once that PR is merged; it looks first for a verify PR open on the page, and where it finds one it opens no other and names that one; a deprecated page is refused. Both are refused, with nothing written, where the default branch's page isn't the text `read` last gave you: do what the refusal says, read the page again, and have the change checked before you verify it. Either way it moves each of the page's `sources` (the files it describes in other repositories) to the commit its repository's default branch is at now, and says whether each file changed since. Nothing else on the page changes. Use it once someone on the team has checked the page against what it describes. If anything in it is wrong, use `propose_edit` instead (it can't set last_verified), and verify once that's merged. Anyone else is refused: `read` and `stale` name the team to ask.",
       inputSchema: {
         id: idArg,
-        version: z.string().regex(/^[0-9a-f]{40}$/).optional().describe("The page's version as you read it (`ui_page`'s `version`). Local mode needs it, and refuses another. On GitHub a draft's verify refuses a file that isn't it, the server's checkout when it isn't given"),
+        version: z.string().regex(/^[0-9a-f]{40}$/).optional().describe("An agent leaves this out: verify covers the text this session last read, and over stdio one you send isn't taken. The web app sends the page's version as it read it (`ui_page`'s `version`): there local mode needs it, and refuses another; on GitHub verify refuses where the default branch's file isn't it"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       ...writeMeta,
@@ -236,7 +237,7 @@ export function createMcpServer(
     writeText("draft_page", {
       title: "Draft a new page (opens a PR)",
       description:
-        "Create a new knowledge page as a draft pull request for its owning team to review. Never writes to the default branch. The page is `status: draft`, so it can't be cited until, once merged, a member of its owning team verifies it and that verify PR is merged, which makes it canonical. With `verified: true`, from a member of the owning team who has read the whole body as sent and said it's true, the page is opened `status: canonical` instead, in a PR titled `New page:` that says so: merging it makes the page citable at once. To put several pages for one team and audience in one PR, give each after the first the `pr_number` the first returned: the page is added to that PR, which must be your own open draft PR of pages with the same `owner_team`, `acl` and `verified` (at most 20 files in a PR). The server picks its id and file name from the title: its whole words, up to 40 characters, numbered `-2`, `-3` when a page or an open draft has the name, so lead the title with the words that name the page. CODEOWNERS must assign `owner_team` where it lands: the type's directory (runbooks/, services/, guides/, policies/) or `dir`, or, where CODEOWNERS routes that directory by file name (`runbooks/payments-*`), a name starting `<owner_team>-`, which the server tries when the plain name is another team's.",
+        "Create a new knowledge page as a draft pull request for its owning team to review. Never writes to the default branch. `search` for the subject first: to change or add to a page that exists, use `propose_edit`. Returns the page's `id` and `path`, and the PR's `pr_url` and `pr_number`. The page is `status: draft`, so it can't be cited until, once merged, a member of its owning team verifies it and that verify PR is merged, which makes it canonical. With `verified: true`, from a member of the owning team who has read the whole body as sent and said it's true, the page is opened `status: canonical` instead, in a PR titled `New page:` that says so: merging it makes the page citable at once. To put several pages for one team and audience in one PR, give each after the first the `pr_number` the first returned: the page is added to that PR, which must be your own open draft PR of pages with the same `owner_team`, `acl` and `verified` (at most 20 files in a PR). The server picks its id and file name from the title: its whole words, up to 40 characters, numbered `-2`, `-3` when a page or an open draft has the name, so lead the title with the words that name the page. It lands in the type's directory (runbooks/, services/, guides/, policies/) or `dir`, where CODEOWNERS must assign `owner_team`. Where CODEOWNERS routes that directory by file name (`runbooks/payments-*`) and gives the plain name to another team, the server tries one starting `<owner_team>-`.",
       inputSchema: {
         type: z.enum(["runbook", "service", "guide", "policy"]).describe("The page type; ADRs are written by hand"),
         title: z.string().min(1).describe("One line"),
@@ -246,13 +247,13 @@ export function createMcpServer(
         description: z.string().optional().describe("One line, used in search"),
         body: z.string().min(1).describe("The page's markdown, after the frontmatter"),
         source_url: z.string().optional().describe("Where the content came from (an http or https URL)"),
-        reason: z.string().min(1).describe("Why this page is needed; goes in the PR description"),
-        draft: z.boolean().optional().describe("Open as a draft PR (the default). Not with `pr_number`"),
+        reason: z.string().min(1).describe("Why this page is needed; goes in the PR description. A folder with no GitHub repository doesn't keep it"),
+        draft: z.boolean().optional().describe("Open as a draft PR (the default). Not with `pr_number`. Changes nothing in a folder with no GitHub repository"),
         verified: z
           .boolean()
           .optional()
           .describe("Only when the user is on `owner_team`, has read the whole body as you send it, and said it's true: the page opens canonical, so merging its PR makes it citable. Refused for anyone else, and in a folder with no GitHub repository"),
-        pr_number: z.number().int().min(1).max(1e9).optional().describe("Add the page to this open draft PR of yours (the `pr_number` an earlier `draft_page` returned), whose pages have the same `owner_team`, `acl` and `verified`"),
+        pr_number: z.number().int().min(1).max(1e9).optional().describe("On GitHub: add the page to this open draft PR of yours (the `pr_number` an earlier `draft_page` returned), whose pages have the same `owner_team`, `acl` and `verified`"),
       },
       annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
       ...writeMeta,
@@ -265,7 +266,7 @@ export function createMcpServer(
     {
       title: "Check a Docsworth pull request",
       description:
-        "Check a pull request that `propose_edit`, `verify` or `draft_page` opened: whether it's open, merged or closed, its reviews, and the page it touches. Use it to follow up on a proposal before acting on it: before `verify` after an edit, or before proposing the same change again. A PR without a Docsworth PR's shape (its branch, base and files), or one touching a page you can't see, is reported as not found, the same as a number with no PR. The shape isn't proof of who opened it: check the number your own write returned. An open verify PR is `outdated` when merging it now would make citable text its verifier didn't read (the page changed on the default branch since it opened, or the PR did): it should be closed, and the page verified again.",
+        "Check a pull request that `propose_edit`, `verify` or `draft_page` opened, for a knowledge base on GitHub: whether it's open, merged or closed, its reviews, and the page it touches. Use it to follow up on a proposal before acting on it: before `verify` after an edit, or before proposing the same change again. A PR without a Docsworth PR's shape (its branch, base and files), or one touching a page you can't see, is reported as not found, the same as a number with no PR. The shape isn't proof of who opened it: check the number your own write returned. An open verify PR is `outdated` when merging it now would make citable text its verifier didn't read (the page changed on the default branch since it opened, or the PR did): it should be closed, and the page verified again.",
       inputSchema: { pr_number: z.number().int().min(1).max(1e9).describe("The `pr_number` that `propose_edit`, `verify` or `draft_page` returned") },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -284,11 +285,13 @@ export function createMcpServer(
       "ui_overview",
       {
         title: "Overview",
-        description: "For the Docsworth web app: counts of the caller's visible pages, by team, with what is due soon, what is stale, what changed recently, and the drafts the caller's teams own.",
+        description: "For the Docsworth web app: counts of the caller's visible pages, by team, with what is due soon, what is stale, what changed recently, the drafts the caller's teams own, and the pages with open comments.",
         inputSchema: {
           list_limit: z.number().int().min(1).max(1000).optional().describe("At most this many of each list: the most pressing first"),
           recent_all: z.boolean().optional().describe("Recently changed pages of every audience, not only internal ones"),
+          changed_all: z.boolean().optional().describe("In `stale`, the pages that changed since they were verified of every audience, not only internal ones"),
           drafts_all: z.boolean().optional().describe("The drafts the caller's teams own of every audience, not only internal ones"),
+          comments_all: z.boolean().optional().describe("Open comments of every audience, not only everyone's on internal pages"),
         },
         annotations: view,
       },
@@ -330,6 +333,7 @@ export function createMcpServer(
         inputSchema: {
           type: z.enum(PAGE_TYPES).optional(),
           owner_team: z.string().optional(),
+          applies_to: z.string().optional().describe("Only pages that carry this label (`applies_to`), exactly"),
           status: z.enum(["canonical", "draft", "deprecated", "overdue", "due_soon"]).optional(),
           path: z.string().optional().describe("Only pages in this folder under the knowledge root, and below it"),
           sort: z.enum(["title", "changed", "due"]).optional(),
@@ -338,6 +342,65 @@ export function createMcpServer(
         annotations: view,
       },
       (args) => after(run(() => service.uiPages(args))),
+    ));
+    const listArgs = {
+      all: z.boolean().optional().describe("Those of every audience the caller is in, not only everyone's"),
+      limit: z.number().int().min(1).max(1000).optional(),
+    };
+    registered.set("ui_folder", server.registerTool(
+      "ui_folder",
+      {
+        title: "A folder's page",
+        description: "For the Docsworth web app: a folder's index page, its subfolders by name, and its other visible pages with their descriptions. Without `all`, those of internal pages and the index page's audience, with how many that leaves out.",
+        inputSchema: { path: z.string().optional().describe("A folder under the knowledge root; the root when left out"), ...listArgs },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiFolder(args))),
+    ));
+    registered.set("ui_tasks", server.registerTool(
+      "ui_tasks",
+      {
+        title: "Open tasks",
+        description: "For the Docsworth web app: the visible pages with an unticked task, the last changed first, each with its first few tasks and how many it has. Without `all`, internal pages that name no team's page only, with how many pages that leaves out. `unread` counts the pages not looked through yet: ask again to go on.",
+        inputSchema: listArgs,
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiTasks(args))),
+    ));
+    registered.set("ui_my_changes", server.registerTool(
+      "ui_my_changes",
+      {
+        title: "Your open changes",
+        description: "For the Docsworth web app: the open Docsworth pull requests the caller opened, by page, kind, number, link and date; in a folder, the drafts waiting on other teams. Without `all`, those about internal pages only, with how many that leaves out.",
+        inputSchema: listArgs,
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiMyChanges(args))),
+    ));
+    registered.set("ui_filters", server.registerTool(
+      "ui_filters",
+      {
+        title: "Filters",
+        description: "For the Docsworth web app's filters and popular labels: the labels (`applies_to`) the visible pages carry, each with how many pages, the folders they're in, and why there are no change dates, if there are none. Without `all`, of internal pages only, with how many labels and folders that leaves out.",
+        inputSchema: { all: z.boolean().optional().describe("Those of every visible page, a team's too") },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiFilters(args))),
+    ));
+    registered.set("ui_titles", server.registerTool(
+      "ui_titles",
+      {
+        title: "Titles",
+        description: "For the Docsworth web app's recent, starred and watched pages, and its tree's filter: the visible pages among `ids` (every visible page without it), by title and path, and how many `with_acl` left out.",
+        inputSchema: {
+          ids: z.array(z.string().min(1).max(200)).max(MAX_TITLE_IDS).optional().describe("Page ids the browser kept; one that isn't a page the caller can see is left out, unsaid"),
+          with_acl: z.string().optional().describe("Only internal pages and this audience's"),
+          current: idArg.optional().describe("The page being read: kept whatever `with_acl` says"),
+          changes: z.boolean().optional().describe("Add each page's version, and the date git last changed it"),
+        },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiTitles(args))),
     ));
     registered.set("ui_backlinks", server.registerTool(
       "ui_backlinks",
@@ -349,19 +412,131 @@ export function createMcpServer(
       },
       (args) => after(run(() => service.uiBacklinks(args))),
     ));
+    registered.set("ui_links_out", server.registerTool(
+      "ui_links_out",
+      {
+        title: "Links to",
+        description: "For the Docsworth web app: the visible pages, attachments and sites a page's text links to. Without `all`, only internal pages and those of the page's own audience.",
+        inputSchema: { id: idArg, all: z.boolean().optional() },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiLinksOut(args))),
+    ));
+    registered.set("ui_related", server.registerTool(
+      "ui_related",
+      {
+        title: "Related pages",
+        description: "For the Docsworth web app: the visible pages that share an `applies_to` label with a page, or link to, or are linked from, the same pages. Without `all`, only internal ones and those of the page's own audience.",
+        inputSchema: { id: idArg, all: z.boolean().optional() },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiRelated(args))),
+    ));
     registered.set("ui_history", server.registerTool(
       "ui_history",
       {
         title: "Page history",
-        description: "For the Docsworth web app: the commits that changed a page's file (date, author and sha, no subject), or with `commit` that change's two sides, as the caller may see them.",
+        description: "For the Docsworth web app: the commits that changed a page's file (date, author and sha, no subject), or, as the caller may see them, with `commit` that change's two sides, with `from` and `commit` the page as each left it, and with `at` the page as that commit left it.",
         inputSchema: {
           id: idArg,
           commit: z.string().optional().describe("A full commit sha from the page's list"),
+          from: z.string().optional().describe("With `commit`: another sha from the list, to compare with"),
+          at: z.string().optional().describe("Alone: a sha from the list, for the page as it left it"),
           limit: z.number().int().min(1).max(100).optional(),
         },
         annotations: view,
       },
       (args) => after(run(() => service.uiHistory(args))),
+    ));
+    registered.set("ui_restore", server.registerTool(
+      "ui_restore",
+      {
+        title: "Restore an old version",
+        description:
+          "For the Docsworth web app: propose putting a page's text, title and description back to what a commit in its history left, through propose_edit: a pull request, or, in local mode, a draft. Never a verification. Refused where the page changed since `version`, or where the caller isn't shown the whole of that version.",
+        inputSchema: {
+          id: idArg,
+          at: z.string().describe("The version's commit: a sha from the page's list (`ui_history`)"),
+          reason: z.string().min(1).describe("Why it should come back"),
+          version: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/).describe("The page's version as you were shown it (`ui_history`'s `now`)"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+        ...writeMeta,
+      },
+      (args) => after(run(() => service.uiRestore(args))),
+    ));
+    registered.set("ui_move_folder", server.registerTool(
+      "ui_move_folder",
+      {
+        title: "Move a folder",
+        description:
+          "For the Docsworth web app: move every page under `from` that the caller can see to `to`, with its attachments, and rewrite the links to them, as one pull request, or, in local mode, in the folder. Without `seen`, or where it no longer matches, nothing is written: the answer says what would move and what stops it. Without `all`, that names internal pages only and counts the rest.",
+        inputSchema: {
+          from: z.string().describe("A folder under the knowledge root"),
+          to: z.string().describe("Its new path under the knowledge root"),
+          reason: z.string().optional().describe("Why it moves; needed to move it"),
+          all: z.boolean().optional().describe("Name the pages of every audience the caller is in, not only everyone's"),
+          seen: z.string().regex(/^[0-9a-f]{64}$/).optional().describe("The preview's `seen`: move exactly what it showed"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+        ...writeMeta,
+      },
+      (args) => after(run(() => service.uiMoveFolder(args))),
+    ));
+    registered.set("ui_comments", server.registerTool(
+      "ui_comments",
+      {
+        title: "Comments",
+        description:
+          "For the Docsworth web app: what people wrote under a page, as the caller may see it, from the server's clone (or the folder), with a fetch started in the background. Without `all`, only comments that add nothing to the page's own audience; the rest are counted in `others`. Never an agent's: comments aren't reviewed and aren't knowledge.",
+        inputSchema: { id: idArg, all: z.boolean().optional() },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiComments(args))),
+    ));
+    registered.set("ui_for_you", server.registerTool(
+      "ui_for_you",
+      {
+        title: "For you",
+        description:
+          "For the Docsworth web app: the comments that are for the caller, by page, as they may see them: those that name them, answers in threads they're in, and open threads on their teams' pages. Which page, who and when, never a text. Without `all`, only what adds nothing to an internal page's audience; the rest are opaque marks in `others`. Never an agent's: comments aren't reviewed and aren't knowledge.",
+        inputSchema: { all: z.boolean().optional() },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiForYou(args))),
+    ));
+    registered.set("ui_comment", server.registerTool(
+      "ui_comment",
+      {
+        title: "Comment",
+        description:
+          "For the Docsworth web app: a person's comment on a page added, edited, deleted, resolved or reopened, on a branch of its own with no pull request, or in the folder in local mode. A change to a thread is refused once the thread has changed since `seen`.",
+        inputSchema: {
+          id: idArg,
+          action: z.enum(COMMENT_ACTIONS),
+          text: z.string().optional().describe("`add` and `edit`: the comment, in markdown"),
+          reply_to: z.string().optional().describe("`add`: the thread's first comment"),
+          on: z
+            .strictObject({ version: z.string(), exact: z.string(), before: z.string(), after: z.string() })
+            .optional()
+            .describe("`add`, for a new thread: the words of the page it's on and what's either side of them, as the page shows them, and the page's `version` as `ui_page` gave it"),
+          comment: z.string().optional().describe("All but `add`: the comment to change"),
+          seen: z.string().optional().describe("All but `add`: the thread's `seen`, as `ui_comments` gave it"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+        ...writeMeta,
+      },
+      (args) => after(run(() => service.uiComment(args))),
+    ));
+    registered.set("ui_byline", server.registerTool(
+      "ui_byline",
+      {
+        title: "Byline",
+        description: "For the Docsworth web app: when a page last changed and by whom, when it was created, and who has changed it, as far as its history says.",
+        inputSchema: { id: idArg },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiByline(args))),
     ));
     registered.set("ui_gone", server.registerTool(
       "ui_gone",
@@ -393,6 +568,9 @@ export function createMcpServer(
           query: z.string().min(1).describe("What the person typed"),
           type: z.enum(PAGE_TYPES).optional().describe("Only pages of this type"),
           owner_team: z.string().optional().describe("Only pages owned by this team slug"),
+          applies_to: z.string().optional().describe("Only pages that carry this label (`applies_to`), exactly"),
+          folder: z.string().optional().describe("Only pages in this folder under the knowledge root, and below it"),
+          changed_within: z.enum(Object.keys(CHANGED_WITHIN) as [ChangedWithin, ...ChangedWithin[]]).optional().describe("Only pages git last changed this recently; refused where there are no change dates"),
           include_stale: z.boolean().optional().describe("Also drafts and pages past review, labelled with `gate`"),
           limit: z.number().int().min(1).max(100).optional().describe("At most this many results (default 25)"),
           offset: z.number().int().min(0).max(1_000_000).optional().describe("Skip this many results: `next_offset` from the last page"),
@@ -420,6 +598,31 @@ export function createMcpServer(
         annotations: view,
       },
       (args) => after(run(() => service.uiLinkTargets(args))),
+    ));
+    registered.set("ui_templates", server.registerTool(
+      "ui_templates",
+      {
+        title: "Page templates",
+        description: "For the Docsworth web app's Capture form: the repository's own page templates (.knowledge/templates/).",
+        inputSchema: {},
+        annotations: view,
+      },
+      () => after(run(() => service.uiTemplates())),
+    ));
+    registered.set("ui_copy_links", server.registerTool(
+      "ui_copy_links",
+      {
+        title: "A copy's links",
+        description: "For the Docsworth web app: a new page's text, copied from a page or a template, its links written for where a page of `type` in `dir` would be.",
+        inputSchema: {
+          path: z.string().min(1).max(1000).describe("The path the text's links are written from, from the repository's root: the copied page's as it was read, or the template's"),
+          type: z.enum(["runbook", "service", "guide", "policy"]),
+          dir: z.string().optional().describe("Directory under the knowledge root; the type's own without it"),
+          body: z.string().describe("The markdown, its links as they'd be written at `path`"),
+        },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiCopyLinks(args))),
     ));
     registered.set("ui_page_prs", server.registerTool(
       "ui_page_prs",

@@ -241,6 +241,7 @@ export class IdentityProvider {
       const identity: Identity = {
         mode: "github",
         login: user.login,
+        ...(Number.isInteger(user.id) ? { accountId: user.id } : {}),
         teams: new Set(teams),
         repoAccess: true,
         canWrite: Boolean(info.permissions?.push),

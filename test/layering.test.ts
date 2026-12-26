@@ -37,9 +37,9 @@ describe("layering", () => {
     const declared = [...src.matchAll(/^export\s+(const|function|class|interface|type)\s+(\w+)/gm)].map((m) => (m[1] === "interface" || m[1] === "type" ? `type ${m[2]}` : m[2]!));
     expect([...reexported, ...declared].sort()).toEqual(
       [
-        "ACL_INTERNAL", "CONFIG_PATH", "ConfigError", "GitHubError", "HOST_API", "INSTRUCTIONS", "KnowledgeService", "LOCAL_IDENTITY", "MIRROR_SOURCES",
+        "ACL_INTERNAL", "CONFIG_PATH", "ConfigError", "GITHUB_LOGIN", "GitHubError", "HOST_API", "INSTRUCTIONS", "KnowledgeService", "LOCAL_IDENTITY", "MIRROR_SOURCES",
         "SearchIndex", "ToolError", "UserError", "canSee", "canonicalDir", "computeCoverage", "formatDate", "insecureUrl", "isPage", "isUserError",
-        "listStale", "loadMirror", "lstatExists", "matchRule", "mirrorRecordPath", "openPagePr", "ownedFiles", "ownedSpaceFiles", "pageStatus",
+        "listChanged", "listStale", "loadMirror", "lstatExists", "matchRule", "mirrorRecordPath", "openPagePr", "ownedFiles", "ownedSpaceFiles", "pageStatus",
         "parsePage", "readDescription", "readOwned", "resolveLink", "resolveTeamOwner", "searchDescription", "sha256", "snippet", "splitFrontmatter",
         "tokenize", "urlForError", "utcToday", "visiblePages", "writeAll",
         "actorOf", "resolveAuditDir", "parseDuration", "subtractDuration", "IdentityProvider", "resolveToken",

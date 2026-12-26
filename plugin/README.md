@@ -25,12 +25,18 @@ each session, and five skills.
   - that a team knowledge base is connected;
   - how many canonical pages it has, of which types, and which teams own them;
   - to search it first for what the working tree doesn't hold: other teams' services,
-    procedures that span repositories, and ops runbooks.
+    procedures that span repositories, and ops runbooks;
+  - the ids of the pages your repository picked for every session, to `read` when their subject
+    comes up.
 
   The MCP server's own instructions arrive a few seconds into a session, behind a tool
   search, often after Claude has already answered from the files it has.
-  - **It names no page.** It counts only the pages any reader of the repository may see.
-    Pages limited to a team (`acl`) never reach a count, a type or a team name.
+  - **It names only the pages your repository picks,** by id: those `session_pages` in
+    `.knowledge/config.yaml` lists, and of them only the ones any reader may see and can cite
+    now. It holds no title or other text a page's author wrote, and names no page the config
+    doesn't list.
+  - It counts only the pages any reader of the repository may see. Pages limited to a team
+    (`acl`) never reach a count, a type, a team name or an id.
   - **It's offline:** it reads the clone on disk.
   - **It says nothing** without a knowledge repository, or before the CLI it runs is on this
     machine.

@@ -1,6 +1,7 @@
 import type { AuditEvent } from "./audit-log.js";
 import { POLICY_TOOLS } from "./config.js";
 import { ATTACHMENT_NAME, MAX_ATTACHMENTS } from "./attachments.js";
+import { COMMENT_ACTIONS, isCommentId } from "./comments.js";
 import { SEGMENT } from "./move.js";
 import { EDITABLE_FIELDS, PAGE_TYPES } from "./schema.js";
 
@@ -13,7 +14,7 @@ import { EDITABLE_FIELDS, PAGE_TYPES } from "./schema.js";
 export type PolicyName = (typeof POLICY_TOOLS)[number];
 
 type Structured = Record<string, any>;
-type Returned = Pick<AuditEvent, "returned" | "excluded" | "pr_url" | "applied_path" | "record_commit">;
+type Returned = Pick<AuditEvent, "returned" | "excluded" | "pr_url" | "applied_path" | "record_commit" | "comment" | "comment_commit" | "needs_person">;
 
 export interface ToolSpec {
   readonly name: string;
@@ -27,9 +28,18 @@ export interface ToolSpec {
   readonly policy: PolicyName;
   /** Arguments the audit log may record, each checked against FIELD_CHECKS. */
   readonly auditFields: readonly string[];
+  /** An argument checked as another field is, where its name means something else here. */
+  readonly auditAs?: Readonly<Record<string, string>>;
   /** Page ids and PR links in a successful response (the service already filtered it by ACL). */
   returned(sc: Structured): Returned;
 }
+
+/** How many ids one `ui_titles` takes: the most the web app keeps of one kind (packages/ui/src/personal.ts). */
+export const MAX_TITLE_IDS = 100;
+
+/** How far back each of `ui_search`'s `changed_within` reaches, as a review period is written (duration.ts). */
+export const CHANGED_WITHIN = { week: "7d", month: "1m", quarter: "3m", year: "1y" } as const;
+export type ChangedWithin = keyof typeof CHANGED_WITHIN;
 
 const SLUGISH = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -59,11 +69,26 @@ export const FIELD_CHECKS: Readonly<Record<string, (v: unknown) => boolean>> = {
   // The web app's views.
   around: (v) => FIELD_CHECKS.id!(v),
   current: (v) => FIELD_CHECKS.id!(v),
+  // Recorded as how many (auditValue).
+  ids: (v) => Array.isArray(v) && v.length <= MAX_TITLE_IDS && v.every((id) => FIELD_CHECKS.id!(id)),
+  changes: (v) => typeof v === "boolean",
   with_acl: (v) => typeof v === "string" && SLUGISH.test(v),
+  // Not `path`, which is recorded as given wherever the call succeeds: a search in a folder that isn't
+  // there does. Recorded only if a page is in it (audit-transport.ts, CLOSED).
+  folder: (v) => FIELD_CHECKS.path!(v),
+  changed_within: (v) => typeof v === "string" && Object.hasOwn(CHANGED_WITHIN, v),
   all: (v) => typeof v === "boolean",
   recent_all: (v) => typeof v === "boolean",
   drafts_all: (v) => typeof v === "boolean",
+  changed_all: (v) => typeof v === "boolean",
+  comments_all: (v) => typeof v === "boolean",
+  // ui_comment's. Its text is never recorded, nor what the caller saw of the thread.
+  action: (v) => (COMMENT_ACTIONS as readonly unknown[]).includes(v),
+  comment: (v) => typeof v === "string" && isCommentId(v),
+  reply_to: (v) => typeof v === "string" && isCommentId(v),
   commit: (v) => typeof v === "string" && /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(v),
+  from: (v) => FIELD_CHECKS.commit!(v),
+  at: (v) => FIELD_CHECKS.commit!(v),
   status: (v) => typeof v === "string" && ["canonical", "draft", "deprecated", "overdue", "due_soon"].includes(v),
   sort: (v) => typeof v === "string" && ["title", "changed", "due"].includes(v),
   // propose_edit's: an object of the five fields, recorded as their names (auditValue).
@@ -72,6 +97,8 @@ export const FIELD_CHECKS: Readonly<Record<string, (v: unknown) => boolean>> = {
   // propose_edit's: a path under the knowledge root, by checkDestination's own segment rule (no
   // segment starting with a dot, so no `..`; `notes..v2.md` is one).
   move_to: (v) => typeof v === "string" && v.length <= 200 && v.split("/").every((seg) => SEGMENT.test(seg)),
+  // ui_move_folder's, by the same rule. Its `from` is recorded as `folder` is.
+  to: (v) => FIELD_CHECKS.move_to!(v),
   // propose_edit's: recorded as the files' names (auditValue), never their bytes.
   attachments: (v) =>
     Array.isArray(v) && v.length >= 1 && v.length <= MAX_ATTACHMENTS && v.every((a) => Boolean(a) && typeof a === "object" && typeof a.name === "string" && ATTACHMENT_NAME.test(a.name)),
@@ -81,17 +108,19 @@ export const FIELD_CHECKS: Readonly<Record<string, (v: unknown) => boolean>> = {
 
 /**
  * What the audit log records of an argument that passed its check: a value as it is, but an
- * object by its keys alone. `frontmatter`'s values are page text a caller typed.
+ * object by its keys alone (`frontmatter`'s values are page text a caller typed), and a list of
+ * page ids by how many: those the caller was shown are the event's `returned`.
  */
 export function auditValue(v: unknown): string | number | boolean {
+  if (Array.isArray(v) && v.every((x) => typeof x === "string")) return v.length;
   // Attachments: the files' names (their check has passed), not their bytes.
   if (Array.isArray(v)) return v.map((a: { name: string }) => a.name).join(",");
   return v && typeof v === "object" ? Object.keys(v).sort().join(",") : (v as string | number | boolean);
 }
 
-/** The pages a change's two sides name in their `supersedes` (ui_history's, and ui_page's waiting change). */
+/** The pages a change's two sides, or one version, name in their `supersedes` (ui_history's, and ui_page's waiting change). */
 const sidesNamed = (change: Structured | undefined): string[] => [
-  ...new Set([change?.before, change?.after].flatMap((side: Structured | undefined) => (Array.isArray(side?.fields?.supersedes) ? side.fields.supersedes.map(String) : []))),
+  ...new Set([change?.before, change?.after, change?.version].flatMap((side: Structured | undefined) => (Array.isArray(side?.fields?.supersedes) ? side.fields.supersedes.map(String) : []))),
 ];
 const ids = (xs: unknown) => (Array.isArray(xs) ? xs.map((x: Structured) => String(x?.id)) : []);
 /** Where a write landed: the PR it opened, or, in local mode, the file it changed in the folder. */
@@ -140,7 +169,7 @@ export const TOOLS: readonly ToolSpec[] = [
     auditFields: ["id", "draft", "polish", "frontmatter", "move_to", "pr_number", "attachments"],
     returned: (sc) => ({ ...landed(sc), ...(Array.isArray(sc.links_updated) && sc.links_updated.length ? { returned: sc.links_updated.map(String) } : {}) }),
   },
-  { name: "verify", surface: "all", write: true, policy: "verify", auditFields: ["id"], returned: (sc) => ({ ...landed(sc), ...recordCommit(sc) }) },
+  { name: "verify", surface: "all", write: true, policy: "verify", auditFields: ["id"], returned: (sc) => (sc.needs_person === true ? { needs_person: true } : { ...landed(sc), ...recordCommit(sc) }) },
   // The new page's id is the server's (random), so the intent can't name it: it is
   // recorded from the successful response only.
   {
@@ -165,12 +194,23 @@ export const TOOLS: readonly ToolSpec[] = [
   // The web app's views, on `docsworth serve` sessions only. They show page lists, so they
   // answer to `list`: a policy that refuses `list` refuses them too.
   { name: "ui_capabilities", surface: "http", write: false, policy: "list", auditFields: [], returned: () => ({}) },
-  { name: "ui_overview", surface: "http", write: false, policy: "list", auditFields: ["list_limit", "recent_all", "drafts_all"], returned: (sc) => ({ returned: [...ids(sc.due_soon), ...ids(sc.stale), ...ids(sc.recent), ...ids(sc.drafts)] }) },
+  { name: "ui_overview", surface: "http", write: false, policy: "list", auditFields: ["list_limit", "recent_all", "drafts_all", "comments_all", "changed_all"], returned: (sc) => ({ returned: [...ids(sc.due_soon), ...ids(sc.stale), ...ids(sc.recent), ...ids(sc.drafts), ...ids(sc.open_comments)] }) },
   { name: "ui_graph", surface: "http", write: false, policy: "list", auditFields: ["owner_team", "max_nodes", "around"], returned: (sc) => ({ returned: ids(sc.nodes) }) },
   // The sidebar's folders, the index of pages, and a page's backlinks: page lists.
   { name: "ui_tree", surface: "http", write: false, policy: "list", auditFields: ["path", "with_acl", "current"], returned: (sc) => ({ returned: [...(sc.index ? [String(sc.index.id)] : []), ...ids(sc.pages)] }) },
-  { name: "ui_pages", surface: "http", write: false, policy: "list", auditFields: ["type", "owner_team", "status", "path", "sort", "limit"], returned: (sc) => ({ returned: ids(sc.pages) }) },
+  { name: "ui_pages", surface: "http", write: false, policy: "list", auditFields: ["type", "owner_team", "applies_to", "status", "path", "sort", "limit"], returned: (sc) => ({ returned: ids(sc.pages) }) },
+  // A folder's page: a page list, its descriptions left out for anyone the policy refuses `read`.
+  { name: "ui_folder", surface: "http", write: false, policy: "list", auditFields: ["path", "all", "limit"], returned: (sc) => ({ returned: [...(sc.index ? [String(sc.index.id)] : []), ...ids(sc.pages)] }) },
+  // Open tasks, by page: their text is the pages', so they answer to `read`.
+  { name: "ui_tasks", surface: "http", write: false, policy: "read", auditFields: ["all", "limit"], returned: (sc) => ({ returned: ids(sc.pages) }) },
+  // What the index's and search's filters offer: labels and folders, which name no page.
+  { name: "ui_filters", surface: "http", write: false, policy: "list", auditFields: ["all"], returned: () => ({}) },
+  // The pages this browser kept (recent, starred, watched), and the tree's filter: titles by id.
+  { name: "ui_titles", surface: "http", write: false, policy: "list", auditFields: ["ids", "with_acl", "current", "changes"], returned: (sc) => ({ returned: ids(sc.pages) }) },
   { name: "ui_backlinks", surface: "http", write: false, policy: "list", auditFields: ["id", "all"], returned: (sc) => ({ returned: ids(sc.pages) }) },
+  { name: "ui_related", surface: "http", write: false, policy: "list", auditFields: ["id", "all"], returned: (sc) => ({ returned: ids(sc.pages) }) },
+  // What a page's own text points at, so it answers to `read`, as ui_page's `links` do.
+  { name: "ui_links_out", surface: "http", write: false, policy: "read", auditFields: ["id", "all"], returned: (sc) => ({ returned: ids(sc.pages) }) },
   // A page's history, the files it names that are gone, and its sources: each is the page's
   // own, so they answer to `read`, and the page is the `id` the event records. A change's sides
   // name the pages their `supersedes` lists; the pages their text links to are text, as in `read`.
@@ -179,12 +219,14 @@ export const TOOLS: readonly ToolSpec[] = [
     surface: "http",
     write: false,
     policy: "read",
-    auditFields: ["id", "commit", "limit"],
+    auditFields: ["id", "commit", "from", "at", "limit"],
     returned: (sc) => {
       const named = sidesNamed(sc);
       return named.length ? { returned: named } : {};
     },
   },
+  // When the page changed, was created, and by whom: its history's own dates and names.
+  { name: "ui_byline", surface: "http", write: false, policy: "read", auditFields: ["id"], returned: () => ({}) },
   { name: "ui_gone", surface: "http", write: false, policy: "read", auditFields: ["id"], returned: () => ({}) },
   { name: "ui_sources", surface: "http", write: false, policy: "read", auditFields: ["id"], returned: () => ({}) },
   // People's search for the app: prefix, typo and phrase matching the agents' `search` never does.
@@ -195,7 +237,7 @@ export const TOOLS: readonly ToolSpec[] = [
     surface: "http",
     write: false,
     policy: "search",
-    auditFields: ["type", "owner_team", "include_stale", "limit", "offset"],
+    auditFields: ["type", "owner_team", "applies_to", "folder", "changed_within", "include_stale", "limit", "offset"],
     returned: (sc) => ({ returned: ids(sc.results), excluded: ids(sc.excluded) }),
   },
   // A page for the app: `read`'s view plus the ids of the visible pages it links to; where a change
@@ -213,8 +255,51 @@ export const TOOLS: readonly ToolSpec[] = [
   },
   // The web editor's `[[`: pages it may link to from page `id`, by title. Only what's returned taints.
   { name: "ui_link_targets", surface: "http", write: false, policy: "list", auditFields: ["id"], returned: (sc) => ({ returned: ids(sc.pages) }) },
+  // The team's own page templates, which name no page a reader on no team can't see. They aren't pages.
+  { name: "ui_templates", surface: "http", write: false, policy: "list", auditFields: [], returned: (sc) => ({ returned: [...new Set(((sc.templates ?? []) as { links: Record<string, string> }[]).flatMap((t) => Object.values(t.links)))] }) },
+  // A copy of a page, as it's sent: the text it's given, its links written for the copy's folder. It shows no
+  // page, and answers to `draft_page`: whoever may send a page may have its links written.
+  { name: "ui_copy_links", surface: "http", write: false, policy: "draft_page", auditFields: ["path", "type"], returned: () => ({}) },
   // The open Docsworth PRs that change page `id`: reads PRs back, so it answers to `read`, as check_pr does.
   { name: "ui_page_prs", surface: "http", write: false, policy: "read", auditFields: ["id"], returned: (sc) => ({ returned: typeof sc.id === "string" ? [sc.id] : [] }) },
+  // The caller's own open PRs, or in a folder the drafts waiting on other teams. A page only its PR
+  // has carries no id: a head can claim any, a hidden page's included.
+  {
+    name: "ui_my_changes",
+    surface: "http",
+    write: false,
+    policy: "read",
+    auditFields: ["all", "limit"],
+    returned: (sc) => ({ returned: [...(Array.isArray(sc.changes) ? sc.changes.flatMap((c: Structured) => (typeof c?.page?.id === "string" ? [c.page.id] : [])) : []), ...ids(sc.drafts)] }),
+  },
+  // propose_edit with an old version's text, so it answers to that tool's policy.
+  { name: "ui_restore", surface: "http", write: true, policy: "propose_edit", auditFields: ["id", "at"], returned: (sc) => landed(sc) },
+  // Every page of a folder the caller can see, moved: propose_edit's `move_to` for each, so it answers to
+  // that tool's policy. Without `seen` it writes nothing, and says which pages it would move.
+  {
+    name: "ui_move_folder",
+    surface: "http",
+    write: true,
+    policy: "propose_edit",
+    auditFields: ["from", "to", "all"],
+    auditAs: { from: "folder" },
+    returned: (sc) => (sc.preview === true ? { returned: [...new Set([...ids(sc.pages), ...ids(sc.linking)])] } : landed(sc)),
+  },
+  // A page's comments: as much the page's as its text, so they answer to `read`. The pages their text
+  // links to are recorded as ui_page's are.
+  { name: "ui_comments", surface: "http", write: false, policy: "read", auditFields: ["id", "all"], returned: (sc) => ({ returned: [...new Set(Object.values((sc.links ?? {}) as Record<string, string>))] }) },
+  // Which comments, over every page, are for the caller. Not even their pages are recorded: for someone on no team, a
+  // page there says that a comment on it names them. Each is one they can see, and is recorded once they open it.
+  { name: "ui_for_you", surface: "http", write: false, policy: "read", auditFields: ["all"], returned: () => ({}) },
+  // The one write with a policy name of its own: no agent tool comments, and nobody reviews one.
+  {
+    name: "ui_comment",
+    surface: "http",
+    write: true,
+    policy: "comment",
+    auditFields: ["id", "action", "comment", "reply_to"],
+    returned: (sc) => ({ ...landed(sc), ...(typeof sc.comment === "string" && isCommentId(sc.comment) ? { comment: sc.comment } : {}), ...(FIELD_CHECKS.commit!(sc.commit) ? { comment_commit: sc.commit } : {}) }),
+  },
   // Local mode, a person's: a page's waiting change discarded, its verified copy made the page
   // again. It decides what agents cite, as verify does, so it answers to `verify`.
   { name: "ui_discard", surface: "http", local: true, write: true, policy: "verify", auditFields: ["id"], returned: (sc) => landed(sc) },

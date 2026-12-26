@@ -11,9 +11,21 @@ permissions:
   contents: read
 
 jobs:
+  # `npm test`'s suites, each on a runner of its own: one after another they took 18 to 30
+  # minutes, and a slow runner ran out of time. Core's is in three parts, by file: in two, the
+  # slowest file moved from one to the other as files were added. test/ci-workflow.test.ts
+  # holds this list to `npm test`.
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false # one suite's failure doesn't stop the others
+      matrix:
+        suite:
+          - test:core -- --shard=1/3
+          - test:core -- --shard=2/3
+          - test:core -- --shard=3/3
+          - test:web
     steps:
       # Actions are pinned by commit SHA; the comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,12 +36,25 @@ jobs:
           node-version: "22.12"
           cache: npm
       - run: npm ci
-      # The suite builds, packs and installs the real tarball; npm fetches only public
-      # dependencies for it.
-      - run: npm test
+      # A suite that tests a tarball builds, packs and installs the real one itself; npm
+      # fetches only public dependencies for it.
+      - run: npm run ${{ matrix.suite }}
         env:
           # The tests never shell out to the GitHub CLI for a token.
           DOCSWORTH_NO_GH_CLI: "1"
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # as in `test`
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.12"
+          cache: npm
+      - run: npm ci
       # The CLI's production dependencies.
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high

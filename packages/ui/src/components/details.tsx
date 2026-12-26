@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "preact/hooks";
 import { addDuration, DURATION_RE, formatDate, parseDate, parseDuration } from "../../../../src/core/duration.js";
 import { RESTRICTED_PLACEHOLDER } from "../edits.js";
 import type { FieldChanges, PageStatus, PageType } from "../types.js";
@@ -5,7 +6,11 @@ import type { FieldChanges, PageStatus, PageType } from "../types.js";
 // The edit screen's form for a page's own frontmatter fields: its title, type, status, review
 // cadence and description, sent as propose_edit's `frontmatter`. The server sets them on the page
 // as it is on GitHub and keeps every other byte, so this never handles YAML. The owner, audience
-// and last-verified date are shown, never sent: propose_edit refuses them.
+// and last-verified date are shown, never sent: propose_edit refuses them. The page's path is with
+// them, though it's no field: it goes as the change's move.
+//
+// The title is always there to change. The rest are a line of facts, as they are now, with what was
+// changed marked, until Details opens their fields; what's wrong with one shows either way.
 
 /** The five fields as the form holds them: the description is "" when the page has none. */
 export interface Details {
@@ -93,6 +98,14 @@ const split = (every: string) => {
   return [m?.[1] ?? "", m?.[2] ?? "d"] as const;
 };
 
+/** A review cadence as it's read. */
+const cadence = (every: string) => {
+  const [n, unit] = split(every);
+  const units = UNITS.find(([v]) => v === unit)![1];
+  return `${n || "?"} ${n === "1" ? units.slice(0, -1) : units}`;
+};
+const labelOf = (of: readonly [string, string][], value: string) => of.find(([v]) => v === value)?.[1] ?? value;
+
 export function DetailsForm(props: {
   page: { owner_team: string; acl: string; last_verified: string };
   loaded: Details;
@@ -105,10 +118,19 @@ export function DetailsForm(props: {
   titleLocked?: boolean;
   /** The page's first heading as the text now has it, if it has one. */
   heading: string | null;
+  /** The page's file, under the knowledge root: as opened, and as it is now. Absent where it isn't known. */
+  path?: { root: string; loaded: string; value: string; onChange: (path: string) => void; /** A PR's version can't move. */ readOnly: boolean; problem: string | null };
+  /** Opens the fields at the path, to change it. */
+  move?: boolean;
   /** Held still while a PR is being opened. */
   readOnly: boolean;
 }) {
-  const { loaded, value } = props;
+  const [open, setOpen] = useState(Boolean(props.move));
+  const pathField = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (props.move) pathField.current?.focus();
+  }, []);
+  const { loaded, value, path } = props;
   const set = (patch: Partial<Details>) => props.onChange((d) => ({ ...d, ...patch }));
   const [count, unit] = split(value.review_every);
   // Digits only (a pasted "-5" is 5), so the value always splits back into a count and a unit.
@@ -120,63 +142,121 @@ export function DetailsForm(props: {
   const from = parseDate(props.page.last_verified);
   const every = parseDuration(value.review_every);
   const due = from && every ? formatDate(addDuration(from, every)) : null;
-  const retiring = value.status === "deprecated" && loaded.status !== "deprecated";
-  const retitled = !props.titleLocked && value.title.trim() !== loaded.title.trim();
-  const problems = detailProblems(fieldChanges(loaded, value, { descriptionLocked: props.descriptionLocked, titleLocked: props.titleLocked }));
+  const changes = fieldChanges(loaded, value, { descriptionLocked: props.descriptionLocked, titleLocked: props.titleLocked });
+  const problems = [...detailProblems(changes), ...(path?.problem ? [path.problem] : [])];
+  const facts: [name: string, value: string, changed: boolean][] = [
+    ["Type", labelOf(TYPES, value.type), "type" in changes],
+    ["Status", labelOf(STATUSES, value.status), "status" in changes],
+    ["Review every", cadence(value.review_every), "review_every" in changes],
+    ...(path ? [["Path", path.value.trim() || "none", path.value.trim() !== path.loaded] as [string, string, boolean]] : []),
+    ["Description", value.description.trim() || (props.descriptionLocked ? "not shown" : "none"), "description" in changes],
+  ];
   return (
     <fieldset class="dw-fields" disabled={props.readOnly}>
       <legend>Details</legend>
-      <div class="dw-row">
-        <label class="dw-wide">
+      <div class="dw-title-field">
+        <label>
           <span>Title</span>
           <input name="title" autocomplete="off" maxLength={200} readOnly={props.titleLocked} value={value.title} onInput={(e) => set({ title: e.currentTarget.value })} />
         </label>
-        <label>
-          <span>Type</span>
-          <select name="type" value={value.type} onChange={(e) => set({ type: e.currentTarget.value as PageType })}>
-            {TYPES.map(([v, label]) => (
-              <option value={v}>{label}</option>
+        <button type="button" class="secondary" aria-expanded={open} aria-controls="dw-edit-fields" onClick={() => setOpen(!open)}>
+          Details
+        </button>
+      </div>
+      {props.titleLocked && <div class="dw-note">Its title names a page you can't see, so only its owners can change it.</div>}
+      <div class="dw-edit-facts">
+        <dl class="dw-details dw-fixed">
+          <div>
+            <dt>Owner</dt>
+            <dd>{props.page.owner_team}</dd>
+          </div>
+          <div>
+            <dt>Audience</dt>
+            <dd>{props.page.acl}</dd>
+          </div>
+          <div>
+            <dt>Last verified</dt>
+            <dd>{props.page.last_verified}</dd>
+          </div>
+        </dl>
+        {!open && (
+          <dl class="dw-details">
+            {facts.map(([name, value, changed]) => (
+              <div key={name}>
+                <dt>{name}</dt>
+                <dd>
+                  {value}
+                  {changed && (
+                    <>
+                      {" "}
+                      <span class="dw-badge warn">changed</span>
+                    </>
+                  )}
+                </dd>
+              </div>
             ))}
-          </select>
-        </label>
-        <label>
-          <span>Status</span>
-          <select name="status" value={value.status} onChange={(e) => set({ status: e.currentTarget.value as PageStatus })}>
-            {/* Only verify makes a page canonical (its owner check is live), on GitHub as in a folder. */}
-            {STATUSES.filter(([v]) => v !== "canonical" || loaded.status === "canonical").map(([v, label]) => (
-              <option value={v}>{label}</option>
-            ))}
-          </select>
-        </label>
-        <div class="dw-field">
-          <span>Review every</span>
-          <span class="dw-period">
-            <input name="review_n" type="number" min={1} max={9999} aria-label="Review every, how many" value={count} onInput={(e) => setCount(e.currentTarget.value)} />
-            <select name="review_unit" aria-label="Review every, unit" value={unit} onChange={(e) => setUnit(e.currentTarget.value)}>
-              {UNITS.map(([v, label]) => (
+          </dl>
+        )}
+      </div>
+      <div id="dw-edit-fields" class="dw-more-fields" hidden={!open}>
+        <div class="dw-row">
+          <label>
+            <span>Type</span>
+            <select name="type" value={value.type} onChange={(e) => set({ type: e.currentTarget.value as PageType })}>
+              {TYPES.map(([v, label]) => (
                 <option value={v}>{label}</option>
               ))}
             </select>
-          </span>
-          {due && <span class="dw-muted">from {props.page.last_verified}, next due {due}</span>}
+          </label>
+          <label>
+            <span>Status</span>
+            <select name="status" value={value.status} onChange={(e) => set({ status: e.currentTarget.value as PageStatus })}>
+              {/* Only verify makes a page canonical (its owner check is live), on GitHub as in a folder. */}
+              {STATUSES.filter(([v]) => v !== "canonical" || loaded.status === "canonical").map(([v, label]) => (
+                <option value={v}>{label}</option>
+              ))}
+            </select>
+          </label>
+          <div class="dw-field">
+            <span>Review every</span>
+            <span class="dw-period">
+              <input name="review_n" type="number" min={1} max={9999} aria-label="Review every, how many" value={count} onInput={(e) => setCount(e.currentTarget.value)} />
+              <select name="review_unit" aria-label="Review every, unit" value={unit} onChange={(e) => setUnit(e.currentTarget.value)}>
+                {UNITS.map(([v, label]) => (
+                  <option value={v}>{label}</option>
+                ))}
+              </select>
+            </span>
+            {due && <span class="dw-muted">from {props.page.last_verified}, next due {due}</span>}
+          </div>
         </div>
+        <label>
+          <span>
+            Description<span class="dw-muted"> · one line, used in search{props.descriptionLocked ? "" : ` · ${value.description.trim().length}/280`}</span>
+          </span>
+          <input name="description" autocomplete="off" readOnly={props.descriptionLocked} value={value.description} onInput={(e) => set({ description: e.currentTarget.value })} />
+        </label>
+        {props.descriptionLocked && <div class="dw-note">It links to a page you can't see, so only its owners can change it.</div>}
+        {path && (
+          <label>
+            <span>
+              Path<span class="dw-muted"> · under {path.root}/ · change it to move the page; links to it in pages you can see follow it</span>
+            </span>
+            <input ref={pathField} name="path" autocomplete="off" spellcheck={false} value={path.value} readOnly={path.readOnly} onInput={(e) => path.onChange(e.currentTarget.value)} />
+          </label>
+        )}
+        {path?.readOnly && <p class="dw-muted">A change to your PR can't move the page: open a new PR to move it.</p>}
+        {loaded.status === "draft" && <div class="dw-note">To make it canonical, someone on {props.page.owner_team} verifies it: Verify is under the page's notice that it's a draft.</div>}
+        {loaded.status === "deprecated" && <div class="dw-note">To make it canonical again, make it a draft, then someone on {props.page.owner_team} verifies it.</div>}
+        <p class="dw-muted">Verify sets the last-verified date. The owners change the owner and audience in a change of their own.</p>
       </div>
-      {props.titleLocked && <div class="dw-note">Its title names a page you can't see, so only its owners can change it.</div>}
-      <label>
-        <span>
-          Description<span class="dw-muted"> · one line, used in search{props.descriptionLocked ? "" : ` · ${value.description.trim().length}/280`}</span>
-        </span>
-        <input name="description" autocomplete="off" readOnly={props.descriptionLocked} value={value.description} onInput={(e) => set({ description: e.currentTarget.value })} />
-      </label>
-      {props.descriptionLocked && <div class="dw-note">It links to a page you can't see, so only its owners can change it.</div>}
-      {!props.descriptionLocked && loaded.description.trim() !== "" && value.description.trim() === "" && <div class="dw-note">Left empty, the description is removed.</div>}
-      {retiring && <div class="dw-note">Retired: agents never cite it, search lists it as excluded, and stale stops listing it.</div>}
-      {loaded.status === "draft" && <div class="dw-note">To make it canonical, someone on {props.page.owner_team} verifies it: Verify is under the page's notice that it's a draft.</div>}
-      {loaded.status === "deprecated" && <div class="dw-note">To make it canonical again, make it a draft, then someone on {props.page.owner_team} verifies it.</div>}
-      {value.type !== loaded.type && (
+      {/* What a change means, and what's wrong with one: whether or not its field is open. */}
+      {changes.description === null && <div class="dw-note">Left empty, the description is removed.</div>}
+      {changes.status === "deprecated" && <div class="dw-note">Retired: agents never cite it, search lists it as excluded, and stale stops listing it.</div>}
+      {changes.type !== undefined && (
         <div class="dw-note">Lint warns when a page's type doesn't match its folder: runbooks/ holds runbooks, decisions/ ADRs and services/ services.</div>
       )}
-      {retitled && props.heading !== null && props.heading.trim() === loaded.title.trim() && (
+      {changes.title !== undefined && props.heading !== null && props.heading.trim() === loaded.title.trim() && (
         <div class="dw-note">The page's first heading still says “{loaded.title}”: change it in the text too if it should match.</div>
       )}
       {problems.map((p) => (
@@ -184,21 +264,6 @@ export function DetailsForm(props: {
           {p}
         </div>
       ))}
-      <dl class="dw-details dw-fixed">
-        <div>
-          <dt>Owner</dt>
-          <dd>{props.page.owner_team}</dd>
-        </div>
-        <div>
-          <dt>Audience</dt>
-          <dd>{props.page.acl}</dd>
-        </div>
-        <div>
-          <dt>Last verified</dt>
-          <dd>{props.page.last_verified}</dd>
-        </div>
-      </dl>
-      <p class="dw-muted">Verify sets the last-verified date. The owners change the owner and audience in a change of their own.</p>
     </fieldset>
   );
 }

@@ -1,5 +1,6 @@
 import { HtmlRenderer, Node } from "commonmark";
 import { parseGfm } from "../../../src/core/gfm.js";
+import { isBreakTag } from "../../../src/core/gfm-blocks.js";
 import { regroupAdmonitions } from "./admonitions.js";
 import { appPath } from "./base.js";
 import { assignHeadingIds, fragmentOf, hashFor, isHeadingId } from "./headings.js";
@@ -230,6 +231,12 @@ export function renderDocument(doc: Node, opts: RenderOptions, ids: ReadonlyMap<
       this.disableTags -= 1;
       if (this.disableTags === 0) this.lit(`"${node.title ? ` title="${this.esc(node.title)}"` : ""} />`);
     }
+  };
+  // A cell can hold a line break no other way. The tag is ours, never the page's own.
+  const raw = (renderer as unknown as Record<string, (node: Node) => void>).html_inline!;
+  (renderer as unknown as Record<string, unknown>).html_inline = function (this: Renderer & { tag(name: string, attrs: [], closed: boolean): void }, node: Node) {
+    if (isBreakTag(node)) this.tag("br", [], true);
+    else raw.call(this, node);
   };
   const html = renderer.render(doc);
   // External links open in a new tab and say nothing about where the reader came from.

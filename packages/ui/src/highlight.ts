@@ -22,6 +22,9 @@ export const MAX_BLOCK = 20_000;
 export const MAX_PAGE = 100_000;
 export const PARSE_MS = 50;
 
+/** A page's `mermaid` blocks, which `./diagrams.ts` draws. */
+export const DIAGRAMS = 'pre > code[class="language-mermaid" i]';
+
 type Tree = Parameters<typeof highlightCode>[1];
 interface Grammar {
   startParse(text: string): { advance(): Tree | null };
@@ -117,6 +120,9 @@ function spans(text: string, tree: Tree, lezer: typeof import("@lezer/highlight"
  * page's time is measured by (a test's own).
  */
 export async function highlightIn(root: ParentNode, now: () => number = () => performance.now()): Promise<number> {
+  // Its `mermaid` blocks become diagrams, on their own time. Here because the web app calls this for
+  // each page it shows, and the extension, which mustn't carry Mermaid, never does.
+  if (root.querySelector(DIAGRAMS)) void import("./diagrams.js").then((d) => d.drawDiagrams(root)).catch(() => {});
   const blocks: { code: Element; text: string; lang: string }[] = [];
   let budget = MAX_PAGE;
   for (const code of root.querySelectorAll("pre > code")) {

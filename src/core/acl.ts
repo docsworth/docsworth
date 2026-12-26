@@ -10,6 +10,16 @@ import { blockLines, closedInAnchor, closersRendering, cutKeepingReading, defini
 export interface Identity {
   mode: "github" | "local";
   login: string | null;
+  /** On a team server, the person's GitHub account id: a login can pass to someone else, an id can't. */
+  userId?: number;
+  /** In GitHub mode, the id of the caller's own account, for the same reason. `userId` stays a team server's: the web app is handed it. */
+  accountId?: number;
+  /**
+   * On a team server, the caller's teams that nothing but comments names now: a page's old audience,
+   * once it's opened to more people. Read by the comment tools alone (`commentReader`), so what an
+   * agent is answered never depends on a comment.
+   */
+  commentTeams?: ReadonlySet<string>;
   /** Team slugs (lowercase) in the configured org. */
   teams: ReadonlySet<string>;
   repoAccess: boolean;

@@ -112,7 +112,7 @@ describe("the packed CLI, installed from its tarball", () => {
   }, 60_000);
 
   it("carries the license notices of every package the web app bundles", () => {
-    // What Rolldown's module list for this build holds (2026-11-28), lazy chunks included:
+    // What Rolldown's module lists for this build, the page's and its worker's, hold (2026-12-23), lazy chunks included:
     // CodeMirror, Lezer and jsdiff load only with the editor. A package that joins the bundle or
     // leaves it changes this list, and so does one the build lists that it doesn't bundle.
     const bundled: Record<string, string> = {
@@ -145,6 +145,8 @@ describe("the packed CLI, installed from its tarball", () => {
       preact: "MIT",
       "style-mod": "MIT",
       "w3c-keyname": "MIT",
+      // The page view's diagrams, in the worker that draws them: Mermaid, whole.
+      ...Object.fromEntries(["mermaid", ...readdirSync("node_modules/@mermaid-js").map((n) => `@mermaid-js/${n}`)].map((n) => [n, "MIT"])),
     };
     const path = "dist/web/THIRD-PARTY-NOTICES.txt";
     expect(files).toContain(path);
@@ -167,8 +169,12 @@ describe("the packed CLI, installed from its tarball", () => {
       // Vite reads only the license file. A NOTICE file (Apache-2.0's §4(d)) would have to ship too.
       expect(own.filter((f) => /^notice/i.test(f)), name).toEqual([]);
       expect(notices, name).toContain(readFileSync(join("node_modules", name, file!), "utf8").trim());
+      // Code a package ported from others, with their notices beside its license.
+      const ported = own.find((f) => /^third_party_notices/i.test(f));
+      if (ported) expect(notices, name).toContain(readFileSync(join("node_modules", name, ported), "utf8").trim());
     }
     expect(notices).toContain("Copyright (c) 2015-present Jason Miller");
+    expect(notices).toContain("Third-party notices for @mermaid-js/diagram-sankey");
   });
 
   /** `serve` on the test repo: what `ui_capabilities` tells the web app about pro, and serve's stderr. */

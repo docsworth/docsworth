@@ -44,17 +44,24 @@ export type NewPageProblem =
 
 export type NewPage = { ok: true; path: string; id: string; content: string } | { ok: false; problem: NewPageProblem };
 
+/**
+ * Where a new page of `type` lands, or null for a `dir` that would leave the knowledge root: an
+ * absolute path, a backslash, or an empty or dot segment.
+ */
+export function newPagePath(root: string, type: NewPageType, dir: string | undefined, slug: string): string | null {
+  const at = (dir ?? NEW_PAGE_DIR[type]).replace(/\/+$/g, "");
+  if (!at || at.startsWith("/") || at.includes("\\") || at.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) return null;
+  return type === "service" && dir === undefined ? `${root}/${at}/${slug}/index.md` : `${root}/${at}/${slug}.md`;
+}
+
 export function buildNewPage(repo: Repo, input: NewPageInput): NewPage {
   const fail = (problem: NewPageProblem): NewPage => ({ ok: false, problem });
   if (input.type === "adr") return fail({ kind: "adr" });
   const type = input.type;
   const taken = repo.byId.get(input.id);
   if (taken) return fail({ kind: "id_taken", path: taken.path });
-  const root = repo.config.knowledge_root;
-  const dir = (input.dir ?? NEW_PAGE_DIR[type]).replace(/\/+$/g, "");
-  // The target must stay under the knowledge root: no absolute paths, backslashes or dot segments.
-  if (!dir || dir.startsWith("/") || dir.includes("\\") || dir.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) return fail({ kind: "bad_dir" });
-  const path = type === "service" && input.dir === undefined ? `${root}/${dir}/${input.slug}/index.md` : `${root}/${dir}/${input.slug}.md`;
+  const path = newPagePath(repo.config.knowledge_root, type, input.dir, input.slug);
+  if (path === null) return fail({ kind: "bad_dir" });
   if (repo.byPath.has(path)) return fail({ kind: "path_taken", path });
 
   // The page must pass lint where it lands: CODEOWNERS has to assign this team there.

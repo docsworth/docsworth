@@ -21,10 +21,10 @@
 // The array diff alone: the package's index would also bring its line, word and JSON diffs,
 // which a bundler can't drop.
 import { diffArrays } from "diff/lib/diff/array.js";
+import { RESTRICTED_PLACEHOLDER } from "./page-copy.js";
 import type { FieldChanges } from "./types.js";
 
-/** What `read` and `ui_page` show in place of a link to a page the reader can't see. */
-export const RESTRICTED_PLACEHOLDER = "[restricted page]";
+export { RESTRICTED_PLACEHOLDER };
 
 export const PLACEHOLDER_CHANGED = `Part of what you changed links to a page you can't see (it shows as ${RESTRICTED_PLACEHOLDER}). Leave those lines as they are and change the text around them.`;
 export const PLACEHOLDER_CONTEXT = `This change can't be sent without including a line that links to a page you can't see (it shows as ${RESTRICTED_PLACEHOLDER}). Change text further from that line if you can; if not, ask the page's owners to make the change.`;

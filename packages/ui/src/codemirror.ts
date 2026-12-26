@@ -13,10 +13,15 @@ import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } 
 import { deleteMarkupBackward, insertNewlineContinueMarkup, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, LanguageSupport, syntaxHighlighting, syntaxTree } from "@codemirror/language";
 import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
-import { type Command, drawSelection, EditorView, keymap } from "@codemirror/view";
+import { type Command, drawSelection, EditorView, keymap, tooltips, ViewPlugin } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
+import { cellsIn, pastedTable } from "./cells.js";
 import { applyFormat, type FormatOp } from "./format.js";
+import { insertMenu } from "./insert-menu.js";
 import { type LinkTarget, linkMarkdown, relativeLink } from "./page-links.js";
+import { editorKey } from "./shortcuts.js";
+import { tableTools } from "./table-tools.js";
+import { keyboardUp, matches, ON_ITS_SIDE, seen, SMALL_TOUCH, TOUCH } from "./touch.js";
 
 /** Links to pages: `[[` suggests them by title (ui_link_targets), and writes a relative link. */
 export interface PageLinkOptions {
@@ -46,6 +51,8 @@ export interface MountedEditor {
   format(op: FormatOp): void;
   /** Starts a link to a page: `[[` at the cursor, and the suggestions. */
   startPageLink(): void;
+  /** Opens the insert menu (as `/` on an empty line does) for the block the cursor is in. */
+  startInsert(): void;
   /** Replaces the whole text, as one change that undoes. */
   setDoc(text: string): void;
   /** Puts `text` where the cursor is, in place of any selection, and the cursor after it. */
@@ -63,7 +70,10 @@ const theme = EditorView.theme({
     backgroundColor: "var(--dw-surface)",
     border: "1px solid var(--dw-line)",
     borderRadius: "6px",
-    height: "min(70vh, 640px)",
+    // The edit screen's flex column sets its own (theme.css).
+    height: "var(--dw-editor-h, min(70vh, 640px))",
+    flex: "1 1 0",
+    minHeight: "0",
   },
   "&.cm-focused": { outline: "2px solid var(--dw-accent)", outlineOffset: "-1px" },
   ".cm-scroller": { font: "var(--dw-mono)", overflow: "auto" },
@@ -73,13 +83,116 @@ const theme = EditorView.theme({
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection": {
     backgroundColor: "color-mix(in srgb, var(--dw-accent) 28%, transparent)",
   },
-  // `[[`'s suggestions, in the app's colours.
+  // `[[`'s suggestions and the insert menu, in the app's colours.
   ".cm-tooltip": { backgroundColor: "var(--dw-surface)", color: "var(--dw-fg)", border: "1px solid var(--dw-line)", borderRadius: "6px", overflow: "hidden" },
   ".cm-tooltip.cm-tooltip-autocomplete > ul": { fontFamily: "system-ui, sans-serif", fontSize: "14px", maxHeight: "16em" },
   ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { padding: "4px 10px" },
   ".cm-tooltip.cm-tooltip-autocomplete > ul > li[aria-selected]": { backgroundColor: "color-mix(in srgb, var(--dw-accent) 30%, var(--dw-surface))", color: "var(--dw-fg)" },
   ".cm-completionDetail": { marginLeft: "1em", color: "var(--dw-muted)", fontStyle: "normal", fontSize: "12px" },
   ".cm-completionMatchedText": { textDecoration: "none", fontWeight: "650" },
+  "@media (pointer: coarse)": {
+    ".cm-tooltip.cm-tooltip-autocomplete > ul": { fontSize: "16px" },
+    ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { boxSizing: "border-box", minHeight: "44px", padding: "10px 12px", lineHeight: "24px" },
+  },
+});
+
+/** On a phone, where text shows: under the header and the toolbar, and above the save bar or the keyboard, and a table's bar. */
+function betweenTheBars(view: EditorView): { top: number; bottom: number } {
+  const { top, bottom } = seen();
+  const typing = keyboardUp();
+  const table = view.dom.querySelector<HTMLElement>(".cm-panels-bottom")?.offsetHeight ?? 0;
+  const over = !typing ? 110 : matches(ON_ITS_SIDE) ? 4 : 58;
+  return { top: top + over, bottom: bottom - table - (typing ? 4 : 65) };
+}
+
+/** What `/` and `[[` list opens there too: by itself it would go by the whole window, behind a keyboard. */
+const listsBetweenBars = tooltips({ tooltipSpace: (view) => ({ left: 0, right: document.documentElement.clientWidth, ...betweenTheBars(view) }) });
+
+/**
+ * On a phone the page scrolls, not the editor, and bars of ours are stuck over it (theme.css): the caret's line
+ * is kept between them. CodeMirror's own way goes by the whole window, which a keyboard covers half of. Every
+ * scroll this editor asks for is to the caret.
+ *
+ * It looks again after a scroll: the lines that brings near are drawn for the first time, and aren't as tall as
+ * was guessed. No look is within 100 ms of a scroll, whoever asks for it: for some frames an iPhone gives every
+ * place as it was, and would be scrolled twice. And while a keyboard comes up, grows or turns with the phone, no
+ * place can be gone by: it looks once that's over.
+ */
+const betweenBars = ViewPlugin.define(
+  (view) => {
+    const v = globalThis.visualViewport;
+    let [height, scrolled, coming] = [0, -100, false];
+    let soon: ReturnType<typeof setTimeout> | undefined;
+    const keep = (first: boolean, looks = 4) => {
+      if (coming) return;
+      clearTimeout(soon);
+      const wait = scrolled + 100 - performance.now();
+      if (wait > 0) return void (soon = setTimeout(() => keep(first, looks), wait));
+      view.requestMeasure({
+        key: "between bars",
+        read: () => {
+          const { head, assoc } = view.state.selection.main;
+          const line = view.coordsAtPos(head, assoc || 1);
+          if (!line) return 0;
+          const { top, bottom } = betweenTheBars(view);
+          return line.top < top || first ? line.top - top : Math.max(0, line.bottom - bottom);
+        },
+        write: (off) => {
+          if (Math.abs(off) < 1) return;
+          window.scrollBy(0, off);
+          scrolled = performance.now();
+          if (looks > 1) keep(first, looks - 1);
+        },
+      });
+    };
+    const look = () => {
+      const now = keyboardUp() ? Math.round(v!.height * v!.scale) : 0;
+      if (now && now !== height && matches(SMALL_TOUCH)) {
+        clearTimeout(soon);
+        coming = true;
+        soon = setTimeout(() => {
+          coming = false;
+          if (view.hasFocus) keep(false);
+        }, 400);
+      }
+      height = now;
+    };
+    v?.addEventListener("resize", look);
+    return {
+      keep,
+      destroy() {
+        clearTimeout(soon);
+        v?.removeEventListener("resize", look);
+      },
+    };
+  },
+  {
+    provide: (plugin) =>
+      EditorView.scrollHandler.of((view, _, { y }) => {
+        if (!matches(SMALL_TOUCH)) return false;
+        view.plugin(plugin)?.keep(y === "start");
+        return true;
+      }),
+  },
+);
+
+/**
+ * A tap that starts the typing puts the caret where the finger was. iPhone does so in two steps, at the start of
+ * the text and then there, and has left out the second (2 of 10 taps, on a busy Simulator): what's typed would
+ * go to the top of the page.
+ */
+const caretAtTap = EditorView.domEventHandlers({
+  mousedown(e, view) {
+    if (view.hasFocus || !matches(TOUCH)) return false;
+    const [doc, was] = [view.state.doc, view.state.selection];
+    const at = view.posAtCoords({ x: e.clientX, y: e.clientY }, false);
+    setTimeout(() => {
+      const now = view.state.selection;
+      const left = now.eq(was) || (now.main.empty && now.main.head === 0);
+      if (left && view.hasFocus && view.state.doc === doc) view.dispatch({ selection: { anchor: at } });
+    }, 350);
+    return false;
+  },
 });
 
 const highlight = HighlightStyle.define([
@@ -120,10 +233,10 @@ export function formatCommand(op: FormatOp): Command {
  */
 const formatKeys = Prec.high(
   keymap.of([
-    { key: "Mod-b", run: formatCommand("bold") },
-    { key: "Mod-i", run: formatCommand("italic") },
-    { key: "Mod-e", run: formatCommand("code") },
-    { key: "Mod-k", run: formatCommand("link"), stopPropagation: true },
+    { key: editorKey("bold"), run: formatCommand("bold") },
+    { key: editorKey("italic"), run: formatCommand("italic") },
+    { key: editorKey("code"), run: formatCommand("code") },
+    { key: editorKey("link"), run: formatCommand("link"), stopPropagation: true },
   ]),
 );
 
@@ -197,10 +310,40 @@ function filesHandler(onFiles: (files: File[]) => void) {
   });
 }
 
+/**
+ * Cells copied from a spreadsheet, pasted as a table (cells.ts). They go in as text first, as any
+ * paste does, then the table takes their place in a step of its own: undo gives the text back. Only the
+ * clipboard's plain text is read. A spreadsheet copies a picture of its cells too, so text with a tab in
+ * it is pasted before `filesHandler` sees that; any other is left to the editor.
+ */
+const cellsHandler = EditorView.domEventHandlers({
+  paste: (e, view) => {
+    const text = e.clipboardData?.getData("text/plain") ?? "";
+    if (!text.includes("\t") || view.state.readOnly) return false;
+    const cells = cellsIn(text);
+    if (!cells && !e.clipboardData!.files.length) return false;
+    e.preventDefault();
+    const { from } = view.state.selection.main;
+    view.dispatch(view.state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
+    const table = cells && pastedTable(view.state.doc.toString(), from, view.state.selection.main.head, cells);
+    if (table)
+      view.dispatch({
+        changes: table.change,
+        selection: { anchor: table.selection.from },
+        scrollIntoView: true,
+        userEvent: "input.table",
+        annotations: isolateHistory.of("full"),
+        effects: EditorView.announce.of("Pasted as a table; undo for the plain text"),
+      });
+    return true;
+  },
+});
+
 /** Mounts an editor holding `doc` in `host`'s (new or existing) open shadow root. */
 export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEditor {
   const root = host.shadowRoot ?? host.attachShadow({ mode: "open" });
   const editing = new Compartment();
+  const inserting = insertMenu();
   const editable = (yes: boolean) => [EditorView.editable.of(yes), EditorState.readOnly.of(!yes)];
   const view = new EditorView({
     root,
@@ -213,13 +356,18 @@ export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEdit
         // Enter continues a list or quote; Backspace at its start removes the marker.
         keymap.of([{ key: "Enter", run: insertNewlineContinueMarkup }, { key: "Backspace", run: deleteMarkupBackward }, ...defaultKeymap, ...historyKeymap, indentWithTab]),
         formatKeys,
-        ...(opts.pageLinks ? [autocompletion({ override: [pageLinkSource(opts.pageLinks)], icons: false })] : []),
+        tableTools(),
+        autocompletion({ override: [inserting.source, ...(opts.pageLinks ? [pageLinkSource(opts.pageLinks)] : [])], icons: false }),
         new LanguageSupport(markdownLanguage),
         syntaxHighlighting(highlight),
         EditorView.lineWrapping,
+        betweenBars,
+        ...(matches(SMALL_TOUCH) ? [listsBetweenBars] : []),
+        caretAtTap,
         // Spellcheck stays off (CodeMirror's default): some browsers send a field's text to a
         // cloud service to check it, and this can be a team-only page.
         EditorView.contentAttributes.of({ "aria-label": opts.label }),
+        cellsHandler,
         ...(opts.onFiles ? [filesHandler(opts.onFiles)] : []),
         EditorView.updateListener.of((u) => {
           if (u.docChanged) opts.onChange(u.state.doc.toString());
@@ -262,9 +410,11 @@ export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEdit
       const { from, to } = view.state.selection.main;
       const selected = view.state.sliceDoc(from, to);
       const at = /[\n\]]/.test(selected) ? to : from;
-      view.dispatch({ changes: { from: at, insert: "[[" }, selection: { anchor: to + 2 }, userEvent: "input" });
+      // On a phone the button shows wherever the page is scrolled to, and the list opens at the cursor.
+      view.dispatch({ changes: { from: at, insert: "[[" }, selection: { anchor: to + 2 }, userEvent: "input", scrollIntoView: matches(SMALL_TOUCH) });
       startCompletion(view);
     },
+    startInsert: () => inserting.open(view),
     destroy: () => view.destroy(),
   };
 }

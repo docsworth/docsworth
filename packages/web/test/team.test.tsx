@@ -1,12 +1,13 @@
 import { type ChildProcess, fork } from "node:child_process";
 import { request } from "node:https";
 import { join } from "node:path";
-import { setAppBase } from "@docsworth/ui";
+import { forgetPersonal, type Mine, opened, type PersonalPlace, setAppBase, star, usePersonal } from "@docsworth/ui";
 import { render } from "preact";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { NoToken } from "../src/app.js";
 import { browserLabel, type Claimed, claimInvite, displace, displaced, readMode, revokeToken, takeInvite } from "../src/auth.js";
 import { booter, memoryStorage } from "../src/boot.js";
+import { leave } from "./leave.js";
 
 // The web app in team mode (R7, R29): an invite's code leaves the address bar first and is claimed
 // only on Connect; a pasted invite connects; Settings says who the browser is connected as and
@@ -21,13 +22,9 @@ const OTHER_PERSONAL = `dwp_${"j".repeat(12)}_${"t".repeat(43)}`;
 const SERVE = "k".repeat(43);
 
 let container: HTMLElement;
-afterEach(async () => {
+afterEach(() => {
   vi.unstubAllGlobals();
-  if (container) {
-    render(null, container);
-    container.remove();
-  }
-  await new Promise((r) => setTimeout(r, 50));
+  leave(container);
   sessionStorage.clear();
   localStorage.clear();
   setAppBase("");
@@ -128,7 +125,7 @@ describe("Disconnect through the booter (R29)", () => {
     const storage = memoryStorage();
     browser.setItem("docsworth-token", token);
     const steps: string[] = [];
-    const shown: { props: { client: unknown; reason?: string; onDisconnect?: () => unknown } }[] = [];
+    const shown: { props: { client: unknown; reason?: string; unrevoked?: boolean; onDisconnect?: () => unknown } }[] = [];
     const t = booter({
       tab: storage,
       browser,
@@ -163,12 +160,54 @@ describe("Disconnect through the booter (R29)", () => {
     expect(browser.getItem("docsworth-token")).toBeNull();
   });
 
+  it("forgets every repository's and person's kept pages, a person's or a local server's, whether or not the server could be told", async () => {
+    for (const [token, revoked] of [[PERSONAL, true], [PERSONAL, false], [SERVE, true]] as const) {
+      const { last, browser } = await disconnecting(token, revoked);
+      for (const k of ["one:101", "two:101", "one:202", "one:", "~43:abc:"]) browser.setItem(`docsworth.personal:${k}`, '{"v":1,"starred":["rb-a"]}');
+      browser.setItem("docsworth-theme", "dark");
+      await last().props.onDisconnect!();
+      expect(Array.from({ length: browser.length }, (_, i) => browser.key(i)).filter((k) => k !== "docsworth-displaced" && k !== "docsworth-disconnected"), `${token} ${revoked}`).toEqual(["docsworth-theme"]);
+    }
+  });
+
+  it("forgets a page opened while the revoke was on its way", async () => {
+    const browser = memoryStorage();
+    browser.setItem("docsworth-token", PERSONAL);
+    const shown: { props: { onDisconnect?: () => unknown } }[] = [];
+    const t = booter({ tab: memoryStorage(), browser, location: { hash: "", origin: "https://docs.example.com", pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as never), revoke: async () => (browser.setItem("docsworth.personal:one:101", "{}"), true) });
+    await t.start();
+    await shown.at(-1)!.props.onDisconnect!();
+    expect([browser.length, browser.key(0)]).toEqual([1, "docsworth-disconnected"]); // only that someone disconnected it
+  });
+
+  it("lets a tab write no kept page once the browser is disconnected, before it hears of it; after a reconnect, only what it shows", async () => {
+    const { last, browser } = await disconnecting(SERVE);
+    const { personal } = last().props as unknown as { personal: PersonalPlace };
+    let mine: Mine | null = null;
+    const Lists = () => ((mine = usePersonal(personal, "")), null);
+    const draw = () => render(<Lists />, mounted());
+    draw();
+    mine!.change(star("rb-starred", true));
+    const [key] = Array.from({ length: browser.length }, (_, i) => browser.key(i)!).filter((k) => k.startsWith("docsworth.personal:"));
+    expect(JSON.parse(browser.getItem(key!)!)).toMatchObject({ starred: ["rb-starred"] });
+    await vi.waitFor(() => expect(mine!.starred).toEqual(["rb-starred"]), { timeout: 8000 }); // drawn with it
+    // Another tab's Disconnect: this one still holds the lists it drew, and is about to add a page.
+    browser.removeItem("docsworth-token");
+    forgetPersonal(browser);
+    mine!.change(opened("rb-late"));
+    expect(browser.getItem(key!)).toBeNull();
+    // Connected again before this tab heard: what was cleared stays cleared.
+    browser.setItem("docsworth-token", SERVE);
+    mine!.change(opened("rb-late"));
+    expect(JSON.parse(browser.getItem(key!)!)).toEqual({ v: 1, recent: ["rb-late"], starred: [], watched: [], seen: [] });
+  });
+
   it("still forgets the token when the server couldn't be told, and says so", async () => {
     const { last, browser } = await disconnecting(PERSONAL, false);
     await last().props.onDisconnect!();
     expect(browser.getItem("docsworth-token")).toBeNull();
     expect(last().props.client).toBeNull();
-    expect(last().props.reason).toBe("unrevoked");
+    expect(last().props.unrevoked).toBe(true);
   });
 
   it("keeps a token another tab connected with while the revoke was on its way", async () => {
@@ -193,7 +232,7 @@ describe("Disconnect through the booter (R29)", () => {
     const browser = memoryStorage();
     const storage = memoryStorage();
     browser.setItem("docsworth-token", PERSONAL);
-    const shown: { props: { client: unknown; reason?: string; onDisconnect?: () => unknown } }[] = [];
+    const shown: { key: unknown; props: { client: unknown; unrevoked?: boolean; onDisconnect?: () => unknown } }[] = [];
     let t!: ReturnType<typeof booter>;
     t = booter({
       tab: storage,
@@ -207,8 +246,9 @@ describe("Disconnect through the booter (R29)", () => {
     await t.start();
     storage.setItem("docsworth-session", "s1");
     await shown.at(-1)!.props.onDisconnect!();
-    expect(shown).toHaveLength(2);
-    expect(shown.at(-1)!.props.reason).toBeUndefined(); // not "unrevoked": that screen isn't this tab's now
+    // The same screen, by its key, now saying the token it was about is still to revoke.
+    expect(shown.map((v) => v.key)).toEqual([1, 2, 2]);
+    expect(shown.map((v) => v.props.unrevoked)).toEqual([false, false, true]);
     expect(storage.getItem("docsworth-session")).toBe("s1"); // followed, as connect-once follows: sessions kept
   });
 
@@ -360,14 +400,14 @@ describe("Disconnect through the booter (R29)", () => {
     let up = false;
     const steps: string[] = [];
     const tab = () => {
-      const shown: { props: { onDisconnect?: () => unknown; reason?: string } }[] = [];
+      const shown: { props: { onDisconnect?: () => unknown; unrevoked?: boolean } }[] = [];
       const t = booter({ tab: memoryStorage(), browser, location: { hash: "", origin: "https://docs.example.com", pathname: "/", search: "" }, history: { replaceState: () => {} }, show: (v) => void shown.push(v as never), revoke: async (tok) => (steps.push(`revoke ${tok}`), up) });
       return { t, shown };
     };
     const first = tab();
     await first.t.start();
     await first.shown.at(-1)!.props.onDisconnect!();
-    expect(first.shown.at(-1)!.props.reason).toBe("unrevoked");
+    expect(first.shown.at(-1)!.props.unrevoked).toBe(true);
     expect(JSON.parse(browser.getItem("docsworth-displaced")!)).toEqual([PERSONAL]);
     // Connected again later (another invite), and the server answers now.
     up = true;
@@ -377,7 +417,7 @@ describe("Disconnect through the booter (R29)", () => {
     await second.shown.at(-1)!.props.onDisconnect!();
     expect(steps.sort()).toEqual([`revoke ${PERSONAL}`, `revoke ${PERSONAL}`, `revoke ${OTHER_PERSONAL}`]);
     expect(browser.getItem("docsworth-displaced")).toBeNull();
-    expect(second.shown.at(-1)!.props.reason).toBeUndefined();
+    expect(second.shown.at(-1)!.props.unrevoked).toBe(false);
   });
 
   it("never sends a local server's token to be revoked", async () => {
@@ -602,6 +642,24 @@ describe("against a team server (R29)", () => {
     await boot("/r/beta/", "There's no repository named beta on this server.", browser);
   });
 
+  it("keeps each person's pages apart in one browser, by account id, and each repository's", async () => {
+    const browser = await connected("alice");
+    const entries = () => Array.from({ length: browser.length }, (_, i) => browser.key(i)!).filter((k) => k.startsWith("docsworth.personal:"));
+    const alice = await boot("/r/alpha/p/rb-deploy-prod", "Deploy to production", browser);
+    (await vi.waitFor(() => alice.root.querySelector<HTMLButtonElement>(".dw-star") ?? Promise.reject(new Error("no star yet")), { timeout: 8000 })).click();
+    await vi.waitFor(() => expect(alice.root.querySelector(".dw-side-group summary")?.textContent).toBe("Starred"), { timeout: 8000 });
+    expect(entries()).toEqual(["docsworth.personal:alpha:101"]);
+    render(null, alice.root);
+    alice.root.remove();
+    // Bob connects in this browser with an invite, and no one disconnected.
+    browser.setItem("docsworth-token", (await connected("bob")).getItem("docsworth-token")!);
+    const bob = await boot("/r/alpha/p/rb-rollback-deploy", "Roll back a deploy", browser);
+    await vi.waitFor(() => expect(entries().sort()).toEqual(["docsworth.personal:alpha:101", "docsworth.personal:alpha:202"]), { timeout: 8000 });
+    await new Promise((r) => setTimeout(r, 200));
+    expect(bob.root.querySelector(".dw-side-group")).toBeNull();
+    expect(browser.getItem("docsworth.personal:alpha:202")).not.toContain("rb-deploy-prod");
+  });
+
   it("makes a link in Settings for another browser, which connects as the same person", async () => {
     const browser = await connected("alice");
     const { root } = await boot("/r/alpha/settings", "Connected as @alice", browser);
@@ -612,6 +670,18 @@ describe("against a team server (R29)", () => {
       return v;
     }, { timeout: 8000 });
     expect(link).toMatch(new RegExp(`^${origin.replace(/\./g, "\\.")}/#i=[A-Za-z0-9_-]{22}$`));
+    // Copied by a button, and by hand where the browser won't.
+    expect(root.textContent).toContain("or into Docsworth opened from an iPhone's home screen");
+    const copied: string[] = [];
+    let refuse = false;
+    vi.stubGlobal("navigator", { userAgent: "", clipboard: { writeText: async (t: string) => (refuse ? Promise.reject(new Error("denied")) : void copied.push(t)) } });
+    button(root, "Copy").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Copied. It works once, until"));
+    expect(copied).toEqual([link]);
+    refuse = true;
+    button(root, "Copy").click();
+    await vi.waitFor(() => expect(root.textContent).toContain("The browser didn't let it be copied: select it above. It works once, until"));
+    vi.unstubAllGlobals();
     render(null, root);
     root.remove();
     const other = memoryStorage();
@@ -619,6 +689,16 @@ describe("against a team server (R29)", () => {
     button(second.root, "Connect").click();
     await vi.waitFor(() => expect(second.root.textContent).toContain("Knowledge repositories"), { timeout: 8000 });
     expect(other.getItem("docsworth-token")).not.toBe(browser.getItem("docsworth-token"));
+    // Disconnecting the first ends the second with it, as Settings says it does.
+    const ids = [browser, other].map((b) => /^dwp_([A-Za-z0-9_-]{12})_/.exec(b.getItem("docsworth-token")!)![1]!);
+    expect((await tokens()).map((t) => t.id)).toEqual(expect.arrayContaining(ids));
+    render(null, second.root);
+    second.root.remove();
+    const again = await boot("/r/alpha/settings", "Connected as @alice", browser);
+    expect(again.root.textContent).toContain("Disconnecting this browser disconnects what you connected with it too.");
+    button(again.root, "Disconnect this browser").click();
+    await vi.waitFor(() => expect(again.root.textContent).toContain("This server connects people by invite."), { timeout: 8000 });
+    expect((await tokens()).filter((t) => ids.includes(t.id))).toEqual([]);
   });
 
   for (const [where, path, ready] of [
@@ -635,14 +715,39 @@ describe("against a team server (R29)", () => {
       await vi.waitFor(() => expect(root.textContent).toContain("This server connects people by invite."), { timeout: 8000 });
       expect((await tokens()).map((t) => t.id)).not.toContain(id);
       expect(browser.getItem("docsworth-token")).toBeNull();
-      expect(root.textContent).not.toContain("didn't answer when told to revoke it");
+      expect(root.textContent).not.toContain("the server hasn't revoked it");
     });
+
+  /** Watches the app's requests. What it returns waits until none is under way, and none has begun for 200 ms. */
+  function watchRequests() {
+    const real = globalThis.fetch;
+    let underWay = 0;
+    let begun = 0;
+    vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+      underWay++;
+      begun++;
+      try {
+        // Answered once its body is here: the app asks for more by what it reads there.
+        const res = await real(...args);
+        return new Response((await res.text()) || null, { status: res.status, headers: res.headers });
+      } finally {
+        underWay--;
+      }
+    });
+    return async () => {
+      for (let seen = -1; underWay || seen !== begun; await new Promise((r) => setTimeout(r, 200))) seen = underWay ? -1 : begun;
+    };
+  }
 
   it("shows the refused screen at the next click once the person is revoked, not an error in the page (the real run's step 9)", async () => {
     const browser = await connected("alice");
+    const quiet = watchRequests();
     const { root } = await boot("/r/alpha/", "Knowledge overview", browser);
+    // The overview asks for more once it's drawn. An answer that came after the revoke would show the screen before the click.
+    await quiet();
     const id = /^dwp_([A-Za-z0-9_-]{12})_/.exec(browser.getItem("docsworth-token")!)![1]!;
     expect(await ask<string[]>({ revoke: "alice" }, "revoked")).toContain(id);
+    expect(root.textContent).toContain("Knowledge overview");
     const pages = [...root.querySelectorAll("a")].find((a) => a.textContent === "All pages")!;
     pages.click();
     await vi.waitFor(() => expect(root.textContent).toContain("This browser's token no longer works."), { timeout: 8000 });

@@ -9,7 +9,7 @@ import { PrLedger } from "./ledger.js";
 import { namedTeams, PersonIdentity, TeamDirectory } from "./identity.js";
 import type { PeopleStore, Person } from "./people.js";
 import type { RepoAccess } from "./routes.js";
-import { type TeamWrites, teamWrites } from "./writes.js";
+import { type AccountProfile, type CommentLimit, type TeamWrites, teamWrites } from "./writes.js";
 
 // What `docsworth service run` adds to each repo in team mode. The repo starts as today, proving
 // the server's account; then it proves the account can read the org's teams (read:org) and reads
@@ -28,6 +28,9 @@ export interface TeamRepoParts {
   prove(): Promise<void>;
 }
 
+/** The most teams that only comments name a repo asks GitHub about. Anyone with push access can write the comments branch, unreviewed, and each name costs a request. */
+export const COMMENT_TEAMS_MAX = 50;
+
 /** Why a repo can't serve people: no GitHub repo, or a server identity that isn't GitHub's. */
 export class TeamRepoError extends Error {}
 
@@ -40,6 +43,9 @@ export function teamRepo(args: {
   stateDir: string;
   /** The repo as the sessions load it now. */
   loaded: () => Parameters<typeof namedTeams>;
+  /** The teams its comments name, and the server's one count of comment writes. Not optional: without them teams' comments would be hidden and no one's writes counted, and nothing else would say so. */
+  comments: { teams: () => Iterable<string>; limit: CommentLimit };
+  log?: (msg: string) => void;
   clock?: () => number;
 }): TeamRepoParts {
   const { config, server, who } = args;
@@ -53,7 +59,22 @@ export function teamRepo(args: {
   const ttlMs = config.policy.identity_cache_seconds * 1000;
   const directory = new TeamDirectory(gh, config.github.org, ttlMs, args.clock);
   const named = () => namedTeams(...args.loaded());
+  let skipped = 0;
+  // Those GitHub has listed since this server started come first, so names made up later can't push a
+  // real team out; after a restart they can, and then its comments are hidden, as the log says. None
+  // is ever a warning: a team since renamed would fail `service status` for good.
+  const commented = () => {
+    const known = named();
+    const only = [...args.comments.teams()].filter((t) => !known.has(t));
+    const over = Math.max(0, only.length - COMMENT_TEAMS_MAX);
+    if (over && over !== skipped) args.log?.(`${repo}'s comments name ${only.length} teams that no page or policy does; only ${COMMENT_TEAMS_MAX} are looked up, so ${over} teams' comments are hidden from everyone`);
+    skipped = over;
+    // Not sorted but by that: anyone with push can name a million.
+    return [...only.filter((t) => directory.listed(t)).sort(), ...only.filter((t) => !directory.listed(t))].slice(0, COMMENT_TEAMS_MAX);
+  };
   const ledger = new PrLedger(args.stateDir);
+  // How GitHub writes the account in the commits it makes: history credits the person instead.
+  let profile: AccountProfile = {};
   // GitHub refused the server's token: the server's identity builds itself again from `gh`, as
   // the login service does (at most once a minute), and must still be the account it started as.
   const recover = async () => {
@@ -65,7 +86,7 @@ export function teamRepo(args: {
   const people = new Map<number, PersonIdentity>();
   const identityOf = (p: { userId: number; login: string }) => {
     let id = people.get(p.userId);
-    if (!id) people.set(p.userId, (id = new PersonIdentity({ person: p, gh, repo, directory, named, ttlMs, clock: args.clock, recover })));
+    if (!id) people.set(p.userId, (id = new PersonIdentity({ person: p, gh, repo, directory, named, commented, ttlMs, clock: args.clock, recover })));
     return id;
   };
   const team: TeamRepo = {
@@ -85,7 +106,7 @@ export function teamRepo(args: {
     team,
     pin: { repo, org: config.github.org },
     personIdentity: identityOf,
-    teamWrites: (person) => teamWrites({ person, ledger, gh, serverLogin, serverCanWrite: who.canWrite }),
+    teamWrites: (person) => teamWrites({ person, ledger, gh, serverLogin, serverProfile: () => profile, serverCanWrite: who.canWrite, comments: args.comments.limit }),
     async prove() {
       try {
         await gh().listOrgTeams(config.github.org);
@@ -94,6 +115,7 @@ export function teamRepo(args: {
           throw new TeamRepoError(`the server's account (${serverLogin}) can't read @${config.github.org}'s teams: its token needs read:org, or every person's team pages would be hidden`);
         throw err;
       }
+      profile = (await gh().getUser()) as AccountProfile;
       // Every named team's list, read now: the server's own id matters nothing here.
       await directory.teamsOf(0, named(), true);
     },

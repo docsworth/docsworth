@@ -508,6 +508,7 @@ describe("review fixes, round 29", () => {
     await createMcpServer(service).connect(auditTransport(serverSide, audit, () => identity.get(), { includeQueries: false, log: () => {} }));
     clientSide.onmessage = () => {};
     await clientSide.start();
+    await service.read({ id: "rb-deploy-prod" });
     const call = { jsonrpc: "2.0" as const, id: 3, method: "tools/call", params: { name: "verify", arguments: { id: "rb-deploy-prod" } } };
     await clientSide.send(call);
     for (let i = 0; i < 50 && !gh.branches.has(RECORDS_BRANCH); i++) await new Promise((r) => setTimeout(r, 10));
@@ -638,7 +639,9 @@ describe("review fixes, round 25: degraded audits are visible to the caller", ()
     const gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
     const identity = new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch }));
     const sink = new MemorySink(true);
-    const { call, audit } = await connect(new KnowledgeService(acme.root, identity, () => NOW), [sink], () => identity.get());
+    const service = new KnowledgeService(acme.root, identity, () => NOW);
+    await service.read({ id: "rb-deploy-prod" });
+    const { call, audit } = await connect(service, [sink], () => identity.get());
     await call("verify", { id: "rb-deploy-prod" });
     await audit.flush();
     const done = sink.events.find((e) => e.kind === "tool_call");
@@ -651,7 +654,9 @@ describe("review fixes, round 25: degraded audits are visible to the caller", ()
     cleanups.push(acme.cleanup);
     const gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
     const identity = new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch }));
-    const { call } = await connect(new KnowledgeService(acme.root, identity, () => NOW), [new TakesN(1)], () => identity.get());
+    const service = new KnowledgeService(acme.root, identity, () => NOW);
+    await service.read({ id: "rb-deploy-prod" });
+    const { call } = await connect(service, [new TakesN(1)], () => identity.get());
     const r = await call("verify", { id: "rb-deploy-prod" });
     expect(r.data!.recorded).toMatchObject({ branch: RECORDS_BRANCH, commit: gh.heads.get(RECORDS_BRANCH) });
     expect(r.data!.audit).toEqual({ degraded: true, reason: expect.stringMatching(/^the outcome of verify couldn't be recorded \(the audit log \(memory\) could not record this call: collector down\); its intent was$/) });

@@ -21,6 +21,7 @@ import {
   ResultList,
   SearchBox,
   type SearchResponse,
+  StartAgain,
   type Target,
   useCall,
   type WriteResult,
@@ -249,7 +250,7 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
             </button>
           </div>
         )}
-        {body}
+        <StartAgain.Provider value={env.newSession}>{body}</StartAgain.Provider>
         <p class="dw-muted" style={{ marginTop: "32px" }}>
           This panel has its own session: once it has shown a page, drafting follows that page's audience.{" "}
           <button type="button" class="secondary" onClick={env.newSession}>

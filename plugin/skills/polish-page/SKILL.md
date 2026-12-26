@@ -7,16 +7,20 @@ description: Tidy a Docsworth page without changing what it says, by restructuri
 
 A polish makes a page easier to read and act on. It never changes a fact. The server
 backs that up with a structural guard: `propose_edit` with `polish: true` refuses a
-change to the page's code blocks, inline code, links, numbers or negation words. The
-guard can't see meaning, or a command written as plain prose, so the owners still
-review the diff.
+change to the page's code blocks, inline code, links, numbers or negation words, and a
+change of order where the page states one (numbered steps, "A, then B", "if C, X") and the
+words still match. The guard can't see meaning, a command written as plain prose, bullets
+and plain sentences put in another order, a step both moved and reworded, or a condition
+written last ("X if C") put on another action, so the owners still review the diff.
 
 ## 1. Read the page
 
 Call `read` with the page id and `include_stale: true`: without it, `read` leaves out the
 text of a page that isn't citable, and a page past its review date can still be polished.
 A polish doesn't make it citable. Work from `content` exactly as returned: it's the page
-body, without the frontmatter, which a polish never touches. If the user named a topic
+body, without the frontmatter, which a polish never touches. If the page is marked
+`pending`, work from `draft_content` instead: the page's file, with the change that waits to
+be verified, which a rewrite of `content` would drop. If the user named a topic
 rather than a page, `search` first and confirm which page they mean.
 
 ## 2. Rewrite the body
@@ -42,8 +46,9 @@ Keep these exactly as they are:
   cannot, can't, don't, doesn't, won't, shouldn't, mustn't, isn't, aren't, only,
   without, unless, except, nor, none, neither, always
 
-Don't add or drop facts, and keep steps in their order. If something looks wrong or
-out of date, leave it and say so in the reason. Fixing it is an ordinary edit, which the owners review as one.
+Don't add or drop facts. Keep steps in their order and under their headings, and each
+condition with the action it governs, whether they're numbered, bullets or sentences: the
+guard sees only some of these changes. If something looks wrong or out of date, leave it and say so in the reason. Fixing it is an ordinary edit, which the owners review as one.
 
 ## 3. Propose it
 

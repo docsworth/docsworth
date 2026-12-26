@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { ICONS } from "../src/worker.js";
@@ -13,9 +13,9 @@ const EXT = process.env.DOCSWORTH_EXTENSION_ROOT!;
 const manifest = JSON.parse(readFileSync(join(EXT, "public/manifest.json"), "utf8"));
 
 /** Runs the build's step into a new directory. */
-function draw(): string {
+function draw(...set: string[]): string {
   const out = mkdtempSync(join(tmpdir(), "docsworth-icons-"));
-  const r = spawnSync(process.execPath, [join(EXT, "scripts/icons.mjs"), out], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [join(EXT, "scripts/icons.mjs"), ...set, out], { encoding: "utf8" });
   if (r.status !== 0) throw new Error(`icons.mjs failed:\n${r.stdout}${r.stderr}`);
   return out;
 }
@@ -88,8 +88,11 @@ describe("the icons", () => {
     // link to /private/var), it drew nothing and exited 0, and Chrome refused the build.
     const dir = mkdtempSync(join(tmpdir(), "docsworth icons #"));
     try {
-      copyFileSync(join(EXT, "scripts/icons.mjs"), join(dir, "icons.mjs"));
-      const r = spawnSync(process.execPath, [join(dir, "icons.mjs"), join(dir, "out")], { encoding: "utf8" });
+      const [script, drawing] = ["extension/scripts/icons.mjs", "ui/scripts/draw-icon.mjs"].map((f) => join(dir, f));
+      for (const to of [script!, drawing!]) mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(join(EXT, "scripts/icons.mjs"), script!);
+      copyFileSync(join(EXT, "../ui/scripts/draw-icon.mjs"), drawing!);
+      const r = spawnSync(process.execPath, [script!, join(dir, "out")], { encoding: "utf8" });
       expect(r.status).toBe(0);
       expect(readdirSync(join(dir, "out", "icons")).sort()).toEqual(readdirSync(join(out, "icons")).sort());
     } finally {
@@ -103,6 +106,33 @@ describe("the icons", () => {
       for (const f of readdirSync(join(out, "icons"))) expect(readFileSync(join(again, "icons", f)).equals(readFileSync(join(out, "icons", f)))).toBe(true);
     } finally {
       rmSync(again, { recursive: true, force: true });
+    }
+  });
+
+  it("draws a phone's home screen set, for the web app: the same D, on a square with no corner cut off or see-through", () => {
+    const home = draw("--home");
+    try {
+      expect(readdirSync(join(home, "icons")).sort()).toEqual(["home-180.png", "home-192.png", "home-512.png"]);
+      for (const s of [180, 192, 512]) {
+        const png = decode(readFileSync(join(home, "icons", `home-${s}.png`)));
+        expect([png.width, png.height]).toEqual([s, s]);
+        const accent = [0x2b, 0x5f, 0xa8, 255];
+        let seeThrough = 0;
+        // What a phone may cut off, outside a circle 80% as wide, holds none of the D.
+        let cut = 0;
+        for (let y = 0; y < s; y++)
+          for (let x = 0; x < s; x++) {
+            const at = png.at(x, y);
+            if (at[3] !== 255) seeThrough++;
+            if (Math.hypot(x + 0.5 - s / 2, y + 0.5 - s / 2) > s * 0.4 && at[0] !== accent[0]) cut++;
+          }
+        expect([seeThrough, cut]).toEqual([0, 0]);
+        expect(png.at(0, 0)).toEqual(accent);
+        expect(png.at(Math.floor(s * 0.34), Math.floor(s * 0.5))).toEqual([255, 255, 255, 255]);
+        expect(png.at(Math.floor(s * 0.5), Math.floor(s * 0.5))).toEqual(accent);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

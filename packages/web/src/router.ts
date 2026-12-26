@@ -1,4 +1,4 @@
-import { appPath, hashTarget, type SearchParams, searchParams, stripBase, type Target } from "@docsworth/ui";
+import { appPath, folderTarget, hashTarget, newPagePlace, OVERVIEW_TARGET, type NewPagePlace, type SearchParams, searchParams, stripBase, type Target, versionTarget } from "@docsworth/ui";
 import { useEffect, useRef, useState } from "preact/hooks";
 
 // A small history router: the server answers every extensionless path with the app, so
@@ -10,15 +10,21 @@ export type Route =
   | { name: "overview" }
   | ({ name: "search" } & SearchParams)
   | { name: "page"; id: string }
-  /** `retire`: opened by Retire this page, with the status set to deprecated. */
-  | { name: "edit"; id: string; retire: boolean }
+  /** `retire`: opened by Retire this page, with the status set to deprecated. `move`: opened by Move, at the page's path. */
+  | { name: "edit"; id: string; retire: boolean; move: boolean }
   | { name: "team"; team: string }
   | { name: "graph"; team: string | null }
+  /** The page as one of its commits left it, and any two of those compared: each by its full sha. */
+  | { name: "version"; id: string; sha: string }
+  | { name: "compare"; id: string; from: string; to: string }
   /** A page and its neighbours. */
   | { name: "page-graph"; id: string }
   /** Every visible page, filtered: as in the URL. */
-  | { name: "pages"; type: string; team: string; status: string; sort: string; path: string }
-  | { name: "capture" }
+  | { name: "pages"; type: string; team: string; label: string; status: string; sort: string; path: string }
+  /** A folder's page, by its path under the knowledge root; `.` for the root. */
+  | { name: "folder"; path: string }
+  /** `dir`, `type`: where a "New page here" starts it; `from`: the page it starts as a copy of; each "" where the URL doesn't say. */
+  | ({ name: "capture"; from: string } & NewPagePlace)
   | { name: "settings" }
   | { name: "missing" };
 
@@ -30,21 +36,30 @@ const decode = (s: string) => {
   }
 };
 
+const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
 export function parseRoute(pathname: string, search: string): Route {
   const parts = stripBase(pathname).split("/").filter(Boolean);
   if (parts.length === 0) return { name: "overview" };
   const [head, arg] = parts;
   if (head === "search" && parts.length === 1) return { name: "search", ...searchParams(search) };
   if (head === "p" && arg && parts.length === 2) return { name: "page", id: decode(arg) };
-  if (head === "p" && arg && parts.length === 3 && parts[2] === "edit") return { name: "edit", id: decode(arg), retire: new URLSearchParams(search).has("retire") };
+  if (head === "p" && arg && parts.length === 3 && parts[2] === "edit") {
+    const q = new URLSearchParams(search);
+    return { name: "edit", id: decode(arg), retire: q.has("retire"), move: q.has("move") };
+  }
+  if (head === "p" && arg && parts.length === 4 && parts[2] === "version" && SHA.test(parts[3]!)) return { name: "version", id: decode(arg), sha: parts[3]! };
+  if (head === "p" && arg && parts.length === 5 && parts[2] === "compare" && SHA.test(parts[3]!) && SHA.test(parts[4]!)) return { name: "compare", id: decode(arg), from: parts[3]!, to: parts[4]! };
   if (head === "p" && arg && parts.length === 3 && parts[2] === "graph") return { name: "page-graph", id: decode(arg) };
   if (head === "t" && arg && parts.length === 2) return { name: "team", team: decode(arg) };
   if (head === "pages" && parts.length === 1) {
     const q = new URLSearchParams(search);
-    return { name: "pages", type: q.get("type") ?? "", team: q.get("team") ?? "", status: q.get("status") ?? "", sort: q.get("sort") ?? "title", path: q.get("path") ?? "" };
+    return { name: "pages", type: q.get("type") ?? "", team: q.get("team") ?? "", label: q.get("label") ?? "", status: q.get("status") ?? "", sort: q.get("sort") ?? "title", path: q.get("path") ?? "" };
   }
+  if (head === "folder" && parts.length === 1) return { name: "folder", path: new URLSearchParams(search).get("path") || "." };
   if (head === "graph" && parts.length === 1) return { name: "graph", team: new URLSearchParams(search).get("team") || null };
-  if (parts.length === 1 && (head === "capture" || head === "settings")) return { name: head };
+  if (head === "capture" && parts.length === 1) return { name: "capture", from: new URLSearchParams(search).get("from") ?? "", ...newPagePlace(search) };
+  if (head === "settings" && parts.length === 1) return { name: "settings" };
   return { name: "missing" };
 }
 
@@ -57,6 +72,9 @@ export function setLeaveGuard(guard: (() => boolean) | null): void {
   leaveGuard = guard;
 }
 
+/** Whether the screen shown has changes that leaving it would ask about. */
+export const asksToLeave = () => leaveGuard !== null;
+
 /** Whether the app may leave for another page altogether (another repo, say): the guard's answer. */
 export const mayLeaveApp = () => !leaveGuard || leaveGuard();
 
@@ -64,10 +82,11 @@ const sameRoute = (a: Route, b: Route) => JSON.stringify(a) === JSON.stringify(b
 const mayLeave = (from: Route, to: Route) => sameRoute(from, to) || !leaveGuard || leaveGuard();
 
 let keys = 0;
-/** The heading `href`'s fragment names on a page route, for the page view to scroll to; else null. */
+/** The heading `href`'s fragment names, on a page's route, an old version's or a folder's, or the overview's part it names, for its view to scroll to; else null. */
 function targetOf(route: Route, href: string, focus: boolean): Target | null {
-  const fragment = route.name === "page" ? hashTarget(href) : null;
-  return fragment === null || route.name !== "page" ? null : { page: route.id, fragment, key: ++keys, focus };
+  const page = route.name === "page" ? route.id : route.name === "version" ? versionTarget(route.id, route.sha) : route.name === "folder" ? folderTarget(route.path) : route.name === "overview" ? OVERVIEW_TARGET : null;
+  const fragment = page === null ? null : hashTarget(href);
+  return page === null || fragment === null ? null : { page, fragment, key: ++keys, focus };
 }
 
 /** Where the page view should scroll, and how it says it has. */

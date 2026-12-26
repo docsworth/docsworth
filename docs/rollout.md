@@ -61,6 +61,10 @@ another API without the variable stops the server.
 - **For `propose_edit` and `verify`:** also *contents: write* and *pull requests: write*.
   Verifying a canonical page needs only *contents: write*: it writes a record on the
   `docsworth/verifications` branch, and opens no PR.
+- **To comment in the web app:** *contents: write*. A comment is a commit on the `docsworth/comments`
+  branch, with no PR. Anyone who can read the repository on GitHub can read it.
+  `policy.tools.comment: { teams: [] }` turns comments off.
+  If a service builds every branch (a docs-site preview, say), leave `docsworth/comments` out of it.
 - **For `check_pr`:** *pull requests: read*, beside the *contents: read* above (`repo`
   covers both). Without the first, it says which permission is missing. Without the
   second, it reports every PR as not found.

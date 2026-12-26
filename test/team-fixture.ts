@@ -35,8 +35,8 @@ export interface TeamFixture {
   close(): Promise<void>;
 }
 
-/** Starts the server and its front; `extensions` are ids allowed besides the Docsworth extension's. */
-export async function teamFixture(opts: { extensions?: ReadonlySet<string> } = {}): Promise<TeamFixture> {
+/** Starts the server and its front; `extensions` are ids allowed besides the Docsworth extension's, `webRoot` a built web app to serve. */
+export async function teamFixture(opts: { extensions?: ReadonlySet<string>; webRoot?: string } = {}): Promise<TeamFixture> {
   const keys = testCertificate();
   let serverPort = 0;
   const front = await tlsFront(keys, () => serverPort);
@@ -57,7 +57,7 @@ export async function teamFixture(opts: { extensions?: ReadonlySet<string> } = {
             includeQueries: false,
             now: () => NOW,
             log: () => {},
-            personIdentity: (person) => fixedIdentity(personWho(person.login)),
+            personIdentity: (person) => fixedIdentity({ ...personWho(person.login), userId: person.userId }),
           });
           return { sessions, who: SERVER_WHO, audit: null, stop: () => sessions.close() };
         },
@@ -70,7 +70,7 @@ export async function teamFixture(opts: { extensions?: ReadonlySet<string> } = {
     user: async (login) => (TEAM_USERS[login] ? { id: TEAM_USERS[login]!, login } : null),
     step: async () => {},
   };
-  const s = await startServer({ repos: hosts, port: 0, token: "s".repeat(43), extensions: opts.extensions ?? new Set(), webRoot: null, log: () => {}, team });
+  const s = await startServer({ repos: hosts, port: 0, token: "s".repeat(43), extensions: opts.extensions ?? new Set(), webRoot: opts.webRoot ?? null, log: () => {}, team });
   serverPort = s.port;
   return {
     origin,

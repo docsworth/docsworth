@@ -29,10 +29,12 @@ Docsworth makes two promises, and a way to break either is a vulnerability:
    exactly like an unknown one. A mirrored page is held to the same rule.
 2. **No write reaches a default branch.** `propose_edit` and `draft_page` only ever open
    pull requests from `docsworth/` branches; `verify` writes a verification record on
-   `docsworth/verifications` (or, for a draft, opens a pull request).
+   `docsworth/verifications` (or, for a draft, opens a pull request), and a comment in the web
+   app is written on `docsworth/comments`.
 
 Also in scope:
 
+- a comment reaching an agent through `docsworth mcp`, or a person who can't see its page
 - a credential (GitHub, Confluence, Notion, SIEM, Slack, Anthropic) appearing in a log,
   error, report or audit event
 - an audit event that records page content, a hidden page's id, or (unless

@@ -230,12 +230,30 @@ describe("ui_backlinks: linked from", () => {
   });
 });
 
+describe("a page's own facts, on a team's page and in a session that read nothing else", () => {
+  it.each([
+    ["ui_byline", (s: KnowledgeService) => s.uiByline({ id: "pol-secrets" })],
+    ["ui_links_out", (s: KnowledgeService) => s.uiLinksOut({ id: "pol-secrets" })],
+    ["ui_related", (s: KnowledgeService) => s.uiRelated({ id: "pol-secrets" })],
+  ])("%s taints it, by default too: an internal draft is refused", async (_name, call) => {
+    const s = as("sam");
+    await call(s);
+    expect(await rejection(s.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+});
+
 describe("every id tool: a hidden id reads like one that isn't there", () => {
   const tools: [string, (s: KnowledgeService) => Promise<unknown>][] = [
     ["ui_backlinks", (s) => s.uiBacklinks({ id: "pol-secrets" })],
     ["ui_history", (s) => s.uiHistory({ id: "pol-secrets" })],
     ["ui_history with a commit", (s) => s.uiHistory({ id: "pol-secrets", commit: "a".repeat(40) })],
+    ["ui_history with a version", (s) => s.uiHistory({ id: "pol-secrets", at: "a".repeat(40) })],
+    ["ui_history with two", (s) => s.uiHistory({ id: "pol-secrets", from: "a".repeat(40), commit: "b".repeat(40) })],
+    ["ui_history with two that don't go together", (s) => s.uiHistory({ id: "pol-secrets", from: "a".repeat(40) })],
     ["ui_history with a malformed commit", (s) => s.uiHistory({ id: "pol-secrets", commit: "abc" })],
+    ["ui_byline", (s) => s.uiByline({ id: "pol-secrets" })],
+    ["ui_links_out", (s) => s.uiLinksOut({ id: "pol-secrets" })],
+    ["ui_related", (s) => s.uiRelated({ id: "pol-secrets" })],
     ["ui_gone", (s) => s.uiGone({ id: "pol-secrets" })],
     ["ui_sources", (s) => s.uiSources({ id: "pol-secrets" })],
     ["ui_graph around", (s) => s.uiGraph({ around: "pol-secrets" })],

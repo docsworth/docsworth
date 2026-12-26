@@ -82,6 +82,7 @@ export function ChangeView({
   date,
   author,
   sourcesChanged,
+  note = sideNote,
   onClose,
 }: {
   change: Pick<HistoryChange, "before" | "after">;
@@ -90,12 +91,15 @@ export function ChangeView({
   date?: string;
   author?: string;
   sourcesChanged?: boolean;
-  onClose: () => void;
+  /** What to say of a side with no text; a change's own words without it. */
+  note?: (side: HistorySide, which: "before" | "after") => string | null;
+  /** Without it, no Close: the change is the view, not a panel in one. */
+  onClose?: () => void;
 }) {
   // A side missing from the answer reads as not shown.
   const before: HistorySide = change.before ?? { withheld: true };
   const after: HistorySide = change.after ?? { withheld: true };
-  const notes = [sideNote(before, "before"), sideNote(after, "after")].filter((n): n is string => n !== null);
+  const notes = [note(before, "before"), note(after, "after")].filter((n): n is string => n !== null);
   const fields = shown(before) && shown(after) ? (Object.keys(FIELD_LABEL) as (keyof HistoryFields)[]).filter((k) => fieldText(before.fields[k]) !== fieldText(after.fields[k])) : [];
   // A pin replaced one for one leaves the count as it was: said, without naming the sources.
   const pinsMoved = Boolean(sourcesChanged) && shown(before) && shown(after) && !fields.includes("sources");
@@ -112,9 +116,11 @@ export function ChangeView({
           )}
         </h2>
         <span class="dw-muted">{[date, author].filter(Boolean).join(" · ")}</span>
-        <button type="button" class="secondary dw-small" onClick={onClose}>
-          Close
-        </button>
+        {onClose && (
+          <button type="button" class="secondary dw-small" onClick={onClose}>
+            Close
+          </button>
+        )}
       </header>
       {notes.map((n) => (
         <p class="dw-muted" key={n}>

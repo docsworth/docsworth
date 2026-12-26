@@ -89,6 +89,25 @@ export function rankPages<T extends { id: string; title: string }>(query: string
   return out.sort(byTitle).slice(0, limit);
 }
 
+export interface TitleMatch<T> {
+  page: T;
+  marks: [number, number][];
+}
+
+/**
+ * The pages whose title holds `query` as typed or, only when none does, its letters in order: best
+ * first. For a list that shows every match (the tree's filter), where a stray letter match is noise.
+ */
+export function matchTitles<T extends { title: string }>(query: string, pages: readonly T[]): TitleMatch<T>[] {
+  const hits = pages.flatMap((page) => {
+    const m = fuzzyMatch(query, page.title);
+    return m ? [{ page, marks: rangesOf(m.positions), score: m.score }] : [];
+  });
+  const typed = query.trim().toLowerCase();
+  const whole = hits.filter((h) => h.page.title.toLowerCase().includes(typed));
+  return (whole.length ? whole : hits).sort((a, b) => b.score - a.score || a.page.title.localeCompare(b.page.title));
+}
+
 /** Positions as ranges `[start, end)`, runs joined: what `Highlighted` marks. */
 export function rangesOf(positions: readonly number[]): [number, number][] {
   const out: [number, number][] = [];

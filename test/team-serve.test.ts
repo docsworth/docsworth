@@ -1,7 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Identity } from "../src/core/acl.js";
 import { loadConfig } from "../src/core/config.js";
 import { GitHubClient } from "../src/core/github.js";
@@ -13,7 +13,8 @@ import { SessionTable } from "../src/core/serve/sessions.js";
 import { RepoChanged } from "../src/core/errors.js";
 import { KnowledgeService, RepoLoader } from "../src/core/service.js";
 import { PeopleStore } from "../src/core/team/people.js";
-import { TeamRepoError, teamRepo, teamServer } from "../src/core/team/serve.js";
+import { COMMENT_TEAMS_MAX, TeamRepoError, teamRepo, teamServer } from "../src/core/team/serve.js";
+import { CommentLimit } from "../src/core/team/writes.js";
 import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, NOW } from "./helpers.js";
 
@@ -23,6 +24,7 @@ import { acmeOnGitHub, NOW } from "./helpers.js";
 
 const SERVER = "docsbot";
 const SERVER_WHO: Identity = { mode: "github", login: SERVER, teams: new Set(), repoAccess: true, canWrite: true };
+const NO_COMMENTS = { teams: () => [], limit: new CommentLimit() };
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const c of cleanups.splice(0).reverse()) await c();
@@ -47,7 +49,7 @@ function fixture(server: Partial<{ noReadOrg: boolean }> = {}) {
   const config = loadConfig(acme.root);
   const repo = loadRepo(acme.root);
   const parts = (who: Identity = SERVER_WHO) =>
-    teamRepo({ config, server: { get: async () => who, fresh: async () => who, github: client }, who, stateDir: state, loaded: () => [repo, []] });
+    teamRepo({ config, server: { get: async () => who, fresh: async () => who, github: client }, who, stateDir: state, loaded: () => [repo, []], comments: NO_COMMENTS });
   return { gh, root: acme.root, state, parts, config };
 }
 
@@ -88,6 +90,114 @@ describe("a repo in team mode, as the server's account starts it (R18)", () => {
   });
 });
 
+describe("teams that only comments name", () => {
+  const SEEN = (id: Identity) => [[...id.teams], [...(id.commentTeams ?? [])]];
+  function commented(teams: string[] | (() => string[]), during: (url: string, pass: (ms: number) => void) => unknown = () => {}) {
+    const f = fixture();
+    f.gh.users.alice!.teams.push("old-team");
+    const log: string[] = [];
+    let clock = 0;
+    const p = teamRepo({
+      config: f.config,
+      server: { get: async () => SERVER_WHO, fresh: async () => SERVER_WHO, github: new GitHubClient(SERVER, { fetch: async (url: string, init?: RequestInit) => (await during(url, (ms) => (clock += ms)), f.gh.fetch(url, init)), sleep: async () => {} }) },
+      who: SERVER_WHO,
+      stateDir: f.state,
+      loaded: () => [loadRepo(f.root), []],
+      comments: { teams: typeof teams === "function" ? teams : () => teams, limit: new CommentLimit() },
+      log: (m) => log.push(m),
+      clock: () => clock,
+    });
+    return { ...f, p, log, alice: () => p.personIdentity({ userId: 1001, login: "alice", tokenId: "t" }), later: (ms = 3_600_000) => (clock += ms) };
+  }
+
+  it("are looked up apart from the pages' teams, never warned about, and never read past the cache for a write", async () => {
+    const f = commented(["old-team", "platform", "renamed-since"]);
+    f.gh.hiddenTeams.add("renamed-since");
+    await f.p.prove();
+    expect(listed(f.gh)).not.toContain("old-team");
+    const alice = f.alice();
+    expect(SEEN(await alice.get())).toEqual([["platform"], ["old-team"]]);
+    expect(f.p.team.warnings()).toEqual([]);
+    const asked = listed(f.gh).filter((t) => t === "old-team").length;
+    await alice.fresh();
+    expect(listed(f.gh).filter((t) => t === "old-team").length).toBe(asked);
+  });
+
+  it("one GitHub won't answer for hides comments and refuses nothing", async () => {
+    const f = commented(["old-team"]);
+    f.gh.faults.push({ method: "GET", path: /\/teams\/old-team\/members/, when: "before", status: 500 }, { method: "GET", path: /\/teams\/old-team\/members/, when: "before", status: 500 }, { method: "GET", path: /\/teams\/old-team\/members/, when: "before", status: 500 }, { method: "GET", path: /\/teams\/old-team\/members/, when: "before", status: 500 });
+    expect(SEEN(await f.alice().get())).toEqual([["platform"], []]);
+  });
+
+  it("nor does the comments' own reading, where it throws", async () => {
+    const f = commented(() => {
+      throw new Error("git is gone");
+    });
+    expect(SEEN(await f.alice().get())).toEqual([["platform"], []]);
+  });
+
+  it("nor do lists that pass the window while another is read: a write goes on without them", async () => {
+    const teams = ["old-team"];
+    const f = commented(teams, (url, pass) => url.includes("/teams/new-team/") && pass(2000));
+    const alice = f.alice();
+    expect(SEEN(await alice.get())).toEqual([["platform"], ["old-team"]]);
+    teams.push("new-team");
+    f.later(f.config.policy.identity_cache_seconds * 1000 - 1000);
+    expect(SEEN(await alice.fresh())).toEqual([["platform"], []]);
+  });
+
+  it.each([
+    ["it's waited for briefly, and shown soon after it answers", 0, 4, 2],
+    ["nor for longer than the person's own reads can spare", 296, 1, 2],
+  ])("nor does one GitHub is slow to answer for: %s", async (_, own, waits, more) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const f = commented(["old-team"], (url, pass) => {
+        if (/\/user\/1001$/.test(url)) pass(own * 1000);
+        return url.includes("/teams/old-team/") ? new Promise((r) => setTimeout(r, 20_000)) : undefined;
+      });
+      expect(f.config.policy.identity_cache_seconds).toBe(300);
+      const alice = f.alice();
+      const seconds = async (n: number) => {
+        for (let i = 0; i < n; i++) {
+          f.later(1000);
+          await vi.advanceTimersByTimeAsync(1000);
+        }
+      };
+      const asked = () => {
+        const got: { is?: unknown } = {};
+        alice.get().then((id) => (got.is = SEEN(id)), (err: Error) => (got.is = err.message));
+        return got;
+      };
+      const first = asked();
+      await seconds(waits);
+      expect(first.is).toBeUndefined();
+      await seconds(more);
+      expect(first.is).toEqual([["platform"], []]);
+      if (own) return;
+      await seconds(30);
+      const next = asked();
+      await seconds(1);
+      expect(next.is).toEqual([["platform"], ["old-team"]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("past fifty aren't, those GitHub has listed before kept first, and the log says how many", async () => {
+    const made = Array.from({ length: COMMENT_TEAMS_MAX }, (_, i) => `aaa-${i}`);
+    const teams = ["old-team"];
+    const f = commented(teams);
+    const alice = f.alice();
+    await alice.get();
+    teams.unshift(...made); // someone with push writes fifty names that are read before it
+    f.later();
+    expect(SEEN(await alice.get())).toEqual([["platform"], ["old-team"]]);
+    expect(new Set(listed(f.gh).filter((t) => t!.startsWith("aaa-"))).size).toBe(COMMENT_TEAMS_MAX - 1);
+    expect(f.log).toEqual(["acme/knowledge's comments name 51 teams that no page or policy does; only 50 are looked up, so 1 teams' comments are hidden from everyone"]);
+  });
+});
+
 describe("a config that comes to name another repository (R16, R21)", () => {
   /** A repo served as `service run` serves it: the sessions' loader pinned to the repo people are checked on. */
   async function pinned() {
@@ -113,6 +223,7 @@ describe("a config that comes to name another repository (R16, R21)", () => {
         const l = loader.current();
         return [l.repo, l.mirror];
       },
+      comments: NO_COMMENTS,
     });
     loader = new RepoLoader(acme.root, { now: () => NOW, pin: parts.pin });
     cleanups.push(() => loader.close());
@@ -176,7 +287,7 @@ describe("a server token GitHub stops accepting (R18)", () => {
     const server = new RebuildingIdentity(provider("old"), () => provider(next), undefined, { sameAccount: true });
     const who = await server.fresh();
     const repo = loadRepo(acme.root);
-    const parts = teamRepo({ config, server, who, stateDir: state, loaded: () => [repo, []] });
+    const parts = teamRepo({ config, server, who, stateDir: state, loaded: () => [repo, []], comments: NO_COMMENTS });
     await parts.prove();
     return { gh, server, parts };
   }

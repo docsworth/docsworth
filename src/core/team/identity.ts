@@ -66,6 +66,11 @@ export class TeamDirectory {
     return { teams, oldest };
   }
 
+  /** Whether GitHub has listed `team`'s members to the server's account, at the last read. */
+  listed(team: string): boolean {
+    return Boolean(this.lists.get(team)?.members);
+  }
+
   /** The named teams the server's account couldn't list, by their last reads. */
   warnings(named: Iterable<string>): string[] {
     return [...named]
@@ -128,6 +133,17 @@ export function accessOf(permission: string): RepoAccess | null {
   return null;
 }
 
+/** How long a person waits, at most, for the teams only comments name; and how soon they're asked after again where that wasn't enough, or failed. */
+const COMMENT_TEAMS_WAIT_MS = 5_000;
+const COMMENT_TEAMS_AGAIN_MS = 30_000;
+
+/** `p`'s answer, or null once `ms` have passed. */
+function within<T>(ms: number, p: Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout>;
+  const over = new Promise<null>((r) => (timer = setTimeout(r, ms, null)));
+  return Promise.race([p, over]).finally(() => clearTimeout(timer));
+}
+
 /** A person's identity on one repo, as the server's account reads it from GitHub. */
 export class PersonIdentity implements IdentitySource {
   private cached: { identity: Identity; expires: number } | null = null;
@@ -141,6 +157,8 @@ export class PersonIdentity implements IdentitySource {
       directory: TeamDirectory;
       /** The teams the repo names now. */
       named: () => Iterable<string>;
+      /** The teams only comments name (`Identity.commentTeams`). */
+      commented?: () => Iterable<string>;
       ttlMs: number;
       clock?: () => number;
       /**
@@ -225,12 +243,20 @@ export class PersonIdentity implements IdentitySource {
     const access = accessOf(permission);
     if (!access) throw new NoAccess(`@${login} has no access to ${repo}`);
     const { teams, oldest } = await directory.teamsOf(person.userId, this.args.named(), fresh);
-    const expires = Math.min(at, oldest) + this.args.ttlMs;
-    if (expires <= clock()) {
+    // Asked apart: one that can't be read, or not soon, hides comments, and refuses nothing else: it
+    // may take half of what's left of the window, never all. Never read past the cache for a write
+    // either, or every edit would cost a request for each.
+    const own = Math.min(at, oldest) + this.args.ttlMs;
+    const asked = await within(Math.min(COMMENT_TEAMS_WAIT_MS, (own - clock()) / 2), (async () => directory.teamsOf(person.userId, this.args.commented?.() ?? [], false))().catch(() => null));
+    const now = clock();
+    // One list can pass the window while another is read.
+    const commented = asked && asked.oldest + this.args.ttlMs > now ? asked : null;
+    const expires = Math.min(own, commented ? commented.oldest + this.args.ttlMs : now + COMMENT_TEAMS_AGAIN_MS);
+    if (expires <= now) {
       if (!fresh) return this.read(true);
       throw new IdentityError("GitHub took longer than identity_cache_seconds to answer, so access can't be checked; try again");
     }
-    const identity: Identity = { mode: "github", login, teams, repoAccess: true, canWrite: access === "write" };
+    const identity: Identity = { mode: "github", login, userId: person.userId, teams, ...(commented?.teams.size ? { commentTeams: commented.teams } : {}), repoAccess: true, canWrite: access === "write" };
     this.cached = { identity, expires };
     return identity;
   }

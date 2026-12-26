@@ -392,6 +392,149 @@ describe.each(MODES)("ui_history: a change's sides (%s)", (m) => {
   });
 });
 
+type At = { commit: Record<string, unknown>; version: Side; links: Record<string, string>; attachments: number; path: string; acl: string };
+const at = async (s: KnowledgeService, sha: string) => (await s.uiHistory({ id: "deploy", at: sha })) as unknown as At;
+const between = async (s: KnowledgeService, from: string, commit: string) => (await s.uiHistory({ id: "deploy", from, commit })) as unknown as { before: Side; after: Side };
+
+describe.each(MODES)("ui_history: a version, and two compared (%s)", (m) => {
+  beforeEach(() => void (mode = m));
+
+  it("gives the page as a commit left it, with its date and author and no subject, and any two of them", async () => {
+    const g = kb();
+    g.write({ "knowledge/deploy.md": deploy("v1", { title: "Deploy it" }) });
+    const c1 = await g.commit("2026-07-01", "Payments key rotation", "Ana");
+    g.write({ "knowledge/deploy.md": deploy("v2") });
+    const c2 = await g.commit("2026-08-01", "s", "Bo");
+    g.write({ "knowledge/deploy.md": deploy("v3") });
+    const c3 = await g.commit("2026-09-01", "s", "Cy");
+    const old = await at(local(g.root), c1);
+    expect(old).toEqual({
+      checked: true,
+      commit: { sha: c1, date: "2026-07-01", author: "Ana" },
+      version: { title: "Deploy it", body: expect.stringContaining("v1"), fields: expect.objectContaining({ status: "canonical", owner_team: "platform" }) },
+      links: {},
+      attachments: 0,
+      // For a restore: what would be broken, and the page's version now.
+      broken: [],
+      now: expect.stringMatching(/^[0-9a-f]{40}/),
+      path: "knowledge/deploy.md",
+      acl: "internal",
+    });
+    expect(JSON.stringify(old)).not.toContain("Payments");
+    // Not neighbours, and either way round.
+    const [a, b] = [await between(local(g.root), c1, c3), await between(local(g.root), c3, c1)];
+    expect([a.before.body, a.after.body].map((t) => /v\d/.exec(t!)![0])).toEqual(["v1", "v3"]);
+    expect([b.before.body, b.after.body].map((t) => /v\d/.exec(t!)![0])).toEqual(["v3", "v1"]);
+    // One change's own sides are its neighbours'.
+    expect(await between(local(g.root), c1, c2)).toEqual({ checked: true, ...(await sides(local(g.root), c2)), path: "knowledge/deploy.md", acl: "internal" });
+  });
+
+  it("refuses a commit outside the page's list, unknown or malformed, alike, for each of them", async () => {
+    const g = kb();
+    g.write({ "knowledge/deploy.md": deploy("secret", { acl: "security" }) });
+    const other = await g.commit("2026-07-01");
+    g.write({ "knowledge/deploy.md": deploy("v1") });
+    const mine = await g.commit("2026-08-01");
+    for (const s of [local(g.root), sam(g.root)]) {
+      for (const sha of [other, "a".repeat(40), "HEAD"]) {
+        const refused = { code: "not_found", message: `no change \`${sha}\` to \`deploy\`` };
+        expect(await rejection(s.uiHistory({ id: "deploy", at: sha }))).toMatchObject(refused);
+        expect(await rejection(s.uiHistory({ id: "deploy", from: sha, commit: mine }))).toMatchObject(refused);
+        expect(await rejection(s.uiHistory({ id: "deploy", from: mine, commit: sha }))).toMatchObject(refused);
+      }
+      expect(taintOf(s)).toEqual([]);
+      for (const args of [{ from: mine }, { at: mine, commit: mine }, { at: mine, from: mine, commit: mine }]) expect(await rejection(s.uiHistory({ id: "deploy", ...args }))).toMatchObject({ code: "invalid" });
+    }
+  });
+
+  it("redacts a version against the pages as they were then and as they are now", async () => {
+    const g = kb();
+    g.write({
+      "knowledge/deploy.md": deploy("See [the vault](a.md), [the plan](b.md) and [the rest](c.md)."),
+      "knowledge/a.md": page({ id: "a", title: "A", acl: "security" }),
+      "knowledge/b.md": page({ id: "b", title: "B" }),
+      "knowledge/c.md": page({ id: "c", title: "C" }),
+    });
+    const c1 = await g.commit("2026-07-01");
+    g.write({ "knowledge/deploy.md": deploy("v2"), "knowledge/a.md": page({ id: "a2", title: "A2" }), "knowledge/b.md": page({ id: "b", title: "B", acl: "security" }) });
+    const c2 = await g.commit("2026-08-01");
+    const old = await at(local(g.root), c1);
+    expect(old.version.body).not.toMatch(/the vault|the plan/);
+    expect(old.version.body).toContain("[the rest](c.md)");
+    expect(old.links).toEqual({ "knowledge/c.md": "c" });
+    expect((await between(local(g.root), c1, c2)).before.body).toBe(old.version.body);
+    // One who may see them sees them, and is tainted.
+    const s = sam(g.root);
+    const seen = await at(s, c1);
+    expect(seen.version.body).toContain("the plan");
+    expect(taintOf(s)).toEqual(["security"]);
+    // The other version alone taints with nothing: only what's asked for is read.
+    const t = sam(g.root);
+    await at(t, c2);
+    expect(taintOf(t)).toEqual([]);
+  });
+
+  it("sends a link to the page that was there then, where it is now, never to another that took its path", async () => {
+    const g = kb();
+    g.write({
+      "knowledge/deploy.md": deploy("[moved](moved.md) [taken](taken.md) [gone](gone.md) [same](same.md) [later](later.md) [itself](deploy.md)"),
+      "knowledge/moved.md": page({ id: "moved", title: "Moved" }),
+      "knowledge/taken.md": page({ id: "taken", title: "Taken" }),
+      "knowledge/gone.md": page({ id: "gone", title: "Gone" }),
+      "knowledge/same.md": page({ id: "same", title: "Same" }),
+    });
+    const c1 = await g.commit("2026-07-01");
+    g.remove("knowledge/moved.md", "knowledge/gone.md");
+    g.write({
+      "knowledge/deploy.md": deploy("v2"),
+      "knowledge/new/moved.md": page({ id: "moved", title: "Moved" }),
+      "knowledge/moved.md": page({ id: "squatter", title: "Squatter" }),
+      "knowledge/taken.md": page({ id: "usurper", title: "Usurper" }),
+      "knowledge/same.md": page({ id: "same", title: "Same, edited" }),
+      "knowledge/later.md": page({ id: "later", title: "Later" }),
+    });
+    await g.commit("2026-08-01");
+    expect((await at(local(g.root), c1)).links).toEqual({ "knowledge/moved.md": "moved", "knowledge/same.md": "same", "knowledge/later.md": "later" });
+  });
+
+  it("taints with today's audience of a page its link leads to, though it was for everyone then and at another path", async () => {
+    const g = kb();
+    g.write({ "knowledge/deploy.md": deploy("[b](b.md)"), "knowledge/b.md": page({ id: "b", title: "B" }) });
+    const c1 = await g.commit("2026-07-01");
+    g.remove("knowledge/b.md");
+    g.write({ "knowledge/deploy.md": deploy("v2"), "knowledge/c.md": page({ id: "b", title: "B", acl: "security" }) });
+    await g.commit("2026-08-01");
+    const s = sam(g.root);
+    expect((await at(s, c1)).links).toEqual({ "knowledge/b.md": "b" });
+    expect(taintOf(s)).toEqual(["security"]);
+    // And someone it's hidden from is shown neither the link nor where it led.
+    const outsider = await at(local(g.root), c1);
+    expect([outsider.links, (outsider.version as { body: string }).body]).toEqual([{}, expect.stringContaining("[restricted page]")]);
+  });
+
+  it("withholds a version as one value, and gives nothing else of it", async () => {
+    const g = kb();
+    g.write({ "knowledge/deploy.md": deploy("[x](a.assets/x.png) [b](b.md)"), "knowledge/b.md": page({ id: "b", title: "B" }), ".knowledge/config.yaml": "format: 1\nknowledge_root: [\n" });
+    const c1 = await g.commit("2026-07-01");
+    g.write({ "knowledge/deploy.md": deploy("v2"), ".knowledge/config.yaml": DEFAULT_CONFIG });
+    const c2 = await g.commit("2026-08-01");
+    expect(await at(local(g.root), c1)).toMatchObject({ version: { withheld: true }, links: {}, attachments: 0 });
+    expect(await between(local(g.root), c1, c2)).toMatchObject({ before: { withheld: true }, after: { title: "Deploy" } });
+  });
+
+  it("counts the attachments a version names, each once, and says when the page wasn't there", async () => {
+    const g = kb();
+    g.write({ "knowledge/deploy.md": deploy("![x](deploy.assets/x.png) [x](./deploy.assets/x.png) [y](deploy.assets/y.pdf) ![z](https://example.com/z.png)") });
+    const c1 = await g.commit("2026-07-01");
+    g.remove("knowledge/deploy.md");
+    const c2 = await g.commit("2026-08-01");
+    g.write({ "knowledge/deploy.md": deploy("v2") });
+    await g.commit("2026-09-01");
+    expect(await at(local(g.root), c1)).toMatchObject({ attachments: 2 });
+    expect(await at(local(g.root), c2)).toMatchObject({ version: { absent: true }, links: {}, attachments: 0 });
+  });
+});
+
 describe("ui_history: which history a folder has", () => {
   // Local mode outside git reads the folder's hidden history (docs/format-spec.md, local mode); this
   // test said `checked: false` there until that existed. GitHub mode outside git still has none.

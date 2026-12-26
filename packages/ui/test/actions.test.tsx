@@ -1,6 +1,7 @@
 import { render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MoreMenu, PageActions } from "../src/components/actions.js";
+import { MoreMenu, PageActions, PageMenu } from "../src/components/actions.js";
+import type { UiReadResponse } from "../src/types.js";
 import { useState } from "preact/hooks";
 
 // A page's actions: Edit beside the title, and More, a button that shows a panel (Verify, Retire)
@@ -222,5 +223,88 @@ describe("MoreMenu", () => {
     } finally {
       outside.remove();
     }
+  });
+});
+
+describe("PageMenu", () => {
+  const PAGE = { id: "rb-deploy-prod", title: "Deploy to production", type: "runbook", acl: "internal", content: "# Deploy to production\n\nSee [restricted page].\n" } as UiReadResponse;
+  const MD = "# Deploy to production\n\nSee [restricted page].\n";
+  const at = (url: string) => (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL(url);
+  const clipboard = (writeText: ((text: string) => Promise<void>) | null) =>
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: writeText ? { writeText } : undefined });
+  const menu = (over: Partial<UiReadResponse> = {}) => mount(<PageMenu page={{ ...PAGE, ...over }} navigate={() => {}} />);
+  const said = () => root.querySelector("[role=status]")?.textContent;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clipboard(null);
+  });
+
+  it("copies the page's address, without what the tab was opened with, and says who it opens for", async () => {
+    const copied = vi.fn(async () => {});
+    clipboard(copied);
+    at("http://127.0.0.1:4747/p/rb-deploy-prod?version=1#t=secret");
+    menu();
+    named("Copy link").click();
+    await vi.waitFor(() => expect(said()).toBe("Link copied. It opens only on this computer."));
+    expect(copied.mock.calls).toEqual([["http://127.0.0.1:4747/p/rb-deploy-prod"]]);
+    render(null, root);
+    at("https://docs.acme.test/p/rb-deploy-prod#i=invite");
+    menu({ acl: "security" });
+    named("Copy link").click();
+    await vi.waitFor(() => expect(said()).toBe("Link copied. Docsworth shows this page only to the security team."));
+    expect(copied.mock.calls.at(-1)).toEqual(["https://docs.acme.test/p/rb-deploy-prod"]);
+  });
+
+  it("shows the link to copy by hand where the browser refuses, or has no clipboard", async () => {
+    at("http://127.0.0.1:4747/p/rb-deploy-prod");
+    for (const c of [null, () => Promise.reject(new Error("denied"))]) {
+      clipboard(c);
+      menu();
+      named("Copy link").click();
+      await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>("[role=status] input")?.value).toBe("http://127.0.0.1:4747/p/rb-deploy-prod"));
+      named("Copy as Markdown").click();
+      await vi.waitFor(() => expect(said()).toBe("The browser didn't let the page be copied. Download it instead."));
+      render(null, root);
+    }
+  });
+
+  it("copies and saves the Markdown it was given, placeholders and all, and says who the page is for", async () => {
+    const copied = vi.fn(async () => {});
+    clipboard(copied);
+    menu({ acl: "security" });
+    named("Copy as Markdown").click();
+    await vi.waitFor(() => expect(said()).toBe("Copied as Markdown. Docsworth shows this page only to the security team."));
+    expect(copied.mock.calls).toEqual([[MD]]);
+    const blobs: Blob[] = [];
+    vi.spyOn(URL, "createObjectURL").mockImplementation((b) => (blobs.push(b as Blob), "blob:x"));
+    const saved: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    named("Download as Markdown").click();
+    await vi.waitFor(() => expect(said()).toBe("Saved as rb-deploy-prod.md. Docsworth shows this page only to the security team."));
+    expect(saved).toEqual(["rb-deploy-prod.md"]);
+    expect(await blobs[0]!.text()).toBe(MD);
+  });
+
+  it("prints under the page's id, never its title, and gives the document its name back", () => {
+    const names: string[] = [];
+    Object.assign(window, { print: () => names.push(document.title) });
+    document.title = "Docsworth";
+    menu();
+    named("Print or save as PDF").click();
+    expect(names).toEqual(["rb-deploy-prod"]);
+    dispatchEvent(new Event("afterprint"));
+    expect(document.title).toBe("Docsworth");
+  });
+
+  it("goes to a move, and to a copy of a page Capture can write", () => {
+    menu();
+    expect(named("Move…").getAttribute("href")).toBe("/p/rb-deploy-prod/edit?move");
+    expect(named("Make a copy…").getAttribute("href")).toBe("/capture?from=rb-deploy-prod");
+    render(null, root);
+    menu({ type: "adr" });
+    expect(named("Move…")).toBeDefined();
+    expect(named("Make a copy…")).toBeUndefined();
   });
 });
