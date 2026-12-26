@@ -79,6 +79,7 @@ class FakeManager implements ServiceManager {
     this.text = text;
   }
   restart() {}
+  reload() {}
   uninstall() {
     return true;
   }
@@ -208,6 +209,8 @@ async function setup(opts: Setup = {}) {
     wait: (port, token) => waitForServer(port, token, 5000),
     open: async (link) => (opened.push(link), "opened"),
     canOpen: true,
+    signedOut: () => null,
+    systemGit: () => true,
     cwd: dir,
     out: (line) => out.push(line),
   };

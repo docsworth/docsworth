@@ -1,11 +1,12 @@
 import { render } from "preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StaleTable } from "../src/components/basics.js";
 import { ChangeView } from "../src/components/diff.js";
 import { DiscardAction, PrDone, VerifyAction } from "../src/components/forms.js";
 import { LinkGraph } from "../src/components/graph.js";
 import { PageView, plainSnippet, Prose, ResultList } from "../src/components/pages.js";
 import { PageRail } from "../src/components/rail.js";
-import type { DocsworthClient } from "../src/client.js";
+import { type DocsworthClient, DocsworthError } from "../src/client.js";
 import type { Target } from "../src/headings.js";
 import type { Capabilities, Graph, HistoryFields, MirrorReadResponse, ReadResponse, SearchResponse, UiReadResponse, VerifiedSources, WaitingChange } from "../src/types.js";
 
@@ -204,6 +205,18 @@ describe("VerifyAction", () => {
     expect(onVerify).toHaveBeenCalledOnce();
   });
 
+  it("shows why a verify was refused, the page changed since it was opened, and says nothing was verified", async () => {
+    const why = "`rb-deploy-prod` changed since you opened it; reload it and read the change before verifying";
+    const onVerified = vi.fn(async () => true);
+    const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => Promise.reject(new DocsworthError("unavailable", why))} onVerified={onVerified} />);
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("If someone changed it since you opened it, you'll be asked to read it again first."));
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Record that it's still true")!.click();
+    await vi.waitFor(() => expect(root.querySelector("[role=alert]")?.textContent).toBe(why));
+    expect(root.textContent).not.toContain("Verified today");
+    expect(onVerified).not.toHaveBeenCalled();
+  });
+
   it("says what it found of the page's sources: no PR holds the pins it moved (Codex, branch review)", async () => {
     const compare = "https://github.com/acme/infra/compare/aaa..bbb";
     const sources: VerifiedSources = {
@@ -368,7 +381,7 @@ describe("PageRail: Details", () => {
   const details = (el: HTMLElement) => el.querySelector<HTMLElement>('.dw-rail [aria-label="Details"]')!;
 
   it("names the file, the review cadence and the next review date", () => {
-    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} />);
+    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} loadAttachment={async () => null} />);
     expect(details(root).textContent).toContain("Fileknowledge/runbooks/deploy-production.md");
     expect(details(root).textContent).toContain("every 90d, due 2027-01-13");
     expect(details(root).querySelector("a[target]")).toBeNull();
@@ -376,7 +389,7 @@ describe("PageRail: Details", () => {
 
   it("links the file on GitHub when there's a repository, each part of its path encoded", () => {
     const caps: Capabilities = { mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", writes: true, write_tools: [], teams: [], pro: [] };
-    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} />);
+    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} loadAttachment={async () => null} />);
     const a = details(root).querySelector<HTMLAnchorElement>("a[target]")!;
     expect(a.textContent).toBe("on GitHub");
     expect(a.getAttribute("href")).toBe("https://github.com/acme/knowledge/blob/HEAD/knowledge/run%20books/a%23b%3F.md");
@@ -513,6 +526,34 @@ describe("Prose: links within the page, and the heading a navigation scrolls to"
     mount(null);
   });
 
+  describe("a heading in collapsible sections", () => {
+    const FOLDED = "[in](#in)\n\n<details>\n<summary>A</summary>\n\n<details>\n<summary>B</summary>\n\n## In\n\n</details>\n\n</details>\n\n<details>\n<summary>C</summary>\n\nx\n\n</details>\n";
+    const open = (root: HTMLElement) => [...root.querySelectorAll("details")].map((d) => d.open);
+
+    it("opens the sections around it before scrolling there, and no other", () => {
+      let atScroll: boolean[] = [];
+      into.mockImplementation(function (this: Element) {
+        atScroll = open(this.closest<HTMLElement>(".dw-prose")!);
+      });
+      const root = mount(<Prose markdown={FOLDED} pagePath="" pageIds={PAGES} navigate={() => {}} target={null} />);
+      expect(open(root)).toEqual([false, false, false]);
+      render(<Prose markdown={FOLDED} pagePath="" pageIds={PAGES} navigate={() => {}} target={at("in")} />, root);
+      expect([scrolled(), atScroll, open(root)]).toEqual([["dw-h-in"], [true, true, false], [true, true, false]]);
+    });
+
+    it("leaves them as they are for a target it doesn't have", () => {
+      const root = mount(<Prose markdown={FOLDED} pagePath="" pageIds={PAGES} navigate={() => {}} target={at("missing")} />);
+      expect(open(root)).toEqual([false, false, false]);
+    });
+
+    it("shows every section open in a preview, so typing in one doesn't close it", () => {
+      const root = mount(<Prose markdown={FOLDED} pagePath="" pageIds={PAGES} navigate={() => {}} />);
+      expect(open(root)).toEqual([true, true, true]);
+      render(<Prose markdown={`${FOLDED}\nmore`} pagePath="" pageIds={PAGES} navigate={() => {}} />, root);
+      expect(open(root)).toEqual([true, true, true]);
+    });
+  });
+
   it("scrolls once for a target, however often it renders, and not at all without one", () => {
     const target = at("setup");
     const root = mount(<Prose markdown={MD} pagePath="" pageIds={PAGES} navigate={() => {}} target={target} />);
@@ -558,6 +599,27 @@ describe("Prose: links within the page, and the heading a navigation scrolls to"
     expect(scrolled()).toEqual(["dw-h-docker-1"]);
     expect(settled.mock.calls).toEqual([[1]]);
     expect(root.querySelector(".dw-prose a.dw-hash-link")?.getAttribute("href")).toBe("#docker-1");
+  });
+});
+
+// On GitHub, a page whose text changed since it was verified: still cited, so it says both.
+describe("a page that changed since it was verified", () => {
+  const changed: UiReadResponse = { ...PAGE, description: null, changed_since_verified: true };
+
+  it("says so over the page and beside its verified date, and what agents do meanwhile", () => {
+    const el = mount(<PageView page={changed} pageIds={new Map()} navigate={() => {}} />);
+    expect(el.querySelector(".dw-note")!.textContent).toBe("Changed since it was verified on 2026-10-15. Agents still cite it, and are told it changed, until someone on platform verifies it.");
+    expect(el.querySelector(".dw-meta")!.textContent).toBe("citablein review windowrunbookowned by platformverified 2026-10-15, changed since");
+    const same = mount(<PageView page={{ ...PAGE, description: null } as UiReadResponse} pageIds={new Map()} navigate={() => {}} />);
+    expect(same.querySelector(".dw-note")).toBeNull();
+    expect(same.textContent).not.toMatch(/changed since/i);
+  });
+
+  it("is in the overview's list with why, beside the pages past their review date", () => {
+    const entry = { id: "rb-x", title: "X", path: "knowledge/x.md", owner_team: "platform", status: "canonical" as const, due: "2027-01-13", reason: "changed", detail: "changed since it was verified on 2026-10-15" };
+    const el = mount(<StaleTable entries={[entry]} navigate={() => {}} />);
+    expect([...el.querySelectorAll("tbody td")].map((d) => d.textContent)).toEqual(["X", "platform", "changed since it was verified on 2026-10-15"]);
+    expect(mount(<StaleTable entries={[]} navigate={() => {}} />).textContent).toBe("Nothing is past its review date, or changed since it was verified.");
   });
 });
 

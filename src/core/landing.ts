@@ -132,6 +132,11 @@ export class GitHubLander {
     return this.noted(pr);
   }
 
+  /** What a change would read, at the default branch's commit now: nothing is written. */
+  async look<T>(read: (ref: string, tree: RepoTree) => Promise<T>): Promise<T> {
+    return read(await this.gh.getBranchSha(this.repo, this.base), this.tree);
+  }
+
   private credited(message: string | (() => string)): () => string {
     return () => withCredit(typeof message === "function" ? message() : message, this.credit);
   }
@@ -464,6 +469,16 @@ export class FolderLander {
     return new DiskTree(this.root);
   }
 
+  /** What a change would read, from the disk as it is: nothing is written, and no lock is taken. */
+  async look<T>(read: (ref: string, tree: RepoTree) => Promise<T>, what: string): Promise<T> {
+    try {
+      return await read(this.base, new DiskTree(this.root));
+    } catch (err) {
+      if (err instanceof ListingMoved) throw new FolderRefusal(changedOnDisk(what), "unavailable");
+      throw err;
+    }
+  }
+
   private async write(fn: () => Promise<void>): Promise<Landed> {
     const { history } = await folderWrite(this.root, this.config, this.author, fn, this.log);
     return { kind: "applied", history };
@@ -589,7 +604,6 @@ export class FolderLander {
             return null;
           });
           writeAtomically(abs, bytes, mode, !was.bytes);
-          this.onWritten?.(c.path);
           undo.push(() => {
             const there = now(abs);
             if (!there.bytes?.equals(bytes)) return c.path;
@@ -597,6 +611,7 @@ export class FolderLander {
             else unlinkSync(abs);
             return null;
           });
+          this.onWritten?.(c.path);
         }
         copies.last(undo, this.onWritten);
       } catch (err) {

@@ -29,17 +29,24 @@ export function tabDrafts(): DraftStore | null {
   }
 }
 
+const draftsIn = (storage: Pick<Storage, "length" | "key">): string[] =>
+  Array.from({ length: storage.length }, (_, i) => storage.key(i)).filter((k): k is string => Boolean(k?.startsWith(DRAFT_PREFIX)));
+
 /** Removes every draft kept in `storage`: a new token is another server's, or another person's. */
 export function forgetDrafts(storage: Pick<Storage, "length" | "key" | "removeItem">): void {
   try {
-    const keys: string[] = [];
-    for (let i = 0; i < storage.length; i++) {
-      const k = storage.key(i);
-      if (k?.startsWith(DRAFT_PREFIX)) keys.push(k);
-    }
-    for (const k of keys) storage.removeItem(k);
+    for (const k of draftsIn(storage)) storage.removeItem(k);
   } catch {
     /* storage blocked: nothing was kept */
+  }
+}
+
+/** Whether this tab keeps a draft, of any screen. */
+export function hasDrafts(): boolean {
+  try {
+    return draftsIn(globalThis.sessionStorage).length > 0;
+  } catch {
+    return false;
   }
 }
 

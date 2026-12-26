@@ -1,9 +1,12 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
+import { saveBlob } from "../attachments.js";
+import { canCopy, onlyHere, pageLink, pageMarkdown } from "../page-copy.js";
+import type { UiReadResponse } from "../types.js";
 import { Link, type Navigate } from "./basics.js";
 
 // A page's actions in the web app, beside its title: Edit, which people use, shown; the rarer
-// ones (Verify, Retire) behind More, so the page reads first.
+// ones (Verify, taking the page elsewhere, Retire) behind More, so the page reads first.
 //
 // More is a disclosure, a button with aria-expanded and the panel it controls, not role="menu":
 // the panel holds Verify as it is, with its confirm, its error and the PR it opened, and a menu
@@ -90,10 +93,89 @@ export function MoreMenu({ label, children }: { label: string; children: Compone
   );
 }
 
-/** Edit, then More with `children` (Verify, Retire): the page view's actions, beside its title. */
-export function PageActions({ editHref, navigate, children }: { editHref: string; navigate: Navigate; children: ComponentChildren }) {
+/**
+ * Prints the page, or saves it as a PDF, by the browser's own dialog. While that's open the
+ * document is named by the page's id, which browsers suggest as the PDF's name. Never by its title:
+ * a browser keeps the titles of documents in its history.
+ */
+export function printPage(id: string): void {
+  const name = document.title;
+  addEventListener("afterprint", () => (document.title = name), { once: true });
+  document.title = id;
+  print();
+}
+
+/**
+ * In More: the page's link, its Markdown (as this reader is shown it: nothing is asked for again),
+ * its printed form, and the way to a move or a copy of it. What a click did is said under them.
+ */
+export function PageMenu({ page, navigate }: { page: UiReadResponse; navigate: Navigate }) {
+  const [said, setSaid] = useState<ComponentChildren>(null);
+  const link = pageLink(page.id, location.origin);
+  const audience = page.acl === "internal" ? "" : ` Docsworth shows this page only to the ${page.acl} team.`;
+  const copy = (text: string, done: string, refused: ComponentChildren) => {
+    // Refused by the browser, or not there at all.
+    const asked = navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("no clipboard"));
+    void asked.then(
+      () => setSaid(done),
+      () => setSaid(refused),
+    );
+  };
+  const path = `/p/${encodeURIComponent(page.id)}`;
+  return (
+    <div class="dw-more-group" role="group" aria-label="Copy, print, move">
+      <button
+        type="button"
+        onClick={() =>
+          copy(
+            link,
+            `Link copied.${onlyHere(location.hostname) ? " It opens only on this computer." : ""}${audience}`,
+            <>
+              The browser didn't let the link be copied. Here it is:
+              <input type="text" readOnly value={link} aria-label="Link to this page" onFocus={(e) => e.currentTarget.select()} />
+            </>,
+          )
+        }
+      >
+        Copy link
+      </button>
+      <button type="button" onClick={() => copy(pageMarkdown(page), `Copied as Markdown.${audience}`, "The browser didn't let the page be copied. Download it instead.")}>
+        Copy as Markdown
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          saveBlob(new Blob([pageMarkdown(page)], { type: "text/markdown" }), `${page.id}.md`);
+          setSaid(`Saved as ${page.id}.md.${audience}`);
+        }}
+      >
+        Download as Markdown
+      </button>
+      <button type="button" onClick={() => printPage(page.id)}>
+        Print or save as PDF
+      </button>
+      <Link href={`${path}/edit?move`} navigate={navigate}>
+        Move…
+      </Link>
+      {canCopy(page.type) && (
+        <Link href={`/capture?${new URLSearchParams({ from: page.id })}`} navigate={navigate}>
+          Make a copy…
+        </Link>
+      )}
+      {said && (
+        <div class="dw-note" role="status">
+          {said}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** `marks` (the reader's own: star, watch), Edit, then More with `children` (Verify, the page's menu, Retire): the page view's actions, beside its title. */
+export function PageActions({ editHref, navigate, marks, children }: { editHref: string; navigate: Navigate; marks?: ComponentChildren; children: ComponentChildren }) {
   return (
     <div class="dw-page-tools">
+      {marks}
       <Link href={editHref} navigate={navigate} class="dw-button secondary">
         Edit
       </Link>

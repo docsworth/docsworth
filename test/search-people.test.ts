@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { marksIn, parseQuery, type SearchDoc, SearchIndex, sectionsOf, snippetAround } from "../src/core/search.js";
+import { marksFor, marksIn, parseQuery, type SearchDoc, SearchIndex, sectionsOf, snippetAround } from "../src/core/search.js";
 
 // The people-only engine (`SearchIndex.match`, behind `ui_search`): prefix on the last word,
 // one typo, quoted phrases. Agents' `search()` never runs any of it
@@ -205,6 +205,24 @@ describe("marksIn", () => {
     expect(marksIn(text, phrase).map(([a, b]) => text.slice(a, b))).toEqual(["Resume", "paused", "merchants"]);
     const both = ix.match(parseQuery('"resume paused merchants" resume '), everyone);
     expect(marksIn(text, both).map(([a, b]) => text.slice(a, b))).toEqual(["Resume", "paused", "merchants", "resume"]);
+  });
+
+  it("marks a word's completions only where the word as typed isn't shown", () => {
+    const texts = ["Roll back the backend, then the backlog", "Roll the backend", "back on call"];
+    const ix = index(texts.map((body) => ({ body })));
+    const marked = (q: string, ...shown: string[]) => {
+      const found = marksFor(ix.match(parseQuery(q), everyone), shown);
+      return shown.map((text) => marksIn(text, found).map(([a, b]) => text.slice(a, b)));
+    };
+    expect(marked("roll back", texts[0]!)).toEqual([["Roll", "back"]]);
+    // It's shown nowhere here, so what it completes to is why the page was found.
+    expect(marked("roll back", texts[1]!)).toEqual([["Roll", "backend"]]);
+    // In the title is shown too.
+    expect(marked("roll back", "Back office", texts[1]!)).toEqual([["Back"], ["Roll"]]);
+    // Not a word any page holds: it's still being typed.
+    expect(marked("roll backen", texts[0]!)).toEqual([["Roll", "backend"]]);
+    // Asked for as well as completed to.
+    expect(marked("backend back", texts[0]!)).toEqual([["back", "backend"]]);
   });
 
   it("marks a phrase only where its words stand together", () => {

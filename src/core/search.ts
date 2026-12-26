@@ -9,6 +9,7 @@
 
 import type { Node, NodeWalker } from "commonmark";
 import { isTableCell, parseGfm, textIn } from "./gfm.js";
+import { isBreakTag } from "./gfm-blocks.js";
 import { titleLine } from "./title-line.js";
 
 export interface SearchDoc {
@@ -135,6 +136,8 @@ export interface PeopleMatch {
   /** Every index term a word outside phrases matched: as typed, completed or corrected. */
   terms: Set<string>;
   phrases: string[][];
+  /** The last word, where a page holds it as typed, and what it's completed to beside: both in `terms`. */
+  completed?: { typed: string; to: ReadonlySet<string> };
 }
 
 /** Whether `a` and `b` differ by exactly one insert, delete, substitution or swap of neighbours. */
@@ -272,6 +275,7 @@ export class SearchIndex {
     const holding = q.phrases.length ? this.holdingAll(q.phrases.flat()) : null;
     const scores = new Map<number, number>();
     const terms = new Set<string>();
+    let completed: PeopleMatch["completed"];
     let corrected = 0;
     for (const word of q.words) {
       const forms = new Map<string, number>();
@@ -280,6 +284,7 @@ export class SearchIndex {
       if (word.term !== null && seen(word.term)) forms.set(word.term, 1);
       const completions = word.complete ? this.completions(word.raw, word.term, seen) : [];
       for (const t of completions) if (!forms.has(t)) forms.set(t, PREFIX_WEIGHT);
+      if (word.term !== null && forms.has(word.term) && forms.size > 1) completed = { typed: word.term, to: new Set([...forms.keys()].filter((t) => t !== word.term && !terms.has(t))) };
       if (word.fixable && word.term !== null && completions.length === 0 && word.raw.length >= MIN_TYPO && corrected < MAX_CORRECTED_WORDS && !seen(word.term)) {
         const fixes = this.corrections(word.term, seen);
         if (fixes.length) corrected++;
@@ -318,7 +323,7 @@ export class SearchIndex {
       .filter(([doc]) => accept(doc) && together(doc))
       .map(([index, score]) => ({ index, score: Math.round(score * 1000) / 1000 }))
       .sort((a, b) => b.score - a.score || a.index - b.index);
-    return { hits, terms, phrases: q.phrases };
+    return { hits, terms, phrases: q.phrases, ...(completed ? { completed } : {}) };
   }
 
   /** The pages that hold every one of `terms` (none if any is in no page). */
@@ -421,35 +426,46 @@ export function marksIn(text: string, m: { terms: ReadonlySet<string>; phrases: 
   return [...marked].sort((a, b) => a - b).map((i) => [words[i]!.start, words[i]!.end]);
 }
 
+/**
+ * What to mark in `shown`, one result's texts: a word's completions only where it isn't there as typed.
+ * "roll back" marks "backend" in a page found by it, and not beside a "back".
+ */
+export function marksFor(m: PeopleMatch, shown: readonly string[]): Pick<PeopleMatch, "terms" | "phrases"> {
+  const { completed, terms, phrases } = m;
+  if (!completed || !shown.some((text) => marksIn(text, { terms: new Set([completed.typed]), phrases: [] }).length)) return m;
+  return { terms: new Set([...terms].filter((t) => !completed.to.has(t))), phrases };
+}
+
 // Blocks whose text a reader sees apart from what's next to them.
 const BLOCKS = new Set(["paragraph", "heading", "item", "block_quote", "code_block", "custom_block", "thematic_break"]);
 
-/** What an entering node adds to the text a reader sees (plainText's rules). May move `walker` past it. */
-function shownText(n: Node, walker: NodeWalker): string {
+/** What an entering node adds to the text a reader sees (plainText's rules), with `cells` between a table's. May move `walker` past it. */
+export function shownText(n: Node, walker: NodeWalker, cells = " | "): string {
   if (n.type === "text" || n.type === "code") return n.literal ?? "";
   if (n.type === "code_block") return ` ${n.literal ?? ""} `;
-  if (isTableCell(n)) return n.prev ? " | " : " ";
+  if (isTableCell(n)) return n.prev ? cells : " ";
   // As the web app labels an image (packages/ui/src/markdown.ts): `image: ` and its words,
   // or its address when it has none, once; what's inside it (an image too) isn't shown.
   if (n.type === "image") {
     walker.resumeAt(n, false);
     return `image: ${textIn(n) || n.destination || ""}`;
   }
-  if (n.type === "softbreak" || n.type === "linebreak" || BLOCKS.has(n.type)) return " ";
+  if (n.type === "softbreak" || n.type === "linebreak" || BLOCKS.has(n.type) || isBreakTag(n)) return " ";
   return "";
 }
 
 /**
  * A page's markdown as a reader sees it, to cut snippets from: its words, code as written,
- * an image as its label, a table's cells (`a | b`); no markup, link targets or raw HTML.
+ * an image as its label, a table's cells (`a | b`), a `<br>` as a space; no markup, link targets
+ * or other raw HTML.
  * It reads the tree the web app renders from (`parseGfm`), so a snippet cut from it holds
  * exactly the words the page shows, and never ends inside markup (search's
- * `snippets: "text"`).
+ * `snippets: "text"`). `cells` is put between a table's: what a comment is on is looked for with a space.
  */
-export function plainText(markdown: string): string {
+export function plainText(markdown: string, cells?: string): string {
   let out = "";
   const walker = parseGfm(markdown).walker();
-  for (let e = walker.next(); e; e = walker.next()) if (e.entering) out += shownText(e.node, walker);
+  for (let e = walker.next(); e; e = walker.next()) if (e.entering) out += shownText(e.node, walker, cells);
   return out.replace(/\s+/g, " ").trim();
 }
 

@@ -27,6 +27,11 @@ export function savedTheme(): ThemeChoice {
 export function applyTheme(choice: ThemeChoice, root: HTMLElement = document.documentElement): void {
   if (choice === "system") root.removeAttribute("data-theme");
   else root.setAttribute("data-theme", choice);
+  // The bars a phone draws round the installed app go with it (packages/web's index.html).
+  for (const bars of document.querySelectorAll<HTMLMetaElement>("meta[name=theme-color][data-for]")) {
+    const theme = bars.dataset.for;
+    bars.media = choice === "system" ? `(prefers-color-scheme: ${theme})` : theme === choice ? "all" : "not all";
+  }
 }
 
 export function saveTheme(choice: ThemeChoice): void {

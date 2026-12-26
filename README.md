@@ -29,9 +29,12 @@ ask. A real session, with only the idle time cut.*
   fixed and not configurable.
 - **Nothing writes the default branch.** Agents propose edits through pull requests. Owners verify a page in
   one action: a record on its own branch, no PR. Nothing writes to the default branch.
+- **Comments for people.** Discuss a page, or words you select in it, in the web app: reply, resolve,
+  edit, delete. Name someone with `@`, and see what's new for you on the overview. They're kept in your
+  repo, on a branch of their own, and never sent to agents.
 - **Polish without drift.** Agents can restructure and reword a page as a `polish`
   PR. The server refuses one that changes a code block, inline code, a link, a number
-  or a negation word. The check reads pages as CommonMark does, and is fuzzed against
+  or a negation word, or that puts numbered steps in another order where it can match them. The check reads pages as CommonMark does, and is fuzzed against
   CommonMark's reference parser: no miss in 1.5 million mutated pages.
 - **Mirror, don't migrate.** Read-only Confluence and Notion mirror, scored for
   freshness, ownership and overlap with canonical pages. With `mirror.serve`, agents
@@ -253,7 +256,7 @@ reads `[restricted page]` too: a route can't be told from a hidden page's.
 | `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: due, overdue, most read by agents. Prints unless `--send`. |
 | `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
 | `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). On macOS, started in a terminal, serve opens the web app in your browser already connected (`--no-open` skips it); a tab without the token asks you to paste the printed link. The extension connects with a click: from the web app's connection in the same browser, or, on macOS, through a dialog serve shows. |
-| `docsworth service install [dirs…]` | The login service: one server for every registered repo, started at login (launchd on macOS, a systemd user unit on Linux), each repo at `127.0.0.1:4747/r/<name>/`. `service add <dir>` and `remove <name>` change the repos, `status` says how each is (exit 1 when something needs attention), `uninstall` removes it. |
+| `docsworth service install [dirs…]` | The login service: one server for every registered repo, started at login (launchd on macOS, a systemd user unit on Linux), each repo at `127.0.0.1:4747/r/<name>/`. `service add <dir>` and `remove <name>` change the repos, `status` says how each is (exit 1 when something needs attention), `restart` starts it again, `uninstall` removes it. |
 | `docsworth open [repo]` | Opens the web app connected to the login service: the repo named, the one you're in, or the list of repos. Off macOS it prints a link that works once, within a minute. |
 | `docsworth compile [dir] [--check]` | **Pro.** Canonical runbooks → `skills/<id>/SKILL.md`; `--check` exits 1 on drift. |
 | `docsworth mirror [dir]` | **Pro.** Read-only Confluence and Notion mirror into `.knowledge/mirror`, scored. |
@@ -271,6 +274,7 @@ knowledge/*.md ──lint (CI)──▶ CODEOWNERS: one team per page
       │
       ├─▶ docsworth mcp ──▶ ACL filter (your GitHub teams) ──▶ citation gate ──▶ agent
       │                          propose_edit ──▶ PR only · verify ──▶ docsworth/verifications
+      ├─▶ docsworth serve ──▶ the web app: the same, and people's comments ──▶ docsworth/comments
       ├─▶ docsworth compile ──▶ skills/<id>/SKILL.md
 Confluence / Notion ──docsworth mirror──▶ .knowledge/mirror (scored, never citable) ──promote──▶ PR
 ```
@@ -333,9 +337,14 @@ After that the browser stays connected, in every tab and after a restart, until 
 
 - `docsworth service status` says whether the service runs and how each repo is. It exits 1
   when something needs attention: a repo that can't start (with the reason), or a node or
-  docsworth that moved since install (run `install` again).
+  docsworth that moved since install (run `install` again). On macOS, once the service answers, it
+  also says whether macOS holds its port, which keeps any other program from taking it, and being
+  sent your browser's token, while the service restarts. If it doesn't, it names the command that
+  fixes it.
 - `docsworth service add <dir>` and `docsworth service remove <name>` change the repos, which
   are kept in `~/.config/docsworth/service.yaml`, and restart the service.
+- `docsworth service start` starts it if it isn't running, and `docsworth service restart` starts it
+  again, both as it is installed.
 - `docsworth service uninstall` removes it from login, and keeps the list of repos and the token.
 
 In GitHub mode the service asks `gh` for each repo's token; it never reads `GITHUB_TOKEN`. If
@@ -343,6 +352,37 @@ In GitHub mode the service asks `gh` for each repo's token; it never reads `GITH
 <login>` in it, as above). A repo that can't start, before the network is up at login say, is
 tried again on its own. macOS keeps background services out of Documents, Desktop, Downloads
 and iCloud Drive, so keep the repos elsewhere.
+
+### The Mac app
+
+On a Mac with Apple silicon and macOS 15 or later, the web app can have an app of its own, with
+tabs, menus and find, beside the browser rather than instead of it. It opens the login service
+above, already connected. With no service yet, it asks for a folder, shows the files it would add,
+and installs the service with the Node and CLI it carries. It joins a team's server by an invite
+link too, and needs nothing else on the Mac for that.
+
+There's no download yet. Build it from this repository, with Xcode installed:
+
+```bash
+npm ci && npm run build:desktop
+cp -R packages/desktop/build/Docsworth.app /Applications/
+```
+
+To update it, quit the app and move the old one to the Trash before you copy the new one. Then log out
+and in again, so that a service the app installed runs the new version too.
+
+- If an older docsworth installed your service, run `docsworth service install` once with 0.9, so
+  that macOS holds its port. Until then the app may show **Connect**, as a browser does. The app
+  uses a service you installed from npm as it is, and changes how it's installed only when its files
+  are gone.
+- **Connections** in the menu bar switches between this Mac and each team, and removes a team:
+  through its own **Disconnect**, so the server revokes the app's sign-in, and then its data here.
+- **Docsworth > Remove Docsworth's Service…** removes the login service if the app installed it.
+  Your folders and the list of them stay.
+- **Before you delete the app,** remove each team and then its service, both as above. Left alone, a
+  team's sign-in goes on working, and the service can't start without the app. What the app keeps is in
+  `~/Library/WebKit/io.github.docsworth.mac`, the folders of that name in `~/Library/Caches` and
+  `~/Library/HTTPStorages`, and `~/Library/Preferences/io.github.docsworth.mac.plist`.
 
 ## Running a team server
 
@@ -492,12 +532,12 @@ See [AGENTS.md](AGENTS.md), and [docs/releasing.md](docs/releasing.md) for relea
 
 ## Status
 
-v0.8. What's in it, and what hasn't been verified against the real thing yet, is in the
+v0.9. What's in it, and what hasn't been verified against the real thing yet, is in the
 release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-notes/v0.3.1.md),
 [0.3.2](docs/release-notes/v0.3.2.md), [0.3.3](docs/release-notes/v0.3.3.md),
 [0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
-[0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md) and
-[0.8.0](docs/release-notes/v0.8.0.md).
+[0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md),
+[0.8.0](docs/release-notes/v0.8.0.md) and [0.9.0](docs/release-notes/v0.9.0.md).
 
 ## License
 

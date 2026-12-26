@@ -363,6 +363,50 @@ describe("lint: R4 duplicate ids and structure", () => {
   });
 });
 
+describe("lint: session_pages", () => {
+  const codeowners = "/knowledge/ @acme/platform\n/knowledge/mobile/ @acme/mobile\n/knowledge/secret/ @acme/nightjar\n";
+  const files = {
+    "knowledge/glossary.md": page({ id: "glossary", title: "Glossary" }),
+    "knowledge/runbooks/rollback.md": page({ id: "rollback", title: "Roll back", type: "runbook" }),
+    "knowledge/runbooks/old.md": page({ id: "old", title: "Old", type: "runbook", last_verified: "2025-01-01" }),
+    "knowledge/mobile/release.md": page({ id: "release", title: "Release", type: "runbook", status: "draft", owner_team: "mobile" }),
+    "knowledge/retired.md": page({ id: "retired", title: "Retired", status: "deprecated" }),
+    "knowledge/secret/breach.md": page({ id: "breach", title: "Breach", owner_team: "nightjar", acl: "nightjar" }),
+  };
+  const config = (list: string) => `${DEFAULT_CONFIG}session_pages: ${list}\n`;
+  const warned = (ids: string[]) => lint(files, { codeowners, config: config(`[${ids.join(", ")}]`) }).diagnostics.filter((d) => d.rule === "session-pages");
+  const warning = (message: string) => ({ severity: "warning", path: ".knowledge/config.yaml", rule: "session-pages", message });
+
+  it("says nothing of a listed page the session pointer names", () => {
+    expect(warned(["rollback", "index", "glossary"])).toEqual([]);
+  });
+
+  it("warns once for each listed page the session pointer leaves out, and says why", () => {
+    expect(warned(["nope", "breach", "release", "retired", "old", "rollback"])).toEqual([
+      warning("session_pages lists `nope`, which the session pointer leaves out: no page has that id"),
+      warning("session_pages lists `breach`, which the session pointer leaves out: only team `nightjar` may read it (its acl)"),
+      warning("session_pages lists `release`, which the session pointer leaves out: it's a draft"),
+      warning("session_pages lists `retired`, which the session pointer leaves out: it's deprecated"),
+      warning("session_pages lists `old`, which the session pointer leaves out: it isn't citable now (past review date (due 2025-04-01), owned by platform)"),
+    ]);
+  });
+
+  it.each([
+    ["an id that isn't one", "[Roll Back]", "session_pages.0: lowercase letters, digits and dashes"],
+    ["an id over 64 characters", `[${"a".repeat(65)}]`, "session_pages.0: at most 64 characters"],
+    ["more than 50 pages", `[${Array.from({ length: 51 }, (_, i) => `p${i}`).join(", ")}]`, "session_pages: at most 50 pages"],
+    ["a page listed twice", "[rollback, index, rollback]", "session_pages.2: `rollback` is listed twice"],
+  ])("refuses a config with %s, naming session_pages", (_, list, why) => {
+    expect(() => lint(files, { codeowners, config: config(list) })).toThrow(ConfigError);
+    expect(() => lint(files, { codeowners, config: config(list) })).toThrow(`invalid .knowledge/config.yaml: ${why}`);
+  });
+
+  it("takes a 64-character id and 50 pages", () => {
+    const many = [`${"a".repeat(64)}`, ...Array.from({ length: 49 }, (_, i) => `p${i}`)];
+    expect(warned(many)).toHaveLength(50);
+  });
+});
+
 // GitHub mode: GitHub assigns no code owner from a team that doesn't exist, isn't visible, or
 // can't write to the repo (dogfood finding 11, 2026-11-24). Answers as GitHub gave them on
 // 2026-11-26: an org member lists the org's visible teams (a non-member gets 403), and a

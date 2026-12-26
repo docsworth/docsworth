@@ -24,11 +24,12 @@ const EXTRA: Record<string, string | null> = {
   "knowledge/team space/security/rotate-db-credentials.md": "internal",
 };
 
-export function fuzzRepo(): { repo: Repo; cleanup: () => void } {
+/** `more`: pages of the caller's own beside `EXTRA`. */
+export function fuzzRepo(more: Record<string, string | null> = {}): { repo: Repo; cleanup: () => void } {
   // On GitHub (`github.repo` set), so a GitHub URL into the repo is one the sweep can tell.
   const copy = acmeOnGitHub();
   let n = 0;
-  for (const [path, acl] of Object.entries(EXTRA)) {
+  for (const [path, acl] of Object.entries({ ...EXTRA, ...more })) {
     const abs = join(copy.root, path);
     mkdirSync(dirname(abs), { recursive: true });
     n++;

@@ -56,7 +56,8 @@ const corpora: Corpus[] = [
 ];
 
 let failed = false;
-const shown: string[] = [];
+// Every leak before any text redacted for nothing.
+const shown: { leaked: string[]; over: string[] } = { leaked: [], over: [] };
 for (const c of corpora) {
   const t0 = Date.now();
   let reaching = 0;
@@ -91,8 +92,9 @@ for (const c of corpora) {
   console.log(
     `${c.name}: ${iterations * seeds} texts, seeds ${first}–${first + seeds - 1}, ${((Date.now() - t0) / 1000).toFixed(1)} s: ${reaching} reach a hidden page, ${leaked.length} leak(s) after redaction; ${overRedacted} of ${clean} reaching only visible pages redacted${tooMuch ? `, over the ${OVER_BOUND * 100}% bound` : ""}`,
   );
-  shown.push(...leaked, ...over);
+  shown.leaked.push(...leaked);
+  shown.over.push(...over);
   c.cleanup();
 }
-for (const l of shown.slice(0, show)) console.log(`\n${l}`);
+for (const l of [...shown.leaked, ...shown.over].slice(0, show)) console.log(`\n${l}`);
 process.exit(failed ? 1 : 0);

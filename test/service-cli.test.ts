@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { serviceStateDir } from "../src/core/service/paths.js";
 import { addRepo, setPort } from "../src/core/service/registry.js";
 import { TOKEN_FILE } from "../src/core/serve/token.js";
+import { SOCKET_ON_STDIN } from "../src/core/service/unit.js";
 import { acmeOnGitHub, copyAcme, exitOf } from "./helpers.js";
 
 // The real `docsworth service run` and `docsworth open` (R6, R7, R12–R14): the registry and
@@ -138,6 +139,80 @@ describe("docsworth service run (CLI)", () => {
   });
 });
 
+describe("the port, handed over as launchd does (desktop app, R9)", () => {
+  /** A listening socket, and its file descriptor to give a child. This process then lets go of it. */
+  async function listening(host: string): Promise<{ fd: number; port: number; letGo: () => Promise<void> }> {
+    const s = createTcpServer();
+    await new Promise<void>((r) => s.listen(0, host, () => r()));
+    const letGo = () => new Promise<void>((r) => s.close(() => r()));
+    return { fd: (s as unknown as { _handle: { fd: number } })._handle.fd, port: (s.address() as AddressInfo).port, letGo };
+  }
+
+  /** `service run` on the registry's port with `stdin` as its fd 0, as launchd starts it. */
+  function started(e: Record<string, string>, stdin: number | "ignore"): Promise<{ child: ChildProcess; port: number; said: () => string }> {
+    return new Promise((done, fail) => {
+      const child = spawn(process.execPath, [...CLI, "service", "run"], { env: e, stdio: [stdin, "ignore", "pipe"] });
+      cleanups.push(() => void child.kill("SIGKILL"));
+      let stderr = "";
+      child.stderr!.on("data", (d: Buffer) => {
+        stderr += d;
+        const m = /docsworth: serving \d+ repos? at http:\/\/127\.0\.0\.1:(\d+)\/\n/.exec(stderr);
+        if (m) done({ child, port: Number(m[1]), said: () => stderr });
+      });
+      child.on("exit", (code) => fail(new Error(`exited ${code}: ${stderr}`)));
+    });
+  }
+
+  const listed = async (e: Record<string, string>, port: number) => JSON.parse((await get(port, "/repos", { authorization: `Bearer ${tokenOf(e)}` })).body) as Record<string, unknown>;
+
+  it("serves on the socket it's handed, says so to whoever holds the token, and stops cleanly", async () => {
+    const e = env({ [SOCKET_ON_STDIN]: "1" });
+    repos(e, { root: acme(), name: "one" });
+    const socket = await listening("127.0.0.1");
+    setPort(socket.port, e);
+    const starting = started(e, socket.fd);
+    await socket.letGo();
+    // Bound already, by the socket it was handed: listening for itself would fail.
+    const { child, port, said } = await starting;
+    expect(port).toBe(socket.port);
+    expect(await listed(e, port)).toMatchObject({ repos: [{ name: "one", state: "ready" }], port_held: true });
+    expect((await get(port, "/mode")).body).toBe('{"mode":"local"}'); // and to nobody else
+    expect(said()).not.toContain("macOS");
+    child.kill("SIGTERM");
+    expect(await exitOf(child)).toEqual({ code: 0, signal: null });
+  });
+
+  // Another port, every address, and nothing that is a socket at all.
+  it.for(["another port", "every address", "no socket"] as const)("never listens on a socket that isn't its own address and port (%s): it listens for itself", async (how) => {
+    const e = env({ [SOCKET_ON_STDIN]: "1" });
+    repos(e, { root: acme(), name: "one" });
+    const free = await listening("127.0.0.1");
+    await free.letGo();
+    const socket = how === "no socket" ? null : await listening(how === "another port" ? "127.0.0.1" : "0.0.0.0");
+    const want = how === "every address" ? socket!.port : free.port;
+    setPort(want, e);
+    const starting = started(e, socket?.fd ?? "ignore").catch((err: Error) => err);
+    await socket?.letGo();
+    const up = await starting;
+    if (up instanceof Error) {
+      // Linux doesn't let it listen beside the every-address socket: it exits, to be started again.
+      expect([how, up.message]).toEqual(["every address", expect.stringContaining(`port ${want} is in use`)]);
+      return;
+    }
+    expect(up.port).toBe(want);
+    expect(await listed(e, up.port)).toMatchObject({ port_held: false });
+    expect(up.said()).toContain(`macOS didn't hand over port ${want}, so the service listens on it itself: \`docsworth service status\` says what gives it back`);
+  });
+
+  it("ignores its standard input when the unit doesn't say it's a socket, and says nothing of the port", async () => {
+    const e = env();
+    repos(e, { root: acme(), name: "one" });
+    const { port, said } = await run(e);
+    expect(await listed(e, port)).not.toHaveProperty("port_held");
+    expect(said()).not.toContain("macOS");
+  });
+});
+
 describe("each repo's own GitHub account pin, in one process (R10, R15; #158's pin)", () => {
   it("asks gh for the account the repo is pinned to, never an inherited DOCSWORTH_GITHUB_USER's", async () => {
     // A fake gh, first on PATH, that records what it was asked and gives each account its token.
@@ -203,6 +278,48 @@ describe("docsworth open (CLI)", () => {
     setPort(9, e);
     const r = await cli(e, ["open"]);
     expect([r.code, r.stderr.trim()]).toEqual([2, "docsworth: the Docsworth service isn't running on port 9: see `docsworth service status`"]);
+  });
+});
+
+describe("what the Mac app asks (CLI)", () => {
+  /** Each answers in one line of JSON on stdout, with nothing else beside it there. */
+  const answer = async (e: Record<string, string>, ...args: string[]) => {
+    const r = await cli(e, ["service", ...args]);
+    expect(r.stdout.trim().split("\n"), r.stderr).toHaveLength(1);
+    return { code: r.code, answer: JSON.parse(r.stdout) as Record<string, unknown> & { error?: { code: string } }, all: r.stdout + r.stderr };
+  };
+
+  it("status, prove and check answer in JSON, by their exit codes, and never with the token", async () => {
+    const e = env();
+    const one = acme();
+    repos(e, { root: one, name: "one" });
+    const { port } = await run(e);
+    setPort(port, e);
+    const [status, proved, coded, checked, nowhere] = await Promise.all([
+      answer(e, "status", "--json"),
+      answer(e, "prove", "--json"),
+      answer(e, "prove", "--json", "--code"),
+      answer(e, "check", one, "--json"),
+      answer(e, "check", join(one, "nowhere"), "--json"),
+    ]);
+    // Run by hand, not installed: it proves itself, but it isn't the login service, and gets no code.
+    expect([status.code, status.answer]).toEqual([1, expect.objectContaining({ installed: false, port, proven: "ok", repos: [expect.objectContaining({ name: "one", path: one, state: "ready" })] })]);
+    for (const r of [proved, coded]) expect([r.code, r.answer]).toEqual([1, { error: { code: "not_a_service", message: `a Docsworth server started by hand has port ${port}, not the login service` } }]);
+    expect([checked.code, checked.answer]).toEqual([0, { path: one, registered: "one", protected: false, config: "ok", github: null }]);
+    expect([nowhere.code, nowhere.answer.error?.code]).toEqual([1, "not_a_folder"]);
+    const token = tokenOf(e);
+    for (const r of [status, proved, coded, checked]) expect(r.all).not.toContain(token);
+  });
+
+  it("prove says when nothing answers, and start when there's no service to start; the JSON forms want --json", async () => {
+    const e = env();
+    setPort(9, e);
+    const [proved, started, plain] = await Promise.all([answer(e, "prove", "--json"), cli(e, ["service", "start"]), cli(e, ["service", "prove"])]);
+    expect([proved.code, proved.answer]).toEqual([1, { error: { code: "unreachable", message: "nothing answers on port 9" } }]);
+    expect(started.code).not.toBe(0);
+    expect(started.stdout + started.stderr).toContain("the login service isn't installed");
+    expect([plain.code, plain.stdout]).toEqual([1, ""]);
+    expect(plain.stderr).toContain("--json");
   });
 });
 

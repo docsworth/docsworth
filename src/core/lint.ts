@@ -6,8 +6,10 @@ import { type Config, CONFIG_PATH } from "./config.js";
 import { pageStatus } from "./gate.js";
 import { type GitHubClient, GitHubError } from "./github.js";
 import { EXTERNAL, linkFault, linkPath, pageLinks, shownPath, siteRoute } from "./links.js";
+import { pageTemplates } from "./page-templates.js";
 import { printable } from "./printable.js";
 import type { Repo } from "./repo.js";
+import { sessionPages } from "./session-context.js";
 import { tokenApi, urlForError } from "./url.js";
 import { COPIES_DIR } from "./verified-copies.js";
 
@@ -59,6 +61,9 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
   for (const c of repo.copies ?? [])
     warn(c.path, "verified-copy-orphan", c.path === COPIES_DIR ? `the verified copies' directory ${c.problem}` : `a verified copy agents aren't answered from: ${c.problem}`);
 
+  // The team's own page templates: what Capture doesn't offer, and why.
+  for (const t of pageTemplates(repo).problems) (t.offered ? warn : err)(t.path, "template", t.offered ? t.problem : `not offered as a template: ${t.problem}`);
+
   // policy.admins: the team that must approve changes to the config and to CODEOWNERS
   // itself. Checked against the winning (last matching) rule, as GitHub applies it. It
   // only binds when branch protection requires code-owner review; lint can't see that.
@@ -76,6 +81,11 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
         err(target, "policy-admins", `CODEOWNERS line ${rule.line} also lets ${rule.owners.filter((o) => o.raw !== `@${org}/${admins}`).map((o) => o.raw).join(" ")} approve changes to ${target}; @${org}/${admins} must be its only owner`);
     }
   }
+
+  // session_pages: each listed page the plugin's session pointer leaves out, and why. A warning,
+  // not an error: whether a page is citable changes with the date.
+  for (const s of sessionPages(repo, now))
+    if (!s.named) warn(CONFIG_PATH, "session-pages", `session_pages lists \`${s.id}\`, which the session pointer leaves out: ${s.why}`);
 
   // Local runtime state inside the checkout must be ignored by git, or one `git add -A`
   // commits the usage log (pages people read) or the mirror (copies of the old wiki).

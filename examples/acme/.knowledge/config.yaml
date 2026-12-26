@@ -10,6 +10,9 @@ github:
 sla:
   due_soon_days: 14
 usage_log: true
+# Pages the plugin's session pointer names by id, for every session: the ones a reader on no team
+# sees and can cite. The repository picks them here, not a page's author.
+session_pages: [rb-deploy-prod, rb-rollback-deploy, rb-sre-incident-response]
 # Every tool call is audited (page ids, no query text), so `docsworth usage-report` has
 # something to show once you've used the example. With no `dir`, the log is kept in your
 # state directory, outside this checkout.

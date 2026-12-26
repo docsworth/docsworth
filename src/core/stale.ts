@@ -1,3 +1,4 @@
+import { changedSinceVerified } from "./changed-since.js";
 import { pageStatus } from "./gate.js";
 import type { Page, Repo } from "./repo.js";
 import type { SlaState } from "./sla.js";
@@ -9,7 +10,8 @@ export interface StaleEntry {
   path: string;
   owner_team: string;
   status: Page["status"];
-  reason: "overdue" | "unverified" | "unowned";
+  /** `changed`: citable, and its text changed since it was verified (`listChanged`). */
+  reason: "overdue" | "unverified" | "unowned" | "changed";
   due: string | null;
   detail: string;
   /** Agents' `stale` (local mode): a change waits on the page, and this entry is its verified version's. */
@@ -35,6 +37,28 @@ export function listStale(pages: Page[], repo: Repo, now: Date, ownerTeam?: stri
     else if (s.sla.state === "unverified") out.push({ ...base, reason: "unverified", detail: "no valid last_verified" });
   }
   return out.sort((a, b) => (a.due ?? "").localeCompare(b.due ?? ""));
+}
+
+/**
+ * The citable pages whose text changed since they were verified (changed-since.ts), the longest
+ * verified first, for their owners to read again and verify. None is in `listStale`, whose pages
+ * aren't citable. Callers pass an ACL-filtered page list.
+ */
+export function listChanged(pages: Page[], repo: Repo, now: Date, ownerTeam?: string): StaleEntry[] {
+  const { changed } = changedSinceVerified(repo, now);
+  return pages
+    .filter((p) => changed.has(p) && (!ownerTeam || p.owner_team === ownerTeam) && pageStatus(p, repo, now).citable)
+    .sort((a, b) => a.last_verified.localeCompare(b.last_verified) || a.path.localeCompare(b.path))
+    .map((p) => ({
+      id: p.id,
+      title: p.title,
+      path: p.path,
+      owner_team: p.owner_team,
+      status: p.status,
+      due: pageStatus(p, repo, now).sla.due,
+      reason: "changed",
+      detail: `changed since it was verified on ${p.last_verified}`,
+    }));
 }
 
 export interface DraftEntry {

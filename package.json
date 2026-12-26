@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/cli",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Git-native knowledge layer for coding agents: team-owned pages, review SLAs, a citation gate, and an MCP server agents read for free.",
   "mcpName": "io.github.docsworth/docsworth",
   "type": "module",
@@ -50,8 +50,11 @@
     "test": "npm run test:core && npm run test:web",
     "test:core": "npm run typecheck && vitest run",
     "test:web": "npm test -w @docsworth/ui && npm test -w @docsworth/web && npm test -w @docsworth/extension",
+    "build:desktop": "npm run build && node packages/desktop/scripts/bundle.mjs",
+    "test:desktop": "swift test --package-path packages/desktop && swift build --package-path packages/desktop && tsc -p packages/desktop && npm run build:desktop && vitest run --root packages/desktop",
     "test:watch": "vitest",
     "bench:search": "tsx scripts/bench-search.ts",
+    "bench:tasks": "tsx scripts/bench-tasks.ts",
     "live:github": "tsx scripts/live/github.ts",
     "live:quickstart": "tsx scripts/live/quickstart.ts",
     "live:skills": "tsx scripts/live/skills.ts",
@@ -60,6 +63,7 @@
     "live:serve": "tsx scripts/live/serve.ts",
     "live:write-path": "tsx scripts/live/write-path.ts",
     "live:verify-record": "tsx scripts/live/verify-record.ts",
+    "live:comments": "tsx scripts/live/comments.ts",
     "live:team": "tsx scripts/live/team.ts"
   },
   "dependencies": {

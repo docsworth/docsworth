@@ -227,3 +227,12 @@ describe("a capped body read (getBlob)", () => {
     expect(seen).toEqual(["application/vnd.github.raw+json"]);
   });
 });
+
+describe("a user's role on a repo (getUserPermissionFor)", () => {
+  // As GitHub answers for a maintainer: `permission` says write, and only `role_name` says maintain.
+  it("names the role GitHub's permission flattens, and null where GitHub names none", async () => {
+    const answer = (body: unknown) => new GitHubClient("t", { fetch: async () => new Response(JSON.stringify(body), { status: 200 }) }).getUserPermissionFor("o/r", "bot");
+    expect(await answer({ permission: "write", role_name: "maintain", user: { id: 7 } })).toEqual({ permission: "write", role: "maintain", userId: 7 });
+    expect(await answer({ permission: "write" })).toEqual({ permission: "write", role: null, userId: null });
+  });
+});

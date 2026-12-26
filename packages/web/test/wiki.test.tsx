@@ -216,6 +216,43 @@ describe("the shell", () => {
     expect(edit.calls.some(([n]) => n === "ui_tree")).toBe(false);
   });
 
+  it("asks for no list of pages unasked on a phone on its side, though it's as wide as a computer's window", async () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+    const { client, calls } = clientWith();
+    const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(root.querySelector(".dw-tree")).toBeNull();
+    expect(calls.some(([n]) => n === "ui_tree")).toBe(false);
+  });
+
+  it("has a menu with the header's links on a phone, and asks for no list of pages for it on the capture and edit screens", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("coarse"), addEventListener() {}, removeEventListener() {} }));
+    for (const [path, text, tree] of [["/capture", "Capture a page", false], ["/p/rb-rollback-deploy/edit", /Save|Loading the editor/i, false], ["/p/rb-rollback-deploy", "Roll back a deploy", true]] as const) {
+      const { client, calls } = clientWith();
+      const root = await open(path, text, client);
+      expect(root.querySelector(".dw-header .dw-nav")).toBeNull();
+      const menu = root.querySelector<HTMLButtonElement>(".dw-menu")!;
+      expect(menu.getAttribute("aria-expanded")).toBe("false");
+      menu.click();
+      await vi.waitFor(() => expect([...root.querySelectorAll(".dw-sidebar .dw-nav a")].map((a) => a.textContent)).toEqual(["Overview", "All pages", "Search", "Capture", "Settings"]));
+      if (tree) await vi.waitFor(() => expect(root.querySelector(".dw-sidebar .dw-tree a")).not.toBeNull(), { timeout: 8000 });
+      else {
+        await new Promise((r) => setTimeout(r, 300));
+        expect(root.querySelector(".dw-tree")).toBeNull();
+      }
+      expect(calls.some(([n]) => n === "ui_tree"), path).toBe(tree);
+      // Nor does the next screen, which has a tree nobody there has opened.
+      if (path === "/capture") {
+        [...root.querySelectorAll<HTMLAnchorElement>(".dw-sidebar .dw-nav a")].find((a) => a.textContent === "Settings")!.click();
+        await vi.waitFor(() => expect(root.querySelector(".dw-main h1")?.textContent).toBe("Settings"));
+        await new Promise((r) => setTimeout(r, 300));
+        expect(calls.some(([n]) => n === "ui_tree")).toBe(false);
+      }
+      render(null, container);
+      container.remove();
+    }
+  });
+
   it("collapses the tree and remembers it", async () => {
     const root = await open("/", "Knowledge overview");
     const menu = root.querySelector<HTMLButtonElement>(".dw-menu")!;
@@ -231,7 +268,7 @@ describe("a page", () => {
     const root = await open("/p/rb-rollback-deploy", "Roll back a deploy");
     await vi.waitFor(() => expect(root.querySelector(".dw-crumbs")).not.toBeNull());
     expect([...root.querySelectorAll(".dw-crumbs li")].map((li) => li.textContent)).toEqual(["Pages", "runbooks", "Roll back a deploy"]);
-    expect(root.querySelector(".dw-crumbs a[href='/pages?path=runbooks']")).not.toBeNull();
+    expect(root.querySelector(".dw-crumbs a[href='/folder?path=runbooks']")).not.toBeNull();
     const h = root.querySelector<HTMLElement>("#dw-h-from-the-command-line")!;
     expect(h.querySelector(".dw-hash-link")?.getAttribute("href")).toBe("#from-the-command-line");
     expect(h.querySelector(".dw-section-edit")?.getAttribute("href")).toBe("/p/rb-rollback-deploy/edit#from-the-command-line");
@@ -422,7 +459,7 @@ describe("the index of pages", () => {
 
   it("moves a filter into the URL", async () => {
     const root = await open("/pages", "All pages");
-    await vi.waitFor(() => expect(root.querySelectorAll(".dw-filters select")).toHaveLength(4));
+    await vi.waitFor(() => expect(root.querySelectorAll(".dw-filters select")).toHaveLength(5)); // type, team, label, status and sort
     const team = root.querySelectorAll<HTMLSelectElement>(".dw-filters select")[1]!;
     team.value = "devex";
     team.dispatchEvent(new Event("change", { bubbles: true }));

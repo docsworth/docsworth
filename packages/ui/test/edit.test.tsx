@@ -3,17 +3,22 @@ import { render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DocsworthError } from "../src/client.js";
 import { ALREADY_HINT, EditPage, FIELDS_HINT } from "../src/components/edit.js";
+import { QuickOpen } from "../src/components/quick-open.js";
+import { type Drawer, PAUSE_MS } from "../src/diagrams.js";
 import { PLACEHOLDER_CHANGED } from "../src/edits.js";
+import { MAC } from "../src/shortcuts.js";
 import type { Capabilities, ReadResponse, WriteResult } from "../src/types.js";
 
 // The edit screen: the page's Markdown in an editor beside the preview the page view would
 // show, a reason, and a PR. What it sends is propose_edit's `edits` (packages/ui/src/edits.ts).
 
 let root: HTMLElement;
-afterEach(() => {
+const leave = () => {
+  if (!root) return;
   render(null, root);
   root.remove();
-});
+};
+afterEach(leave);
 
 const PAGE: ReadResponse & { links: Record<string, string> } = {
   id: "rb-deploy-prod",
@@ -53,6 +58,7 @@ const textarea = () => new Promise<never>(() => {});
 
 function open(props: Partial<Parameters<typeof EditPage>[0]> = {}) {
   const calls = { submit: vi.fn(async () => PR), dirty: vi.fn(), cancel: vi.fn(), done: vi.fn(), navigate: vi.fn() };
+  leave(); // one screen at a time, as in the app: each listens for its shortcut
   root = document.createElement("div");
   document.body.appendChild(root);
   render(
@@ -95,8 +101,13 @@ describe("EditPage", () => {
       const editor = root.querySelector(".dw-editor-host")?.shadowRoot?.querySelector(".cm-editor");
       view = editor ? EditorView.findFromDOM(editor as HTMLElement) : null;
       expect(view).not.toBeNull();
-    });
+    }, 4000);
     expect(view!.state.doc.toString()).toBe(PAGE.content);
+    // Tab indents there, so how the keyboard leaves it is said; in the plain text box it leaves as anywhere.
+    await vi.waitFor(() => expect(root.textContent).toContain("Escape, then Tab, leaves the text."));
+    open({ linkTargets: async () => ({ root: "knowledge", pages: [] }) });
+    expect(root.textContent).toContain("Type [[ to link to a page.");
+    expect(root.textContent).not.toContain("Escape, then Tab");
   });
 
   it("previews the edited text as the page view renders it, links to visible pages routed in the app", async () => {
@@ -418,5 +429,267 @@ describe("EditPage, the page's details", () => {
     await settled();
     expect(details()).not.toBeNull();
     expect(submitButton().disabled).toBe(true);
+  });
+});
+
+/** The line beside Save: that it's ready, or what it waits for. */
+const line = () => root.querySelector<HTMLElement>("#dw-edit-why")!;
+
+describe("EditPage, the details in a line", () => {
+  const button = () => [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Details")!;
+  const fields = () => root.querySelector<HTMLElement>("#dw-edit-fields")!;
+  /** Each fact shown: its name, its value, and " changed" where it says so. */
+  const facts = () => Object.fromEntries([...details().querySelectorAll("dl div")].map((d) => [d.querySelector("dt")!.textContent, d.querySelector("dd")!.textContent]));
+  const FIXED = { Owner: "platform", Audience: "internal", "Last verified": "2026-10-15" };
+  const FACTS = { ...FIXED, Type: "Runbook", Status: "Canonical", "Review every": "90 days", Path: "runbooks/deploy-production.md", Description: "Ship a service." };
+  const WHOLE = { page: { ...PAGE, description: "Ship a service." }, caps: { ...CAPS, knowledge_root: "knowledge" } };
+
+  it("shows them as they are, the title alone to change, until Details opens the rest", async () => {
+    open(WHOLE);
+    expect(facts()).toEqual(FACTS);
+    expect([fields().hidden, button().getAttribute("aria-expanded"), button().getAttribute("aria-controls")]).toEqual([true, "false", fields().id]);
+    expect([...details().querySelectorAll("[name]")].filter((f) => !fields().contains(f)).map((f) => f.getAttribute("name"))).toEqual(["title"]);
+    button().click();
+    await vi.waitFor(() => expect(fields().hidden).toBe(false));
+    expect([button().getAttribute("aria-expanded"), facts()]).toEqual(["true", FIXED]); // the rest are in their fields now
+    button().click();
+    await vi.waitFor(() => expect(facts()).toEqual(FACTS));
+    expect(fields().hidden).toBe(true);
+  });
+
+  it("marks each one changed, and says what's wrong with it and what it means, while closed", async () => {
+    open(WHOLE);
+    choose("type", "guide");
+    choose("status", "deprecated");
+    fill("review_n", "");
+    fill("path", "Deploying");
+    fill("description", " ");
+    await vi.waitFor(() =>
+      expect(facts()).toEqual({ ...FIXED, Type: "Guide changed", Status: "Deprecated (retired) changed", "Review every": "? days changed", Path: "Deploying changed", Description: "none changed" }),
+    );
+    expect(fields().hidden).toBe(true);
+    const shown = [...details().querySelectorAll(".dw-note")].filter((n) => !fields().contains(n));
+    expect(shown.filter((n) => n.getAttribute("role") === "alert").map((n) => n.textContent)).toEqual(["Review every needs a number from 1 to 9999.", "The new path must end with .md, under the knowledge root."]);
+    for (const said of ["the description is removed", "Retired: agents never cite it", "Lint warns when a page's type"]) expect(shown.map((n) => n.textContent).join("\n")).toContain(said);
+  });
+
+  it("shows no description the reader saw redacted to nothing as none, and no path where it isn't known", () => {
+    open({ page: { ...PAGE, description: "", description_redacted: true } });
+    expect(facts()).toEqual({ ...FIXED, Type: "Runbook", Status: "Canonical", "Review every": "90 days", Description: "not shown" });
+    expect(field("path")).toBeNull();
+  });
+
+  it("opens at the path for a move", async () => {
+    open({ ...WHOLE, move: true });
+    await vi.waitFor(() => expect(document.activeElement).toBe(field("path")));
+    expect([fields().hidden, button().getAttribute("aria-expanded")]).toEqual([false, "true"]);
+  });
+});
+
+describe("EditPage, Save", () => {
+  it.each([
+    ["on GitHub", CAPS, "Open a PR", "To open a PR, say what changed and why.", "Ready to open the PR."],
+    ["in a folder", { ...CAPS, mode: "local" as const }, "Save", "To save, say what changed and why.", "Ready to save."],
+  ])("says beside it what it waits for, or that it's ready: %s", async (_where, caps, name, askWhy, readyTo) => {
+    open({ caps: { ...caps, knowledge_root: "knowledge" } });
+    const save = root.querySelector<HTMLButtonElement>("button[type=submit]")!;
+    /** The line says `text`, and the button agrees with it. */
+    const says = async (text: string) => {
+      await vi.waitFor(() => expect(line().textContent).toBe(text));
+      expect(save.disabled).toBe(text !== readyTo);
+    };
+    expect(save.textContent).toBe(name);
+    expect(root.querySelector("input[name=reason]")!.getAttribute("aria-describedby")).toBe(line().id);
+    await says("Nothing is changed yet.");
+    choose("status", "draft");
+    await says(askWhy);
+    fill("title", " ");
+    fill("path", "deploying");
+    await says(`A title is needed. The new path must end with .md, under the knowledge root. ${askWhy}`);
+    reason("r");
+    await says("A title is needed. The new path must end with .md, under the knowledge root.");
+    fill("title", "Deploying");
+    await says("The new path must end with .md, under the knowledge root.");
+    fill("path", "runbooks/deploying.md");
+    await says(readyTo);
+  });
+
+  it("says it's off, whatever is changed", async () => {
+    open({ caps: { ...CAPS, writes: false, write_tools: [], writes_off: "writes are off" } });
+    expect(line().textContent).toBe("Saving is off here: writes are off.");
+    choose("status", "draft");
+    reason("r");
+    await settled();
+    expect(line().textContent).toBe("Saving is off here: writes are off.");
+  });
+});
+
+/** Cmd-S, or Ctrl-S on this system: whether the browser's own Save was held off. */
+function pressSave(over: KeyboardEventInit = {}, target: EventTarget = document.body) {
+  const e = new KeyboardEvent("keydown", { key: "s", metaKey: MAC, ctrlKey: !MAC, bubbles: true, cancelable: true, composed: true, ...over });
+  target.dispatchEvent(e);
+  return e.defaultPrevented;
+}
+
+describe("EditPage, Cmd-S", () => {
+  /** This screen listens for the key: its effect runs after the first paint, as the last screen's cleanup does. */
+  const listening = () =>
+    vi.waitFor(() => {
+      pressSave();
+      expect(line().getAttribute("role")).toBe("alert");
+    });
+
+  it("sends the change once it's ready, from inside the text too, and once however often it's pressed", async () => {
+    let finish!: (r: WriteResult) => void;
+    const submit = vi.fn(() => new Promise<WriteResult>((r) => (finish = r)));
+    const calls = open({ onSubmit: submit });
+    await listening();
+    type(PAGE.content.replace("30 minutes", "45 minutes"));
+    reason("Soak time is now 45 minutes.");
+    await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+    const area = root.querySelector(".dw-editor textarea")!;
+    expect([pressSave({}, area), pressSave({}, area)]).toEqual([true, true]); // two before a render
+    await vi.waitFor(() => expect(root.textContent).toContain("Opening the PR…"));
+    expect(line().textContent).toBe("");
+    // While it's being opened: the browser's own Save stays shut, and nothing is said to be missing.
+    expect(pressSave()).toBe(true);
+    await settled();
+    expect(line().textContent).toBe("");
+    finish(PR);
+    await vi.waitFor(() => expect(calls.done).toHaveBeenCalledWith(PR));
+    expect(submit.mock.calls).toEqual([[{ edits: [{ old: "\n1. Soak for 30 minutes.\n", new: "\n1. Soak for 45 minutes.\n" }] }, "Soak time is now 45 minutes."]]);
+  });
+
+  it("says what's missing as an alert, put in again at each press, and sends nothing", async () => {
+    const into = vi.spyOn(Element.prototype, "scrollIntoView");
+    const calls = open();
+    expect(line().getAttribute("role")).toBeNull(); // not read out by itself
+    await listening();
+    await settled();
+    const first = line();
+    pressSave();
+    await vi.waitFor(() => expect(line()).not.toBe(first));
+    expect([line().getAttribute("role"), line().textContent, line().className]).toEqual(["alert", "Nothing is changed yet.", "dw-hint dw-asked"]);
+    await vi.waitFor(() => expect(into.mock.contexts.at(-1)).toBe(line())); // in view, on a screen so short that it scrolls away
+    into.mockRestore();
+    fill("title", " ");
+    reason("r");
+    await vi.waitFor(() => expect(line().textContent).toBe("A title is needed."));
+    expect([line().getAttribute("role"), line().className]).toEqual([null, "dw-hint"]); // not what was asked about
+    fill("title", PAGE.title);
+    await vi.waitFor(() => expect(line().textContent).toBe("Nothing is changed yet."));
+    expect([line().getAttribute("role"), line().className]).toEqual([null, "dw-hint"]); // the same words, but no press asked now
+    fill("title", " ");
+    await vi.waitFor(() => expect(line().textContent).toBe("A title is needed."));
+    pressSave();
+    await vi.waitFor(() => expect(line().getAttribute("role")).toBe("alert"));
+    expect(calls.submit).not.toHaveBeenCalled();
+  });
+
+  it("brings a refusal into view, what it means too, which are drawn after the line", async () => {
+    const into = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    try {
+      open({ onSubmit: vi.fn(async () => Promise.reject(new DocsworthError("invalid", "edit 1: `old` text not found in the current page"))) });
+      await listening();
+      type(PAGE.content.replace("30 minutes", "45 minutes"));
+      reason("Soak time is now 45 minutes.");
+      await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+      await settled();
+      into.mockClear();
+      pressSave();
+      await vi.waitFor(() => expect(into.mock.contexts.map((e) => (e as Element).textContent)).toEqual([expect.stringContaining("Part of what you changed doesn't match")]), 4_000);
+    } finally {
+      into.mockRestore();
+    }
+  });
+
+  it("puts the focus on the reason once that's all that's missing, and not before", async () => {
+    open();
+    await listening();
+    fill("title", " ");
+    await vi.waitFor(() => expect(line().textContent).toContain("A title is needed."));
+    field("title").focus();
+    pressSave();
+    expect(document.activeElement).toBe(field("title"));
+    fill("title", "Deploying");
+    await vi.waitFor(() => expect(line().textContent).toBe("To open a PR, say what changed and why."));
+    pressSave();
+    expect(document.activeElement).toBe(field("reason"));
+  });
+
+  it("held down, acts once, and keeps the browser's own Save shut", async () => {
+    open();
+    await listening();
+    await settled();
+    const said = line();
+    expect([pressSave({ repeat: true }), pressSave({ repeat: true })]).toEqual([true, true]);
+    await settled();
+    expect(line()).toBe(said);
+    // Another key held is that key's own business.
+    expect([pressSave({ key: "a" }), pressSave({ key: "a", repeat: true })]).toEqual([false, false]);
+  });
+
+  it("sends nothing from behind quick open", async () => {
+    const calls = open();
+    await listening();
+    choose("status", "draft");
+    reason("r");
+    await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+    const over = document.body.appendChild(document.createElement("div"));
+    render(<QuickOpen loadPages={async () => []} navigate={() => {}} />, over);
+    over.querySelector("button")!.click();
+    await vi.waitFor(() => expect(over.querySelector("[role=dialog]")).not.toBeNull());
+    expect(pressSave()).toBe(false);
+    render(null, over);
+    over.remove();
+    expect(pressSave()).toBe(true);
+    await vi.waitFor(() => expect(calls.submit).toHaveBeenCalledOnce());
+  });
+
+  it("is the browser's again once the screen is left", async () => {
+    open();
+    await listening();
+    expect(pressSave()).toBe(true);
+    leave();
+    await vi.waitFor(() => expect(pressSave()).toBe(false));
+  });
+});
+
+describe("EditPage, the preview's diagrams", () => {
+  it("draws them once the typing pauses, keeps the picture while other text changes, and stops with the screen", { timeout: 20_000 }, async () => {
+    const drew: string[] = [];
+    let ended = 0;
+    /** The worker's stand-in, whose every drawing is of the one label. */
+    const drawer = (): Drawer => {
+      const d: Drawer = {
+        onmessage: null,
+        onerror: null,
+        postMessage(source: string) {
+          drew.push(source);
+          queueMicrotask(() => d.onmessage?.({ data: { svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>one</text></svg>' } } as MessageEvent));
+        },
+        terminate: () => void ended++,
+      };
+      setTimeout(() => d.onmessage?.({ data: { ready: true } } as MessageEvent));
+      return d;
+    };
+    const figure = () => preview().querySelector("figure.dw-diagram");
+    open({ drawer });
+    const withDiagram = `${PAGE.content}\n\`\`\`mermaid\none\n\`\`\`\n`;
+    type(withDiagram);
+    await vi.waitFor(() => expect(preview().querySelector("code.language-mermaid")).not.toBeNull());
+    expect(figure()).toBeNull();
+    await vi.waitFor(() => expect(figure()).not.toBeNull(), PAUSE_MS + 5000);
+    const drawn = figure();
+    type(`${withDiagram}\nMore.\n`);
+    await vi.waitFor(() => expect(preview().textContent).toContain("More."));
+    expect(figure()).toBe(drawn);
+    expect([drew, ended]).toEqual([["one\n"], 1]);
+    // Left before the pause is over: nothing more is drawn.
+    type(withDiagram.replace("\none\n", "\none again\n"));
+    await vi.waitFor(() => expect(figure()).toBeNull());
+    leave();
+    await new Promise((r) => setTimeout(r, PAUSE_MS + 100));
+    expect(drew).toEqual(["one\n"]);
   });
 });

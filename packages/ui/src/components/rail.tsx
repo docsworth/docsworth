@@ -1,23 +1,29 @@
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
+import { useEffect, useState } from "preact/hooks";
+import { downloadAttachment, type LoadAttachment } from "../attachments.js";
 import { type DocsworthClient, DocsworthError } from "../client.js";
 import { hashFor } from "../headings.js";
-import type { Backlinks, Capabilities, GoneFiles, HistoryList, PagePrs, PageSources, SourceState, UiReadResponse } from "../types.js";
+import type { Backlinks, Capabilities, GoneFiles, HistoryEntry, HistoryList, LinkedPage, LinksOut, PagePrs, PageSources, PageSummary, RelatedPages, SourceState, UiReadResponse } from "../types.js";
 import { Link, type Navigate, SlaBadge } from "./basics.js";
-import { useCall } from "./call.js";
+import { type Call, useCall } from "./call.js";
+import { pagesHref } from "./listing.js";
 import type { PageHeading } from "./pages.js";
 
 // A page's right rail in the web app: its contents, details, sources, the files it names that are
-// gone, what links to it, its history, and its pending changes. Each section asks the server for
+// gone, what it links to and what links to it, the pages related to it, its history, and its
+// pending changes. Each section asks the server for
 // its own part and fails on its own, so a slow GitHub doesn't hold the contents. Everything here
 // is text nodes: no page text reaches HTML.
 
-const pageHref = (id: string) => `/p/${encodeURIComponent(id)}`;
+export const pageHref = (id: string) => `/p/${encodeURIComponent(id)}`;
+/** A page as commit `sha` left it, and two of its versions compared: URLs that survive a reload. */
+export const versionHref = (id: string, sha: string) => `${pageHref(id)}/version/${sha}`;
+export const compareHref = (id: string, from: string, to: string) => `${pageHref(id)}/compare/${from}/${to}`;
 
-function Section({ label, children }: { label: string; children: ComponentChildren }) {
+function Section({ label, title, children }: { label: string; title?: string; children: ComponentChildren }) {
   return (
     <section class="dw-rail-section" aria-label={label}>
-      <h2>{label}</h2>
+      <h2 title={title}>{label}</h2>
       {children}
     </section>
   );
@@ -25,25 +31,47 @@ function Section({ label, children }: { label: string; children: ComponentChildr
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** The contents: the page's h2 and h3, the one the reader is at marked. */
-export function Contents({ headings, active, navigate }: { headings: PageHeading[]; active: string | null; navigate: Navigate }) {
+interface ContentsOf {
+  headings: PageHeading[];
+  active: string | null;
+  navigate: Navigate;
+}
+
+/** The page's h2 and h3, the one the reader is at marked; null with none. */
+function toc({ headings, active, navigate }: ContentsOf) {
   const items = headings.flatMap((h) => {
     const href = hashFor(h.id);
     return href ? [{ ...h, href }] : [];
   });
   if (!items.length) return null;
   return (
-    <Section label="Contents">
-      <ul class="dw-toc">
-        {items.map((h) => (
-          <li key={h.id} class={`dw-toc-${h.level}${h.id === active ? " dw-active" : ""}`}>
-            <Link href={h.href} navigate={navigate} current={h.id === active ? "location" : false}>
-              {h.text}
-            </Link>
-          </li>
-        ))}
-      </ul>
-    </Section>
+    <ul class="dw-toc">
+      {items.map((h) => (
+        <li key={h.id} class={`dw-toc-${h.level}${h.id === active ? " dw-active" : ""}`}>
+          <Link href={h.href} navigate={navigate} current={h.id === active ? "location" : false}>
+            {h.text}
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+export function Contents(props: ContentsOf) {
+  const list = toc(props);
+  return list && <Section label="Contents">{list}</Section>;
+}
+
+/** The contents under a page's title, closed: on a phone the rail comes after the whole page. */
+export function FoldedContents(props: ContentsOf) {
+  const list = toc(props);
+  return (
+    list && (
+      <details class="dw-contents">
+        <summary>Contents</summary>
+        {list}
+      </details>
+    )
   );
 }
 
@@ -68,7 +96,10 @@ function Details({ page, repo, navigate }: { page: UiReadResponse; repo: string 
           {page.status} · {page.type}
         </dd>
         <dt>Verified</dt>
-        <dd class="dw-num">{page.last_verified}</dd>
+        <dd class="dw-num">
+          {page.last_verified}
+          {page.changed_since_verified && ", changed since"}
+        </dd>
         <dt>Review</dt>
         <dd>
           every {page.review_every}
@@ -78,8 +109,10 @@ function Details({ page, repo, navigate }: { page: UiReadResponse; repo: string 
           <>
             <dt>Applies to</dt>
             <dd>
-              {page.applies_to.map((a) => (
-                <code key={a}>{a}</code>
+              {[...new Set(page.applies_to)].map((a) => (
+                <Link key={a} href={pagesHref({ label: a })} navigate={navigate} label={`Pages that apply to ${a}`}>
+                  <code>{a}</code>
+                </Link>
               ))}
             </dd>
           </>
@@ -185,6 +218,134 @@ function Gone({ client, id }: { client: DocsworthClient; id: string }) {
   );
 }
 
+/** What the button that shows another audience's pages says of a click on it. */
+const COUNTS_AS_READING = "Pages for another team's audience, or naming one's pages: showing them counts as reading them";
+
+/** `others` more that another audience's pages would add: counted, and shown on a click. */
+function ShowOthers({ others, onShow }: { others: number; onShow: () => void }) {
+  if (others === 0) return null;
+  return (
+    <button type="button" class="secondary dw-small" onClick={onShow} title={COUNTS_AS_READING}>
+      Show {others} more
+    </button>
+  );
+}
+
+function PageList<P extends PageSummary>({ pages, navigate, why }: { pages: readonly P[]; navigate: Navigate; why?: (page: P) => string }) {
+  if (!pages.length) return null;
+  return (
+    <ul class="dw-rail-list">
+      {pages.map((p) => (
+        <li key={p.id}>
+          <Link href={pageHref(p.id)} navigate={navigate}>
+            {p.title}
+          </Link>
+          {why && <div class="dw-muted">{why(p)}</div>}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const sizeOf = (bytes: number) => (bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`);
+
+/** One attachment: a click saves it, as one on its link in the text does. */
+function Attachment({ file, load }: { file: LinksOut["attachments"][number]; load: LoadAttachment }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <li>
+      <button type="button" class="dw-linklike" title="Save this file" onClick={() => void downloadAttachment(file.src, load).then((ok) => setFailed(!ok))}>
+        {file.name}
+      </button>{" "}
+      <span class="dw-muted">{failed ? "couldn't be loaded" : sizeOf(file.size)}</span>
+    </li>
+  );
+}
+
+/** How many other sites the rail names before it only counts them. */
+const SITES_SHOWN = 8;
+
+/**
+ * What the page's own text links to: pages, other sites (by host, as text: the links are in the
+ * page), and its attachments, in two sections. One with nothing in it isn't drawn. `onLinked` is given
+ * the pages that add nothing to what the tab has read: never those "Show them" asks for.
+ */
+function LinksTo({ client, id, navigate, load, onLinked }: { client: DocsworthClient; id: string; navigate: Navigate; load: LoadAttachment; onLinked?: (pages: LinkedPage[]) => void }) {
+  const [all, setAll] = useState(false);
+  const call = useCall(() => client.call<LinksOut>("ui_links_out", { id, ...(all ? { all: true } : {}) }), `links-out:${id}:${all}`);
+  const r = call.data;
+  useEffect(() => {
+    if (r && !all) onLinked?.(r.pages);
+  }, [r]);
+  if (!r) return <Failed label="Links to" call={call} />;
+  const sites = r.web.length - SITES_SHOWN;
+  return (
+    <>
+      {(r.pages.length > 0 || r.web.length > 0 || r.others > 0) && (
+        <Section label="Links to">
+          <PageList pages={r.pages} navigate={navigate} />
+          {r.web.length > 0 && (
+            <ul class="dw-rail-list">
+              {r.web.slice(0, SITES_SHOWN).map((w) => (
+                <li key={w.host}>
+                  <code>{w.host}</code>
+                  {w.links > 1 && <span class="dw-muted"> {w.links} links</span>}
+                </li>
+              ))}
+              {sites > 0 && (
+                <li class="dw-muted">
+                  and {sites} more {sites === 1 ? "site" : "sites"}
+                </li>
+              )}
+            </ul>
+          )}
+          <ShowOthers others={r.others} onShow={() => setAll(true)} />
+        </Section>
+      )}
+      {r.attachments.length > 0 && (
+        <Section label="Attachments">
+          <ul class="dw-rail-list">
+            {r.attachments.map((f) => (
+              <Attachment key={f.src} file={f} load={load} />
+            ))}
+          </ul>
+          {r.attachments_cut && <p class="dw-muted">It names more files than are listed here.</p>}
+        </Section>
+      )}
+    </>
+  );
+}
+
+/** A section whose answer isn't here: nothing while it's on its way, and why when it failed. */
+function Failed({ label, call }: { label: string; call: Call<unknown> }) {
+  if (!call.error) return null;
+  return (
+    <Section label={label}>
+      <p class="dw-muted">{message(call.error)}</p>
+    </Section>
+  );
+}
+
+/** `shares payments, 2 links in common`. */
+function relation(p: RelatedPages["pages"][number]): string {
+  const links = p.links > 0 ? `${p.links} ${p.links === 1 ? "link" : "links"} in common` : "";
+  return [p.labels.length ? `shares ${p.labels.join(", ")}` : "", links].filter(Boolean).join(", ");
+}
+
+function Related({ client, id, navigate }: { client: DocsworthClient; id: string; navigate: Navigate }) {
+  const [all, setAll] = useState(false);
+  const call = useCall(() => client.call<RelatedPages>("ui_related", { id, ...(all ? { all: true } : {}) }), `related:${id}:${all}`);
+  const r = call.data;
+  if (!r) return <Failed label="Related" call={call} />;
+  if (r.pages.length === 0 && r.others === 0) return null;
+  return (
+    <Section label="Related" title={'Pages that share an "applies to" label, or that link to, or are linked from, the same pages'}>
+      <PageList pages={r.pages} navigate={navigate} why={relation} />
+      <ShowOthers others={r.others} onShow={() => setAll(true)} />
+    </Section>
+  );
+}
+
 function LinkedFrom({ client, id, navigate }: { client: DocsworthClient; id: string; navigate: Navigate }) {
   const [all, setAll] = useState(false);
   const call = useCall(() => client.call<Backlinks>("ui_backlinks", { id, ...(all ? { all: true } : {}) }), `backlinks:${id}:${all}`);
@@ -197,37 +358,20 @@ function LinkedFrom({ client, id, navigate }: { client: DocsworthClient; id: str
         <p class="dw-muted">Loading…</p>
       ) : (
         <>
-          {r.pages.length === 0 && r.others === 0 ? (
-            <p class="dw-muted">No page you can see links here.</p>
-          ) : (
-            <ul class="dw-rail-list">
-              {r.pages.map((p) => (
-                <li key={p.id}>
-                  <Link href={pageHref(p.id)} navigate={navigate}>
-                    {p.title}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-          {r.others > 0 && (
-            <button type="button" class="secondary dw-small" onClick={() => setAll(true)} title="Pages for another team's audience, or naming one's pages: showing them counts as reading them">
-              Show {r.others} more
-            </button>
-          )}
+          {r.pages.length === 0 && r.others === 0 && <p class="dw-muted">No page you can see links here.</p>}
+          <PageList pages={r.pages} navigate={navigate} />
+          <ShowOthers others={r.others} onShow={() => setAll(true)} />
         </>
       )}
     </Section>
   );
 }
 
-/** A history entry, as the rail lists it. */
-export type HistoryEntry = HistoryList["commits"][number];
-
-function History({ client, id, onOpen, open }: { client: DocsworthClient; id: string; onOpen: (entry: HistoryEntry) => void; open: string | null }) {
+function History({ client, id, navigate, onOpen, open }: { client: DocsworthClient; id: string; navigate: Navigate; onOpen: (entry: HistoryEntry) => void; open: string | null }) {
   const [all, setAll] = useState(false);
   const call = useCall(() => client.call<HistoryList>("ui_history", { id, limit: all ? 100 : 5 }), `history:${id}:${all}`);
   const r = call.data;
+  const [newest, before] = r?.commits ?? [];
   return (
     <Section label="History">
       {call.error ? (
@@ -243,11 +387,22 @@ function History({ client, id, onOpen, open }: { client: DocsworthClient; id: st
             {r.commits.map((c) => (
               <li key={c.sha}>
                 <button type="button" class="dw-linklike" aria-pressed={open === c.sha} onClick={() => onOpen(c)}>
-                  <span class="dw-num">{c.date}</span> · {c.author} · <code>{c.sha.slice(0, 7)}</code>
-                </button>
+                  <span class="dw-num">{c.date}</span> · {c.author && `${c.merged ? "merged by " : ""}${c.author} · `}
+                  <code>{c.sha.slice(0, 7)}</code>
+                </button>{" "}
+                <Link href={versionHref(id, c.sha)} navigate={navigate} class="dw-read" label={`Read this version, ${c.date} ${c.sha.slice(0, 7)}`}>
+                  Read this version
+                </Link>
               </li>
             ))}
           </ul>}
+          {newest && before && (
+            <p>
+              <Link href={compareHref(id, before.sha, newest.sha)} navigate={navigate}>
+                Compare versions
+              </Link>
+            </p>
+          )}
           {r.more && !all && (
             <button type="button" class="secondary dw-small" onClick={() => setAll(true)}>
               All changes
@@ -329,6 +484,10 @@ export function PageRail(props: {
   navigate: Navigate;
   onOpenChange: (entry: HistoryEntry) => void;
   open: string | null;
+  /** The page's attachments, as its text's are loaded. */
+  loadAttachment: LoadAttachment;
+  /** Given the pages this one links to that a link may preview. */
+  onLinked?: (pages: LinkedPage[]) => void;
 }) {
   const { client, page, caps, navigate } = props;
   const github = caps?.mode === "github";
@@ -338,8 +497,10 @@ export function PageRail(props: {
       <Details page={page} repo={caps?.repo ?? null} navigate={navigate} />
       {((page.source_count ?? 0) > 0 || page.sources_problem) && <Sources client={client} page={page} />}
       <Gone client={client} id={page.id} />
+      <LinksTo client={client} id={page.id} navigate={navigate} load={props.loadAttachment} onLinked={props.onLinked} />
       <LinkedFrom client={client} id={page.id} navigate={navigate} />
-      <History client={client} id={page.id} onOpen={props.onOpenChange} open={props.open} />
+      <Related client={client} id={page.id} navigate={navigate} />
+      <History client={client} id={page.id} navigate={navigate} onOpen={props.onOpenChange} open={props.open} />
       {github ? (
         <Pending client={client} id={page.id} />
       ) : (

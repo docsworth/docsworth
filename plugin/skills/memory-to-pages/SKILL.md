@@ -133,3 +133,9 @@ List each PR's URL and the pages it adds, with each page's path, and say which o
 (citable once merged) and which as drafts (verified after the merge, in the web app). Offer, as a separate question, to shorten each
 memory note to a pointer at its page, so the two don't drift. Change no note unless the
 user agrees.
+
+Then give the user the line that names these pages for every session: `session_pages: [<id>,
+<id>, …]` in the knowledge repo's `.knowledge/config.yaml`, merged with any ids already there.
+Each session's pointer then tells the agent to `read` them by id, for teammates who never had the
+notes. The tools can't change the config, so it's theirs to add in a PR of their own. A page is
+named only once it's citable, so the drafts count once they're verified.

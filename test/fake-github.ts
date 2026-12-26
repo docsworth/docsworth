@@ -2,8 +2,12 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import { join, relative, sep } from "node:path";
+import { COMMENTS_BRANCH } from "../src/core/comments.js";
 import { RECORDS_BRANCH } from "../src/core/verifications.js";
 import type { FakeSourceRepos } from "./fake-source-repos.js";
+
+/** The branches Docsworth writes to with no PR (REVIEW.md's write rule): any other is a violation. */
+const OWN_BRANCHES: ReadonlySet<string> = new Set([RECORDS_BRANCH, COMMENTS_BRANCH]);
 
 export interface FakeUser {
   login: string;
@@ -24,8 +28,10 @@ export interface FakeUser {
   noPulls?: boolean;
   /** true → contents and blobs answer 403 (a fine-grained token without Contents: read). */
   noContents?: boolean;
-  /** The repo permission GitHub reports instead of write or read (an admin, a maintainer). */
-  permission?: "admin" | "maintain";
+  /** The repo permission GitHub reports instead of write or read. A maintainer's is write, as GitHub's: give the `role`. */
+  permission?: "admin";
+  /** GitHub's `role_name`: maintain, triage or a custom role's name (else the permission's); null leaves it out. */
+  role?: string | null;
   /** true → an owner of the org (GET /orgs/:org/memberships/:login says role admin). */
   orgOwner?: boolean;
   /** GitHub's numeric user id, which a rename keeps (else one from the user's place in `users`). */
@@ -145,6 +151,8 @@ export class FakeGitHub {
    * a tree too big to list whole (its API's own limit), whose missing entries prove nothing.
    */
   hideFromTrees: string | null = null;
+  /** What the tree endpoint stores in place of the text it was sent: as sent, unless a test says otherwise. */
+  garble: ((path: string, content: string) => string) | null = null;
   /** When set, GET …/pulls/:n answers this instead. */
   pullError: { status: number; json: unknown; headers?: Record<string, string> } | null = null;
   /** When set, GET …/pulls (the list) answers this instead. */
@@ -227,7 +235,18 @@ export class FakeGitHub {
 
   /** The tree sha of `files`, registered so GET …/git/trees/:sha can answer it. */
   private treeOf(files: Map<string, FileRec>): string {
-    const t = sha(`tree\n${[...files].sort(([a], [b]) => a.localeCompare(b)).map(([p, r]) => `${r.mode ?? "100644"} ${p} ${r.sha}`).join("\n")}`);
+    // Git's own id: from each entry's mode, name and id, a directory's from what's in it.
+    const under = new Map<string, Map<string, FileRec>>();
+    const items: { key: string; entry: Buffer }[] = [];
+    const add = (key: string, mode: string, name: string, id: string) => items.push({ key, entry: Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(id, "hex")]) });
+    for (const [path, r] of files) {
+      const i = path.indexOf("/");
+      if (i < 0) add(path, r.mode ?? "100644", path, r.sha);
+      else under.set(path.slice(0, i), (under.get(path.slice(0, i)) ?? new Map<string, FileRec>()).set(path.slice(i + 1), r));
+    }
+    for (const [name, inside] of under) add(`${name}/`, "40000", name, this.treeOf(inside));
+    const body = Buffer.concat(items.sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key))).map((i) => i.entry));
+    const t = createHash("sha1").update(`tree ${body.length}\0`).update(body).digest("hex");
     this.trees.set(t, new Map(files));
     return t;
   }
@@ -462,7 +481,7 @@ export class FakeGitHub {
     if (!user) return { status: 401, json: { message: "Bad credentials" } };
     const repoPrefix = `/repos/${this.repo}`;
 
-    if (method === "GET" && path === "/user") return { status: 200, json: { login: user.login } };
+    if (method === "GET" && path === "/user") return { status: 200, json: { login: user.login, id: this.userId(token) } };
     const byLogin = /^\/users\/([^/]+)$/.exec(path);
     if (method === "GET" && byLogin) {
       const login = decodeURIComponent(byLogin[1]!).toLowerCase();
@@ -537,7 +556,8 @@ export class FakeGitHub {
       const token = Object.keys(this.users).find((k) => this.users[k]!.login === perm[1]);
       const who = token ? this.users[token] : undefined;
       // GitHub names the user it answered for.
-      return { status: 200, json: { permission: who?.access === false ? "none" : (who?.permission ?? (who?.push ? "write" : "read")), ...(token ? { user: { login: who!.login, id: this.userId(token) } } : {}) } };
+      const permission = who?.access === false ? "none" : (who?.permission ?? (who?.push ? "write" : "read"));
+      return { status: 200, json: { permission, ...(who?.role === null ? {} : { role_name: who?.role ?? permission }), ...(token ? { user: { login: who!.login, id: this.userId(token) } } : {}) } };
     }
     if (method === "GET" && rest === `/rules/branches/${this.defaultBranch}`) return this.rulesError ?? { status: 200, json: this.branchRules };
     if (method === "GET" && rest === `/branches/${this.defaultBranch}/protection`) return this.protection;
@@ -662,7 +682,7 @@ export class FakeGitHub {
           const text = this.blobs.get(e.sha);
           if (text === undefined) return { status: 422, json: { message: "fake: no such blob" } };
           files.set(e.path, this.rec(this.blobBytes.get(e.sha) ?? Buffer.from(text, "utf8"), e.mode === "100755" ? e.mode : undefined));
-        } else if (typeof e.content === "string") files.set(e.path, this.rec(e.content));
+        } else if (typeof e.content === "string") files.set(e.path, this.rec(this.garble ? this.garble(e.path, e.content) : e.content, e.mode === "100755" ? e.mode : undefined));
       }
       return { status: 201, json: { sha: this.treeOf(files) } };
     }
@@ -679,9 +699,9 @@ export class FakeGitHub {
       const branch = rest.slice("/git/refs/heads/".length);
       if (branch === this.defaultBranch) this.violations.push("PATCH of the default branch");
       if (body?.force !== false) this.violations.push(`PATCH ${branch} without force: false`);
-      // Docsworth moves a ref only to update the caller's own open PR, or the records branch
-      // (REVIEW.md's write rule), fast-forward only either way.
-      if (branch !== RECORDS_BRANCH && (!/^docsworth\/(propose|draft)\//.test(branch) || !this.ownOpenPull(branch, user.login)))
+      // Docsworth moves a ref only to update the caller's own open PR, or one of its own two
+      // branches (REVIEW.md's write rule), fast-forward only either way.
+      if (!OWN_BRANCHES.has(branch) && (!/^docsworth\/(propose|draft)\//.test(branch) || !this.ownOpenPull(branch, user.login)))
         this.violations.push(`PATCH ${branch}, the head of no open Docsworth PR of ${user.login}`);
       const head = this.heads.get(branch);
       if (!head || !this.branches.has(branch)) return { status: 422, json: { message: "Reference does not exist" } };
@@ -698,10 +718,10 @@ export class FakeGitHub {
       const branch = ref.replace(/^refs\/heads\//, "");
       if (branch === this.defaultBranch) this.violations.push("POST refs re-creates the default branch");
       if (this.branches.has(branch)) return { status: 422, json: { message: "Reference already exists" } };
-      // The records branch shares no history with the default branch: it starts at a root commit.
-      if (branch === RECORDS_BRANCH && this.commits.get(String(body?.sha))?.parent) this.violations.push(`POST refs creates ${RECORDS_BRANCH} at a commit with a parent`);
+      // Docsworth's own branches share no history with the default branch: each starts at a root commit.
+      if (OWN_BRANCHES.has(branch) && this.commits.get(String(body?.sha))?.parent) this.violations.push(`POST refs creates ${branch} at a commit with a parent`);
       // Every other branch Docsworth makes builds on the default branch's history.
-      if (branch !== RECORDS_BRANCH && this.commits.get(String(body?.sha))?.parent === null && String(body?.sha) !== [...this.commits.keys()][0])
+      if (!OWN_BRANCHES.has(branch) && this.commits.get(String(body?.sha))?.parent === null && String(body?.sha) !== [...this.commits.keys()][0])
         this.violations.push(`POST refs creates ${branch} at a root commit`);
       const at = this.filesAt(String(body?.sha));
       if (!at) return { status: 422, json: { message: "Object does not exist" } };

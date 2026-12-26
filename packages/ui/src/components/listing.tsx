@@ -1,5 +1,7 @@
+import { folderHref } from "../folders.js";
 import type { PagesIndex, PageType } from "../types.js";
 import { CitableBadge, Link, type Navigate, SlaBadge } from "./basics.js";
+import { Choice, type Filters, MoreChoices, plain } from "./filters.js";
 
 // The index of every visible page (`/pages`): filters kept in the URL, and a table. Titles are
 // text nodes.
@@ -7,6 +9,8 @@ import { CitableBadge, Link, type Navigate, SlaBadge } from "./basics.js";
 export interface PagesFilter {
   type: PageType | "";
   team: string;
+  /** An `applies_to` value, exactly. */
+  label: string;
   status: string;
   sort: "title" | "changed" | "due";
   path: string;
@@ -32,6 +36,7 @@ export function pagesHref(f: Partial<PagesFilter>): string {
   const q = new URLSearchParams();
   if (f.type) q.set("type", f.type);
   if (f.team) q.set("team", f.team);
+  if (f.label) q.set("label", f.label);
   if (f.status) q.set("status", f.status);
   if (f.sort && f.sort !== "title") q.set("sort", f.sort);
   if (f.path) q.set("path", f.path);
@@ -39,7 +44,7 @@ export function pagesHref(f: Partial<PagesFilter>): string {
   return s ? `/pages?${s}` : "/pages";
 }
 
-export function PagesTable({ index, filter, navigate, onShowAll, limited }: { index: PagesIndex; filter: PagesFilter; navigate: Navigate; onShowAll: () => void; limited: boolean }) {
+export function PagesTable({ index, filter, offered, navigate, onShowAll, limited }: { index: PagesIndex; filter: PagesFilter; offered: Filters; navigate: Navigate; onShowAll: () => void; limited: boolean }) {
   const set = (change: Partial<PagesFilter>) => navigate(pagesHref({ ...filter, ...change }));
   return (
     <>
@@ -66,6 +71,12 @@ export function PagesTable({ index, filter, navigate, onShowAll, limited }: { in
             ))}
           </select>
         </label>
+        {(offered.labels.length > 0 || offered.others.labels > 0 || filter.label) && (
+          <label>
+            <span>Label</span>
+            <Choice any="Any label" value={filter.label} options={plain(offered.labels.map((l) => l.label))} onChange={(label) => set({ label })} />
+          </label>
+        )}
         <label>
           <span>Status</span>
           <select value={filter.status} onChange={(e) => set({ status: e.currentTarget.value })}>
@@ -87,9 +98,18 @@ export function PagesTable({ index, filter, navigate, onShowAll, limited }: { in
           </select>
         </label>
       </form>
+      {offered.others.labels > 0 && (
+        <p>
+          <MoreChoices count={offered.others.labels} one="label" many="labels" onShow={offered.showAll} />
+        </p>
+      )}
       {filter.path && (
         <p class="dw-muted">
           In <code>{filter.path}</code>.{" "}
+          <Link href={folderHref(filter.path)} navigate={navigate}>
+            The folder's page
+          </Link>
+          {" · "}
           <Link href={pagesHref({ ...filter, path: "" })} navigate={navigate}>
             Every folder
           </Link>

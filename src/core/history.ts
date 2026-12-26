@@ -176,25 +176,40 @@ async function walkDates(git: GitRunner, root: string, head: string, knowledgeRo
 export interface FileCommit {
   sha: string;
   author: string;
+  /** The author's address: to tell one person's commits from another's here, never answered. */
+  email: string;
   date: string;
+  /** It joined two branches, so its author is who merged them, not who wrote the change. */
+  merge: boolean;
+  /** It has no parent: the history starts here. */
+  root: boolean;
+  /** The logins its `Co-authored-by` trailers credit by GitHub's noreply address, as a team server's do. */
+  credits: string[];
   /** The file's blob before and after the commit; null where it wasn't there. */
   before: string | null;
   after: string | null;
 }
 
-/** The commits that changed `path` (from `root`), newest first, on the first-parent chain: at most `limit`. */
-export async function fileLog(git: GitRunner, root: string, path: string, limit: number): Promise<FileCommit[] | null> {
+/** The login in the address `coAuthor` (team/writes.ts) credits a person by: nothing else of a commit's message is read. */
+const CREDIT = /<\d+\+([A-Za-z0-9][A-Za-z0-9_-]{0,99})@users\.noreply\.github\.com>$/;
+
+/**
+ * The commits that changed `path` (from `root`), newest first: at most `limit`, of `range` (a commit's
+ * history, HEAD's unless given, or a range). The first-parent chain, a merge as one change; or, with
+ * `writers`, every commit on whichever branch it was written, a merge among them only where what it
+ * left is neither side's.
+ */
+export async function fileLog(git: GitRunner, root: string, path: string, limit: number, { range = "HEAD", writers = false } = {}): Promise<FileCommit[] | null> {
   const r = await git.run(root, [
     "log",
-    "--first-parent",
-    "--diff-merges=first-parent",
+    ...(writers ? ["--diff-merges=combined"] : ["--first-parent", "--diff-merges=first-parent"]),
     "--no-renames",
     "--relative",
     "--raw",
     "--no-abbrev",
     `-n${limit}`,
-    "--format=%x01%H%x00%an%x00%cs",
-    "HEAD",
+    "--format=%x01%H%x00%P%x00%an%x00%ae%x00%cs%x00%(trailers:key=Co-authored-by,valueonly,unfold,separator=%x02)",
+    range,
     "--",
     path,
   ]);
@@ -202,17 +217,35 @@ export async function fileLog(git: GitRunner, root: string, path: string, limit:
   const out: FileCommit[] = [];
   for (const line of r.stdout.toString("utf8").split("\n")) {
     if (line.startsWith("\x01")) {
-      const [sha, author, date] = line.slice(1).split("\0");
-      if (sha && SHA.test(sha)) out.push({ sha, author: author ?? "", date: date ?? "", before: null, after: null });
+      const [sha, parents, author, email, date, trailers] = line.slice(1).split("\0");
+      if (!sha || !SHA.test(sha)) continue;
+      const credits = (trailers ?? "").split("\x02").flatMap((t) => CREDIT.exec(t.trim())?.[1] ?? []);
+      out.push({ sha, author: author ?? "", email: email ?? "", date: date ?? "", merge: Boolean(parents?.includes(" ")), root: !parents, credits, before: null, after: null });
     } else if (line.startsWith(":") && out.length) {
-      // `:<mode> <mode> <old> <new> <status>\t<path>`: the pathspec names one file, so one line.
-      const [, , old, now] = line.slice(1).split("\t")[0]!.split(" ");
+      // `:<mode> <mode> <old> <new> <status>\t<path>`, a combined merge's with a colon, a mode and an
+      // old blob for each parent. The pathspec names one file, so one line.
+      const parents = /^:+/.exec(line)![0].length;
+      const parts = line.slice(parents).split("\t")[0]!.split(" ");
+      const [old, now] = [parts[parents + 1], parts[2 * parents + 1]];
       const c = out[out.length - 1]!;
       c.before = old && !ZERO.test(old) ? old : null;
       c.after = now && !ZERO.test(now) ? now : null;
     }
   }
   return out;
+}
+
+/**
+ * The blobs of the pages commit `sha` took away or changed under `dir`, as they were at its first
+ * parent: a page moved here went from its old path in the same commit, which another page may have
+ * taken. Null when git can't say.
+ */
+export async function replacedIn(git: GitRunner, root: string, sha: string, dir: string): Promise<string[] | null> {
+  const r = await git.run(root, ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=DMT", `${sha}^1`, sha, "--", dir]);
+  if (r.status !== 0) return null;
+  // `:<mode> <mode> <old> <new> <status>`, then the path, each ended by a NUL.
+  const fields = r.stdout.toString("utf8").split("\0");
+  return fields.flatMap((f, i) => (f.startsWith(":") && fields[i + 1]?.endsWith(".md") ? [f.split(" ")[2]!] : []));
 }
 
 /** Blobs by id, as text; one over `max` bytes, or missing, is left out. */

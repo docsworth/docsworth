@@ -9,6 +9,7 @@ import type { TeamConfig } from "../service/registry.js";
 import { type AccessRules, checkOrigin, checkToken, corsHeaders, namesTeamHost, type Verdict } from "./auth.js";
 import { CODE_TTL_MS, ConnectCodes, handleConnect } from "./connect.js";
 import type { Ask } from "./dialog.js";
+import { isOwnSocket } from "./handed-socket.js";
 import { type AuditTarget, handlePair, isPairPath, recordStep } from "./pair-routes.js";
 import { Pairings } from "./pairing.js";
 import { fixedRepo, type RepoHost, type RepoInfo, repoName, type Started } from "./repo-host.js";
@@ -48,6 +49,8 @@ const TYPES: Record<string, string> = {
 
 export interface ServerOptions {
   port: number;
+  /** launchd hands over the port: standard input is its listening socket, if it got the port. */
+  socketOnStdin?: boolean;
   token: string;
   extensions: ReadonlySet<string>;
   /** The built web app (dist/web), or null to serve the API only. */
@@ -162,8 +165,9 @@ function serveStatic(webRoot: string | null, req: IncomingMessage, res: ServerRe
     ...SECURITY_HEADERS,
     "content-type": TYPES[extname(file)] ?? "application/octet-stream",
     "content-length": String(size),
-    // Hashed asset names can be cached; the index must not be, or a new build wouldn't load.
-    "cache-control": file.endsWith("index.html") ? "no-store" : "max-age=31536000, immutable",
+    // Hashed asset names can be cached; the index must not be, or a new build wouldn't load, nor the
+    // home screen's manifest, whose address never changes.
+    "cache-control": /[\\/](index\.html|app\.json)$/.test(file) ? "no-store" : "max-age=31536000, immutable",
   });
   if (req.method === "HEAD") res.end();
   else createReadStream(file).pipe(res);
@@ -179,6 +183,9 @@ export async function startServer(opts: ServeOptions | ReposServeOptions): Promi
   // Every started repo's audit log hears of pairing: the token reaches each of them.
   const targets = (): AuditTarget[] => hosts.map((h) => h.started()).filter((s): s is Started => s !== null);
   const team = opts.team;
+  // Whether macOS holds the port, where the unit said it would: told only to who has the token.
+  const held = opts.socketOnStdin ? isOwnSocket(0, opts.port) : null;
+  const portHeld = held === null ? {} : { port_held: held };
   let rules: AccessRules = { port: opts.port, token: opts.token, extensions: opts.extensions, ...(team ? { team: { origin: team.config.origin, host: team.config.host } } : {}) };
   const pairings = new Pairings({
     token: opts.token,
@@ -221,7 +228,7 @@ export async function startServer(opts: ServeOptions | ReposServeOptions): Promi
     await Promise.race([Promise.all(hosts.map((h) => h.ready())), waited]);
     clearTimeout(timer);
     const list: RepoInfo[] = hosts.map((h) => h.info());
-    json(res, 200, { repos: list }, { "cache-control": "no-store" });
+    json(res, 200, { repos: list, ...portHeld }, { "cache-control": "no-store" });
   }
 
   /** Each repo's state, as `/repos` answers the admin: today's answer, in team mode at /admin/repos. */
@@ -264,7 +271,7 @@ export async function startServer(opts: ServeOptions | ReposServeOptions): Promi
   async function api(route: ApiRoute, req: IncomingMessage, res: ServerResponse, pathname: string, person: Person | null): Promise<void> {
     if (route.kind === "mcp") return mcp(route.repo, req, res, person);
     if (route.kind === "me") return handleMe(req, res, pathname, teamContext(), person!);
-    if (route.kind === "admin") return handleAdmin(req, res, pathname, teamContext(), allRepos);
+    if (route.kind === "admin") return handleAdmin(req, res, pathname, teamContext(), async () => ({ repos: await allRepos(), ...portHeld }));
     if (route.kind === "repos") {
       if (req.method !== "GET") return json(res, 405, { error: { code: "method_not_allowed", message: "use GET" } }, { allow: "GET" });
       if (person) {
@@ -372,8 +379,9 @@ export async function startServer(opts: ServeOptions | ReposServeOptions): Promi
 
   await new Promise<void>((done, fail) => {
     server.once("error", fail);
-    server.listen(opts.port, "127.0.0.1", () => done());
+    server.listen(held ? { fd: 0 } : { port: opts.port, host: "127.0.0.1" }, () => done());
   });
+  if (held === false) opts.log?.(`macOS didn't hand over port ${opts.port}, so the service listens on it itself: \`docsworth service status\` says what gives it back`);
   // With port 0 (tests), the Host check needs the port the OS picked.
   const port = (server.address() as AddressInfo).port;
   rules = { ...rules, port };

@@ -24,6 +24,8 @@ function dom(html: string): HTMLElement {
 }
 
 /** Everything that could run, fetch or navigate unexpectedly: none of it may survive. */
+const TASKS = ["Incomplete", "Completed"].map((is) => `<input class="dw-task" type="checkbox" disabled=""${is === "Completed" ? ' checked=""' : ""} aria-label="${is} task">`);
+
 function assertInert(html: string) {
   const root = dom(html);
   expect(root.querySelectorAll("script, img, iframe, object, embed, style, link, svg, video, audio, source, form, base, meta").length, html).toBe(0);
@@ -36,6 +38,10 @@ function assertInert(html: string) {
     if (hash >= 0) expect(href.slice(hash), a.outerHTML).not.toMatch(/^#t=/i);
     if (hash >= 0 && href.length > hash + 1) expect(hashFor(fragmentOf(href.slice(hash + 1)) ?? ""), a.outerHTML).toBe(href.slice(hash));
   }
+  // A control is a task's checkbox and nothing else, and a collapsible section carries no
+  // attribute a page wrote.
+  for (const el of root.querySelectorAll("input, button, select, textarea, option, label")) expect(TASKS, el.outerHTML).toContain(el.outerHTML);
+  for (const el of root.querySelectorAll("details, summary, del")) expect(["", ' class="dw-fold"', ' class="dw-fold" open=""'].map((a) => `<${el.localName}${a}>`), el.outerHTML).toContain((el.cloneNode(false) as Element).outerHTML.replace(/<\/\w+>$/, ""));
   // Page text reaches an id only on a heading, prefixed, in the alphabet; and a hash link is
   // exactly its constants and a link to its own heading.
   for (const el of root.querySelectorAll("[id]")) {
@@ -66,6 +72,12 @@ describe("safe markdown (R12)", () => {
     ["image inside a link", "[![a](https://evil.example/p.png)](https://example.com)"],
     ["html block", '<div>\n<a href="javascript:alert(1)">x</a>\n</div>'],
     ["reference link to javascript", "[x][r]\n\n[r]: javascript:alert(1)"],
+    ["a control in raw html", '- [ ] <input type="text" autofocus onfocus="alert(1)"> <button formaction="javascript:alert(1)">x</button>\n- [x] done'],
+    ["a section's handler", '<details open ontoggle="alert(1)">\n<summary onclick="alert(1)">x</summary>\n\ny\n\n</details>'],
+    ["raw html beside a section's tags", "<details>\n<summary>x</summary><img src=x onerror=alert(1)>\n\ny\n\n</details>"],
+    ["markup in a section's text", "<details>\n<summary>&lt;img src=x onerror=alert(1)&gt; \"</summary>\n&lt;script&gt;alert(1)&lt;/script&gt;\n</details>"],
+    ["a script address written out", "javascript://example.com/%0aalert(1) https://x\"onmouseover=\"alert(1) ~~javascript:alert(1)~~"],
+    ["markup in an alert", '> [!NOTE]\n> <img src=x onerror=alert(1)> [a](javascript:alert(1))'],
   ])("leaves nothing that runs or fetches: %s", (_name, md) => {
     assertInert(render(md));
   });
@@ -137,6 +149,9 @@ describe("safe markdown (R12)", () => {
     expect(a?.getAttribute("rel")).toBe("noopener noreferrer");
   });
 
+  /** The links whose text isn't their own address, as a bare URL's is. */
+  const linksNotToThemselves = (root: HTMLElement) => [...root.querySelectorAll("a")].filter((a) => a.textContent !== a.getAttribute("href")).map((a) => a.outerHTML);
+
   it("never makes the placeholder a link, whatever target the page defines for it", () => {
     // As redaction leaves it: a page's own definition, or a target or label written after it.
     for (const md of [
@@ -151,10 +166,11 @@ describe("safe markdown (R12)", () => {
       // An image inside a link: once the image is the placeholder, the link holds it.
       "On-call: see [notes ![restricted page](x.png)](https://evil.example/phish) first.",
     ]) {
-      // No link or image anywhere. (A definition a page writes for the placeholder isn't one,
-      // so it shows as the text it is.)
+      // No link or image anywhere, but a URL a page writes out. (A definition a page writes for the
+      // placeholder isn't one, so it shows as the text it is, its URL a link to itself.)
       const root = dom(render(md));
-      expect(root.querySelector("a, img"), md).toBeNull();
+      expect(root.querySelector("img"), md).toBeNull();
+      expect(linksNotToThemselves(root), md).toEqual([]);
       expect(root.textContent, md).toContain("[restricted page]");
     }
   });
@@ -173,7 +189,7 @@ describe("safe markdown (R12)", () => {
     for (const md of ["[restricted page]: required", "- [restricted page]: https://example.com/x \"t\""]) {
       const root = dom(render(md));
       expect(root.textContent, md).toContain("[restricted page]:");
-      expect(root.querySelector("a"), md).toBeNull();
+      expect(linksNotToThemselves(root), md).toEqual([]);
     }
   });
 
@@ -382,11 +398,23 @@ describe("search's text snippets (src/core/search.ts)", () => {
     "See ![architecture diagram](diagram.png) and | ![x](y.png) |\n|-|\n| ![](z.png) |",
     "Diagram:![architecture](d.png)",
     "An image of raw HTML ![<b>](secret.png) only.",
+    "| A | B |\n|-|-|\n| one<br>two<BR/>three<br />four | a<b>b</b><brx>c |",
+    "one<br>two, [three<br>four](x.md) and ![five<br>six](y.png)",
     "Nested ![alpha ![](inner.png)](outer.png) and ![two\nlines](x.png).",
     "[restricted page]: required\n\n> [Restricted Page]: also kept",
     "See [restricted page] now.\n\n[restricted page]: https://evil.example/phish",
   ])("has exactly the words the page shows: %j", (md) => {
     expect(plainText(md).match(/[\p{L}\p{N}_]+/gu) ?? []).toEqual(shownWords(md));
+  });
+});
+
+describe("a line break written as HTML", () => {
+  it("is drawn, in a cell and out of one, and never as the page wrote it", () => {
+    expect(render("| A |\n|-|\n| one<br>two<BR/>three |")).toContain("<td>one<br />two<br />three</td>");
+    expect(render("one<br >two")).toBe("<p>one<br />two</p>\n");
+    for (const tag of ['<br onclick="alert(1)">', '<br class="x">', "</br>", "<brx>", "<br/ >"]) expect(render(`one${tag}two`)).not.toMatch(/<br|onclick/);
+    // An image's words hold no tag.
+    expect(render("![one<br>two](https://a.example/i.png)")).not.toContain("<br");
   });
 });
 
@@ -547,5 +575,40 @@ describe("heading ids: a property over random pages", () => {
       if (ours.querySelector("[id]")) withAnId++;
     }
     expect(withAnId).toBeGreaterThan(2500);
+  });
+});
+
+describe("tasks, strikes, bare URLs, alerts and sections together", () => {
+  // Hostile and broken forms among them: what isn't proved must be as safe as what is.
+  const BITS = [
+    "- [ ] ", "- [x] ", "1. [X] ", "[ ] ", "~~", "~", "*", "_", "`", "\\", "&amp;", "&#126;", "https://a.example/x", "www.b.example/", "mailto:a@b.example", "https://", "[restricted page]", "[", "](../runbooks/rollback-deploy.md)", "](javascript:alert(1))", "![",
+    "\n> [!NOTE]\n> ", "\n> [!tip]\n", "> [!WARNING]", "\n<details>\n", "\n<details open>\n", "<details>", "<details ontoggle=x>", "<summary>", "</summary>", "\n</details>\n", "</details>", "<!-- ", " -->", "<b>", "<img src=x onerror=alert(1)>",
+    "\n:::note\n\n", "\n\n:::\n\n", "\n| a | b |\n|---|---|\n| ", " | ", "\n```\n", "\n---\n", "\n## ", "\n\n", "\n\n", "\n", "\n  ", "> ", " ", " ", "word", "Tok", ".",
+    "~~word~~", "~~a *b~~", " ~x~ ", "\n<details>\n<summary>Tok</summary>\n\n", "\n\n</details>\n\n",
+  ];
+  const next = (() => {
+    let seed = 20;
+    return () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+  })();
+
+  it("are safe, and a snippet holds the page's words: 3,000 pages", { timeout: 120_000 }, async () => {
+    const seen = new Map<string, number>();
+    const words = (s: string) => s.match(/[\p{L}\p{N}_]+/gu) ?? [];
+    for (let i = 0; i < 3000; i++) {
+      if (i % 100 === 99) await setImmediate(); // lets go of the pages so far (see above)
+      let md = "";
+      for (let n = 3 + Math.floor(next() * 22); n > 0; n--) md += BITS[Math.floor(next() * BITS.length)];
+      const html = render(md);
+      assertInert(html);
+      let depth = 0; // of the sections: a parser would mend a tag left open, or an end alone
+      for (const [tag] of html.matchAll(/<\/?details\b/g)) expect((depth += tag === "<details" ? 1 : -1), md).toBeGreaterThanOrEqual(0);
+      expect(depth, md).toBe(0);
+      const root = dom(html);
+      for (const a of root.querySelectorAll("a")) expect(a.textContent, md).not.toMatch(/restricted\s+page|^\s*page\]/i);
+      const shown = dom(html.replace(/<\/(?:td|th|p|li|h[1-6]|pre|blockquote|tr|div|summary)>|<br \/>/g, " $&")).textContent!;
+      expect(words(plainText(md)), md).toEqual(words(shown));
+      for (const [what, is] of Object.entries({ task: "input", strike: "del", url: 'a[href^="http"]', alert: ".dw-admonition", section: "details" })) if (root.querySelector(is)) seen.set(what, (seen.get(what) ?? 0) + 1);
+    }
+    for (const what of ["task", "strike", "url", "alert", "section"]) expect(seen.get(what) ?? 0, what).toBeGreaterThan(40);
   });
 });

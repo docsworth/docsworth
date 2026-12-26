@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { join } from "node:path";
@@ -200,9 +201,75 @@ describe("local mode: draft_page writes a new page", () => {
 });
 
 describe("local mode: verify is a person's act (R6)", () => {
-  it("is refused to agents, on stdio", async () => {
-    const { service } = local();
-    expect(await failure(service("stdio").verify({ id: "rb-deploy-prod" }))).toEqual({ code: "forbidden", message: "in local mode a person verifies a page: in the web app, or with `docsworth verify`" });
+  /** Every file under `root`, its bytes by path: what a call that writes nothing leaves as it was. */
+  const files = (root: string) =>
+    Object.fromEntries((readdirSync(root, { recursive: true }) as string[]).filter((f) => statSync(join(root, f)).isFile()).sort().map((f) => [f, readFileSync(join(root, f), "base64")]));
+
+  it("an agent's verify, on stdio, writes nothing and hands the page to its person", async () => {
+    const { root, service, read } = local();
+    const agent = service("stdio");
+    agent.pageLink = (id) => `http://127.0.0.1:4747/r/acme/p/${id}`;
+    await agent.proposeEdit({ id: "rb-deploy-prod", append: "One more step.", reason: "r" });
+    const before = files(root);
+    const r = await agent.verify({ id: "rb-deploy-prod" });
+    expect(r).toEqual({
+      id: "rb-deploy-prod",
+      path: DEPLOY,
+      verified: false,
+      needs_person: true,
+      url: "http://127.0.0.1:4747/r/acme/p/rb-deploy-prod",
+      command: `docsworth verify --dir ${root} ${join(root, DEPLOY)}`,
+      message: expect.stringMatching(/^Not verified: .*on platform.*Give the user `url`/),
+    });
+    expect(files(root)).toEqual(before);
+    expect(read(DEPLOY)).toContain("status: draft");
+    // What agents cite is still the version a person verified.
+    expect((await agent.read({ id: "rb-deploy-prod" })).content).not.toContain("One more step.");
+  });
+
+  it("without a page to open, says how to get one, and gives the command", async () => {
+    const { root, service } = local();
+    const r = (await service("stdio").verify({ id: "rb-deploy-prod" })) as Record<string, unknown>;
+    expect(r).not.toHaveProperty("url");
+    expect(r.message).toContain(`docsworth serve ${root}`);
+    expect(r).toMatchObject({ verified: false, needs_person: true });
+  });
+
+  it("refuses an agent first what it refuses a person: the policy, a hidden page, another team's, a deprecated one", async () => {
+    const { service, read, write } = local();
+    const s = service("stdio");
+    const hidden = await failure(s.verify({ id: "rb-rotate-db-creds" }));
+    const unknown = await failure(s.verify({ id: "zzz" }));
+    expect(hidden.code).toBe("not_found");
+    expect({ ...hidden, message: hidden.message.replaceAll("rb-rotate-db-creds", "X") }).toEqual({ ...unknown, message: unknown.message.replaceAll("zzz", "X") });
+    expect(await failure(local(["security"]).service("stdio").verify({ id: "rb-deploy-prod" }))).toMatchObject({ code: "forbidden", message: expect.stringMatching(/^only members of @acme\/platform can verify/) });
+    write(DEPLOY, read(DEPLOY).replace("status: canonical", "status: deprecated"));
+    expect(await failure(service("stdio").verify({ id: "rb-deploy-prod" }))).toEqual({ code: "invalid", message: "can't verify `rb-deploy-prod`: it's deprecated: verify doesn't make it citable again" });
+    const off = local();
+    const config = ".knowledge/config.yaml";
+    off.write(config, `${off.read(config)}\npolicy:\n  writes: disabled\n`);
+    expect((await failure(off.service("stdio").verify({ id: "rb-deploy-prod" }))).code).toBe("forbidden");
+  });
+
+  it("over a real `docsworth mcp`: the link is the login service's, and the command verifies from another directory", { timeout: 60_000 }, async () => {
+    const { root, env, read } = local();
+    // A space in the folder's path, so the command must quote it.
+    const spaced = join(mkdtempSync(join(tmpdir(), "docsworth-local-spaced-")), "my kb");
+    cleanups.push(() => rmSync(join(spaced, ".."), { recursive: true, force: true }));
+    cpSync(root, spaced, { recursive: true });
+    writeFileSync(localFilePath(env), `name: Luke\nrepos:\n  - path: ${spaced}\n    teams: [platform]\n`);
+    writeFileSync(join(env.XDG_CONFIG_HOME!, "docsworth", "service.yaml"), `port: 4999\nrepos:\n  - path: ${spaced}\n    name: kb\n`);
+    const client = new Client({ name: "agent", version: "0" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", TSX, CLI, "--as-of", "2026-11-02", "mcp", spaced], env: env as Record<string, string>, stderr: "ignore" }));
+    cleanups.push(() => void client.close());
+    const r = (await client.callTool({ name: "verify", arguments: { id: "rb-deploy-prod" } })) as unknown as { isError?: boolean; structuredContent: { url: string; command: string } };
+    expect(r.isError).toBeFalsy();
+    expect(r.structuredContent.url).toBe("http://127.0.0.1:4999/r/kb/p/rb-deploy-prod");
+    expect(readFileSync(join(spaced, DEPLOY), "utf8")).toBe(read(DEPLOY));
+    // As a shell reads it, in a directory that isn't the folder.
+    const run = spawnSync("sh", ["-c", r.structuredContent.command.replace(/^docsworth /, '"$NODE" --import "$TSX" "$CLI" ')], { cwd: tmpdir(), env: { ...env, NODE: process.execPath, TSX, CLI }, encoding: "utf8" });
+    expect([run.status, run.stderr]).toEqual([0, ""]);
+    expect(run.stdout).toContain("Verified 1 page");
   });
 
   it("and so is discarding a waiting change (R3): a person's, in the web app", async () => {

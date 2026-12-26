@@ -1,9 +1,10 @@
-import { DocsworthClient, repoFromPath, setAppBase } from "@docsworth/ui";
+import { DocsworthClient, forgetPersonal, repoFromPath, setAppBase } from "@docsworth/ui";
 import { isPersonalToken } from "@docsworth/ui/link";
 import type { ComponentChild } from "preact";
 import { App, Connecting, ConnectingExtension, Invite, type NoTokenReason } from "./app.js";
 import {
   adopt,
+  askToKeep,
   browserLabel,
   browserToken,
   type Claimed,
@@ -20,7 +21,9 @@ import {
   type Mode,
   publish,
   readMode,
+  REASON_KEYS,
   revokeToken,
+  runningIn,
   takeCode,
   takeExtensionAsk,
   takeInvite,
@@ -28,7 +31,9 @@ import {
   TOKEN_KEY,
   undisplace,
   unmark,
+  wasDisconnected,
 } from "./auth.js";
+import type { PageState } from "./page-state.js";
 
 // How a tab starts, and how it follows the browser: with the code in the link serve opened, the
 // token in the printed link, or the token the browser keeps; else the connect screen. In team
@@ -59,8 +64,12 @@ export interface BootDeps {
    * token and its list of displaced ones; another tab's in between would lose one.
    */
   exclusive?: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Asks for the browser's storage to be kept (askToKeep): once, when the tab first has a token. */
+  keep?: () => void;
   /** Hands the extension this browser's token, or null (sendToExtension). */
   toExtension?: (token: string | null) => void;
+  /** Says whether this tab is connected, or why not, before the screen that shows it (sayState). */
+  say?: (state: PageState) => void;
 }
 
 /** navigator.locks where the page has it (a secure context), else `fn` at once. */
@@ -68,7 +77,7 @@ const browserLock = <T,>(fn: () => Promise<T>): Promise<T> => (globalThis.naviga
 
 export function booter(d: BootDeps) {
   const claim = d.claim ?? claimCode;
-  const claimFor = d.claimInvite ?? ((code: string) => claimInvite(code, browserLabel(globalThis.navigator?.userAgent ?? "")));
+  const claimFor = d.claimInvite ?? ((code: string) => claimInvite(code, browserLabel(globalThis.navigator?.userAgent ?? "", runningIn())));
   const revoke = d.revoke ?? revokeToken;
   const exclusive = d.exclusive ?? browserLock;
   let asked: Promise<Mode> | null = null;
@@ -76,6 +85,7 @@ export function booter(d: BootDeps) {
   const repo = repoFromPath(d.location.pathname);
   setAppBase(repo ? `/r/${repo}` : "");
   let mounts = 0;
+  let askedToKeep = false;
   /** The token of the mounted client, or null on the connect screen. */
   let current: string | null = null;
   /** While the link's code is being traded: the tab isn't on any screen to follow from yet. */
@@ -84,6 +94,11 @@ export function booter(d: BootDeps) {
   let inviteMount = 0;
   /** A tab the extension opened: it handed over the browser's token and shows nothing else. */
   let forExtension = false;
+  /** Says and draws the connect screen on show again, once what the browser keeps has changed. */
+  let redraw = () => {};
+  const toRevoke = () => displaced(d.browser).length > 0;
+  /** Why a tab with no token shows its screen: what the browser keeps comes before what this tab met. */
+  const why = (reason?: NoTokenReason): PageState => (toRevoke() ? "unrevoked" : wasDisconnected(d.browser) ? "disconnected" : (reason ?? "none"));
 
   /**
    * Shows the app with a token, or the connect screen. Each mount remounts the whole app (a new
@@ -98,6 +113,10 @@ export function booter(d: BootDeps) {
     const mine = ++mounts;
     const live = () => mine === mounts;
     current = token;
+    if (token && !askedToKeep) {
+      askedToKeep = true;
+      (d.keep ?? askToKeep)();
+    }
     // Disconnect was clicked here: a call still out comes back refused once the revoke lands, and
     // that's the Disconnect, which forgets this tab, not a refused token to show, by either path.
     let leaving = false;
@@ -116,21 +135,30 @@ export function booter(d: BootDeps) {
           onUnauthorized: () => live() && !leaving && refused(token),
         })
       : null;
-    d.show(
-      <App
-        key={mine}
-        client={client}
-        reason={reason}
-        team={token !== null && isPersonalToken(token)}
-        mode={mode}
-        onToken={(t) => live() && pasted(t)}
-        onPaired={(t) => live() && paired(t)}
-        onInvite={(code) => (live() ? invited(code) : Promise.resolve(STALE))}
-        // The app's own refusal (its first call's 401) too: Settings offers Disconnect before that call answers.
-        onRefused={() => live() && !leaving && refused(token)}
-        onDisconnect={() => live() && ((leaving = true), disconnectHere(client, token, live))}
-      />,
-    );
+    // A token still to revoke is a person's, so this is a team server, even when it can't be asked.
+    const draw = () => {
+      d.say?.(token ? "connected" : why(reason));
+      d.show(
+        <App
+          key={mine}
+          client={client}
+          reason={reason}
+          unrevoked={token === null && toRevoke()}
+          onRevoke={revokeLeft}
+          team={token !== null ? isPersonalToken(token) : toRevoke()}
+          mode={mode}
+          personal={token ? { storage: d.browser, token, connected: () => browserToken(d.browser) !== null } : undefined}
+          onToken={(t) => live() && pasted(t)}
+          onPaired={(t) => live() && paired(t)}
+          onInvite={(code) => (live() ? invited(code) : Promise.resolve(STALE))}
+          // The app's own refusal (its first call's 401) too: Settings offers Disconnect before that call answers.
+          onRefused={() => live() && !leaving && refused(token)}
+          onDisconnect={() => live() && ((leaving = true), disconnectHere(client, token, live))}
+        />,
+      );
+    };
+    redraw = draw;
+    draw();
   }
 
   /**
@@ -151,7 +179,11 @@ export function booter(d: BootDeps) {
       if (now) adopted(now);
       else showInvite(code);
     };
-    d.show(<Invite key={mine} origin={d.location.origin} onConnect={() => (live() ? invited(code) : Promise.resolve(STALE))} onKeep={browserToken(d.browser) ? keep : undefined} />);
+    // It names no reason of its own: the browser may keep a connection, or have none. Only that is
+    // said again as it changes; the screen stays as it is, with its invite.
+    redraw = () => d.say?.(browserToken(d.browser) !== null ? "connected" : why());
+    redraw();
+    d.show(<Invite key={mine} origin={d.location.origin} code={code} onConnect={() => (live() ? invited(code) : Promise.resolve(STALE))} onKeep={browserToken(d.browser) ? keep : undefined} />);
   }
 
   /**
@@ -217,28 +249,47 @@ export function booter(d: BootDeps) {
     if (token !== null && isPersonalToken(token)) return revokeHere(token, live);
     void client?.close();
     disconnect(d.tab, d.browser);
+    forgetPersonal(d.browser);
     forgetTab(d.tab);
     mount(null);
   }
 
   async function revokeHere(token: string, live: () => boolean): Promise<void> {
-    const done = await exclusive(async () => {
-      const held = browserToken(d.browser);
+    await exclusive(async () => {
       // This tab's, the browser's, and every one an invite replaced here: none this browser held stays working.
-      const tokens = [...new Set([token, held, ...displaced(d.browser)])].filter((t): t is string => t !== null && isPersonalToken(t));
+      const tokens = [...new Set([token, browserToken(d.browser), ...displaced(d.browser)])].filter((t): t is string => t !== null && isPersonalToken(t));
       const answers = await Promise.all(tokens.map((t) => revoke(t).catch(() => false)));
-      forgetRevoked(d.browser, tokens);
-      // One the server couldn't be told about is listed, for the next Disconnect to try again.
+      // One the server couldn't be told about is listed, for Try again or the next Disconnect. Before
+      // the token goes, or another tab would find it gone and nothing left to revoke.
       const revoked = tokens.filter((_, i) => answers[i]);
       for (const t of tokens) if (!revoked.includes(t)) displace(d.browser, t);
       undisplace(d.browser, revoked);
-      return answers;
+      forgetRevoked(d.browser, tokens);
     });
-    // A tab whose screen was replaced meanwhile (another tab disconnected, say) keeps what it shows now.
-    if (!live()) return;
+    // After the revoke, in one step with the screen's change: a page opened meanwhile goes too.
+    forgetPersonal(d.browser);
+    // A tab whose screen was replaced meanwhile (another tab disconnected, say) keeps it, and its
+    // session: only why it isn't connected may have changed.
+    if (!live()) return refresh();
     unmark(d.tab);
     forgetTab(d.tab);
-    mount(null, done.every(Boolean) ? undefined : "unrevoked");
+    mount(null);
+  }
+
+  /** Try again, on a connect screen: revokes the tokens the server hasn't been told to. True once none is left. */
+  async function revokeLeft(): Promise<boolean> {
+    await exclusive(async () => {
+      const left = displaced(d.browser);
+      const answers = await Promise.all(left.map((t) => revoke(t).catch(() => false)));
+      undisplace(d.browser, left.filter((_, i) => answers[i]));
+    });
+    refresh();
+    return !toRevoke();
+  }
+
+  /** What the browser keeps changed, but not its token: a connect screen says why it shows again. */
+  function refresh(): void {
+    if (current === null && !claiming && !forExtension) redraw();
   }
 
   /**
@@ -249,10 +300,12 @@ export function booter(d: BootDeps) {
    * are its token's, and its next reload starts with the new one.
    */
   function follow(): void {
-    if (claiming || forExtension || inviteMount === mounts) return;
+    if (claiming || forExtension) return;
+    if (inviteMount === mounts) return refresh();
     const stored = browserToken(d.browser);
     if (current === null) {
       if (stored) adopted(stored);
+      else refresh();
     } else if (stored === null) mount(null);
   }
 
@@ -275,6 +328,7 @@ export function booter(d: BootDeps) {
     const code = takeCode(d.location, d.history);
     if (code) {
       claiming = true;
+      d.say?.("connecting");
       d.show(<Connecting />);
       let token: string | null;
       try {
@@ -292,16 +346,17 @@ export function booter(d: BootDeps) {
     return kept ? adopted(kept) : mount(null);
   }
 
-  return { start, boot: mount, pasted, paired, follow };
+  return { start, boot: mount, pasted, paired, follow, refresh };
 }
 
 /** What a claim from a screen already replaced answers: nothing was claimed. */
 const STALE: Claimed = { ok: false, why: "failed" };
 
-/** Follows the browser's token as other tabs change it (`storage` fires in every other tab). */
-export function followBrowser(target: Pick<Window, "addEventListener">, tab: { follow: () => void }): void {
+/** Follows the browser's token, and why there's none, as other tabs change them (`storage` fires in every other tab). */
+export function followBrowser(target: Pick<Window, "addEventListener">, tab: { follow: () => void; refresh: () => void }): void {
   target.addEventListener("storage", (e) => {
     if (e.key === TOKEN_KEY || e.key === null) tab.follow(); // null: the storage was cleared
+    else if (REASON_KEYS.includes(e.key)) tab.refresh();
   });
 }
 

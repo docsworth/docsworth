@@ -12,9 +12,11 @@ import { PAGE_TEMPLATES } from "../../../src/core/templates.js";
 import { copyAcme } from "../../../test/helpers.js";
 import { App, Connecting, LEAVE_WHILE_SAVING_KEPT, LOCAL_LEAVE_KEEPING_DRAFT, LOCAL_LEAVE_WITH_CHANGES, NoToken } from "../src/app.js";
 import { fingerprint } from "@docsworth/ui/drafts";
+import { MAC } from "../../ui/src/shortcuts.js";
 import { booter, followBrowser, memoryStorage, storageOr } from "../src/boot.js";
-import { setLeaveGuard } from "../src/router.js";
+import { asksToLeave, setLeaveGuard } from "../src/router.js";
 import { adopt, browserToken, claimCode, disconnect, pastedToken, publish, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
+import { leave } from "./leave.js";
 import { renderMarkdown } from "../../ui/src/markdown.js";
 
 // Counted, so a test can see a page render its markdown once however often its view renders.
@@ -64,12 +66,9 @@ beforeAll(async () => {
 }, 30_000);
 
 let container: HTMLElement;
-afterEach(async () => {
-  render(null, container);
-  container.remove();
-  // Drafts the edit and capture screens kept in this tab: each test starts without one. A screen
-  // keeps its draft as it goes, in an effect cleanup Preact runs a frame later: clear after it.
-  await new Promise((r) => setTimeout(r, 50));
+afterEach(() => {
+  leave(container);
+  // Drafts the edit and capture screens kept in this tab, the last as they went: each test starts without one.
   sessionStorage.clear();
 });
 
@@ -144,8 +143,9 @@ describe("web app views against a real serve (R13)", () => {
     expect(root.querySelector(".dw-title-row h1")?.textContent).toBe("Payments API");
     expect([...root.querySelectorAll(".dw-title-row .dw-page-tools > a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([["Edit", "/p/svc-payments/edit"]]);
     expect(root.textContent).not.toContain("Suggest an addition");
-    // The page reads first: nothing stands between its meta and its text.
-    expect(root.querySelector(".dw-page .dw-meta")?.nextElementSibling?.className).toBe("dw-prose");
+    // The page reads first: only its byline stands between its meta and its text.
+    expect(root.querySelector(".dw-page .dw-meta")?.nextElementSibling?.className).toBe("dw-byline");
+    expect(root.querySelector(".dw-page .dw-byline")?.nextElementSibling?.className).toBe("dw-prose");
     // Verify is behind More, hidden until it's opened. Its reason comes from the capabilities,
     // which can answer after the page does: until then it reads "checking what this server
     // allows…". So wait for the reason they give here.
@@ -237,6 +237,7 @@ describe("web app views against a real serve (R13)", () => {
     const answers: Record<string, unknown> = {
       ui_capabilities: { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [] },
       ui_graph: { nodes, edges: [{ from: "a", to: "b" }], total: 2700, teams: [{ team: "data", pages: 300 }, { team: "web", pages: 2400 }] },
+      ui_for_you: { pages: [], others: [] },
     };
     const stub = { call: async (tool: string, args: Record<string, unknown> = {}) => (asked.push([tool, args]), answers[tool]) } as unknown as DocsworthClient;
     (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL("http://127.0.0.1:1/graph");
@@ -267,6 +268,9 @@ describe("web app views against a real serve (R13)", () => {
     const stub = {
       call: async (tool: string, args: Record<string, unknown> = {}) => {
         if (tool === "ui_capabilities") return { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [] };
+        if (tool === "ui_filters") return { labels: [], folders: [], others: { labels: 0, folders: 0 } };
+        // The overview's lists asked for beside it (finding-work.test.tsx).
+        if (tool === "ui_tasks" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
         asked.push(args);
         return overview(args.list_limit === undefined ? 300 : (args.list_limit as number));
       },
@@ -301,6 +305,9 @@ describe("web app views against a real serve (R13)", () => {
     const stub = {
       call: async (tool: string, args: Record<string, unknown> = {}) => {
         if (tool === "ui_capabilities") return { mode: "github", login: "sam", org: "acme", repo: "acme/knowledge", writes: false, write_tools: [], teams: [], pro: [] };
+        if (tool === "ui_filters") return { labels: [], folders: [], others: { labels: 0, folders: 0 } };
+        // The overview's lists asked for beside it (finding-work.test.tsx).
+        if (tool === "ui_tasks" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
         asked.push(args);
         return overview(args);
       },
@@ -314,12 +321,37 @@ describe("web app views against a real serve (R13)", () => {
     const items = () => [...container.querySelectorAll(".dw-drafts li")];
     expect(items().map((li) => li.textContent)).toEqual(["Purge a dead-letter queue · security · changed 2026-10-12"]);
     expect(items()[0]!.querySelector("a")!.getAttribute("href")).toBe("/p/sec-purge-dlq");
-    expect(container.textContent).toContain("Another draft waits on your teams: one for, or naming, a team's pages.");
-    button(container, "Show them").click();
+    expect(container.textContent).toContain("Another draft waits on your teams. Only some teams can see it, or a page it names.");
+    button(container, "Show it").click();
     await vi.waitFor(() => expect(items()).toHaveLength(2));
     expect(items()[0]!.textContent).toBe("Audit the vault · security · changed 2026-10-20");
     expect(asked).toEqual([{ list_limit: 20 }, { list_limit: 20, drafts_all: true }]);
     expect(container.textContent).not.toContain("Another draft waits");
+  });
+
+  it("overview: a team's pages that changed since they were verified are counted, and listed on asking", async () => {
+    const asked: Record<string, unknown>[] = [];
+    const entry = (id: string) => ({ id, title: `Page ${id}`, path: `knowledge/${id}.md`, owner_team: "platform", status: "canonical", due: "2027-01-13", reason: "changed", detail: "changed since it was verified on 2026-10-15" });
+    const stub = {
+      call: async (tool: string, args: Record<string, unknown> = {}) => {
+        if (tool === "ui_capabilities") return { mode: "github", login: "sam", org: "acme", repo: "acme/knowledge", writes: false, write_tools: [], teams: [], pro: [] };
+        if (tool === "ui_filters") return { labels: [], folders: [], others: { labels: 0, folders: 0 } };
+        if (tool === "ui_tasks" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
+        asked.push(args);
+        const all = Boolean(args.changed_all);
+        return { as_of: "2026-11-12", totals: { pages: 3, citable: 3, overdue: 0, due_soon: 0, draft: 0, deprecated: 0 }, teams: [], due_soon: [], stale: all ? [entry("a"), entry("b"), entry("c")] : [entry("a")], stale_total: all ? 3 : 1, changed_others: all ? 0 : 2 };
+      },
+    } as unknown as DocsworthClient;
+    (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL("http://127.0.0.1:1/");
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    render(<App client={stub} />, container);
+    await vi.waitFor(() => expect(container.textContent).toContain("Page aplatformchanged since it was verified on 2026-10-15"));
+    expect(container.textContent).toContain("2 more pages changed since they were verified.");
+    button(container, "Show them").click();
+    await vi.waitFor(() => expect(container.textContent).toContain("Page c"));
+    expect(asked).toEqual([{ list_limit: 20 }, { list_limit: 20, changed_all: true }]);
+    expect(container.textContent).not.toContain("more pages changed since they were verified");
   });
 
   it("overview: says how many files couldn't be read as pages, and where to find out why", async () => {
@@ -338,7 +370,7 @@ describe("web app views against a real serve (R13)", () => {
     ] as const) {
       const stub = {
         call: async (tool: string) =>
-          tool === "ui_capabilities" ? { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [] } : overview(skipped),
+          tool === "ui_capabilities" ? { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [] } : tool === "ui_for_you" ? { pages: [], others: [] } : overview(skipped),
       } as unknown as DocsworthClient;
       (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL("http://127.0.0.1:1/");
       container = document.createElement("div");
@@ -362,7 +394,7 @@ describe("web app views against a real serve (R13)", () => {
       [["digest", "coverage --html", "compile"], null, "installed: digest, coverage --html, compile"],
     ] as const) {
       const stub = {
-        call: async (tool: string) => (tool === "ui_capabilities" ? { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [], pro_commands: pro } : overview),
+        call: async (tool: string) => (tool === "ui_capabilities" ? { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [], pro_commands: pro } : tool === "ui_for_you" ? { pages: [], others: [] } : overview),
       } as unknown as DocsworthClient;
       for (const path of ["/", "/settings"]) {
         (window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL(`http://127.0.0.1:1${path}`);
@@ -394,6 +426,39 @@ describe("web app views against a real serve (R13)", () => {
     expect(root.querySelector(".dw-edit-preview li")?.textContent).toBe("The queue backs up.");
     // The file preview shows the body as it will be written.
     expect(root.querySelector(".dw-preview")?.textContent).toContain("- The queue backs up.");
+  });
+
+  it("capture: a mermaid block is drawn in the preview once the typing pauses, and Cmd-S says what's missing", async () => {
+    const drew: string[] = [];
+    /** Mermaid's worker, which happy-dom has none of: its every drawing is of the one label. */
+    class Drawing {
+      onmessage: ((e: MessageEvent) => void) | null = null;
+      onerror = null;
+      constructor() {
+        setTimeout(() => this.onmessage?.({ data: { ready: true } } as MessageEvent));
+      }
+      postMessage(source: string) {
+        drew.push(source);
+        setTimeout(() => this.onmessage?.({ data: { svg: '<svg xmlns="http://www.w3.org/2000/svg"><text>one</text></svg>' } } as MessageEvent));
+      }
+      terminate() {}
+    }
+    vi.stubGlobal("Worker", Drawing);
+    try {
+      const root = await open("/capture", "Capture a page");
+      const view = await editorView(root);
+      view.dispatch({ changes: { from: 0, insert: "```mermaid\none\n```\n\n" } });
+      await vi.waitFor(() => expect(root.querySelector(".dw-edit-preview code.language-mermaid")).not.toBeNull());
+      await vi.waitFor(() => expect(root.querySelector(".dw-edit-preview figure.dw-diagram img")).not.toBeNull());
+      expect(drew).toEqual(["one\n"]);
+      // From inside the text, as a person would.
+      const e = new KeyboardEvent("keydown", { key: "s", metaKey: MAC, ctrlKey: !MAC, bubbles: true, cancelable: true, composed: true });
+      view.contentDOM.dispatchEvent(e);
+      expect(e.defaultPrevented).toBe(true);
+      await vi.waitFor(() => expect(root.querySelector("#dw-capture-why[role=alert]")?.textContent).toMatch(/^Drafting is off here: /));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("capture: a runbook starts from core's runbook template, and a guide from the guide's", async () => {
@@ -636,7 +701,7 @@ describe("the edit screen against a real serve", () => {
   async function editing(client?: DocsworthClient) {
     const root = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
     const view = await editorView(root);
-    // The leave guard is set an effect or two after the change; its beforeunload listener says when.
+    // The leave guard's own beforeunload listener says that it's set.
     const listen = vi.spyOn(window, "addEventListener");
     const at = view.state.doc.toString().indexOf("under 400 ms");
     view.dispatch({ changes: { from: at, to: at + "under 400 ms".length, insert: "under 350 ms" } });
@@ -669,6 +734,21 @@ describe("the edit screen against a real serve", () => {
     expect(button(root, "Save").disabled).toBe(true);
     assertNoHiddenPage(root);
     for (const p of hidden) for (const needle of [p.id, p.title, p.path]) expect(view.state.doc.toString()).not.toContain(needle);
+  });
+
+  it("would ask from the moment a change is made, before the browser draws again", async () => {
+    const root = await open("/p/svc-payments/edit", "Edit “Payments API”");
+    const view = await editorView(root);
+    const now = async () => {
+      for (let i = 0; i < 20; i++) await null; // what's queued runs, and no frame or timer does
+      return asksToLeave();
+    };
+    expect(await now()).toBe(false);
+    view.dispatch({ changes: { from: 0, insert: "More. " } });
+    expect(await now()).toBe(true);
+    // Taken back, there's nothing to lose.
+    view.dispatch({ changes: { from: 0, to: "More. ".length } });
+    expect(await now()).toBe(false);
   });
 
   it("asks before an in-app link leaves unsaved changes, and stays when told to", async () => {
@@ -848,7 +928,7 @@ describe("the edit screen against a real serve", () => {
     await vi.waitFor(() => expect(panel.textContent).toContain("Confirm that “Payments API” is still true as it stands."));
     button(root, "Record that it's still true").click();
     await vi.waitFor(() => expect(panel.querySelector(`a[href='${record.recorded.url}']`)?.textContent).toBe("the record"));
-    // With the version it showed: in local mode verify refuses another.
+    // With the version it showed: verify refuses another.
     expect(verified).toEqual([{ id: "svc-payments", version: expect.stringMatching(/^[0-9a-f]{40}$/) }]);
     document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     await vi.waitFor(() => expect(panel.hidden).toBe(true));
@@ -1096,9 +1176,7 @@ describe("the edit screen against a real serve", () => {
   it("only offers to discard a draft kept in another session (the last one ended), and shows none of it", async () => {
     const { root } = await editing();
     await vi.waitFor(() => expect(drafts()).toEqual([DRAFT]), { timeout: 3000 });
-    render(null, container);
-    container.remove();
-    await new Promise((r) => setTimeout(r, 50));
+    leave(container);
     // A new client: a new session, as after the old one expired or the server restarted.
     const again = await open("/p/svc-payments/edit", "Edit “Payments API”");
     await editorView(again);
@@ -1180,9 +1258,7 @@ describe("the edit screen against a real serve", () => {
       const client = new DocsworthClient({ url: origin, token: TOKEN });
       const first = await open("/p/svc-payments/edit", "Edit “Payments API”", client);
       const content = (await editorView(first)).state.doc.toString();
-      render(null, container);
-      container.remove();
-      await new Promise((r) => setTimeout(r, 50));
+      leave(container);
       sessionStorage.setItem(
         DRAFT,
         JSON.stringify({ v: 1, saved: new Date().toISOString(), base: fits ? fingerprint(content) : "0:0", acl: "internal", session: client.sessionId, text: `${content}\nOLD DRAFT\n`, fields: {}, reason: "old" }),
@@ -1197,8 +1273,7 @@ describe("the edit screen against a real serve", () => {
       await vi.waitFor(() => expect(JSON.parse(sessionStorage.getItem(DRAFT) ?? "{}").text).toContain("under 350 ms"), { timeout: 3000 });
       expect(sessionStorage.getItem(DRAFT)).not.toContain("OLD DRAFT");
       expect(JSON.parse(sessionStorage.getItem(DRAFT)!).base).toBe(fingerprint(content));
-      render(null, container);
-      container.remove();
+      leave(container);
       sessionStorage.clear();
       container = document.createElement("div");
       document.body.appendChild(container);
@@ -1931,12 +2006,14 @@ describe("booting a tab", () => {
       expect(made(shown.at(-1)!.props.client)).toMatchObject({ token: CLAIMED });
     });
 
-    it("listens for the browser's token key, and a cleared storage, and nothing else", () => {
+    it("follows the browser's token, and a cleared storage; the two that only say why there's none are read again; nothing else", () => {
       const listeners: ((e: { key: string | null }) => void)[] = [];
-      const follow = vi.fn();
-      followBrowser({ addEventListener: ((_: string, fn: (e: { key: string | null }) => void) => void listeners.push(fn)) as Window["addEventListener"] }, { follow });
+      const [follow, refresh] = [vi.fn(), vi.fn()];
+      followBrowser({ addEventListener: ((_: string, fn: (e: { key: string | null }) => void) => void listeners.push(fn)) as Window["addEventListener"] }, { follow, refresh });
       for (const key of ["docsworth-token", null, "docsworth-session", "docsworth-draft:x", "docsworth-theme"]) listeners.forEach((fn) => fn({ key }));
-      expect(follow).toHaveBeenCalledTimes(2);
+      expect([follow, refresh].map((f) => f.mock.calls.length)).toEqual([2, 0]);
+      for (const key of ["docsworth-disconnected", "docsworth-displaced"]) listeners.forEach((fn) => fn({ key }));
+      expect([follow, refresh].map((f) => f.mock.calls.length)).toEqual([2, 2]);
     });
   });
 

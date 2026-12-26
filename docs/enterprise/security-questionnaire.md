@@ -144,7 +144,7 @@ Page text is returned only in `content` and `snippet` fields, and the tool descr
 and server instructions tell the agent it's data. Docsworth's own write path is limited to opening a pull request, which a human on the
 owning team must approve, after a taint check that blocks copying team-only content into
 a broader page; or to recording an owner's verification of a page, which changes no page's
-text, on a branch of its own. The agent around it may have other tools (a shell, a browser, other MCP
+text, on a branch of its own. People's comments in the web app are never sent to an agent. The agent around it may have other tools (a shell, a browser, other MCP
 servers), and a server can't stop a model from following text it reads. So pages should
 be reviewed like code before they merge, and the agent's other tools governed by the
 client's own permissions.
@@ -153,10 +153,11 @@ client's own permissions.
 Only by opening a pull request from a `docsworth/` branch. Docsworth never writes to a default
 branch. A page's owner can renew its review date without a PR, as a verification record on the
 `docsworth/verifications` branch; that changes no page's text (the security model's
-"Verification records" says what a record can and can't do). Merging is a person's decision, routed by CODEOWNERS to the owning team once
+"Verification records" says what a record can and can't do). People can comment on a page in the web
+app, on the `docsworth/comments` branch; no agent tool writes or reads one. Merging is a person's decision, routed by CODEOWNERS to the owning team once
 branch protection requires code-owner review. A `polish` PR is additionally checked by
-the server to keep every command, number, link and negation. That check is structural,
-so the owners still read the diff.
+the server to keep every command, number, link and negation, and the order of its numbered steps
+where they can be matched. That check is structural, so the owners still read the diff.
 
 ## Secure development
 

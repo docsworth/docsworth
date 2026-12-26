@@ -38,7 +38,8 @@ Roles are derived from GitHub and `policy:` in `.knowledge/config.yaml`. None ar
 | --- | --- | --- |
 | Reader | anyone whose token can read the knowledge repo | search, read, list, stale and check_pr: `internal` pages, plus their teams' pages |
 | Contributor | push access, and `policy.tools.propose_edit` (if set) names one of their teams | open edit PRs |
-| Owner | member of a page's `owner_team` | verify that page: a record for a canonical page, a PR for a draft |
+| Commenter | push access, and `policy.tools.comment` (if set) names one of their teams | comment on pages they can see, in the web app |
+| Owner | member of a page's `owner_team` | verify that page: a record for a canonical page, a PR for a draft; delete a comment on it |
 | Admin | member of `policy.admins` | approve changes to the config and to CODEOWNERS, as the *only* owner of the winning CODEOWNERS rule (lint errors otherwise, because any one co-owner's approval would satisfy GitHub) |
 
 The admin role is real only when three things hold. Lint can see none of them, so `docsworth access-review` reports all three:
@@ -52,6 +53,7 @@ The admin role is real only when three things hold. Lint can see none of them, s
 **Policy controls:**
 - **Per-tool allowlists:** checked on every call before any page is resolved, so a refused `read` says the same thing for every id. A refused tool also drops out of that identity's `tools/list`. An identity with no teams (local mode) is refused any allowlisted tool.
 - **When the tool list is computed:** at session start, after every call, and every 15 seconds. The timer matters because a disabled tool's calls never reach a handler. The config is re-read when it changes, so a tool the policy now refuses is disabled, one it now allows is enabled (the approval flag follows too), and the client is sent `list_changed`. Every call is also checked against the current policy.
+- **Comments have a name of their own, `comment`,** as no agent tool writes one. A config written before 0.9 that switches off `propose_edit`, `verify` and `draft_page` one by one leaves comments on: add `comment: { teams: [] }`, or use `writes: disabled`, which covers them.
 - **`writes: disabled`:** disables the write tools, so they leave `tools/list`. A call is refused before GitHub is asked anything.
 - **`include_stale: denied`:** keeps gated pages out of search results, and their text out of `read`, even when the agent asks with `include_stale`.
 - **What `include_stale` doesn't cover:**
@@ -148,7 +150,12 @@ bypass the filter:
     path written in text or code, also as it renders: paired markup inside a path is
     gone on screen (`security/**x.md**`, a link or code span inside it), and so are
     comments and invisible characters on its line; a path wrapped across lines reads
-    whole. Paths
+    whole. A `<br>` is read both ways: as nothing, and as the line's end the page view and GitHub draw,
+    so `one<br>security/**x.md**` holds `security/x.md`, and a URL before a `<br>` ends there. An address
+    broken to fit a cell (`security/<br>x.md`) is read over as many as four such lines with other words
+    above and below it, and over any number with none. Not read whole: a path that both a `<br>` and the end
+    of a source line break, with other words before it (no cell holds one), and a file name whose own space
+    a `<br>` stands for, broken by another too. Paths
     are compared as a case-insensitive file system would compare them, and Unicode
     composed or not, so `../Security/X.MD` and a decomposed `café.md` count too.
   - **Line endings** are read as CommonMark reads them: `\r\n` and a lone `\r` end a line
@@ -165,12 +172,23 @@ bypass the filter:
     or HTML block): no reference CommonMark resolves spans two blocks, so a heading or
     paragraph above a hidden path stays. A browser reads a tag on across blocks from raw
     HTML (an HTML block ends at a blank line with a quote still open, and a paragraph's `'`
-    closes it), so the lines go from the first block holding raw HTML, if it's higher;
+    closes it), so the lines go from the first block holding raw HTML, if it's higher (a bare
+    `<br>`, which leaves nothing open, aside);
     above it, CommonMark's output leaves no tag open. Below a line the first pass changed, the lines go
     from that start wherever it is: a link replaced from inside its label can leave the
     label's start a block above, and a blanked definition can make the rest of its
     paragraph an HTML block. In a text with a lone carriage return, which CommonMark and a
     browser read as a line ending but the sweep doesn't, the lines go from that start too.
+    - **A table's row is a block of its own,** so a path typed in a cell takes its own row, all its cells
+      with it, and neither the row above nor the delimiter row, whose words stand before the path. No path
+      runs through the `|` that starts a row. That holds only where every reader sees a row there: each row
+      starts with a `|`, and not one alone, in the containers and at the column of the delimiter row; the
+      delimiter row has as many cells as the header row, counted as GitHub and the page view both count them;
+      and every line down to the next blank one starts with a `|` too (the GFM tables point below says why).
+      It holds under a line the first pass changed as well. Any other line goes with the ones above it, as in
+      a paragraph.
+    - **The table holds.** A row that goes is written as a row, `| [restricted page] |`, and a header row
+      keeps its number of cells: with fewer than the delimiter row, no reader would see a table.
   - **Pages that didn't load** count as hidden: their ACL can't be read. So does a link
     to a path under the knowledge root that is no page at all, in any form: a second
     pass reads every place a destination stands (after `](`, after a definition's `]:`,
@@ -311,7 +329,8 @@ bypass the filter:
   - **A GitHub URL into the repo** (with `github.repo` set; blob, raw and the rest, on
     any branch, and on GitHub Enterprise Server's host; parsed by the platform's URL
     parser as a browser parses it, so a port, userinfo, `www.`, case, or a host written
-    in fullwidth or percent-encoded don't matter) counts the same way, as a link,
+    in fullwidth or percent-encoded don't matter, nor does an escape in its path that stands for
+    nothing, the rest of which is still decoded) counts the same way, as a link,
     an attribute or a bare URL in text: a page on another branch never loads here, so its
     ACL can't be read. Other URLs count by the loaded pages they name, since nothing ties
     them to this repo; so do the repo's own when it runs locally, without `github.repo`.
@@ -391,6 +410,30 @@ bypass the filter:
     one: quoted or in parentheses, escapes aside, with no blank line inside. A definition's
     title can't have more text after it on its line, so a line like that stays: it's the
     paragraph's own text, shown with the link or without it.
+  - **Every text is read once more, with its marks gone.** Marks pair on a page however far apart
+    they stand and however they cross: `~a knowledge/sec~~urity/x~~.md` shows
+    `knowledge/security/x.md`, and so does `**` around more than 256 characters. The sweep pairs
+    marks within a bound, one kind at a time, so it missed those. And an agent is sent the markdown,
+    where a mark hides nothing (`knowledge/security/in**dex.md`). So a text is also compared with
+    `~`, `*`, `_`, backticks and brackets taken out of it and out of the page names alike, once
+    character references and percent-encoding are decoded. It doesn't matter then how much of a run
+    of marks the page takes: `___ke~~ys~~/…/x__.md` shows `_keys/…/x.md`. A URL into the repo or
+    on the docs site is read so too. A `\` before a mark is read both as its escape and as a
+    path's `/` (`knowledge\~security\x.md`).
+    - **A `~` can be a folder's own** (`ops~old/x.md`), so a path was never read as starting after one, and
+      `old~~security/x.md~~`, struck, showed the path whole. Now a hidden page's path spelled out right after
+      a `~` counts, read apart from the reference it may be the end of. So does one right after a decoded
+      character (but a `/`), since code and a bare URL show a reference as it's written (`old&#45;security/x.md`).
+      The cost: a visible `ops~security/x.md` goes where there's a hidden `security/x.md`, and so does a visible
+      `ops-security/x.md` written `ops&#45;security/x.md` or `ops%2Dsecurity/x.md`.
+    - **A `_` is most often a name's own,** and between letters or digits, or escaped, it's never
+      emphasis. So it's taken out only in a block where one could open emphasis and a later one close
+      it, and elsewhere it's compared as written: a visible `on_call.md` is no hidden `oncall.md`. In
+      such a block, a visible page whose path differs from a hidden one's only in a `_` is taken for
+      the hidden one, as one that differs only in a `*`, `~`, backtick or bracket is on any line that
+      holds one of those, or a character reference or escape that could be one.
+    - **On a docs site at an IPv6 address,** a URL cut up by brackets isn't read, since the
+      address has brackets of its own.
   - **Over-redaction is rare:** fuzzing (below) redacts about 3 in 1,000 texts that
     reach only visible pages (or repo paths outside the knowledge root). That happens with `\.` inside a markdown link (read both as
     CommonMark's escape and as raw HTML reads it), with a value broken across lines
@@ -409,7 +452,9 @@ bypass the filter:
   `/pages/edit-v2/<id>` too, and an id with leading zeros), `pageId=`, tiny links (padded
   with `A`s too), and Notion ids, read through markup characters (a destination shows
   `/pages/**900**` as written, on hover), in every view the sweep reads. A Confluence page is
-  also read by its space and title, `/display/<space>/<title>`, on any host or none. Each is
+  also read by its space and title, `/display/<space>/<title>`, on any host or none. The view with
+  no marks is one of them, so a link cut up by brackets or a tiny link by any mark goes too; a tiny
+  id is compared without its `_`s, as one can be a mark. Each is
   read as written and as a browser resolves the URL, since `/pages/x/../900` is page 900:
   - **In place:** dot segments resolved by the platform's URL parser (`%2e` is a dot), with
     CommonMark's escapes (`x/\.\./900`) and without them, as in an href, where `\` is a `/`.
@@ -562,7 +607,12 @@ bypass the filter:
     routing written apart from `src/core` (`test/acl-oracle.ts`), on a docs site whose
     pages a slug or id moves; and a destination as a browser resolves it (WHATWG URL).
   - `scripts/fuzz-acl.ts` runs that longer: 120,000 texts as paths and URLs, and 120,000
-    as routes on a docs site, 0 leaks. It fails past 0.5% over-redaction.
+    as routes on a docs site, 0 leaks. It fails past 0.5% over-redaction. Its texts cut paths up
+    with marks too, and each is also read past every mark but `_`, as an agent reads it. A quarter of its
+    forms stand in tables, some of them no table to every reader, and each cell is read on its own too.
+  - `packages/ui/scripts/fuzz-page-content.ts` puts such texts in and around task lists,
+    strikes, bare URLs, alerts, collapsible sections and line breaks (`<br>`), in cells too, and cuts
+    hidden paths up with marks, then checks what the web app's page shows and links after redaction.
   - Every rule of the sweep fails a test when it's deleted.
 
 ## `acl` isn't confidentiality
@@ -578,18 +628,20 @@ separate repository** whose GitHub access matches its audience, served by its ow
 
 - **In local mode,** writes land in the folder instead ([Local mode](#local-mode-the-folders-writes)).
   What follows is GitHub mode's.
-- **PRs only, but verify's records.** `propose_edit`, `draft_page`, and `verify` on a page that
+- **PRs only, but verify's records and people's comments.** `propose_edit`, `draft_page`, and `verify` on a page that
   isn't canonical, read the file at the default branch, create a new
   `docsworth/<verb>/<id>-<timestamp>` branch, commit to it with an explicit `branch` parameter,
   and open a PR. `verify` on a canonical page writes a record on `docsworth/verifications`
-  instead, with no PR (Verification records, below). Nothing writes the default branch.
+  instead, with no PR (Verification records, below), and a comment in the web app one commit on
+  `docsworth/comments` (Comments, below). Nothing writes the default branch.
   - The GitHub contents API writes to the default branch when `branch` is omitted. The
     test fake treats any mutation without an explicit non-default branch as a violation.
   - If a step after branch creation fails, the branch is deleted.
   - **A change of several files is one commit** (a move, attachments, or a change added to an
-    open PR), built with the Git Data API: a blob per file, a tree, a commit. They are objects
+    open PR), built with the Git Data API: a blob per file (a folder's move sends its texts in the
+    tree instead), a tree, a commit. They are objects
     no ref reaches, so a failure part-way changes no branch. Then the one ref the write changes:
-    a fresh `docsworth/propose/…` branch created at that commit, or the caller's own PR head,
+    a fresh `docsworth/propose/…` (or, for a folder, `docsworth/move/…`) branch created at that commit, or the caller's own PR head,
     moved fast-forward only (`force: false`). That is a `docsworth/propose/` head for
     `propose_edit`'s `pr_number`, or a `docsworth/draft/` head for `draft_page`'s. Every read is
     pinned to the commit it builds on.
@@ -621,6 +673,38 @@ separate repository** whose GitHub access matches its audience, served by its ow
     audience is rewritten anyway: only the moved page's new path goes into it, and redaction
     hides that link from exactly the readers it hid the old one from.
   - **At most 20 files,** `check_pr`'s bound, counting only pages the caller can see.
+- **Moving a folder** (`ui_move_folder`, the web app's alone: agents have no such tool). Every page under
+  it that the caller can see moves as above, with its attachments, and the links to them are rewritten,
+  in one PR. It answers to `propose_edit`'s policy and needs push access before it says anything.
+  - **A preview first.** Without `seen` it writes nothing, and says what would move and everything that
+    stops it. A write carries the preview's `seen`, a digest of each page and attachment that moves or
+    is rewritten, by its blob, and where it goes. Planned again at the commit it builds on, a move that
+    no longer matches, or that anything stops, writes nothing and answers with the new preview.
+  - **Pages the caller can't see change nothing in it.** They stay where they are, and no preview,
+    refusal, count, answer or PR says so: the app and the PR say, always in the same words, that only
+    pages the mover can see move. A folder of hidden pages alone answers as one that isn't there. There
+    are three exceptions. Two are a single page's: a hidden page at the new path is "already exists",
+    and one under a moved page's `.assets/` refuses the move, as above. The third is local mode's alone,
+    on a disk that takes capitals and small letters for one name (macOS's, by default): a folder, page
+    or `.assets/` directory whose new name differs from a hidden one's only by that is refused, since
+    the disk can't hold both. The refusal doesn't say what is there or how it's spelled, nor does it
+    where what's there is a team's; the folder is on the person's own disk, which does.
+  - **Taint.** The preview names internal pages that name no team's page, and counts the rest; with `all`
+    it names every page the caller can see, and taints with them. The write needs every page the session
+    read to be for the audience of every page it moves or rewrites, the linking pages included, and in
+    local mode a page whose verified version alone links in. Its
+    answer is counts and the PR's link, so it taints nothing.
+  - **CODEOWNERS** must give each page to its own team at its new path, or the move is refused, with the
+    lines to add. It's read from the checkout, which must have the same one as the commit. No line it gives
+    takes a page the caller can see from its team: where one line for the folder would, each page has its
+    own, and nothing says whose page that is.
+  - **What's committed is what was planned.** The new tree's id, which git makes from its whole content,
+    is worked out before it's sent, and a tree GitHub gives another id is never committed.
+  - **At most 100 files,** and `check_pr` and the lists of open PRs read a `docsworth/move/` PR up to as
+    many (20 for every other kind). `check_pr` still reads every page's text on both sides, but for one
+    renamed as it is whose text is the very one the checkout has for that page.
+  - **In a folder,** a move changes no page's status. New files are written first and old ones removed last;
+    a failure puts everything back, and a crash can leave a page in both places, which lint reports.
 - **Attachments** (`propose_edit` with `attachments`). Images and PDFs go in the page's
   `<stem>.assets/` in the same commit as the text that links them, each checked before GitHub
   is asked anything:
@@ -654,6 +738,19 @@ separate repository** whose GitHub access matches its audience, served by its ow
   branch must have the same id, owner and `acl` (and, for a record, still be canonical; it's
   read at the branch's head, the commit the record names). If it doesn't, the tool refuses
   with nothing from that text, and says to update the checkout.
+  - **It must also be the text the caller read,** for a record as for a draft's PR: byte for byte
+    the `version` they send (the web app sends the one it shows), else the text their session was
+    last given when they called verify. An agent sends none, so the server keeps, per session, the
+    version of each page whose text it gave. Where it gave none, or left the text out because the
+    page isn't citable, verify is refused: it never falls back to the checkout. A record shows
+    nobody the text it vouches for, so without this a change merged between reading and verifying
+    became citable unread. The refusal writes nothing and quotes nothing. Nor does it take a
+    `version` over stdio: `read` gives none, so an agent's would be one it worked out from git,
+    not read.
+  - **What it can't tell:** whether what was sent was read, or checked. Over HTTP the `version` is the
+    client's word: the web app sends the one it shows, but any client could send another. A mention of
+    a page the reader can't see is shown to them as `[restricted page]`, so a change inside one is
+    verified unseen. And a `read` whose answer a required audit sink then held back counts as given.
 - **Sources are read with the caller's own token.** Verify reads a page's `sources` in
   other repositories with the caller's token, sent only where any token goes (Credentials).
   So it learns nothing the caller can't already read.
@@ -736,7 +833,9 @@ separate repository** whose GitHub access matches its audience, served by its ow
     check.
   - **The web app's Status field** offers Canonical only on a canonical page.
   - **A PR made by hand** outside Docsworth is the repository's own review.
-- **Polish.** `polish: true` adds a structural guard; see the format spec.
+- **Polish.** `polish: true` adds a structural guard; see the format spec. It refuses a change of
+  order only where the page states one and its clauses can be matched by their words. It is no proof
+  that the steps are in the order they were, or say what they did: the PR's body names what it can't see, for the owners to check.
 - **Owner-only verify.** `verify` (which renews the review date) checks membership of the
   page's owner team live, before anything is written.
 - **Taint check.** Once a session has read a page whose `acl` is a team, `propose_edit`
@@ -744,7 +843,9 @@ separate repository** whose GitHub access matches its audience, served by its ow
   audience. This closes the "read the security runbook, paste it into a public page's
   PR" path.
   - It's per session and coarse: it blocks some legitimate edits. The refusal says why,
-    and the user can make the edit in a fresh session.
+    and the user can make the edit in a fresh session. The web app says so on opening the edit screen
+    (`ui_page`'s `blocked_by`) and has a button that ends the session, here and on the server, and
+    starts one. A reload doesn't: a tab keeps its session. An unsent draft isn't restored in the new one.
   - `ui_page` also taints with each team's page that the text it shows names, the title
     and description included, in any form redaction reads (a Markdown link, an HTML
     anchor, a URL, a path), mirrored pages too. For each team the caller is on (the only
@@ -752,6 +853,25 @@ separate repository** whose GitHub access matches its audience, served by its ow
     without that team: one redaction per team. The listings (`list`, `search`, `stale`,
     the overview and the graph) taint with the pages they list, not with what those
     pages' titles name, as `read` taints with its page and not with what its text names.
+  - **A page's own text doesn't refuse a change to that page.** Otherwise nobody on a team could edit,
+    in the web app, a page that links to one of the team's: opening it was what refused the save, in a
+    fresh session too. The taint a page's text gives (its body, title and description, its links, and,
+    in local mode, its verified version's) holds for every *other* page. Anything else the session read,
+    a list that shows a team's page included, refuses as before.
+    - **What such a change may not do** is show the page's other readers words its text hides from them: a
+      hidden link's label, its path, or its page's id. The server compares the page before and after, as
+      each kind of reader is shown it (of the teams whose pages it names, on none, on one, on two, on all
+      but one), whichever teams the caller is on by then, and refuses with the words. So a label can't be put on another team's link either, which that
+      team would see. It checks a move's new place, an add to an open PR, a comment and the reason too, and
+      counts words that markup splits, or an entity or a percent-encoded address spells.
+    - **A file can't be checked,** so none is taken on such a page.
+    - **A line that also holds a link the caller can't see** is counted as shown, all of it: what hides it
+      from them may show it to others. So they can't change such a line if it holds a label of their team's too.
+    - **What it can't tell:** a paraphrase, some of the words of a label of up to three, or fewer than three
+      running words of a longer one, a line of it at a time where it's wrapped. Nor words the page already
+      shows side by side, though a paragraph ends between them. The words are in the page's own file, and an agent that has only
+      `read` the page isn't held to it. (A bare path or URL hides its whole line, so the words beside it
+      are kept from those readers too.)
 - **Human approval.** The Claude Code plugin never pre-approves the write tools, so
   Claude Code asks before every `propose_edit`, `verify` or `draft_page` call, and shows its
   arguments, `verified` included. Nothing reaches the default branch without a human merging the
@@ -778,6 +898,10 @@ agents could cite the page again). What a record is and how readers combine it w
   records branch created at a commit with a parent.
 - **The writer checks the verifier.** Only a member of the page's owner team, checked live,
   can write one through Docsworth, and the record names them by their authenticated login.
+- **It vouches for the text at its commit, which the verifier was shown.** Where the default branch's
+  page isn't the text they read, nothing is written ("Verify re-reads the page it verifies", above).
+  A change merged later isn't covered, and doesn't take the date back: the page stays citable until
+  its review date, on its owners' review of that change's PR, and says that it changed (below).
 - **Readers trust the branch as far as push access to the repository.** A reader checks a
   record's shape, that it's the page's own, that it names the team that owns the page as the
   page states it now, and that it isn't dated after today. It can't check, offline, that the
@@ -788,7 +912,9 @@ agents could cite the page again). What a record is and how readers combine it w
   - move a page's source pins (only pins the page's file names: a forged record can't add a
     source), which quiets `stale`'s report of a source that changed;
   - overwrite or delete a page's record, which makes the page as overdue as its file says:
-    it fails closed.
+    it fails closed;
+  - name a commit that holds the page's present text, which takes away its "changed since it was
+    verified", or an older one, which puts it there.
 
   What it can't: change a page's content, `acl`, owner or status, make a draft canonical, or
   reach the default branch. Before 0.8, renewing a review date took a merge to the default
@@ -811,6 +937,130 @@ agents could cite the page again). What a record is and how readers combine it w
   whatever its host, since an SSH alias names none: `origin` if it's one, else the first by name.
   A mirror of the same owner and name on another host, with no `origin` among them, could be the
   one read; its records are then trusted as far as push access to that mirror.
+
+## Changed since it was verified
+
+A citable page whose text isn't what was verified says so, to agents and people (the format spec has the rule).
+It's told of from two versions of the page, and never from what the reader can't have:
+
+- **Only with the page,** after `visiblePages`: a field of its row, an entry in `stale`, a note over it.
+- **Both versions were every present reader's to see.** The version verified was `internal`, or for the audience
+  the page has now. Where it was for another team, nothing is said, to anyone, that team included: that it
+  changed would tell today's readers of a text kept from them. That's one rule for every reader, so it can't
+  differ by who asks, and it taints a session with nothing the page itself doesn't.
+- **Nothing of the versions between them:** not when the page changed, by whom, how often, or that its audience
+  changed meanwhile. They're read only to find the one verified.
+- **It's one fact about the page's file.** Where only a part redacted for a reader changed, they're told that the page
+  changed and see no difference, as the page's history lists that commit for them.
+- **What a push can put in its way.** A record's commit and path are checked as it's parsed. Git is asked for
+  objects by one line each on its standard input, never as an argument, and a name with a line break isn't
+  asked for; what isn't a file, or is over 1 MB, isn't read, nor more than 256 MB at once. Nothing is fetched. A
+  failure is "can't be told", which `docsworth stale` counts, and never fails the read.
+
+## Comments
+
+A comment in the web app is one commit on `docsworth/comments`, with no PR and no review. What the
+file holds is in the format spec, "Comments". What it can and can't do:
+
+- **It changes one file on one branch.** `ui_comment` takes a page id, never a branch or a path. The
+  branch and the file's place are constants of the code that writes the verification records' branch,
+  with its guards: refused where the config or GitHub names `docsworth/comments` the default branch, a
+  root commit first, then fast-forward only. The commit's message is `comment(<page id>)`, without the
+  text (on a team server, then the person's `Co-authored-by`).
+- **Agents never get one.** `ui_comments`, `ui_comment` and `ui_for_you` exist only on `docsworth serve`'s HTTP
+  sessions. Comments aren't part of a loaded page or repo, so there's nothing for `read`, `search`,
+  `list`, `stale`, `check_pr`, the session pointer, the compiler or the digest to leak: tests put a
+  comment on every page and hold each of those to the same bytes. Two limits, as for pages: a program
+  that holds the `serve` token can call them, and an agent with a shell can read the branch in a
+  clone, or the file in a local folder. A comment is unreviewed text: treat it so there.
+- **Who may write is checked live,** as for every write: push access, the policy, and that the page's
+  id, owner and audience at the default branch's head are the ones this server shows, so a stale
+  checkout can't let a former owner delete comments. New text is held to the taint check. A delete, a
+  resolve and a reopen carry no text, so they aren't: otherwise reading a team's comment would stop its
+  author taking it back once the page is everyone's.
+- **Nobody's comment is lost.** Each change is made to the file as it is at the branch's head, whose
+  comment it is checked there too, and again if the head moved, three times at most. A change to a
+  thread that isn't as the person saw it is refused, and the thread is then shown as it is. A file that
+  doesn't parse is never written to.
+- **Who sees one.** The page first, through `visiblePages`; then each comment's own audience, the page's
+  when it was written; and a reply only with its thread's first comment. What's left out isn't counted,
+  and its id answers as an unknown one.
+- **Text that names a page the reader can't see isn't shown at all,** where a page's text would lose
+  only the link: a move rewrites links in pages, not in comments, so an old path can stop reading as one.
+  The pages a comment names are kept with it, each with its audience then, and the reader must see each
+  now and have seen it then. A page that's gone counts as hidden. A mirrored page isn't kept, so a
+  comment that names one goes by what redaction reads today. A comment whose link names a page its author
+  can't see, or none, is refused with one message for both. A path written out, with no link, is refused
+  only where a page is there, so it tells its author that one is: someone with push access, who can list
+  the repository's files anyway.
+- **The words of a page a comment is on are never sent as stored.** They may be the label of a link one
+  reader can't see. For each reader, the server looks for them in the page exactly as `ui_page` redacts it
+  for them, and sends words cut from that text, or `{ "gone": true }`. A property test makes pages of links,
+  tables, code and images, comments on every part of them, and holds what each of four readers is sent to
+  the text they were shown. What they're not told:
+  - *That the words are hidden from them.* Hidden and edited away get one answer. So do words left in more
+    than one place with nothing to tell which: "one of these" would give a hidden label away.
+  - *The version the words were read in,* where they're gone. They're given a commit that has the page as
+    it was only if the page's history lists one, redacted for them as every old version is.
+  - Four hints are left. A comment newer than the page's last change can't be on words edited away, so it
+    may be on hidden ones. The same goes where the page as it was is the page as it is, after a revert too:
+    the link is given all the same, as leaving it out would say so itself. Someone who can edit the page could write a guess into it and see a comment
+    land there; they have push access, and so can read the branch. And where a hidden label's words are
+    elsewhere on the page, just once in what a reader sees, the comment shows on those.
+- **The words are the server's reading, not the browser's.** What a browser sends is only looked for: in the
+  page as its author is shown it, at the version they were shown. Not there, there more than once, on
+  another version, over 300 characters, or over any part of a `[restricted page]`, it's refused. An agent is sent
+  none of them, as no comment is, and the audit log keeps none.
+- **Looking for words has a limit,** for all of one answer: about a fifth of a second of the server's time,
+  or 100 comments on a page of 300 KB. Past it, the words left count as not there. Someone with push access
+  could write a file, or a page, made to be slow, so the search takes the same time a character whatever
+  the text. Finding the page as it was reads its history as `ui_history` does: its newest 100 commits.
+- **The web app marks the words without changing the page.** It uses the browser's own highlighting, so page
+  text gets no new way to be read as markup, and looks for the words in the page as drawn by the server's
+  rules.
+- **Taint.** Showing comments taints the tab with the page, each comment's audience and the teams its
+  text names. The words they're on are the page's text, so they add the teams that text names, as reading
+  the page does. So a page draws by itself only comments that add nothing to its own audience, and counts
+  the rest behind a click; the overview lists internal pages' threads by itself, and its rows never
+  hold a comment's text, or the words it's on. What's typed or chosen and not sent is kept in the tab for the MCP session it was typed
+  in alone, as an edit's draft is: it may be pasted from a page that session read, and a new session,
+  after the server restarts, holds none of that taint.
+- **Naming someone reveals nothing.** The server is never asked about a login someone types, and writes a
+  comment that names anyone, or no one there is, with the same answer, requests and audit event. The box
+  suggests only people whose comments the page is showing, a folded thread's among them, and says one line for every login. No team is
+  suggested, and naming one does nothing. The audit log never keeps who was named, nor which pages someone's
+  "For you" list held: for a person on no team, a page there would say that a comment on it names them. The
+  log says that they asked, and has the page once they open it.
+- **What's for someone (`ui_for_you`) is told by what they can see alone.** Each page is viewed as the page view
+  would show it to them: a comment whose text they can't see never says that it names them, and one on a
+  hidden page isn't counted anywhere. The list draws internal pages by itself and taints with nothing, and gives for the rest
+  a count and opaque marks, behind a click that taints with those pages, their comments' audiences and the
+  teams their text names. As on a page, the click holds till they leave the view: asked again there, it's for
+  all of it. A mark is a hash of the comment's id, and of when it was written if the
+  person is shown that it names them: it changes when someone edits a comment to name them. That is how a browser remembers
+  what it has shown without keeping any text, title or id, and it's kept once the comment has been on screen.
+- **How much is read for a list is charged by what the reader is shown,** in the overview's open comments too:
+  a text they aren't shown costs the most a comment can, whatever it says. So neither a missing row nor
+  "some couldn't be read" says anything of it. Property tests change hidden text, pages and comments and hold both lists to the
+  same answer. One limit is by size as stored: 512 KB a page's file, and 32 MB for one read of the whole
+  branch. A page's comments past either are said not to be read, whoever wrote them.
+- **`acl` isn't confidentiality here either.** Anyone who can clone the repository can read every
+  comment, whatever its page's `acl`. The comment box says so.
+- **The branch is trusted as far as push access.** Anyone with push can write a comment in someone
+  else's name, or remove one, by pushing to the branch. That can't change a page, its status or review
+  date, or what an agent is told. Narrow it with a ruleset on `docsworth/comments*` that blocks force
+  pushes and deletion (the star, since servers fetch by that pattern: a huge branch beside it would stop
+  comments arriving). On a team server, let only the server's account update it: it writes everyone's.
+- **A deleted comment stays in the branch's history** on GitHub. The format spec has the two commands
+  that take it out. In local mode a delete is for good.
+- **Nothing is fetched to read one,** and the background fetch that follows opening a page is the
+  records' own: the person's git access, no prompt, and killed after 60 s. A branch or a file that can't
+  be read, or that a partial clone lacks, is said to be, never shown as no comments.
+- **Limits.** 4,000 characters a comment, 256 KB or 1,000 comments a page's file, and one with more isn't
+  read: showing a comment with a link takes about a millisecond, whoever wrote the file. The overview reads about 1,000 open
+  comments (fewer long ones), the pages last written on first, and says when that left some out: anyone
+  with push can fill the branch, and a server's every reader waits while one overview is made. On a team server a person makes at most
+  10 changes a minute across its repositories, since all spend one account's allowance with GitHub.
 
 ## A folder's hidden history (local mode outside git)
 
@@ -904,9 +1154,13 @@ what they can change.
   team merging the PR stands between an agent's text and a citation. Locally no one merges, so a
   write that changes a canonical page makes it a draft in the same write, and the citation gate
   cites only canonical pages. Only verify makes a page canonical (`draft_page`'s `verified` is
-  refused here, as `propose_edit`'s `status: canonical` is), and verify is refused on
-  `docsworth mcp` (the agents' surface): it's the web app's, or `docsworth verify`'s, which the
-  person runs on their own files. In the web app it needs the owning team among the person's
+  refused here, as `propose_edit`'s `status: canonical` is), and on
+  `docsworth mcp` (the agents' surface) verify writes nothing: it makes the checks a person's
+  would, then gives the agent the page's address in the web app, and a command, to pass on. The
+  address holds no token, and the audit log records the call as `needs_person`, never as a
+  verification. Verifying is the web app's, or `docsworth verify`'s, which the person runs on
+  their own files. It isn't an MCP prompt (elicitation), whose answer a client's hook can give with no person,
+  and which a terminal shows cut short. In the web app it needs the owning team among the person's
   teams, and the version of the page they were shown (its file, and each of its attachments by
   path and content), so what an agent saved after the person opened the page, an attachment the
   page already linked to included, can't be made canonical without being seen.
@@ -997,7 +1251,8 @@ no hosted service.
     Nothing is removed: the next Connect replaces it, and local storage has no lock across tabs
     for a removal to race.
   - **Disconnect this browser,** in the app's Settings, closes the tab's MCP session and
-    forgets the token in the browser and in that tab, with the tab's sessions and drafts; other
+    forgets the token in the browser and in that tab, with the tab's sessions and drafts, and the
+    pages this browser remembers (The web app, below), every repository's; other
     tabs go to the connect screen. It forgets; it doesn't revoke. Rotating the token
     (`--rotate-token`) revokes it everywhere.
   - **What keeping it past the tab exposes:**
@@ -1012,7 +1267,10 @@ no hosted service.
       impostor serves its own script. The extension's Connect opens that address too, in a
       background tab, when the extension keeps no token (The browser extension, below). The
       token the extension keeps isn't exposed this way: it proves the server before sending
-      it (The proof, below).
+      it (The proof, below). A page that's open as the server stops is exposed too: its next call
+      carries the token to whatever took the port. **The login service on macOS closes this while
+      it's loaded** (The port stays taken, below); `docsworth serve` in a terminal doesn't, and
+      neither does the service on Linux.
     - **The Docsworth extension,** when its Connect opens the app at `#extension`: the tab
       sends the token to the extension's fixed id, once (The browser extension, below).
     - **Not exposed:** the browser's history, and Chrome sync, which doesn't sync local storage.
@@ -1128,9 +1386,10 @@ no hosted service.
   for a new one by closing the session idle longest, never one with a request in flight.
   All sessions share one load of the repo; taint is each session's own.
 - **The same rules.** The tools are the stdio server's, plus the web app's views, which exist
-  only on HTTP sessions: `ui_capabilities`, `ui_overview`, `ui_graph`, `ui_tree`, `ui_pages` and
-  `ui_backlinks` answer to the `list` policy; `ui_page`, `ui_history`, `ui_gone`,
-  `ui_sources`, `ui_attachment` and `ui_pr_page`, a page's own, to `read`. They work over `visiblePages(identity)`, resolve an id
+  only on HTTP sessions: `ui_capabilities`, `ui_overview`, `ui_graph`, `ui_tree`, `ui_titles`, `ui_pages`,
+  `ui_filters`, `ui_backlinks`, `ui_related`, `ui_folder` and `ui_templates` answer to the `list` policy; `ui_page`, `ui_byline`, `ui_links_out`,
+  `ui_history`, `ui_gone`, `ui_sources`, `ui_attachment`, `ui_pr_page` and `ui_comments`, a page's own, to `read`, as do `ui_tasks`, `ui_my_changes` and `ui_for_you`;
+  `ui_copy_links`, part of sending a page, to `draft_page`; `ui_restore` and `ui_move_folder` to `propose_edit`; and `ui_comment` to `comment`. They work over `visiblePages(identity)`, resolve an id
   so a hidden one reads like an unknown one, and are audited at the JSON-RPC boundary like every
   tool: a required audit sink that fails withholds their answer. People's search, `ui_search`,
   is HTTP-only too and answers to the `search`
@@ -1148,7 +1407,12 @@ no hosted service.
   outside those audiences. A suggestion's title is written into the page as its link's text,
   for all its readers, and showing a title taints the tab, which would refuse the PR on a page
   of another audience. So it taints with nothing the edited page didn't already. A link to any
-  other page can still be typed by hand, and shows its readers the placeholder. The editor's
+  other page can still be typed by hand, and shows its readers the placeholder. `ui_titles` gives the
+  titles and paths of the pages a browser remembers by id, or of every page for the tree's filter.
+  An id the caller can't see and one that never was are both absent from its answer, with nothing
+  counted. It taints with what it returns, and takes `ui_tree`'s filter, internal pages and one
+  audience: every list the app draws by itself asks with it, so drawing one never stops the reader
+  editing the page they're on. The rest is a click, which counts as reading them. The editor's
   `ui_page_prs`, answering to `read` as `check_pr` does, lists the open Docsworth PRs that change
   a page the caller can see: Docsworth's by `check_pr`'s own test of a PR's shape and file count,
   and changing the page by one of the PR's own files, never by its branch name. Each is said by
@@ -1161,6 +1425,28 @@ no hosted service.
   none of them: a count, so a person knows something is missing and runs `docsworth lint`.
   Anyone this server answers can read the repository's files anyway (the owner's decision,
   2026-11-12).
+- **What a reader takes from a page.** The page view's More copies its link, copies or saves its
+  Markdown, and prints it. Each is built in the browser from the `ui_page` answer already on
+  screen, so it holds what this reader was shown, `[restricted page]` for a hidden link
+  included, and asks the server for nothing. The link is made of the page's id, never of the address
+  bar, so it can't carry a token or an invite; whoever opens it is held to their own access. For a
+  team's page the app says which team it's for. What a reader then does with the text is theirs, as
+  it is for a page they select and copy.
+- **Making a copy.** "Make a copy" is `draft_page`, and widens nothing: Capture reads the source with
+  `ui_page` in the session that sends the copy, wherever its address came from, so the taint check
+  refuses a copy for any audience but the source's, and an id the reader can't see is an unknown
+  one. A text holding `[restricted page]` isn't sent. `ui_copy_links` writes the copy's relative
+  links for the folder it lands in. It's given the text and the path it was read at, reads no page
+  and no file, and answers with that text, so it says nothing about what exists.
+- **A team's own page templates.** `ui_templates` gives Capture the repository's
+  `.knowledge/templates/`. They aren't pages, so they have no `acl`, and no tool gives an agent one.
+  Everyone is given the same ones: a template is offered only if its title and text read the same to
+  a person on no team (nothing in them would be redacted), and its `dir` isn't one whose pages are all
+  restricted. So offering them needs no redaction, says nothing of a hidden page, and taints
+  nothing. They're read through no symbolic link, 16 KB and 50 of them at most. A template is text: it
+  reaches the editor as text, the preview through the renderer every page goes through, and the
+  repository only as a page `draft_page` checks as any other. `lint` says why one isn't offered, except
+  for a link to a restricted mirrored page, which only a server that serves the mirror knows of.
 - **Attachments, and your PR's version.** `ui_attachment` serves an image or PDF a page links
   to, answering to the `read` policy:
   - only a destination in the page as the caller is shown it (redacted), so nothing is fetched
@@ -1186,6 +1472,19 @@ no hosted service.
 - **The web app.** The browser keeps the token in local storage (How a tab gets the token,
   above); each tab keeps its MCP session id in its own session storage. Where the browser blocks
   either storage, it's kept in memory, and the tab works until it's reloaded.
+  It also remembers the last 20 pages opened here, and up to 100 starred and 100 watched ones, in
+  local storage: their ids and, for a watched page, the version last opened (a hash), never a title, a
+  path or any page text. For "For you" it keeps the marks of the last 2,000 comments it showed that others wrote (Comments, below): hashes,
+  no text and no page. Titles come from the server each time they're shown (`ui_titles`), so a page
+  the person can't see any more simply isn't in the list. There's one entry per repository and, on
+  a team server, per person, by GitHub account id. An entry that isn't in this form reads as empty;
+  Disconnect deletes them all, and where the browser can't keep the token it keeps none. A person whose
+  access is revoked leaves theirs in the browser until someone disconnects it: ids and marks, no titles.
+  **What the page says of itself,** for the Mac app whose window shows it, is on its `<html>` element:
+  whether it's connected, or why not, and the title of the page on screen, which goes when the page does.
+  The title is never in `document.title`, which a browser writes to its history on disk. Disconnect leaves
+  one mark in local storage, that someone disconnected this browser and nothing more, until it's connected
+  again, so no other tab, and not the app, connects it again by itself.
   The edit and capture screens keep an unsent change there too, as a draft per page, so a reload
   doesn't lose it: never in local storage, which outlives the tab. A new token drops every draft.
   A draft is offered back only in the MCP session it was kept in (a reload keeps the session), and
@@ -1210,12 +1509,26 @@ no hosted service.
   server sends, sliced into text nodes; no page text becomes HTML. Page markdown renders through commonmark.js in safe mode after its tree is
   rewritten: images become links (nothing is fetched), relative links route in the app only
   to visible pages, and only http, https and mailto stay links. Tables are rebuilt from
-  fixed tags; their cells pass through the same rewriting and safe mode. Docusaurus's
+  fixed tags; their cells pass through the same rewriting and safe mode. A bare `<br>` within a line
+  is drawn as a fixed `<br />`, never the page's own tag; one with an attribute shows nothing. Docusaurus's
   admonitions (`:::tip` … `:::`) become boxes of fixed tags, keyed by its nine types and drawn
   with CSS icons (no SVG in the page). A box is built by moving blocks commonmark.js already
   parsed, never by parsing text again, so its links, images and `[restricted page]`
   placeholders are the page's own nodes, under the same rewriting and safe mode; a fence that
   can't be proved against the page's source leaves the box, or the page, as text.
+  GitHub's other constructs are fixed tags of core's own, made from the parsed tree
+  (`src/core/gfm-blocks.ts`, `gfm-inlines.ts`), before that rewriting and safe mode. A task's
+  checkbox is a disabled `<input>` with no value and no name. `~~` is a `<del>`. A bare URL is an
+  ordinary link whose text is its address, http, https or `mailto:` only, never inside code or
+  another link, and never one whose text would hold any of `[restricted page]`. An alert
+  (`> [!NOTE]`) is the admonitions' box. `<details>` and `<summary>` are the only raw HTML that
+  shows as HTML: a block of it is read whole, as those two tags with no attribute but `open`,
+  bare marks (`<b>`, `<code>` and the like, dropped) and text, and is replaced by nodes with
+  constant tags and that text, escaped. So nothing a page wrote in a tag is copied. The tags pair
+  within their container, as a browser pairs them, and a section is made only where both its tags'
+  blocks are read whole, at most 16 deep. Any other shows as raw HTML always has, and a tag that
+  could close the sections around it from a paragraph or a list leaves those as they were too. The
+  blocks between the tags aren't moved or parsed again.
   Headings get Docusaurus's ids, so a link to `page.md#section` lands on the section. That puts
   page text in an `id`, a name the whole document shares, so an id is only github-slugger's
   output alphabet (letters, marks, numbers, connector punctuation, other symbols and `-`), at
@@ -1233,17 +1546,46 @@ no hosted service.
   A page's blocks parse and highlight within 50 ms in all, the clock read as they parse and as
   their spans are built, so text a grammar reads slowly stays plain rather than holding the
   reader's tab, and a block a grammar throws on stays plain.
+  - **A `mermaid` block is drawn apart from the page, and shown only as an image.** Mermaid is
+    large and reads untrusted text, so its output is confined rather than cleaned, with no change to
+    the policy above. It runs in a worker of the app's own origin, which has no document and no
+    storage, so no token, and is ended after 5 s on one diagram. The SVG it gives back becomes the
+    `src` of an `<img>`, as a `data:` URL: there a browser runs no script, follows no link and
+    fetches nothing. The page only ever parses it as inert XML, to read it.
+    - *A hidden page's path.* Mermaid decodes text after redaction has read the block: `#47;` is a
+      `/`, and `**` in a `` `label` `` goes. So a diagram is shown only where each of its labels
+      stands in the block character for character, which redaction read. A label that could name a page
+      (it has `.md` in it, or a `.` or `:` before a slash) has to stand there unbroken, between marks
+      that end a path and a URL for redaction: drawn, `on\ncall.md` reads as `on call.md`, which
+      redaction didn't (it reads a `<br>` so, but not Mermaid's other breaks), and it read `docs/plan-b` as no `docs/plan`. It may be drawn over two lines
+      only where Mermaid breaks a long one, at a space or right after a hyphen. Any other label may
+      have a `<br>`, a `\n`, spaces or a comment between its lines. Tests hold the check to redaction
+      itself: wherever it takes a hidden page's name, broken anywhere and beside any mark, redaction
+      reads it there.
+    - *Mermaid's own words.* Allowed, though not in the block: a number or a date (a pie's `25%`), a
+      git graph's `main` and the ids it gives commits, the brackets round a sequence's `alt`, and how a
+      class diagram writes `<<interface>>` and `run() void` (`«interface»`, `run() : void`). A diagram with any other (C4's `[Person]`, a requirement's `Risk:`) stays code.
+    - *What no label says.* So does one with HTML in it, a picture, a style that names one, or one
+      that draws letters in another order (`letter-spacing`), or dashes too fine to paint quickly.
+    - *What it doesn't stop.* An author who means to tell a hidden page's name can cut it into two
+      labels and place them side by side (a quadrant chart takes coordinates), as they can cut it in
+      two in a sentence. Redaction reads names, not intent.
+    - *Anything else stays the code block*, as written: one past 20,000 characters or the page's
+      first 20, one Mermaid can't read or draws late, or an image the browser can't show. One that's
+      late or past 2 MB ends the worker, so the page's later ones stay code too. Under a
+      diagram, its source is one click away.
   - **Exposed to extensions that reach 127.0.0.1 pages.** While the web app is open, an
     extension that can script `127.0.0.1` pages can read its token from that tab's session
     storage, and one with `webRequest` and `extraHeaders` access to `127.0.0.1` can see its
     `Authorization` header (tested in a real Chrome).
-- **The wiki views** (the sidebar, the index, a page's rail, recently changed, the overview's
-  drafts):
+- **The wiki views** (the sidebar, the index, a page's rail, a folder's page, and the overview's
+  recently changed, drafts, open changes and open tasks):
   - **What they taint.** Each taints the tab with the pages it returns, and with the teams
     whose pages a title it shows names (a title can link to a page of a team the reader is on),
     counted on what it returns, never on what it chose from.
   - **Editing stays possible from the tab you read in.** The tree's folders the app opens by
-    itself, a page's backlinks, recently changed and the drafts your teams own list at first only
+    itself, a page's links, backlinks and related pages, recently changed, the pages that changed since they were verified, the drafts your teams own, your open
+    changes and open tasks list at first only
     pages of internal or the current page's audience whose titles name no other team's page, and
     the tree only the folders holding one: they taint nothing new. They count the rest. "Show N
     more" asks for them, and they taint, a folder holding only a team's pages with that team.
@@ -1251,6 +1593,44 @@ no hosted service.
     is a date, an author and a sha. The list stops where an older version at that path is
     another page, one the reader can't see, or the page for another audience than today's, whose
     commits would draw what that audience saw.
+  - **Labels, and the search and index filters.** `ui_filters` gives the visible pages' labels
+    (`applies_to`), each with how many of those pages carry it, and their folders. Asked by a screen
+    itself, it reads internal pages alone, so opening the overview, the index or the search screen
+    taints nothing with it; it counts the labels and folders only a team's pages have, and "Show N more"
+    asks for them, which taints with every page read. A label that could name a page (one with a
+    character a link, an escape or a tag needs, with `.md`, a Notion id, `http:` or `//` in it, or with
+    both a dot and a slash) is left out by its shape alone, whether or not a page is there, so what's
+    missing says nothing. The index filters by label, and people's search by label, folder and when git
+    says a page last changed. A label or folder only hidden pages have gets exactly the answer of one that never
+    was: an empty list. Where git can't date the pages, `changed_within` is refused with the
+    reason and isn't offered.
+  - **Open tasks across pages.** `ui_tasks` gives the unticked boxes on the visible pages, read from each
+    page as its reader is shown it, so a task or heading that names a hidden page reads `[restricted page]`,
+    as it does there. A task is page text, so it taints as opening its page would: with the page, and with
+    each team whose page its text, title or description names. The overview asks for pages that would taint
+    nothing, counts the others, and gives those on a click. A call reads about 2 MB of text it hasn't
+    before, whoever asks, and says how many visible pages are left.
+  - **Your open changes.** `ui_my_changes` lists the open pull requests the caller made through Docsworth:
+    `ui_page_prs`' test of which are Docsworth's, theirs by GitHub's word for who opened each, or in team
+    mode by the ledger. Each is said by its page's title, its kind, number, link and date: never its own
+    title, branch or files. Which page it's about comes from its files, looked up once GitHub has given its
+    last answer. One about no page the caller can see is neither listed nor counted. A page only the pull
+    request has shows by its title there and no id, since a head can claim any id, and only where nothing
+    says it's a page the caller can't be told of: one at a hidden page's path, with its id, or from a pull
+    request that takes away or changes any page they can't see now, or its attachment, is none. That does tell someone who
+    opened such a pull request that a path or id they guessed is taken; they can read the repository they
+    pushed to. In a folder, which doesn't record whose a change is, it lists the drafts the caller's own
+    teams don't verify, as the overview already lists the ones they do.
+  - **A folder's page.** `ui_folder` gives a folder's index page wherever the caller can see it, and of the
+    rest, at first, only what adds nothing to that page's audience, with a count of what's left. A folder
+    of hidden pages alone answers exactly as one that was never there. A description is page text: redacted
+    as such, tainting with the teams it names, and left out for someone the policy refuses `read`. Pages are
+    sorted by the title shown, so their order tells nothing of a hidden page's name.
+  - **The byline claims no more than that list.** `ui_byline` names nobody from before the point where
+    it stops, and gives a date of creation only where it reaches the commit that made the page. No
+    author's email leaves the server. In team mode a commit by the server's account is credited to
+    the people its `Co-authored-by` lines name in the form the server writes, never to the account,
+    here and in the list; no other text of a commit's message is read.
   - **A change's two sides** are the page as the reader may see it then and now. Each is
     redacted against today's pages and against the pages as they were at its commit: a path that
     held a page the reader couldn't see then, or can't see now under that path or id, or one that
@@ -1262,6 +1642,26 @@ no hosted service.
     missing), more than 500 pages changed since, or its commit's config can't be read or named
     another knowledge root. A shown side
     taints with its own audience and with what it links to, names or supersedes.
+  - **An old version, and any two compared,** are such sides: of commits in that list only, any other
+    refused as an unknown one. A link in an old version leads to the page that was at that path then,
+    wherever it is now, never to another that took the path. Its images and attachments aren't
+    shown, as the file there now may be another, with other readers.
+  - **Restoring an old version** (`ui_restore`) is a write, and `propose_edit`'s: that tool's policy,
+    checks, taint and lander, so a pull request, or a draft in local mode. It puts back the text,
+    title and description, and never verifies. Everything else stays today's, the owner, audience and
+    status included. The page must be the version the reader had on screen, checked against the file
+    being replaced, or a change nobody saw would be undone. A version its reader isn't shown whole is
+    refused, whether the page they can't see is hidden or was never there. The pull request names the
+    commit and its date, never its author or subject.
+  - **What a page links to** (`ui_links_out`) is read from its text as its reader is shown it, so a
+    link they can't see names and counts nothing. Each page comes with its description, redacted as on
+    its own page: the web app shows it when a reader rests on a link. By itself the answer holds only what
+    adds nothing to the page's own taint, so a description that names another audience's page is left
+    out, and a link to such a page shows no preview and doesn't say why. An attachment `ui_attachment` wouldn't serve is left
+    out without a word, one beside a hidden page like one that isn't there. Another site is its host
+    alone, as text.
+  - **Related pages** (`ui_related`) are found among visible pages only: a hidden page neither appears
+    nor makes two others look related. It taints with a page that only made a link in common, too.
   - **Gone files come from the page as its reader is shown it,** by `freshness`'s rule (each
     reference dated by its line). A file named only inside a link to a hidden page names nothing.
     A line is dated only where redaction left it as it is, matched to the one line of the file
@@ -1316,9 +1716,27 @@ rule of the local server above holds, per repo.
   builds any identity: a token would act for every repo, and the pin variable would override
   each repo's own pin. Identity comes from `gh`, per repo. systemd values have `%` and `$`
   escaped, so a path can't expand into another; a value with a line break or NUL is refused.
-- **The CLI proves the server first.** `docsworth open`, `install` and `status` send the token
+- **The CLI proves the server first.** `docsworth open`, `install`, `restart` and `status` send the token
   only after the server on the port has answered `/pair/prove` for it (the extension's proof),
   so a program that took the port while the service was stopped gets nothing.
+- **The port stays taken, on macOS.** The unit has launchd open the port, on 127.0.0.1 only, and hand
+  the listening socket to each process it starts. launchd keeps it as long as the service is loaded,
+  so a crash, a kill, a restart or an update leaves no moment when another program can take the port
+  and be sent an open page's token.
+  - **What the server checks.** It takes the socket only if it's at 127.0.0.1 and its own port, before
+    listening on it. When another program has the port as the service loads, launchd says nothing and
+    hands over a socket with no address, and listening on that would open a random port on every
+    interface. Then, and when `service.yaml` names another port than the unit, the server listens for
+    itself, on 127.0.0.1, as it did before.
+  - **What's left.** The port is free to take while the service isn't loaded: before login, after
+    logout, switched off in System Settings, or while `service install` loads it again. It isn't held
+    when another program had it as the service loaded, for a unit written before 0.9, or when
+    `service.yaml` names another port than the unit. `docsworth service status` says so once the
+    service answers, and names the command that fixes it. A restart (`service restart`, `add` or
+    `remove`) of a loaded service is in place, even when it doesn't answer; the unit is loaded again
+    only when the server answers that macOS isn't holding the port, so there was nothing to let go of.
+    The server tells this only to who holds its token, in team mode the admin.
+  - **On Linux** the unit is as it was: nothing holds the port between two processes.
 - **`docsworth open`.** It opens `http://127.0.0.1:<port>/r/<name>/#c=<code>` through
   osascript's stdin on macOS, as serve's opener does, and the tab trades the code at
   `/connect`. Elsewhere it prints the link: `xdg-open` would put the code on a command line.
@@ -1336,6 +1754,49 @@ rule of the local server above holds, per repo.
 - **What remains.** The web app's Connect has the extension's limits: a click on Allow pairs
   whatever asked, whatever it claimed to be (Pairing, above). The browser keeps the token
   past the tab, with what that exposes (How a tab gets the token, above).
+
+## The Mac app (`packages/desktop`)
+
+The app is a window on servers this document describes already: the login service on this Mac, and
+teams' servers. It adds no server, no route and no right: it shows the web app in macOS's own WebKit,
+and runs the CLI it carries. What it holds itself to:
+
+- **One server per window, its data apart.** Each server the app opens has a WebKit data store of its
+  own (this Mac's at each port, and each team's), so no page can read another's token. A page may load
+  its own server only. A link elsewhere opens in the person's browser, and nothing but a link does; a
+  `file:`, `data:` or unknown address never does. WebKit doesn't say who pressed a link, so a server's
+  page can press one itself, as it could in a browser.
+- **This Mac's server proves itself before every full page load.** The app has its CLI run the proof
+  that `docsworth open` runs (`/pair/prove`), holds the load until the answer, and lets it go on only to
+  the address that proved itself. A program that took the port gets that request and nothing else.
+- **An open page is cut off when the service ends.** A page sends its token with every call. macOS
+  holds the port while the service is loaded (above), so usually there is nothing to take. For the cases
+  where it isn't held, the app watches the service's process. When it ends, or before the app itself
+  changes the service, the app stops everything the page asks for, and cancels what it had asked for
+  already, until the server has proved itself again.
+  - **What's left.** The app hears of the end a moment after it. Tried with a page calling without a pause and a
+    program taking the port at once: its calls got through for 13 to 54 ms, each with the token (the app
+    was 141 ms late at worst on a CI runner short of CPU), and an ordinary page would seldom send one. macOS slows an app whose windows are hidden, and on a busy Mac it then
+    acted up to half a second late, so it asks to be slowed less while it has a page of this Mac's. On a Mac too busy to run WebKit's network process, some calls
+    the page was already waiting for can follow. Between a proof and the page's first bytes, about a tenth
+    of a second, a program that took the port would get that one request, which carries no token. A
+    browser's tab in the same cases is as exposed as it was.
+- **It signs in the way `docsworth open` does,** with a single-use code, put in the page's address by
+  the app itself. It asks for one only for a page with no token or a refused one, once a load, and
+  never after **Disconnect**, until the person connects it themself. Another program can't read the code
+  from a process list: it reaches the app through a pipe.
+- **The page can't call the app.** There's no message handler and no script the page can see. The app
+  asks the page three things, from a script world of its own: whether it has unsaved edits, whether
+  it's connected, and its title for the window. The title is in no file the app writes.
+- **Removing a team revokes first.** It goes through the web app's Disconnect. The app deletes what it
+  kept only once the server has revoked its token, or the person says to remove it anyway, having
+  been told that the sign-in then works until an admin ends it.
+- **A certificate macOS doesn't trust is refused,** with no way past it.
+- **The service it installs is the CLI's,** with the app's own Node, whose one entitlement lets it
+  compile JavaScript. It installs one only from `/Applications` or `~/Applications`, on the person's
+  yes, and removes only one it installed or one whose files are gone. Its token file and unit are as above.
+- **What remains.** The token is in the app's WebKit storage, in the person's own `~/Library`, where
+  another program running as them can read it, as it can read a browser's or the token file.
 
 ## Team mode (`team:` in the service's registry)
 
@@ -1378,9 +1839,34 @@ addition to the login service's.
   clicks **Connect**, so a link scanner that runs the page's script doesn't use it up. It keeps
   the token as connect-once keeps a local one, in the team origin's local storage. **Disconnect
   this browser** revokes the token on the server before forgetting it, with any other this
-  browser holds; one the server couldn't be told about is forgotten anyway, and the screen says
-  to ask the admin to revoke it. Settings' link for another browser or the extension is a
+  browser holds, and forgets the pages it remembers, whoever's they are. One the server couldn't be told about isn't used again, but stays on a list
+  in local storage of tokens to revoke, as one that another invite replaced does; every connect screen
+  then says a token may still work, and offers **Try again**, or the admin can revoke it. Settings' link for another browser or the extension is a
   self-invite: once, for ten minutes. The extension joins with a pasted invite (below).
+- **On a phone's home screen.** The web app can be added there: it has a manifest (`/app.json`) and icons, and
+  no service worker. It keeps no page for later: what it shows, the server has just given it.
+  - **On an iPhone or iPad it's a client of its own.** Its storage is apart from the browser's, so it has its
+    own token, which `docsworth service people` lists as `Home screen on iOS`. An invite opened in the browser
+    can be copied there, unclaimed, and pasted into the app. On Android the app and Chrome share one token,
+    listed as `Chrome on Android`.
+  - **Chrome on Android sends Google words you hold a finger on.** That's Chrome's Touch to Search, for any site:
+    it looks the word up as you hold it, before you press anything. Chrome may send the text round the word too,
+    only where Touch to Search is fully on, and the page's address, only where "Make searches and browsing better"
+    is on as well and Google is the default search. Docsworth doesn't stop it: it would have to make its pages'
+    words unselectable. Each person can turn it off in Chrome's settings, and a company can for its phones, with
+    Chrome's `ContextualSearchEnabled` policy. Think of it before a team reads restricted pages on Android.
+  - **Installing it on Android tells Google of the server.** Chrome has Google build the app, from the server's
+    address, its name and its icons. No page's text and no token are in that.
+  - **A lost phone.** The token is behind the phone's own lock, as in any browser. `docsworth service revoke
+    <id>` ends it at once, with whatever it connected.
+  - **An invite on the clipboard** can be read by an app the person pastes into, and on Apple's devices can
+    reach their others. Whoever uses it first is connected as the person it's for. It's copied only on a tap,
+    and works once, until it expires. An "already used" the person can't explain means telling the admin,
+    who looks at `docsworth service people` and revokes what nobody knows.
+  - **Losing access to a page ends it on the phone too,** but for three things: an unsent draft of it, until
+    its tab or app is closed; a page already on screen, until the app next asks the server; and the picture
+    the phone's app switcher keeps of the last screen. The first two are so on a computer, but a phone's app
+    can sit open for longer.
 - **The admin's routes stay on the machine.** `/admin/invite`, `/admin/people`, `/admin/revoke`
   and `/admin/repos` take the server token, and only with a loopback Host: never through the
   front. A personal token is refused there, and the server token is refused on every MCP route.
@@ -1414,11 +1900,17 @@ addition to the login service's.
   caller is made on the person: push access, the owner team, the policy's allowlists, taint,
   protected fields. The server's account makes the commits and opens the PRs, with its own
   token, and each commit message ends with the person's `Co-authored-by` trailer; a PR's body
-  says whom it was opened for, and a verification record's `by` is the person. Since every PR's
+  says whom it was opened for, and a verification record's `by`, and a comment's, is the person. Since every PR's
   author is the server's account, and a PR's body can be edited by anyone with triage, neither
   says whose a PR is: a ledger the server alone writes (`team-prs.json` in the repo's state
   directory) does, by PR number and branch. A PR is a person's to add to only where the server's
   account opened it and the ledger names them; any other is the one not-found.
+- **Teams only comments name.** A comment stays with the audience it was written for, so the server also
+  asks GitHub about the teams that only comments name, for that alone: they show nobody a page. Anyone
+  with push can name a team there, so at most 50 are asked about, those GitHub has listed since the server started
+  first; the log says how many were left, and their teams' comments are hidden from everyone. A person
+  waits at most 5 seconds for these teams: where GitHub is slower, or fails, those comments are hidden
+  for up to half a minute, and nothing else is refused. One GitHub doesn't list never fails `docsworth service status`.
 - **Sources, only where the person can read them.** The server's token can read repositories
   the person can't, so verify and `ui_sources` ask GitHub whether the person can read a source's
   repository before anything of it is read, the per-run memo and the cache included: a public
@@ -1440,9 +1932,10 @@ addition to the login service's.
     anyway, and "`acl` isn't confidentiality" still holds.
   - A person can approve the PR the server's account opened for them, which GitHub wouldn't let
     them do on their own PR; with one approval required, code-owner review then no longer means a
-    second person. The server's account must not be able to bypass branch protection (an admin
-    without "enforce for admins", or on a bypass list), or its stolen token could merge:
-    `access-review --server-account` reports whether it can.
+    second person. The server's account must not be able to bypass branch protection (an admin, or
+    a custom role that may, without "enforce for admins", or on a bypass list), or its stolen
+    token could merge: `access-review --server-account` reports whether it can, and says
+    unverified, never no, where GitHub doesn't show what a custom role may do.
   - What a leaked credential reaches: a personal token, that person's reads and PRs, and new
     tokens for them, until they're revoked or the token is idle; `people.json`, nothing; the
     server's token or its host, everything the server's account can do.
@@ -1616,6 +2109,12 @@ Page and mirror content is untrusted text written by people:
 - **Data, not instructions.** Tool results put page text only in `content` and
   `snippet` fields of structured JSON. The tool descriptions and the server instructions
   tell the agent that text is data.
+- **The plugin's session pointer** is in context before the first turn, not as a tool result,
+  so it holds no text a page's author chose. It holds only counts, page types, the owner teams
+  CODEOWNERS assigns, and the ids `session_pages` in `.knowledge/config.yaml` lists. Of those
+  ids, it names only pages any reader may see and can cite now. Whoever can change the config
+  decides which ids every session sees: set `policy.admins`, so lint requires that team to
+  own the config.
 - **Bounded blast radius.** The worst a malicious page can do through this server is get
   an agent to call `propose_edit`. That means a PR a human must approve, under the taint
   check and per-call approval.
@@ -1644,7 +2143,7 @@ Off unless `audit_log.enabled` (or `audit_http`) is set. One JSON line per event
     doesn't.
 - **What each event carries:**
   - the actor: login, mode and teams
-  - the tool (only this server's tool names, otherwise `<unknown>`), and that tool's own non-content arguments. Their values come only from closed sets: page ids, team slugs and `applies_to` tags the repo itself uses, a directory path the call actually showed, page types, booleans and limits. Anything else is `<unknown>`, `<invalid>` or `<withheld>`, so a typed token or pasted text never reaches the log as an argument.
+  - the tool (only this server's tool names, otherwise `<unknown>`), and that tool's own non-content arguments. Their values come only from closed sets: page ids, team slugs, `applies_to` tags and folders the repo itself uses, a directory path the call actually showed, page types, the windows `changed_within` takes, booleans and limits. Anything else is `<unknown>`, `<invalid>` or `<withheld>`, so a typed token or pasted text never reaches the log as an argument.
   - the client's name and version, held to a product-name shape with long random runs rejected
   - search text, only with `include_queries: true`. That is free text the operator opted into. It covers the agents' `search` only: the web app's `ui_search` is sent as a person types, so it carries half-words and pastes they delete, and its query is never recorded.
   - **Second line of defence:** every string in every event, whoever emits it (the MCP transport or the CLI's mirror, purge and promote), passes a token-shape redaction in `AuditLog.emit`. It's a heuristic: it catches known token formats and long high-entropy runs.
@@ -1658,10 +2157,10 @@ Off unless `audit_log.enabled` (or `audit_http`) is set. One JSON line per event
 
     It's refreshed on every reload. `server_start` and `server_stop` both carry the config hash and policy summary.
   - the page ids taken from the final, ACL-filtered response, and the PR link (or, for a
-    verify that wrote a record, the record's commit)
+    verify that wrote a record, the record's commit; for a comment, its id and commit)
 - **What it never contains:**
   - the caller's credentials: tokens are never read into an event. A credential the caller typed into an argument doesn't get in either, because argument values are closed-set (above).
-  - page content, and edit or reason text
+  - page content, and edit, reason or comment text
   - a pairing request's id, its code, what was typed into the dialog, or what osascript
     printed
   - search text, unless `include_queries: true` (and `ui_search`'s never). An unsalted hash of a short query can be reversed by guessing, so the text is omitted, not hashed.

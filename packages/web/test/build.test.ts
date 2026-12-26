@@ -1,10 +1,10 @@
 // @vitest-environment node
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 
 // Reading a page loads no editor code: CodeMirror and the edit screen are chunks of their own,
 // loaded the first time someone edits. Built with the app's own Vite config, in memory.
@@ -21,22 +21,63 @@ interface Chunk {
   code: string;
 }
 
-async function chunks(): Promise<Chunk[]> {
+interface Asset {
+  type: "asset";
+  fileName: string;
+  source: string | Uint8Array;
+}
+
+async function built(): Promise<(Chunk | Asset)[]> {
   const outDir = mkdtempSync(join(tmpdir(), "docsworth-web-build-"));
   try {
     const result = await build({ root: WEB, configFile: join(WEB, "vite.config.ts"), logLevel: "silent", build: { outDir, write: false } });
-    const outputs = (Array.isArray(result) ? result : [result]) as { output: (Chunk | { type: "asset" })[] }[];
-    return outputs.flatMap((o) => o.output.filter((c): c is Chunk => c.type === "chunk"));
+    const outputs = (Array.isArray(result) ? result : [result]) as { output: (Chunk | Asset)[] }[];
+    return outputs.flatMap((o) => o.output);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
 }
 
-const EDITOR = /[\\/]node_modules[\\/]@(codemirror|lezer)[\\/]|[\\/]packages[\\/]ui[\\/]src[\\/](edits\.ts|codemirror\.ts|format\.ts|page-links\.ts|sections\.ts|scroll-sync\.ts|uploads\.ts|components[\\/]edit(or)?\.tsx)$/;
+const EDITOR = /[\\/]node_modules[\\/]@(codemirror|lezer)[\\/]|[\\/]packages[\\/]ui[\\/]src[\\/](edits\.ts|codemirror\.ts|format\.ts|blocks\.ts|insert-menu\.ts|tables\.ts|table-tools\.ts|cells\.ts|page-links\.ts|sections\.ts|scroll-sync\.ts|uploads\.ts|components[\\/]edit(or)?\.tsx)$/;
+
+/** A PNG's width and height. */
+const pngOf = (bytes: Buffer) => [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
 
 describe("the web app's build", () => {
-  it("keeps CodeMirror, the edit screen, the change view and code's grammars out of what reading a page loads", { timeout: 60_000 }, async () => {
-    const all = await chunks();
+  let files: (Chunk | Asset)[] = [];
+  beforeAll(async () => void (files = await built()), 60_000);
+  const bytes = (path: string): Buffer => {
+    const f = files.find((c): c is Asset => c.type === "asset" && `/${c.fileName}` === path);
+    if (!f) throw new Error(`not in the build: ${path}`);
+    return Buffer.from(f.source);
+  };
+
+  it("can go on a phone's home screen: a manifest at an address that never changes, whose icons are the sizes it says", () => {
+    const manifest = JSON.parse(bytes("/app.json").toString("utf8")) as { icons: { src: string; sizes: string; type: string; purpose: string }[] };
+    expect({ ...manifest, icons: null }).toEqual({
+      name: "Docsworth", short_name: "Docsworth", id: "/", start_url: "/", scope: "/", display: "standalone", background_color: "#fbfbfa", theme_color: "#fbfbfa", icons: null,
+    });
+    expect(manifest.icons.map((i) => [i.sizes, i.type, i.purpose])).toEqual([["192x192", "image/png", "any maskable"], ["512x512", "image/png", "any maskable"]]);
+    for (const i of manifest.icons) expect(pngOf(bytes(i.src)).join("x")).toBe(i.sizes);
+    const html = bytes("/index.html").toString("utf8");
+    expect(html.match(/<link rel="manifest"[^>]*>/g)).toEqual(['<link rel="manifest" href="/app.json">']);
+    const icon = /<link rel="apple-touch-icon" href="([^"]+)">/.exec(html)![1]!;
+    expect(pngOf(bytes(icon))).toEqual([180, 180]);
+    // Named by what's in them, so a new icon changes the manifest, which is asked for again each time.
+    for (const src of [icon, ...manifest.icons.map((i) => i.src)]) expect(src).toMatch(/^\/assets\/home-\d+-[\w-]{8}\.png$/);
+  });
+
+  it("gives the bars a phone draws round the app each theme's own background", () => {
+    const html = bytes("/index.html").toString("utf8");
+    const bars = [...html.matchAll(/<meta name="theme-color" data-for="(\w+)" media="\(prefers-color-scheme: (\w+)\)" content="(#\w+)"/g)].map((m) => m.slice(1));
+    const css = readFileSync(new URL("../../ui/src/theme.css", import.meta.url), "utf8");
+    const [light, darkBySystem, dark] = [...css.matchAll(/--dw-bg: (#\w+);/g)].map((m) => m[1]);
+    expect(bars).toEqual([["light", "light", light], ["dark", "dark", dark]]);
+    expect(darkBySystem).toBe(dark);
+  });
+
+  it("keeps CodeMirror, the edit screen, the change view and code's grammars out of what reading a page loads", () => {
+    const all = files.filter((c): c is Chunk => c.type === "chunk");
     const byFile = new Map(all.map((c) => [c.fileName, c]));
     const entry = all.filter((c) => c.isEntry);
     expect(entry).toHaveLength(1);
@@ -55,9 +96,17 @@ describe("the web app's build", () => {
     expect(lazy.some((c) => c.moduleIds.some((id) => /@codemirror[\\/]view[\\/]/.test(id)))).toBe(true);
     expect(lazy.some((c) => c.moduleIds.some((id) => /packages[\\/]ui[\\/]src[\\/]components[\\/]edit\.tsx$/.test(id)))).toBe(true);
     // A history entry's change (and the diff library) loads the first time one is opened.
-    const DIFF = /[\\/]node_modules[\\/]diff[\\/]|[\\/]packages[\\/]ui[\\/]src[\\/]components[\\/]diff\.tsx$/;
+    const DIFF = /[\\/]node_modules[\\/]diff[\\/]|[\\/]packages[\\/]ui[\\/]src[\\/]components[\\/](diff|versions)\.tsx$/;
     expect([...read].flatMap((c) => c.moduleIds.filter((id) => DIFF.test(id)))).toEqual([]);
     expect(lazy.some((c) => c.moduleIds.some((id) => /packages[\\/]ui[\\/]src[\\/]components[\\/]diff\.tsx$/.test(id)))).toBe(true);
+    // A page's comments load after its text does.
+    const COMMENTS = /packages[\\/]ui[\\/]src[\\/]components[\\/]comments\.tsx$/;
+    expect([...read].flatMap((c) => c.moduleIds.filter((id) => COMMENTS.test(id)))).toEqual([]);
+    expect(lazy.some((c) => c.moduleIds.some((id) => COMMENTS.test(id)))).toBe(true);
+    // Moving a folder loads when someone asks to.
+    const MOVE = /packages[\\/]ui[\\/]src[\\/]components[\\/]move-folder\.tsx$/;
+    expect([...read].flatMap((c) => c.moduleIds.filter((id) => MOVE.test(id)))).toEqual([]);
+    expect(lazy.some((c) => c.moduleIds.some((id) => MOVE.test(id)))).toBe(true);
     // A code block's highlighting: Lezer's grammars for JavaScript, CSS and HTML, each loaded the
     // first time a page has a block in its language, and never with CodeMirror or the edit screen.
     const GRAMMAR = /[\\/]node_modules[\\/]@lezer[\\/](javascript|css|html)[\\/]/;

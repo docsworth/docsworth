@@ -73,7 +73,12 @@ export const MAX_COUNTED = 1500;
  * It holds no text a page's author chose: counts, page types (an enum), and the names of owner
  * teams that CODEOWNERS assigns a visible page to (slugs, `SLUG_RE`). A team only a page's
  * frontmatter names is counted, not named, so a page can't put words in every session's
- * context; CODEOWNERS is the repository's own, reviewed. No title, id, path or description.
+ * context; CODEOWNERS is the repository's own, reviewed. No title, path or description.
+ *
+ * The one id it names is one the config's `session_pages` lists (`sessionPages`): an agent reads
+ * what it's given by name (dogfood round 6: 10 of 11, against none for the counts alone), but a
+ * page's own id is its author's words, which an instruction position must never hold. The config
+ * is the repository's, as CODEOWNERS is.
  */
 export function sessionContext(repo: Repo, now: Date): string | null {
   // As agents are answered: a draft whose change waits counts as its verified copy (local mode).
@@ -91,14 +96,38 @@ export function sessionContext(repo: Repo, now: Date): string | null {
   if (canonical.length) holds.push(`${citable} citable now`);
   if (drafts) holds.push(count(drafts, "draft"));
 
-  return pointer(`${list(holds)}, owned by ${teams(visible.map((p) => p.owner_team), assigned)}`);
+  const named = sessionPages(repo, now).flatMap((s) => (s.named ? [`\`${s.id}\``] : []));
+  return pointer(`${list(holds)}, owned by ${teams(visible.map((p) => p.owner_team), assigned)}`, named);
 }
 
-/** The pointer, saying what the knowledge base holds (`holds`). */
-function pointer(holds: string): string {
+/**
+ * Each id `session_pages` lists, in order, and whether the pointer names it: only a page a reader
+ * on no team sees, as agents are answered from it (`served`), and citable now. Lint says why for
+ * each one it leaves out.
+ */
+export function sessionPages(repo: Repo, now: Date): ({ id: string; named: true } | { id: string; named: false; why: string })[] {
+  const visible = new Map(visiblePages(repo, LOCAL_IDENTITY).map((p) => [p.id, p]));
+  return repo.config.session_pages.map((id) => {
+    const file = visible.get(id);
+    if (!file) {
+      // Only lint reads `why`; the pointer names nothing it leaves out.
+      const hidden = repo.byId.get(id);
+      return { id, named: false, why: hidden ? `only team \`${hidden.acl}\` may read it (its acl)` : "no page has that id" };
+    }
+    const page = served(repo, file);
+    if (page.status !== "canonical") return { id, named: false, why: `it's ${page.status === "draft" ? "a draft" : page.status}` };
+    const status = pageStatus(page, repo, now);
+    if (!status.citable) return { id, named: false, why: `it isn't citable now (${status.gate_reason})` };
+    return { id, named: true };
+  });
+}
+
+/** The pointer, saying what the knowledge base holds (`holds`) and naming the pages the config picks (`named`). */
+function pointer(holds: string, named: string[] = []): string {
   return (
     `A team knowledge base is connected through the Docsworth plugin (its \`docsworth\` MCP server): ${holds}. ` +
     "Search it first, with its `search` tool and then `read`, for what this working tree doesn't hold: how other teams' services work, procedures that span repositories, and ops runbooks (deploys, rollbacks, incidents, production access). " +
+    (named.length ? `The team picked these pages for every session (\`read\` one by its id when its subject comes up): ${list(named)}. ` : "") +
     'If its tools aren\'t loaded yet, find them with ToolSearch ("docsworth"). ' +
     "Cite a page only after `read` shows it citable."
   );

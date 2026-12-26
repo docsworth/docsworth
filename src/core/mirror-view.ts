@@ -567,7 +567,8 @@ export function redactHiddenLinks(text: string, hidden: readonly MirrorPage[], p
   const notion = new Set(hidden.filter((h) => h.source === "notion").map((h) => keyOf(h).slice("notion:".length)));
   // A tiny id is base64, so its case counts (`aQ` is page 105, `AQ` page 1): read as written.
   // Built once (code review: built each call, under a `<base>` that was once per destination).
-  const tiny = new Set([...confluence].filter((id) => /^\d+$/.test(id)).map(tinyId));
+  const tinyWritten = new Set([...confluence].filter((id) => /^\d+$/.test(id)).map(tinyId));
+  const tiny = new Set([...tinyWritten].map(tinyKey));
   // A page whose URL holds no id (an old `/display/` one) is read by its URL, decoded too
   // (code review, round 2: `https:&#47;&#47;…` stayed).
   // Its letters and digits from its host on (skeleton), each long enough to name a page.
@@ -578,8 +579,20 @@ export function redactHiddenLinks(text: string, hidden: readonly MirrorPage[], p
   const byUrl = urlPages.map(({ key }) => key);
   // A Confluence page by its space and title (`/display/SEC/Payroll+key+rotation`), on any
   // host or none: as written, case aside, `+` or a space between its words.
-  // Read without markup characters, as `pageKey` reads a link's.
-  const words = (s: string) => s.replace(/[*_~`]+/g, "").trim().split(/[+\s]+/).map((w) => w.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")).join("[+\\s]+");
+  // Read without markup characters, as `pageKey` reads a link's, and with its brackets or without:
+  // the view with no marks has none. What stands between two words is one class, which shares no
+  // character with a word: each bracket optional apart backtracked exponentially (Codex). A title
+  // of brackets alone keeps them, or it'd be every page's in its space.
+  const words = (s: string) => {
+    const title = s.replace(/[*_~`]+/g, "").trim();
+    const literal = (w: string) => w.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+    if (!/[^+\s[\]]/.test(title)) return title.split(/[+\s]+/).map(literal).join("[+\\s]+");
+    // (The last ones gone, the title ends there: `[Key]` is no `Keyring`, nor `Key plan`.)
+    const parts = title.split(/([+\s[\]]+)/);
+    const between = (gap: string, i: number) =>
+      !/[[\]]/.test(gap) ? "[+\\s]+" : /[+\s]/.test(gap) ? "[+\\s[\\]]+" : i === parts.length - 2 ? "(?:[[\\]]+|(?![\\p{L}\\p{N}+]))" : "[[\\]]*";
+    return parts.map((part, i) => (i % 2 ? between(part, i) : literal(part))).join("");
+  };
   const displayed = confluencePages.filter((h) => h.space && h.title.trim());
   // (Composed, as each reading is.)
   const display = displayed.length ? new RegExp(`/display/(?:${displayed.map((h) => `${words(h.space.normalize("NFC"))}/${words(h.title.normalize("NFC"))}`).join("|")})`, "giu") : undefined;
@@ -652,7 +665,7 @@ export function redactHiddenLinks(text: string, hidden: readonly MirrorPage[], p
     return n;
   };
   const idLength = longest(numericIds);
-  const tinyLength = longest(tiny);
+  const tinyLength = longest(tinyWritten);
   const holdsAny = (s: string, chars: RegExp, set: ReadonlySet<string>, length: number, exactly = false): boolean => {
     if (!set.size) return false;
     for (const m of s.matchAll(chars)) {
@@ -666,7 +679,8 @@ export function redactHiddenLinks(text: string, hidden: readonly MirrorPage[], p
   const could = (run: string, runCased: string, runStops: string): boolean => {
     const bare = run.replace(/[*_~`]+/g, "");
     if (holdsAny(bare, /\d+/g, numericIds, idLength)) return true;
-    if (holdsAny(runCased, /[A-Za-z0-9_-]+/g, tiny, tinyLength)) return true;
+    // As written too: an id may be all `_`s (page 248's), and leave no key.
+    if (holdsAny(runCased, /[A-Za-z0-9_-]+/g, tinyWritten, tinyLength) || holdsAny(runCased.replace(/_/g, ""), /[A-Za-z0-9-]+/g, tiny, tinyLength)) return true;
     if (holdsAny(bare.replace(/-/g, ""), /[0-9a-f]+/g, notion, 32, true)) return true;
     if (display && bare.includes("display")) return true;
     if (!byUrl.length) return false;
@@ -749,6 +763,16 @@ export function tinyId(pageId: string): string {
   for (; n > 0n; n >>= 8n) bytes.push(Number(n & 0xffn));
   while (bytes.length < 4) bytes.push(0);
   return Buffer.from(bytes).toString("base64").replace(/\//g, "-").replace(/\+/g, "_").replace(/=+$/, "").replace(/A+$/, "");
+}
+
+/**
+ * A tiny link's id as the sweep compares it: its padding `A`s gone, and each `_`, one of its letters
+ * and a mark as well (`/x/__aQ` may show `/x/aQ`). A visible page's id that differs from a hidden
+ * one's only there is taken for it: of ids this long, about one in a billion.
+ */
+function tinyKey(id: string): string {
+  const letters = id.replace(/_/g, "");
+  return letters.slice(0, letters.length - tailOf(letters, "A").length);
 }
 
 /** The page id a tiny link's id stands for (`tinyId` read back), padded with `A`s or not; undefined if none. */
@@ -1328,8 +1352,8 @@ function masked(view: string, opaque: readonly number[]): string {
 function* idSpans(view: string, cased: string, confluence: Set<string>, tiny: Set<string>, notion: Set<string>): Iterable<[number, number]> {
   // The editor's link too, and an id with leading zeros.
   if (confluence.size) for (const m of view.matchAll(/(?:\/pages\/(?:edit(?:-v\d+)?\/)?|pageid=)0*(\d+)(?!\d)/g)) if (confluence.has(m[1]!)) yield [m.index, m.index + m[0].length];
-  // Padded with `A`s, a tiny id is the same: they're zero bytes past the id's.
-  if (tiny.size) for (const m of cased.matchAll(/\/[xX]\/([A-Za-z0-9_-]+)/g)) if (tiny.has(m[1]!.slice(0, m[1]!.length - tailOf(m[1]!, "A").length))) yield [m.index, m.index + m[0].length];
+  // Padded with `A`s, a tiny id is the same: they're zero bytes past the id's (`tinyKey`).
+  if (tiny.size) for (const m of cased.matchAll(/\/[xX]\/([A-Za-z0-9_-]+)/g)) if (tiny.has(tinyKey(m[1]!))) yield [m.index, m.index + m[0].length];
   if (notion.size)
     for (const m of view.matchAll(/(?<![0-9a-f])[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}(?![0-9a-f])/g))
       if (notion.has(m[0].replace(/-/g, ""))) yield [m.index, m.index + m[0].length];

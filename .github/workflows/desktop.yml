@@ -1,0 +1,57 @@
+# The Mac app (packages/desktop), on a Mac: its Swift rules, then its windows end to end in the
+# built bundle, against a real login service and a team server. ci.yml covers everything else.
+name: desktop
+
+on:
+  # Only for a change that can reach the app: a Mac's minutes cost many times Linux's.
+  pull_request:
+    paths:
+      - ".github/workflows/desktop.yml"
+      - "packages/desktop/**"
+      - "examples/acme/**"
+      - "packages/ui/**"
+      - "packages/web/**"
+      - "src/core/serve/**"
+      - "src/core/service.ts"
+      - "src/core/service/**"
+      - "src/core/team/**"
+      - "src/cli.ts"
+      # What its tests run on: the scripts, and the team server they start.
+      - "test/helpers.ts"
+      - "test/team-fixture.ts"
+      - "test/tls-front.ts"
+      - "package.json"
+      - "package-lock.json"
+      - "tsconfig.json"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest macOS the app runs on, and the newest GitHub has. A private repository pays for
+        # each, so there only the oldest: the newest is the one it's developed on.
+        os: ${{ fromJSON((github.event.repository.private && github.event_name == 'pull_request') && '["macos-15"]' || '["macos-15", "macos-26"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      # Named, since each image's default differs, and macOS 15's is Xcode 16.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.12"
+          cache: npm
+      - run: npm ci
+      - run: npm run test:desktop
+        env:
+          DOCSWORTH_NO_GH_CLI: "1"

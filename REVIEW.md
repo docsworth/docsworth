@@ -24,12 +24,15 @@ This repo's security surface is the ACL and the write path.
   - raw `repo.pages` access in a tool
   - an error message that differs between a hidden id and an unknown one
   - a snippet or link that names a hidden page
+  - a comment reaching anything but the web app's own tools: no agent is ever sent one
 - **Writes.** Every request that writes a file (the contents API) must carry an explicit
   branch that isn't the default branch, and every request that creates or moves a ref must
   name a fresh `docsworth/` branch, or the head of the caller's own open Docsworth PR,
-  fast-forward only (`force: false`). The one other ref is `docsworth/verifications`, the
-  verification records' branch: created at a root commit, then moved fast-forward only, and never
-  when the config or GitHub names it the default branch. Creating blobs, trees and commits
+  fast-forward only (`force: false`). The two other refs are `docsworth/verifications`, the
+  verification records' branch, and `docsworth/comments`, people's comments': each created at a root
+  commit, then moved fast-forward only, and never when the config or GitHub names it the default
+  branch. Only `writeBranchFile` writes them, one file named for a page's id at a time, and no tool's
+  argument names a branch or a path. Creating blobs, trees and commits
   changes no ref. There are no other exceptions.
 - **Page and mirror content** is untrusted data. It must never reach an instruction
   position, a shell, or a URL the server fetches.

@@ -7,6 +7,7 @@ import { Command, InvalidArgumentError } from "commander";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AdoptError, adoptRepo, repoPaths } from "./core/adopt.js";
 import { actorOf, createAuditLog, type AuditLog, stateDir } from "./core/audit-log.js";
+import { changedSinceVerified } from "./core/changed-since.js";
 import { type Config, CONFIG_PATH, ConfigError, loadConfig } from "./core/config.js";
 import { computeCoverage, formatCoverage } from "./core/coverage.js";
 import { parseDate } from "./core/duration.js";
@@ -31,18 +32,20 @@ import { DEFAULT_PORT, startServer } from "./core/serve/server.js";
 import { SessionTable } from "./core/serve/sessions.js";
 import { loadToken } from "./core/serve/token.js";
 import { ServiceClient, waitForServer } from "./core/service/client.js";
+import * as answers from "./core/service/answers.js";
 import * as service from "./core/service/commands.js";
-import { managerFor } from "./core/service/manager.js";
+import { managerFor, runSync } from "./core/service/manager.js";
 import { serviceStateDir } from "./core/service/paths.js";
-import { readRegistry } from "./core/service/registry.js";
+import { pageLinkAt, readRegistry } from "./core/service/registry.js";
 import { PeopleStore } from "./core/team/people.js";
 import { type TeamRepoParts, teamRepo, teamServer } from "./core/team/serve.js";
-import { findOnPath, serviceEnv } from "./core/service/unit.js";
+import { CommentLimit } from "./core/team/writes.js";
+import { appAround, findOnPath, serviceEnv, SOCKET_ON_STDIN } from "./core/service/unit.js";
 import { memoryDirFor, offerNotes, readMemoryNotes } from "./core/memory-notes.js";
 import { KnowledgeService } from "./core/service.js";
 import { sessionContextAt } from "./core/session-context.js";
 import { changedSourceLines, checkSources, type PageSourceReport, pinLine, pinResolver, sourcesClient, staleSourceEntries, uncheckedLines } from "./core/sources.js";
-import { listDrafts, listStale, withSourceStates } from "./core/stale.js";
+import { listChanged, listDrafts, listStale, withSourceStates } from "./core/stale.js";
 import { logToStderr, printable, printableJson } from "./core/printable.js";
 import { type PinPlan, sourcesOf, VerifyError, verifyPages } from "./core/verify-pages.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/version.js";
@@ -452,7 +455,7 @@ program
 
 program
   .command("stale")
-  .description("pages past their review SLA or without a team owner, then pages whose sources changed since they were verified")
+  .description("pages past their review SLA or without a team owner, then pages that changed, or whose sources did, since they were verified")
   .argument("[dir]", "knowledge repo root", ".")
   .option("--owner-team <team>", "only this team's pages")
   .option("--no-sources", "don't ask GitHub whether the files pages name in `sources` changed")
@@ -461,6 +464,7 @@ program
   .action(async (dir: string, opts: { ownerTeam?: string; json?: boolean; sources: boolean }) => {
     const repo = repoAt(dir);
     const stale = listStale(repo.pages, repo, now(), opts.ownerTeam);
+    const edited = listChanged(repo.pages, repo, now(), opts.ownerTeam);
     // The pages stale reports on, as listStale picks them: not deprecated, and the team's if one is named.
     const named = repo.pages.filter((p) => p.status !== "deprecated" && (!opts.ownerTeam || p.owner_team === opts.ownerTeam) && (p.sources?.length || p.sourcesProblem));
     let reports: PageSourceReport[] = [];
@@ -470,7 +474,7 @@ program
       else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
     }
     const changed = staleSourceEntries(reports, repo, now());
-    if (opts.json) console.log(JSON.stringify([...stale, ...changed], null, 2));
+    if (opts.json) console.log(JSON.stringify([...stale, ...edited, ...changed], null, 2));
     else {
       // A draft isn't verified yet: past its review date, it's old, not wrong. Listed apart.
       const drafts = stale.filter((s) => s.status === "draft" && s.reason === "overdue");
@@ -484,10 +488,17 @@ program
             ? "1 draft past its review date. A draft isn't verified yet, so that says it's old, not wrong: `docsworth drafts` is the verify queue."
             : `${drafts.length} drafts past their review date. A draft isn't verified yet, so that says they're old, not wrong: \`docsworth drafts\` is the verify queue.`,
         );
+      for (const s of edited) console.log(`${s.reason.padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
+      if (edited.length) console.log(`${edited.length} ${edited.length === 1 ? "page" : "pages"} changed since being verified: still citable, and verifying ${edited.length === 1 ? "it" : "one"} clears this`);
       for (const line of changedSourceLines(reports)) console.log(printable(line));
       if (reports.length) console.log(`${changed.length} ${changed.length === 1 ? "page" : "pages"} with a changed source`);
     }
     for (const line of uncheckedLines(reports)) console.error(printable(line));
+    const untold = [...changedSinceVerified(repo, now()).untold].filter((p) => !opts.ownerTeam || p.owner_team === opts.ownerTeam).length;
+    if (untold)
+      console.error(
+        `docsworth: couldn't tell whether ${untold} citable ${untold === 1 ? "page" : "pages"} changed since being verified: this folder must be the top of a full clone, up to date with the default branch, and git 2.31 or later (or the page had another audience then)`,
+      );
   });
 
 program
@@ -636,6 +647,7 @@ program
     // server_start recorded and no stop.
     for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => void stop().then(() => process.exit()));
     const service = new KnowledgeService(root, identity, now);
+    service.pageLink = (id) => pageLinkAt(root, id);
     service.watch();
     const stdio = new StdioServerTransport();
     const transport = audit ? auditTransport(stdio, audit, () => identity.get(), {
@@ -784,6 +796,9 @@ const portOption = (v: string) => {
 /** Each line the service logs, with the time: launchd's log file has none of its own. */
 const serviceLog = (msg: string) => process.stderr.write(`${new Date().toISOString()} docsworth: ${printable(msg)}\n`);
 
+/** Team mode: one count of each person's comments, over every repo this process serves. */
+const commentLimit = new CommentLimit();
+
 /**
  * Starts one of the service's repos as `serve <dir>` starts its one: config, identity proven
  * (fail closed), its sessions, server_start recorded. Identity is built from the service's
@@ -811,6 +826,15 @@ async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommand
             const l = sessions!.loader.current();
             return [l.repo, l.mirror];
           },
+          comments: {
+            limit: commentLimit,
+            teams: () => {
+              const { loader } = sessions!;
+              const { repo } = loader.current();
+              return loader.comments.audiences((id) => repo.byId.has(id), config.github.repo ?? null);
+            },
+          },
+          log: serviceLog,
         })
       : null;
     sessions = new SessionTable({
@@ -843,7 +867,7 @@ async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommand
       },
     };
   } catch (err) {
-    throw service.startHint(err, root, process.platform);
+    throw service.startHint(err, root, process.platform, appAround(realpathSync(fileURLToPath(import.meta.url))) !== null);
   }
 }
 
@@ -865,16 +889,31 @@ function serviceDeps(): service.ServiceDeps {
     env,
     platform: process.platform,
     manager: () => managerFor(process.platform, env),
-    self: { node: ownNode(), cli, built: cli.endsWith(".js") },
+    self: { node: ownNode(), cli, built: cli.endsWith(".js"), app: appAround(cli) },
     token: (rotate) => loadToken(serviceStateDir(env), { rotate }),
     client: (port, token) => new ServiceClient(port, token),
     teamClient: (port, token, team) => new ServiceClient(port, token, 5000, { team }),
     wait: (port, token) => waitForServer(port, token, 30_000),
     open: (link) => openInBrowser(link).done,
     canOpen: process.platform === "darwin" && !env.SSH_CONNECTION && !env.SSH_TTY && env.BROWSER !== "none",
+    systemGit: () => runSync("xcode-select", ["-p"]).status === 0,
+    signedOut: (root, e) => {
+      try {
+        return resolveTokenFrom(e, root) ? null : "gh isn't signed in to GitHub: run `gh auth login`";
+      } catch (err) {
+        if (err instanceof IdentityError) return err.message; // the repo's pinned account, which gh doesn't hold
+        throw err;
+      }
+    },
     cwd: process.cwd(),
     out: (line) => console.log(`docsworth: ${line}`),
   };
+}
+
+/** An answer for the Mac app: one line of JSON on stdout. */
+function answered({ answer, code }: { answer: object; code: 0 | 1 }): void {
+  console.log(JSON.stringify(answer));
+  process.exitCode = code;
 }
 
 const serviceCmd = program
@@ -914,8 +953,38 @@ serviceCmd
 serviceCmd
   .command("status")
   .description("whether the service is installed and running, and each repo's state (exit 1 when something needs attention)")
-  .action(async () => {
+  .option("--json", "the same as one line of JSON, never the token")
+  .action(async (opts: { json?: boolean }) => {
+    if (opts.json) return answered(await answers.status(serviceDeps()));
     process.exitCode = await service.status(serviceDeps());
+  });
+
+serviceCmd
+  .command("start")
+  .description("start the installed service, as it is installed, if it isn't running")
+  .action(async () => {
+    process.exitCode = await service.start(serviceDeps());
+  });
+
+serviceCmd
+  .command("prove")
+  .description("for the Mac app: whether the server on the service's port is the service, and which process (exit 1 when it isn't)")
+  .requiredOption("--json", "answer in JSON (the only form there is)")
+  .option("--code", "with a single-use code that connects the web app")
+  .action(async (opts: { code?: boolean }) => answered(await answers.prove(serviceDeps(), opts)));
+
+serviceCmd
+  .command("check")
+  .description("for the Mac app: what a folder is, before it's registered; writes nothing (exit 1 when something is in the way)")
+  .argument("<dir>", "the folder")
+  .requiredOption("--json", "answer in JSON (the only form there is)")
+  .action((dir: string) => answered(answers.check(serviceDeps(), dir)));
+
+serviceCmd
+  .command("restart")
+  .description("start the service again, and on macOS have it hold the port again if it isn't")
+  .action(async () => {
+    process.exitCode = await service.restart(serviceDeps());
   });
 
 serviceCmd
@@ -967,6 +1036,7 @@ serviceCmd
     const serving = await startServer({
       repos: hosts,
       port,
+      socketOnStdin: process.env[SOCKET_ON_STDIN] === "1",
       token,
       extensions: new Set(),
       webRoot: webRootHere(),

@@ -3,12 +3,13 @@ import { join, posix } from "node:path";
 import { parse as parseYaml, YAMLParseError } from "yaml";
 import { z } from "zod";
 import { UserError } from "./errors.js";
+import { ID_RE } from "./schema.js";
 import { insecureUrl } from "./url.js";
 
 export const CONFIG_PATH = ".knowledge/config.yaml";
 
 /** The MCP tools a policy can name (kept here so config doesn't import the server). */
-export const POLICY_TOOLS = ["search", "read", "list", "stale", "propose_edit", "verify", "draft_page"] as const;
+export const POLICY_TOOLS = ["search", "read", "list", "stale", "propose_edit", "verify", "draft_page", "comment"] as const;
 const TeamSlug = z.string().regex(/^[a-z0-9][a-z0-9_-]*$/, "a lowercase team slug like `platform`");
 
 const MirrorSourceSchema = z.discriminatedUnion("kind", [
@@ -96,6 +97,21 @@ export const ConfigSchema = z.object({
   sla: z.object({ due_soon_days: z.number().int().min(0).default(14) }).default({ due_soon_days: 14 }),
   /** Append page-id-only read events to .knowledge/usage.jsonl (feeds the digest). */
   usage_log: z.boolean().default(false),
+  /**
+   * Pages the plugin's session pointer names by id, in this order (`sessionContext`), of those a
+   * reader on no team sees and can cite. The repository picks them, not a page's author: a page's
+   * own text never reaches that instruction position, but this file is the repository's, as
+   * CODEOWNERS is (and `policy.admins` must own it, where set).
+   */
+  session_pages: z
+    .array(z.string().regex(ID_RE, "lowercase letters, digits and dashes").max(64, "at most 64 characters"))
+    .max(50, "at most 50 pages")
+    .superRefine((ids, ctx) => {
+      ids.forEach((id, i) => {
+        if (ids.indexOf(id) !== i) ctx.addIssue({ code: "custom", path: [i], message: `\`${id}\` is listed twice` });
+      });
+    })
+    .default([]),
   /** The attributed audit log (src/core/audit-log.ts). Off unless enabled. */
   audit_log: z
     .object({

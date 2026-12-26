@@ -39,7 +39,10 @@ export interface ServiceManager {
   render(spec: Omit<UnitSpec, "name" | "log">): string;
   /** Writes the unit and starts it, or starts it again if it runs. */
   install(text: string): void;
+  /** Another process for a service that's loaded: launchd keeps the port meanwhile, if it holds it. */
   restart(): void;
+  /** Unloads the unit and loads it again, as it is, which is when launchd opens the port. */
+  reload(): void;
   /** Stops and removes the unit; false when there was nothing to remove. */
   uninstall(): boolean;
   state(): ManagerState;
@@ -75,14 +78,21 @@ export class Launchd implements ServiceManager {
   install(text: string): void {
     mkdirSync(dirname(this.logs), { recursive: true, mode: 0o700 });
     writeAtomic(this.unitPath, text, 0o644);
+    this.reload();
+  }
+
+  reload(): void {
     this.run("launchctl", ["bootout", this.target]); // not loaded is fine
-    // Right after a bootout, launchd can still be tearing the old one down: bootstrap then
-    // fails with an I/O error, and succeeds a moment later.
-    let r = this.run("launchctl", ["bootstrap", `gui/${this.uid}`, this.unitPath]);
-    for (let i = 1; r.status !== 0 && i < 5; i++) {
+    const load = () => this.run("launchctl", ["bootstrap", `gui/${this.uid}`, this.unitPath]);
+    // launchd still has the old one until its process has ended, seconds on a busy Mac, and `print`
+    // says so. Until then bootstrap fails with an I/O error, and giving up would leave no service.
+    const ending = () => this.run("launchctl", ["print", this.target]).status === 0;
+    let r = load();
+    for (let i = 1; r.status !== 0 && (i < 5 || (i < 150 && ending())); i++) {
       this.sleep(200);
-      r = this.run("launchctl", ["bootstrap", `gui/${this.uid}`, this.unitPath]);
+      r = load();
     }
+    if (r.status !== 0) r = load(); // it may have ended since the last try
     if (r.status !== 0) throw new ServiceError(`launchctl couldn't start the service: ${said(r)}`);
   }
 
@@ -96,13 +106,16 @@ export class Launchd implements ServiceManager {
     const out = this.run("launchctl", ["bootout", this.target]);
     // A bootout that failed while launchd still has it: the service may still run, so the
     // agent stays, and the person hears why.
-    if (out.status !== 0 && this.run("launchctl", ["print", this.target]).status === 0) throw new ServiceError(`launchctl couldn't stop the service: ${said(out)}`);
+    // Nor does no answer at all say that it's gone.
+    if (out.status !== 0 && !this.run("launchctl", ["print", this.target]).status) throw new ServiceError(`launchctl couldn't stop the service: ${said(out)}`);
     rmSync(this.unitPath, { force: true });
     return had || out.status === 0;
   }
 
   state(): ManagerState {
     const r = this.run("launchctl", ["print", this.target]);
+    // No answer isn't "not loaded": loading it again on that would let go of a port macOS holds.
+    if (r.status === null) throw new ServiceError(`launchctl didn't answer: ${said(r)}`);
     const loaded = r.status === 0;
     const pid = loaded ? /^\s*pid = (\d+)$/m.exec(r.stdout)?.[1] : undefined;
     return { installed: existsSync(this.unitPath), loaded, running: loaded && /^\s*state = running$/m.test(r.stdout), pid: pid ? Number(pid) : null };
@@ -147,6 +160,10 @@ export class Systemd implements ServiceManager {
 
   restart(): void {
     this.systemctl("restart", this.unit);
+  }
+
+  reload(): void {
+    this.restart(); // nothing holds the port here, so there's nothing to give back
   }
 
   uninstall(): boolean {

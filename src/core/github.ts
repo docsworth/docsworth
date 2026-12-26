@@ -42,6 +42,9 @@ const BACKOFF_MS = [500, 1500];
 const MAX_WAIT_S = 10;
 const TIMEOUT_MS = 30_000;
 
+/** An entry of a tree to make: a path set to a blob, or to text sent with it, or removed (`sha: null`). */
+export type TreeEntry = { path: string; mode?: "100644" | "100755" } & ({ sha: string | null } | { content: string });
+
 export interface RepoInfo {
   /** Stays the same through a rename, which the slug doesn't. */
   id: number;
@@ -261,7 +264,7 @@ export class GitHubClient {
     return out;
   }
 
-  getUser(): Promise<{ login: string }> {
+  getUser(): Promise<{ login: string; id: number }> {
     return this.get("/user");
   }
   /** Any account by its login, with its numeric id; `type` is User or Organization. */
@@ -321,14 +324,18 @@ export class GitHubClient {
       throw err;
     }
   }
-  /** A user's permission on a repo: admin, maintain, write, triage, read or none. */
+  /** A user's permission on a repo: admin, write, read or none. A maintainer's is write, triage's read. */
   async getUserPermission(repo: string, login: string): Promise<string> {
     return (await this.get<{ permission: string }>(`/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`)).permission;
   }
-  /** A user's permission on a repo, with the id of the user GitHub answered for (null where it names none). */
-  async getUserPermissionFor(repo: string, login: string): Promise<{ permission: string; userId: number | null }> {
-    const r = await this.get<{ permission: string; user?: { id?: number } | null }>(`/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
-    return { permission: r.permission, userId: typeof r.user?.id === "number" ? r.user.id : null };
+  /**
+   * A user's permission on a repo, with the id of the user GitHub answered for and the role
+   * they hold: maintain, triage or a custom role's name, which `permission` doesn't tell
+   * (each null where GitHub names none).
+   */
+  async getUserPermissionFor(repo: string, login: string): Promise<{ permission: string; role: string | null; userId: number | null }> {
+    const r = await this.get<{ permission: string; role_name?: string | null; user?: { id?: number } | null }>(`/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`);
+    return { permission: r.permission, role: r.role_name || null, userId: typeof r.user?.id === "number" ? r.user.id : null };
   }
   /** Ruleset rules that apply to a branch (readable with read access). */
   getBranchRules(repo: string, branch: string): Promise<{ type: string; parameters?: Record<string, unknown>; ruleset_id?: number }[]> {
@@ -370,10 +377,11 @@ export class GitHubClient {
   }
   /**
    * A tree on `baseTree`: each entry sets a path to a blob (a plain file unless `mode` says
-   * executable), or removes it (`sha: null`). With no base, a tree of the entries alone.
+   * executable), or removes it (`sha: null`); `content` instead sends the file's text with the tree,
+   * and GitHub makes its blob. With no base, a tree of the entries alone.
    */
-  async createTree(repo: string, baseTree: string | null, entries: readonly { path: string; sha: string | null; mode?: "100644" | "100755" }[]): Promise<string> {
-    const tree = entries.map((e) => ({ path: e.path, mode: e.mode ?? "100644", type: "blob", sha: e.sha }));
+  async createTree(repo: string, baseTree: string | null, entries: readonly TreeEntry[]): Promise<string> {
+    const tree = entries.map((e) => ({ path: e.path, mode: e.mode ?? "100644", type: "blob", ...("content" in e ? { content: e.content } : { sha: e.sha }) }));
     return (await this.request<{ sha: string }>("POST", `/repos/${repo}/git/trees`, { ...(baseTree === null ? {} : { base_tree: baseTree }), tree })).data.sha;
   }
   /** A commit of `tree` with one parent, or none (a root commit, which shares no history with any branch). */

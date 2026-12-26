@@ -25,8 +25,8 @@ export interface Formatted {
 }
 
 // At 0 there's nothing before: lastIndexOf with a negative start still looks at index 0.
-const lineStart = (doc: string, pos: number) => (pos <= 0 ? 0 : doc.lastIndexOf("\n", pos - 1) + 1);
-const lineEnd = (doc: string, pos: number) => {
+export const lineStart = (doc: string, pos: number) => (pos <= 0 ? 0 : doc.lastIndexOf("\n", pos - 1) + 1);
+export const lineEnd = (doc: string, pos: number) => {
   const nl = doc.indexOf("\n", pos);
   return nl < 0 ? doc.length : nl;
 };
@@ -227,7 +227,7 @@ function block(doc: string, sel: Range, text: string, select: Range): Formatted 
   return result(doc, { from: le, to: le, insert: `\n\n${text}${after}` }, { from: at + select.from, to: at + select.to });
 }
 
-const TABLE = "| Column | Column |\n| --- | --- |\n|  |  |";
+export const TABLE = "| Column | Column |\n| --- | --- |\n|  |  |";
 
 /** Docusaurus's `:::note` box around the selected lines, or an empty one to fill in. */
 function admonition(doc: string, sel: Range): Formatted {

@@ -13,11 +13,11 @@ import { parseSources, type Source } from "../src/core/schema.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { checkSources, codeSpan, HEAD_TTL_MS, type Pin, pinLine, pinResolver, resolvePins, SourceCache } from "../src/core/sources.js";
 import { parseRecord, RECORDS_BRANCH, recordPath, serializeRecord } from "../src/core/verifications.js";
-import { recordVerification } from "../src/core/writes.js";
+import { gitBlobSha, recordVerification } from "../src/core/writes.js";
 import { rewriteFrontmatter, sourcesOf, verifyPages } from "../src/core/verify-pages.js";
 import { FAKE_REPO_ID, FakeGitHub } from "./fake-github.js";
 import { blobSha, FakeSourceRepos } from "./fake-source-repos.js";
-import { acmeOnGitHub, makeRepo, NOW, page } from "./helpers.js";
+import { acmeOnGitHub, makeRepo, NOW, page, overHttp, readAndVerify } from "./helpers.js";
 
 // Page sources (docs/format-spec.md, "Sources"): the files a page describes, each pinned to the
 // commit it was verified against. `stale` reports a source that changed since; verify re-pins.
@@ -481,7 +481,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
   const service = () => new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} })), () => NOW);
 
   it("moves the pin it can confirm, and names no repo or path it couldn't confirm as another repository", async () => {
-    const r = await service().verify({ id: "rb-scale-cluster" });
+    const r = await readAndVerify(service(), "rb-scale-cluster");
     expect(r.sources).toEqual({
       repinned: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head, change: { state: "changed", compare_url: `https://github.com/acme/infra/compare/${old}..${head}` } }],
       left: [
@@ -501,12 +501,12 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
 
   it("says a file is unchanged, and when whether it changed couldn't be read", async () => {
     const same = fake.commit("acme/infra", { "docs/scale.md": "v1" });
-    const r = await service().verify({ id: "rb-scale-cluster" });
+    const r = await readAndVerify(service(), "rb-scale-cluster");
     expect(r.sources?.repinned).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: same, change: { state: "unchanged" } }]);
 
     // The pinned side unreadable: the pin still moves, and the answer says why the change is unknown.
     fake.fail = (_m, path) => (path === `/repos/acme/infra/git/commits/${old}` ? { status: 500, json: {} } : null);
-    const unread = await service().verify({ id: "rb-scale-cluster" });
+    const unread = await readAndVerify(service(), "rb-scale-cluster");
     expect(unread.sources?.repinned).toEqual([
       { repo: "acme/infra", path: "docs/scale.md", from: old, to: same, change: { state: "unchecked", reason: "GitHub didn't answer (a rate limit, a server error or the network)" } },
     ]);
@@ -515,11 +515,11 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
 
   it("a second verify moves the pin on from where the first left it, and keeps it where it can't (Codex finding 1)", async () => {
     const s = service();
-    await s.verify({ id: "rb-scale-cluster" });
+    await readAndVerify(s, "rb-scale-cluster");
     // The default branch's file still names `old`: only the record moved the pin.
     expect(gh.file(PAGE)).toContain(`commit: ${old}`);
     const next = fake.commit("acme/infra", { "docs/scale.md": "v3" });
-    const second = await s.verify({ id: "rb-scale-cluster" });
+    const second = await readAndVerify(s, "rb-scale-cluster");
     // Its answer says what it moved: from the pin in effect, the first record's.
     expect(second.sources?.repinned).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: head, to: next, change: { state: "changed", compare_url: `https://github.com/acme/infra/compare/${head}..${next}` } }]);
     // Its record says it from the commit the file names, which a reader can match.
@@ -527,7 +527,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
 
     // A third that can't read the source's repository moves nothing, and keeps the second's pin.
     fake.fail = (_m, path) => (path.startsWith("/repos/acme/infra") ? { status: 500, json: {} } : null);
-    const third = await s.verify({ id: "rb-scale-cluster" });
+    const third = await readAndVerify(s, "rb-scale-cluster");
     expect(third.sources?.repinned).toEqual([]);
     // A left source whose repository wasn't confirmed shows no repository or path.
     expect(third.sources?.left).toContainEqual({ reason: "a source whose repository couldn't be confirmed as another repository" });
@@ -543,6 +543,30 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     expect(report!.sources.find((x) => x.path === "docs/scale.md")?.outcome).toEqual({ state: "unchanged" });
   });
 
+  // A record's pins change what the page says of its sources, never the file: the version is the file's.
+  it("verifies again the version the web app shows once a record moved its pins, and refuses it once main's page changed", async () => {
+    const s = overHttp(service());
+    const version = async () => {
+      const page = await s.uiPage({ id: "rb-scale-cluster" });
+      if (!("version" in page) || !page.version) throw new Error("ui_page gives a page's version");
+      return page.version;
+    };
+    const first = await version();
+    await s.verify({ id: "rb-scale-cluster", version: first });
+    expect(record()?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }]);
+    expect(await version()).toBe(first);
+    const next = fake.commit("acme/infra", { "docs/scale.md": "v3" });
+    await s.verify({ id: "rb-scale-cluster", version: first });
+    const kept = record();
+    expect(kept?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: next }]);
+    gh.push("main", PAGE, gh.file(PAGE)!.replace(`commit: ${old}`, `commit: ${next}`));
+    await expect(s.verify({ id: "rb-scale-cluster", version: first })).rejects.toMatchObject({
+      code: "unavailable",
+      message: "`rb-scale-cluster` on main isn't the text you read; update the checkout (a change it has to the page must be merged first), read it again, then verify",
+    });
+    expect(record()).toEqual(kept);
+  });
+
   it("carries a pin the branch's own record moved, though this server hasn't fetched it (Codex, branch review)", async () => {
     // Another server recorded `old → head` for the source; this checkout has no record of it.
     const client = new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} });
@@ -550,7 +574,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     await recordVerification(client, { repo: "acme/knowledge", defaults: ["main"], id: "rb-scale-cluster", content: serializeRecord(theirs("platform")), message: "theirs" });
     // This verify can't read the source's repository, so it moves nothing itself.
     fake.fail = (_m, path) => (path.startsWith("/repos/acme/infra") ? { status: 500, json: {} } : null);
-    const r = await service().verify({ id: "rb-scale-cluster" });
+    const r = await readAndVerify(service(), "rb-scale-cluster");
     expect(r.sources?.repinned).toEqual([]);
     expect(record()).toMatchObject({ by: "alice", sources: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }] });
   });
@@ -560,7 +584,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     const forged = { format: 1 as const, id: "rb-scale-cluster", path: PAGE, verified: "2026-11-01", by: "mallory", team: "security", commit: gh.heads.get("main")!, sources: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head }] };
     await recordVerification(client, { repo: "acme/knowledge", defaults: ["main"], id: "rb-scale-cluster", content: serializeRecord(forged), message: "forged" });
     fake.fail = (_m, path) => (path.startsWith("/repos/acme/infra") ? { status: 500, json: {} } : null);
-    await service().verify({ id: "rb-scale-cluster" });
+    await readAndVerify(service(), "rb-scale-cluster");
     expect(record()).toMatchObject({ by: "alice" });
     expect(record()?.sources).toBeUndefined();
   });
@@ -573,7 +597,8 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
       else gh.push("main", PAGE, text);
     }
     const s = service();
-    await s.verify({ id: "rb-scale-cluster" });
+    // Sent the version, as the web app does, so the session is given no text of the page: a read would taint it by itself.
+    await overHttp(s).verify({ id: "rb-scale-cluster", version: gitBlobSha(Buffer.from(gh.file(PAGE)!, "utf8")) });
     const err = await s.proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "30 minutes", new: "45 minutes" }], reason: "r" }).catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "forbidden", message: expect.stringContaining("this session read pages restricted to @acme/platform") });
   });
@@ -586,7 +611,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     const s = service();
     await s.read({ id: "rb-scale-cluster", include_stale: true }); // loaded
     gh.push("main", PAGE, change(gh.file(PAGE)!));
-    const err = await s.verify({ id: "rb-scale-cluster" }).catch((e: unknown) => e);
+    const err = await readAndVerify(s, "rb-scale-cluster").catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "unavailable", message: "`rb-scale-cluster` on main no longer matches the server's checkout; update the checkout, then try again" });
     expect(gh.createdBranches.size).toBe(0);
   });
@@ -595,7 +620,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     const draft = (t: string) => t.replace("status: canonical", "status: draft");
     writeFileSync(join(acme.root, PAGE), draft(readFileSync(join(acme.root, PAGE), "utf8")));
     gh.push("main", PAGE, draft(gh.file(PAGE)!));
-    const r = await service().verify({ id: "rb-scale-cluster" });
+    const r = await readAndVerify(service(), "rb-scale-cluster");
     if (!("pr_number" in r)) throw new Error("a draft's verify opens a PR");
     const body = gh.pulls[0]!.body;
     expect(body).toContain(
@@ -612,7 +637,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     writeFileSync(join(acme.root, PAGE), aliased(readFileSync(join(acme.root, PAGE), "utf8")));
     gh.push("main", PAGE, aliased(gh.file(PAGE)!));
     expect(gh.file(PAGE)).toBe(readFileSync(join(acme.root, PAGE), "utf8"));
-    const err = await service().verify({ id: "rb-scale-cluster" }).catch((e: unknown) => e);
+    const err = await readAndVerify(service(), "rb-scale-cluster").catch((e: unknown) => e);
     expect(err).toMatchObject({ code: "invalid", message: "can't verify `rb-scale-cluster`: its `last_verified` isn't a plain value verify can write over: set it by hand" });
     expect(gh.createdBranches.size).toBe(0);
   });
@@ -726,7 +751,9 @@ describe("docsworth stale and verify, through the real CLI", () => {
     try {
       const r = await run([repo.root], { GITHUB_TOKEN: "tok" });
       expect(r.stderr).toBe(
-        "docsworth: 1 page names sources; not checked: the config's github.api_url, https://ghe.example.com, isn't github.com's API, and a token goes only there or to DOCSWORTH_GITHUB_API_URL: set DOCSWORTH_GITHUB_API_URL to the config's github.api_url\n",
+        "docsworth: 1 page names sources; not checked: the config's github.api_url, https://ghe.example.com, isn't github.com's API, and a token goes only there or to DOCSWORTH_GITHUB_API_URL: set DOCSWORTH_GITHUB_API_URL to the config's github.api_url\n" +
+          // The folder isn't in git, so what the page said when it was verified isn't there to compare.
+          "docsworth: couldn't tell whether 1 citable page changed since being verified: this folder must be the top of a full clone, up to date with the default branch, and git 2.31 or later (or the page had another audience then)\n",
       );
       // Named by the environment, that API is read.
       await run([repo.root], { GITHUB_TOKEN: "tok", DOCSWORTH_GITHUB_API_URL: api });
