@@ -148,8 +148,8 @@ describe("linkingPages: only pages the caller can see (R3)", () => {
     cleanups.push(repo.cleanup);
     const moved = repo.byId.get("rb-deploy")!;
     const moves = planMoves(moved.path, TO, ["knowledge/runbooks/deploy.assets/a.png"]);
-    expect(linkingPages(repo, platform, moves, moved).map((p) => p.id).sort()).toEqual(["g-a", "g-b", "g-c"]);
-    expect(linkingPages(repo, { ...platform, teams: new Set(["platform", "security"]) }, moves, moved).map((p) => p.id).sort()).toEqual(["g-a", "g-b", "g-c", "g-hidden"]);
+    expect(linkingPages(repo, platform, moves).map((p) => p.id).sort()).toEqual(["g-a", "g-b", "g-c"]);
+    expect(linkingPages(repo, { ...platform, teams: new Set(["platform", "security"]) }, moves).map((p) => p.id).sort()).toEqual(["g-a", "g-b", "g-c", "g-hidden"]);
   });
 
   it("finds a page whose link a browser reads as the moved file where Docsworth reads another, so its rewrite is refused (Codex's branch review)", () => {
@@ -162,7 +162,7 @@ describe("linkingPages: only pages the caller can see (R3)", () => {
     cleanups.push(repo.cleanup);
     const moved = repo.byId.get("rb-odd")!;
     const moves = planMoves(moved.path, "knowledge/runbooks/odd.md", []);
-    const found = linkingPages(repo, platform, moves, moved);
+    const found = linkingPages(repo, platform, moves);
     expect(found.map((p) => p.id)).toEqual(["g-a"]);
     expect(rewriteLinks(found[0]!.body, found[0]!.path, found[0]!.path, moves)).toEqual({ refused: { dest: "../runbooks/odd%23name.md", target: "knowledge/runbooks/odd%23name.md" } });
   });
@@ -182,7 +182,7 @@ describe("Codex's final branch review", () => {
     cleanups.push(repo.cleanup);
     const moved = repo.byId.get("rb-odd")!;
     const moves = planMoves(moved.path, "knowledge/runbooks/odd.md", []);
-    const found = linkingPages(repo, platform, moves, moved);
+    const found = linkingPages(repo, platform, moves);
     expect(found.map((p) => p.id)).toEqual(["g-a"]);
     expect(rewriteLinks(found[0]!.body, found[0]!.path, found[0]!.path, moves)).toEqual({ refused: { dest: "../runbooks/a%2Fb/../odd%23name.md", target: "knowledge/runbooks/odd%23name.md" } });
   });
@@ -203,5 +203,92 @@ describe("rewriteLinks against an oracle written apart from it", () => {
     expect(t.rewritten).toBeGreaterThan(1500);
     // Refusals are allowed, but they stay rare: here they're the generator's `#` and `?` names.
     expect(t.refused).toBeLessThan(t.cases * 2 * 0.15); // two texts a case
+  });
+
+  it("300 random folders moved: the same, and no text refused but for a name no link can write", { timeout: 60_000 }, () => {
+    const t = run(300, 1, true);
+    expect(t.misses.slice(0, 1)).toEqual([]);
+    expect(t.rewritten).toBeGreaterThan(1000);
+  });
+});
+
+describe("many moves at once: a folder's (package K)", () => {
+  const cleanups: (() => void)[] = [];
+  afterEach(() => cleanups.splice(0).forEach((c) => c()));
+  const EVERYONE: Identity = { mode: "github", login: "alice", teams: new Set(), repoAccess: true, canWrite: true };
+  // runbooks/ goes to ops/runbooks/, with db/ in it; old/gone.md stays where it was.
+  const R = "knowledge/runbooks";
+  const N = "knowledge/ops/runbooks";
+  const FOLDER = new Map([R, `${R}/db`, `${R}/a.md`, `${R}/b.md`, `${R}/a.assets`, `${R}/a.assets/x.png`, `${R}/db/c.md`].map((p) => [p, N + p.slice(R.length)]));
+  const own = (text: string, at = "a.md") => body(rewriteLinks(text, `${R}/${at}`, `${N}/${at}`, FOLDER));
+  const from = (text: string, at = "knowledge/index.md") => body(rewriteLinks(text, at, at, FOLDER));
+
+  it.each([
+    ["a sibling that moves too", "[x](b.md)"],
+    ["one written with ./", "[x](./b.md#steps)"],
+    ["its own attachment", "![x](a.assets/x.png)"],
+    ["one below", "[x](db/c.md)"],
+    ["the folder below", "[x](db/)"],
+    ["its own folder", "[x](.) and [y](./)"],
+    ["one written the long way round", "[x](../runbooks/b.md)"],
+    ["a redundant climb inside the folder", "[x](db/../b.md?plain=1)"],
+  ])("leaves a link that's already right as it's written: %s", (_, text) => {
+    expect(own(text)).toBe(text);
+    expect(rewriteLinks(text, `${R}/a.md`, `${N}/a.md`, FOLDER)).toEqual({ body: text, rewritten: 0 });
+  });
+
+  it.each([
+    ["a page that stays", "[x](hidden-or-gone.md)", "[x](../../runbooks/hidden-or-gone.md)"],
+    ["one outside", "[x](../services/api.md)", "[x](../../services/api.md)"],
+    ["a folder that stays", "[x](img/)", "[x](../../runbooks/img/)"],
+    ["root-relative", "[x](/knowledge/runbooks/b.md)", "[x](/knowledge/ops/runbooks/b.md)"],
+  ])("rewrites a moved page's link to %s", (_, text, want) => expect(own(text)).toBe(want));
+
+  it.each([
+    ["the folder", "[x](runbooks/)", "[x](ops/runbooks/)"],
+    ["the folder with no slash", "[x](runbooks)", "[x](ops/runbooks)"],
+    ["a folder in it, with a fragment", "[x](runbooks/db/#top)", "[x](ops/runbooks/db/#top)"],
+    ["a page's attachments", "[x](runbooks/a.assets/)", "[x](ops/runbooks/a.assets/)"],
+    ["root-relative", "[x](/knowledge/runbooks/)", "[x](/knowledge/ops/runbooks/)"],
+    ["a page and one that stays", "[x](runbooks/a.md) [y](runbooks/old.md)", "[x](ops/runbooks/a.md) [y](runbooks/old.md)"],
+  ])("follows a link from a page that stays to %s", (_, text, want) => expect(from(text)).toBe(want));
+
+  it.each([
+    ["with a slash", "[x](../runbooks/#top)", "[x](./#top)"],
+    ["without one", "[x](../runbooks)", "[x](../ops)"],
+  ])("keeps a moved page's link to its own folder, by the folder's old name %s", (_, text, want) => {
+    const renamed = new Map([[R, "knowledge/ops"], [`${R}/a.md`, "knowledge/ops/a.md"]]);
+    expect(body(rewriteLinks(text, `${R}/a.md`, "knowledge/ops/a.md", renamed))).toBe(want);
+    // And from a page that was already where the folder goes.
+    expect(body(rewriteLinks(text, "knowledge/ops/old.md", "knowledge/ops/old.md", renamed))).toBe(want);
+  });
+
+  it.each([
+    ["one below", "db/c.md", "[x](../../runbooks)", "[x](../../ops)"],
+    ["two below", "db/eu/d.md", "[x](../../../runbooks#top)", "[x](../../../ops#top)"],
+    ["with a slash", "db/c.md", "[x](../../runbooks/)", "[x](../)"],
+  ])("keeps a link to a folder above the page, by its old name: %s", (_, at, text, want) => {
+    const renamed = new Map(["", "/db", "/db/eu", "/db/c.md", "/db/eu/d.md"].map((p) => [R + p, `knowledge/ops${p}`]));
+    expect(body(rewriteLinks(text, `${R}/${at}`, `knowledge/ops/${at}`, renamed))).toBe(want);
+    // And from a page already below where the folder goes, which only links in.
+    const there = `knowledge/ops/${at.replace(/[^/]+$/, "old.md")}`;
+    expect(body(rewriteLinks(text, there, there, renamed))).toBe(want);
+  });
+
+  it("keeps a link's own reading where the folder's old name is inside the new one", () => {
+    const into = new Map([["knowledge/a", "knowledge/b/a"], ["knowledge/a/p.md", "knowledge/b/a/p.md"], ["knowledge/a/q.md", "knowledge/b/a/q.md"]]);
+    // From knowledge/b/a/, `../a/q.md` still names the moved q.md: left as it is.
+    expect(rewriteLinks("[x](../a/q.md)", "knowledge/a/p.md", "knowledge/b/a/p.md", into)).toEqual({ body: "[x](../a/q.md)", rewritten: 0 });
+  });
+
+  it("finds the pages that link to a moved folder, and leaves out every page that moves", () => {
+    const repo = makeRepo({
+      "knowledge/index.md": page({ id: "index", title: "I" }, "[r](runbooks/)\n"),
+      "knowledge/other.md": page({ id: "other", title: "O" }, "[r](runbooks/img/)\n"),
+      "knowledge/runbooks/a.md": page({ id: "a", title: "A" }, "[b](b.md)\n"),
+      "knowledge/runbooks/b.md": page({ id: "b", title: "B" }, "[a](a.md)\n"),
+    });
+    cleanups.push(repo.cleanup);
+    expect(linkingPages(repo, EVERYONE, FOLDER).map((p) => p.id)).toEqual(["index"]);
   });
 });

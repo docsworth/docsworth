@@ -1,15 +1,17 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it } from "vitest";
+import type { Identity } from "../src/core/acl.js";
 import { IdentityError, NoAccess } from "../src/core/errors.js";
 import { GitHubClient } from "../src/core/github.js";
+import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { createMcpServer } from "../src/core/mcp/server.js";
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { namedTeams, PersonIdentity, TeamDirectory } from "../src/core/team/identity.js";
 import type { Person } from "../src/core/team/people.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, NOW } from "./helpers.js";
+import { acmeOnGitHub, fixedIdentity, NOW } from "./helpers.js";
 
 // A person's identity in team mode (R15–R20), as the server's account reads it from GitHub:
 // bound to their user id, their permission on the repo, and the named teams that list them, with
@@ -61,12 +63,27 @@ function fixture() {
 describe("a person's identity on a repo (R15–R17)", () => {
   it("gives writes to a writer, reads to a reader, and the named teams that list each", async () => {
     const f = fixture();
-    expect(await f.identity("alice").get()).toEqual({ mode: "github", login: "alice", teams: new Set(["platform"]), repoAccess: true, canWrite: true });
-    expect(await f.identity("bob").get()).toEqual({ mode: "github", login: "bob", teams: new Set(["platform"]), repoAccess: true, canWrite: false });
-    f.gh.users.alice!.permission = "maintain";
+    expect(await f.identity("alice").get()).toEqual({ mode: "github", login: "alice", userId: 1001, teams: new Set(["platform"]), repoAccess: true, canWrite: true });
+    expect(await f.identity("bob").get()).toEqual({ mode: "github", login: "bob", userId: 1002, teams: new Set(["platform"]), repoAccess: true, canWrite: false });
+    f.gh.users.alice!.role = "maintain"; // GitHub's permission for a maintainer is write
     expect((await f.identity("alice").fresh()).canWrite).toBe(true);
     f.gh.users.alice!.permission = "admin";
     expect((await f.identity("alice").fresh()).canWrite).toBe(true);
+  });
+
+  it("tells the app a person by account id, which a login that changes hands doesn't carry over", async () => {
+    const f = fixture();
+    const personOf = async (id: Identity) => {
+      const { login, person } = (await new KnowledgeService(f.root, fixedIdentity(id), () => NOW).uiCapabilities()) as { login: string; person?: number };
+      return [login, person];
+    };
+    expect(await personOf(await f.identity("alice").get())).toEqual(["alice", 1001]);
+    const mallory = f.identity("mallory");
+    f.gh.users.alice!.login = "alice-was";
+    f.gh.users.mallory!.login = "alice";
+    expect(await personOf(await mallory.fresh())).toEqual(["alice", 1006]);
+    // Where the server answers one person, there's no one to tell apart.
+    expect(await personOf(LOCAL_IDENTITY)).toEqual([null, undefined]);
   });
 
   it("refuses a person GitHub gives no access, as forbidden, naming them and the repo", async () => {

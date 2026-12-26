@@ -21,6 +21,8 @@ export interface InitOptions {
   repo?: string;
   ci?: boolean;
   now: Date;
+  /** Write nothing: `created` is then what a run would add. */
+  dryRun?: boolean;
   /** The package the CI workflow runs; defaults to PUBLISHED_PACKAGE (tests pass one). */
   package?: string;
   /** The knowledge root, as the repo names it: an existing docs folder, say. Default: the config's, else `knowledge`. */
@@ -247,9 +249,10 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
   const write = (rel: string, content: string) => {
     const abs = join(root, rel);
     if (existsSync(abs)) return void res.skipped.push(rel);
+    res.created.push(rel);
+    if (opts.dryRun) return;
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, content);
-    res.created.push(rel);
   };
   const base = { owner_team: opts.team, status: "canonical", last_verified: today };
 
@@ -265,6 +268,7 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
       "sla:",
       "  due_soon_days: 14",
       "usage_log: true",
+      "# session_pages: [page-id, ...]   # pages every Claude Code session is told to read by id when their subject comes up",
       "skills:",
       "  out_dir: skills",
       "",
@@ -330,3 +334,6 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
   }
   return res;
 }
+
+/** The files `docsworth init --local` would add to a folder. Their text, which the date and names go into, isn't used. */
+export const initWouldAdd = (root: string): string[] => initRepo(root, { org: LOCAL_ORG, team: "docs", now: new Date(0), dryRun: true }).created;

@@ -90,6 +90,12 @@ export class ServiceAnswer extends Error {
   }
 }
 
+export interface ServiceState {
+  repos: RepoInfo[];
+  /** Whether launchd handed the server its port; null when nothing told it to expect that. */
+  portHeld: boolean | null;
+}
+
 export interface ClientOptions {
   /** Team mode: the origin people reach the server at (the admin's routes then answer for it). */
   team?: { origin: string };
@@ -164,10 +170,13 @@ export class ServiceClient {
     throw new Error(`the service answered ${a.status} to ${path}`);
   }
 
-  /** Every repo's state; a team server answers it at /admin/repos, since /repos is a person's. */
-  async listRepos(): Promise<RepoInfo[]> {
+  /**
+   * Every repo's state, and whether macOS holds the port; a team server answers it at
+   * /admin/repos, since /repos is a person's.
+   */
+  async state(): Promise<ServiceState> {
     const body = await this.authorized("GET", this.opts.team ? "/admin/repos" : "/repos");
-    return Array.isArray(body.repos) ? (body.repos as RepoInfo[]) : [];
+    return { repos: Array.isArray(body.repos) ? (body.repos as RepoInfo[]) : [], portHeld: typeof body.port_held === "boolean" ? body.port_held : null };
   }
 
   /** A single-use code for /connect, valid for a minute. */

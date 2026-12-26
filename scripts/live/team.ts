@@ -16,7 +16,7 @@ import { loadRepo } from "../../src/core/repo.js";
 import { KnowledgeService } from "../../src/core/service.js";
 import { namedTeams, PersonIdentity, TeamDirectory } from "../../src/core/team/identity.js";
 import { PrLedger } from "../../src/core/team/ledger.js";
-import { teamWrites } from "../../src/core/team/writes.js";
+import { CommentLimit, teamWrites } from "../../src/core/team/writes.js";
 import { check, done, loadEnv, missing, scratchRepo } from "./env.js";
 
 loadEnv();
@@ -77,7 +77,7 @@ try {
 
   // One PR, opened for the writer by the server's account.
   const ledger = new PrLedger(state);
-  const writes = teamWrites({ person: { ...writer.person, tokenId: "live" }, ledger, gh: () => gh, serverLogin: server, serverCanWrite: true });
+  const writes = teamWrites({ person: { ...writer.person, tokenId: "live" }, ledger, gh: () => gh, serverLogin: server, serverCanWrite: true, comments: new CommentLimit() });
   const service = new KnowledgeService(work, writer.identity, () => new Date(), undefined, writes);
   const page = loadRepo(work).pages.find((p) => p.status === "canonical" && (p.acl === "internal" || w.teams.has(p.acl.toLowerCase())));
   if (!page) throw new Error(`no canonical page @${w.login} can see in ${repo}`);

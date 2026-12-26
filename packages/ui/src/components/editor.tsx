@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { EditorOptions, MountedEditor, PageLinkOptions } from "../codemirror.js";
 import type { FormatOp } from "../format.js";
+import { SHORTCUTS, type ShortcutName, shortcutLabel } from "../shortcuts.js";
+import { ON_ITS_SIDE, seen, SMALL_TOUCH, useKeyboard, useMedia } from "../touch.js";
 
 // A Markdown editor: CodeMirror (../codemirror.ts), loaded the first time one is shown. Until it
 // arrives, and if it never does (an old tab after an upgrade, say), it's a plain textarea, which
@@ -12,18 +14,15 @@ export type LoadEditor = () => Promise<{ mountEditor: (host: HTMLElement, opts: 
 
 const loadCodeMirror: LoadEditor = () => import("../codemirror.js");
 
-const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
-const shortcut = (key: string) => (MAC ? `⌘${key}` : `Ctrl+${key}`);
-
-/** The toolbar: what each button shows, its name, and its shortcut (codemirror.ts's keymap). */
-const TOOLS: readonly { op: FormatOp; text: string; name: string; key?: string }[] = [
-  { op: "bold", text: "B", name: "Bold", key: "B" },
-  { op: "italic", text: "I", name: "Italic", key: "I" },
+/** The toolbar: what each button shows, and its name. One with a shortcut (codemirror.ts's keymap) has it by its `op`. */
+const TOOLS: readonly { op: FormatOp; text: string; name: string }[] = [
+  { op: "bold", text: "B", name: "Bold" },
+  { op: "italic", text: "I", name: "Italic" },
   { op: "heading", text: "H", name: "Heading" },
   { op: "list", text: "List", name: "Bulleted list" },
   { op: "checklist", text: "Tasks", name: "Checklist" },
-  { op: "code", text: "Code", name: "Code", key: "E" },
-  { op: "link", text: "Link", name: "Link", key: "K" },
+  { op: "code", text: "Code", name: "Code" },
+  { op: "link", text: "Link", name: "Link" },
   { op: "table", text: "Table", name: "Table" },
   { op: "admonition", text: "Note", name: "Note box (admonition)" },
 ];
@@ -31,7 +30,7 @@ const TOOLS: readonly { op: FormatOp; text: string; name: string; key?: string }
 /** What the Attach button offers to pick: the five types the server takes (it checks the bytes). */
 const ATTACH_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,application/pdf,.png,.jpg,.jpeg,.gif,.webp,.pdf";
 
-function Toolbar(props: { onFormat: (op: FormatOp) => void; onPageLink?: () => void; onFiles?: (files: File[]) => void; disabled: boolean }) {
+function Toolbar(props: { onFormat: (op: FormatOp) => void; onInsert: () => void; onPageLink?: () => void; onFiles?: (files: File[]) => void; disabled: boolean }) {
   const picker = useRef<HTMLInputElement>(null);
   return (
     <div class="dw-toolbar" role="toolbar" aria-label="Formatting">
@@ -41,7 +40,7 @@ function Toolbar(props: { onFormat: (op: FormatOp) => void; onPageLink?: () => v
           key={t.op}
           class={`dw-tool dw-tool-${t.op}`}
           aria-label={t.name}
-          title={t.key ? `${t.name} (${shortcut(t.key)})` : t.name}
+          title={t.op in SHORTCUTS ? `${t.name} (${shortcutLabel(t.op as ShortcutName)})` : t.name}
           disabled={props.disabled}
           // Keep the editor's selection: a click would otherwise take focus first.
           onMouseDown={(e) => e.preventDefault()}
@@ -50,6 +49,17 @@ function Toolbar(props: { onFormat: (op: FormatOp) => void; onPageLink?: () => v
           {t.text}
         </button>
       ))}
+      <button
+        type="button"
+        class="dw-tool dw-tool-insert"
+        aria-label="Insert"
+        title="Insert a table, checklist, alert, collapsible section, code block or diagram (or type / on an empty line)"
+        disabled={props.disabled}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={props.onInsert}
+      >
+        / Insert
+      </button>
       {props.onPageLink && (
         <button
           type="button"
@@ -184,12 +194,41 @@ export function MarkdownEditor(props: {
       redraw((n) => n + 1);
     }
   }, [props.insert?.seq]);
+  // A phone's keyboard leaves half a screen: the title and the rest above the toolbar scroll out of it, for
+  // the text to have it all (theme.css, by the class).
+  const whole = useRef<HTMLDivElement>(null);
+  const keyboard = useKeyboard(whole);
+  const small = useMedia(SMALL_TOUCH);
+  const onItsSide = useMedia(ON_ITS_SIDE);
+  useEffect(() => {
+    const text = host.current;
+    if (!small || !keyboard || onItsSide || !text) return;
+    const clear = () => {
+      if (document.activeElement !== text) return;
+      const above = whole.current!.querySelector(".dw-toolbar")!.getBoundingClientRect().top - seen().top;
+      if (above > 0) window.scrollBy(0, above);
+    };
+    clear();
+    // Or the text comes to be what's typed in with the keyboard up already, from the title, say: once the tap
+    // has put the caret where it was, which a scroll meanwhile would spoil.
+    let soon: ReturnType<typeof setTimeout> | undefined;
+    const later = () => {
+      clearTimeout(soon);
+      soon = setTimeout(clear, 380);
+    };
+    text.addEventListener("focusin", later);
+    return () => {
+      clearTimeout(soon);
+      text.removeEventListener("focusin", later);
+    };
+  }, [small, keyboard, onItsSide]);
   return (
-    <div class="dw-editor">
+    <div ref={whole} class={`dw-editor${small && keyboard ? " dw-keyboard" : ""}`}>
       {state === "ready" && (
         <Toolbar
           disabled={Boolean(props.readOnly)}
           onFormat={(op) => mounted.current?.format(op)}
+          onInsert={() => mounted.current?.startInsert()}
           onPageLink={props.pageLinks ? () => mounted.current?.startPageLink() : undefined}
           onFiles={props.onFiles}
         />

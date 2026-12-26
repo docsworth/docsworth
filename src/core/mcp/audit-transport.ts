@@ -35,23 +35,26 @@ export interface KnownValues {
   ids: ReadonlySet<string>;
   teams: ReadonlySet<string>;
   tags: ReadonlySet<string>;
+  /** Every folder a page is in, by its path under the knowledge root. */
+  folders: ReadonlySet<string>;
 }
 /** Which closed set each free-form field must come from. */
-const CLOSED: Record<string, keyof KnownValues> = Object.assign(Object.create(null) as Record<string, keyof KnownValues>, { id: "ids", owner_team: "teams", acl: "teams", applies_to: "tags" });
+const CLOSED: Record<string, keyof KnownValues> = Object.assign(Object.create(null) as Record<string, keyof KnownValues>, { id: "ids", owner_team: "teams", acl: "teams", applies_to: "tags", folder: "folders" });
 
 function safeArgs(tool: string, raw: unknown, query: boolean, known: KnownValues | undefined): AuditEvent["args"] {
   if (!raw || typeof raw !== "object") return undefined;
-  const fields = toolSpec(tool)?.auditFields;
-  if (!fields) return undefined; // unknown tool: record none of its arguments
+  const spec = toolSpec(tool);
+  if (!spec) return undefined; // unknown tool: record none of its arguments
   const out: Record<string, string | number | boolean> = {};
-  for (const k of fields) {
+  for (const k of spec.auditFields) {
     const v = (raw as Record<string, unknown>)[k];
     if (v === undefined) continue;
-    if (!FIELD_CHECKS[k]!(v)) out[k] = "<invalid>";
+    const as = spec.auditAs?.[k] ?? k;
+    if (!FIELD_CHECKS[as]!(v)) out[k] = "<invalid>";
     else if (typeof v !== "string") out[k] = auditValue(v);
     // A free-form value is recorded only if it's one the repo itself uses (a real page id,
     // a team, a tag), so nothing a caller typed (a pasted token) can reach the log.
-    else if (CLOSED[k]) out[k] = known?.[CLOSED[k]!].has(v) ? v : "<unknown>";
+    else if (CLOSED[as]) out[k] = known?.[CLOSED[as]!].has(v) ? v : "<unknown>";
     else out[k] = redactSecret(v); // `type` (an enum) and `path` (withheld unless shown)
   }
   // Query text only when the operator opted in, and only for the agents' search: `ui_search`'s
@@ -62,7 +65,7 @@ function safeArgs(tool: string, raw: unknown, query: boolean, known: KnownValues
 }
 
 /** Page ids and PR links from a successful response. The service already filtered it by ACL. */
-function idsIn(tool: string, sc: Structured | undefined): Pick<AuditEvent, "returned" | "excluded" | "pr_url" | "applied_path" | "record_commit"> {
+function idsIn(tool: string, sc: Structured | undefined): Pick<AuditEvent, "returned" | "excluded" | "pr_url" | "applied_path" | "record_commit" | "comment" | "comment_commit" | "needs_person"> {
   return sc ? (toolSpec(tool)?.returned(sc) ?? {}) : {};
 }
 
@@ -153,7 +156,7 @@ export function auditTransport(
   /** Returns why the log may now be wrong (a correction that didn't land), or null. */
   const correct = async (event: AuditInput, err: unknown): Promise<string | null> => {
     const seq = err instanceof AuditUnavailable ? err.seq : undefined;
-    const { returned: _r, excluded: _x, pr_url: _p, applied_path: _a, record_commit: _c, ...rest } = event;
+    const { returned: _r, excluded: _x, pr_url: _p, applied_path: _a, record_commit: _c, comment: _i, comment_commit: _m, needs_person: _n, ...rest } = event;
     const only = err instanceof AuditUnavailable ? err.accepted : undefined;
     if (!only || only.required.length + only.optional.length === 0) return null; // nothing recorded it
     try {

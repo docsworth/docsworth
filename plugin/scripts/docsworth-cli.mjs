@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 // owns the bare `docsworth`: never fall back to either. test/package-name.test.ts keeps it
 // equal to PACKAGE_NAME@PACKAGE_VERSION in src/core/version.ts, and the release guard
 // refuses a release where it isn't.
-const PLUGIN_PACKAGE = "@docsworth/cli@0.8.0";
+const PLUGIN_PACKAGE = "@docsworth/cli@0.9.0";
 export { PLUGIN_PACKAGE };
 
 const NAME = PLUGIN_PACKAGE.slice(0, PLUGIN_PACKAGE.lastIndexOf("@"));

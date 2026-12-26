@@ -602,6 +602,7 @@ describe("docsworth serve: the static app", () => {
     const dir = join(parent, "web");
     mkdirSync(join(dir, "assets"), { recursive: true });
     writeFileSync(join(dir, "index.html"), "<!doctype html><title>Docsworth</title>");
+    writeFileSync(join(dir, "app.json"), "{}");
     writeFileSync(join(dir, "assets/app-1a2b.js"), "console.log(1)");
     writeFileSync(join(parent, "web-secret.txt"), "outside");
     return dir;
@@ -620,6 +621,9 @@ describe("docsworth serve: the static app", () => {
     const js = await raw(s.port, { path: "/assets/app-1a2b.js" });
     expect(js.headers["content-type"]).toBe("text/javascript; charset=utf-8");
     expect(js.headers["cache-control"]).toMatch(/immutable/);
+    // The home screen's manifest has one address for good, so a phone asks for it again each time.
+    const manifest = await raw(s.port, { path: "/app.json" });
+    expect([manifest.headers["content-type"], manifest.headers["cache-control"]]).toEqual(["application/json", "no-store"]);
   });
 
   it("never serves a file outside the app, however the path is spelled", async () => {

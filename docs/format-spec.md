@@ -18,7 +18,9 @@ knowledge/
   onboarding/<role>.md         # type: guide
   <anything>/…                 # any type; only the three directories above constrain it
 .knowledge/config.yaml         # org, repo, SLA window, mirror sources
+.knowledge/templates/<name>.md # the team's own page templates (optional)
 .knowledge/git/                # local mode outside git: the folder's history (Docsworth's; gitignored)
+.knowledge/comments/<id>.json  # local mode: people's comments on a page (gitignored)
 .knowledge/write.lock          # held while Docsworth changes the folder (gitignored)
 CODEOWNERS                     # or .github/CODEOWNERS or docs/CODEOWNERS
 ```
@@ -29,7 +31,16 @@ Inside the knowledge root, a directory whose name starts with a dot (an editor's
 errors. The knowledge root itself is read whatever its name, and a file whose name starts
 with a dot is a page like any other.
 
-A page's body is CommonMark, with GitHub's tables. The web app also shows Docusaurus's
+A page's body is CommonMark, with GitHub's tables, task lists (`- [ ]`, `- [x]`),
+strikethrough (`~~old~~`), bare URLs as links, alerts (`> [!NOTE]`, `TIP`, `IMPORTANT`,
+`WARNING`, `CAUTION`) and collapsible sections: `<details>` (or `<details open>`) and
+`<summary>`, each tag alone or together in blocks of their own, with a blank line before the
+Markdown inside. A summary is plain text. A `<br>` within a line breaks it, in a table's cell too.
+Any other raw HTML isn't shown, only the text in it.
+The web app draws a `mermaid` code block as its diagram, with the source under it, where each of
+the diagram's labels stands in the block as written (a `<br>` may break one, unless it could name a
+page: a `.md` file or a URL), or is one of Mermaid's few own, such as a pie's `25%`; otherwise the block stays code, as it does for agents and lint. So does a kind of
+diagram that adds words of its own, such as C4 or a requirement diagram. It also shows Docusaurus's
 admonitions (`:::tip` … `:::`, and its other eight types) as boxes; to everything else,
 GitHub, lint and agents included, they're the paragraphs CommonMark reads. Its headings get
 the ids Docusaurus gives them, an explicit `{#id}` included (taken off the heading's text), so
@@ -115,13 +126,22 @@ land there.
   while the page's file says `draft` and the copy is `canonical` with the page's `id`,
   `owner_team` and `acl`; otherwise the page answers as its file does. The web app shows the file,
   marked as changed since the version agents cite, and the change between the two.
+  Over a change that waits, an agent's `propose_edit` takes a whole new `body` only when the file's
+  text as it is now (`draft_content`) is what its session was last given, and no `content`, which
+  would replace frontmatter `read` doesn't show: a text written from the verified version would drop
+  the change. (One waits while the file is a draft with a copy kept, used or not.) The refusal
+  (`invalid`) says to `read` with `include_stale`, or, where the policy denies that, to use `append` or
+  `edits` or ask a person. Those two keep the rest of the page, and are taken as before.
   A move rewrites copies' links as it does pages'. An id too long for a file name (`<id>.md` over
   255 bytes) can't have a copy, so such a change is refused. An agent's retire
   (`status: deprecated`) keeps no copy: the page is out of citation at once. In a checkout the
   copy is the folder's to commit with the draft; `docsworth lint` warns of one no page is
   answered from.
-- **Verify is a person's.** In the web app, or with `docsworth verify`: an agent's `verify` (on
-  `docsworth mcp`) is refused. In the web app it needs the page's owning team among the person's
+- **Verify is a person's.** In the web app, or with `docsworth verify`. An agent's `verify` (on
+  `docsworth mcp`) writes nothing: after the refusals a person's would get, it answers `{ id, path,
+  verified: false, needs_person: true, url, command, message }` for the agent to pass on. `url` is
+  the page in the web app, given only when the login service's registry has the folder and isn't
+  in team mode; `command` is the `docsworth verify` for the person's terminal. In the web app it needs the page's owning team among the person's
   teams, and the version of the page they were shown, its file and its attachments: one changed
   since is refused, so a change an agent saved meanwhile can't be made canonical unseen. It writes what `docsworth verify` writes:
   `status: canonical`, `last_verified` today, and the sources' pins, and removes the page's
@@ -131,6 +151,8 @@ land there.
   shown (the page's file and attachments, as verify takes them, and its verified copy), it writes
   the copy back over the page, which is canonical again as last verified, and removes the copy, in
   one write. Files the change attached stay in the page's `.assets/`.
+- **Comments** are kept in `.knowledge/comments/` ([Comments](#comments)), by the person's name.
+  They're never in the folder's history or a commit, so a comment deleted there is gone for good.
 - **In a git checkout,** writes change the work tree and nothing else: nothing is staged,
   committed or pushed. History is the checkout's.
 
@@ -265,6 +287,20 @@ of the default branch. A reader takes the newer of the page's `last_verified` an
   `owner_team` then, `commit` the default branch's head it read the page at (all 40 or 64 hex),
   and `sources` the source pins it moved (below), when it moved any. No other field, at most
   64 KB.
+- **It covers the text that was read.** Docsworth writes a record only where the page at `commit`
+  is, byte for byte, the version the caller read: the `version` they send (`ui_page`'s, which the
+  web app sends), else the text their session was last given: an agent's `read` gives no version to
+  send, so the server remembers which one it answered from, and over stdio takes no `version`. A
+  `read` that left the text out doesn't count, nor one made after `verify` was called, and without a
+  `version` taken, a session that has read none of the page can't verify it. Otherwise `verify` is
+  refused and writes nothing, and the refusal says what to do: read the page (again), update the
+  checkout first, or verify it in the web app where the policy keeps its text from agents. A
+  checkout that git gave Windows line endings counts as the file it came from. A default branch that
+  moved for other files changes nothing. A change merged *after* a verification keeps its date, and the
+  page [says it changed](#changed-since-it-was-verified): the record's `commit` says which text was
+  verified. Before 0.9 `verify` compared only the page's `id`,
+  `owner_team`, `acl` and `status`, so an older record may name a commit whose text its verifier
+  hadn't read.
 - **A record counts** when the page is canonical, the record is its own (same `id`, at its own
   file), names the team that owns the page as the page states it, and is dated no later than
   today. Then the page's review date is the record's, if that's no older than `last_verified`.
@@ -288,6 +324,141 @@ of the default branch. A reader takes the newer of the page's `last_verified` an
   ```
 - **Readers before 0.8** don't read records: to them, a page verified by one is as overdue as
   its file says.
+
+## Changed since it was verified
+
+On GitHub, a change merged to a canonical page leaves its verified date as it was. The page stays citable, and
+says that its text changed since: nobody has confirmed the page as it is now. Its owners clear that by
+verifying it.
+
+- **What shows.** `read`, `search` and `list` give the page `changed_since_verified: true`; without a change
+  there is no such field. `read` and `search` say in `note` that it may still be cited, and to say that it
+  changed. `stale` lists the page after the ones that can't be cited, with `reason: "changed"`, as do
+  `docsworth stale`, the web app's overview and the digest. `citable`, `flags` and `due` don't change.
+- **Which pages.** A citable page whose text, everything below the frontmatter, isn't what it was when it was
+  verified:
+  - by a record: the text at the record's `commit` and `path`;
+  - by its own `last_verified`: the text as of the commit on the default branch that gave the page that date.
+    Going back through its versions while they have the date it has now, that's the oldest canonical one.
+    A version whose frontmatter was broken is looked past.
+- **What isn't a change:** the frontmatter alone; line endings; moving the page, which is followed by its `id`;
+  and the relative links a move rewrites, in the page and in the pages that link to it, as long as each still
+  leads to the same page (by its `id`) or the same attachment of it. A link to another page, section or site is
+  a change.
+- **Where it can't be told, nothing is said,** and `docsworth stale` counts those pages on stderr. The folder
+  must be the top of a full clone: not shallow (in CI, `fetch-depth: 0`), nor a partial clone whose git would
+  fetch. A page no commit has at its path yet can't be told. A record's commit
+  must be in the checkout's history; where it isn't, the checkout is behind it. An old version over 1 MB isn't
+  read, nor can a rewritten link be told of where the page it led to had no readable id then. And the page must have been for everyone, or for the audience it has now, when it was verified: what
+  it said to another team isn't compared for today's readers.
+- **What it can't see.** Everything one merge brings counts as one change: where the merge that brings a page's
+  date also brings a later edit of it, the edit reads as verified. (Merged by rebase, a pull request is its
+  commits, and the later one a change.) So does everything merged into a branch of
+  your own: the default branch checked out is what tells best. On a day a page was verified twice, once by its
+  own date, the first one counts. A page deleted and put back, moved in two commits or from outside the knowledge
+  root, or given another id counts from when it came. A new title, description or image isn't a change of the
+  text, nor is a link to a path that another page has since taken. A skill compiled from the page doesn't say it.
+- **In local mode there's none.** A change made through Docsworth makes the page a draft marked `pending`, and
+  agents are given the version last verified.
+
+## Comments
+
+People comment under a page in the web app, on the page or on words of it: write, reply, edit, delete,
+resolve and reopen. No
+agent tool writes or returns a comment, and none is part of a page, so `read`, `search`, `lint`, the
+compiled skills and the digest are the same with comments as without.
+
+- **Where.** On the branch `docsworth/comments`, one file per page: `pages/<id>.json`. It shares no
+  history with the default branch, which is never written: Docsworth refuses where the config or
+  GitHub names `docsworth/comments` the default branch. In local mode the same file is
+  `.knowledge/comments/<id>.json`, in a directory whose own `.gitignore` leaves it out of every commit.
+- **The file:**
+
+  ```json
+  {
+    "format": 1,
+    "id": "rb-deploy-prod",
+    "comments": [
+      {
+        "id": "5d2c8e0f1a7b3c94",
+        "by": { "login": "alice", "id": 1001 },
+        "at": "2026-12-23T10:04:00.000Z",
+        "acl": "internal",
+        "text": "Is the soak still 30 minutes? See [the rollback](rollback-deploy.md).",
+        "names": [{ "id": "rb-rollback-deploy", "acl": "internal" }],
+        "on": {
+          "version": "8c1f0a4be7d2935f6e80c1b2a3d4e5f607182930",
+          "exact": "Soak for 30 minutes",
+          "before": "5% of traffic, then 25%. Step 3 ",
+          "after": " and watch the error rate. Step "
+        },
+        "resolved": [{ "by": { "login": "bob", "id": 1002 }, "at": "2026-12-23T11:30:00.000Z", "acl": "internal" }]
+      },
+      { "id": "0b6f4d2a9c8e1735", "reply_to": "5d2c8e0f1a7b3c94", "by": { "login": "bob", "id": 1002 }, "at": "2026-12-23T11:29:00.000Z", "acl": "internal", "text": "45 now." }
+    ]
+  }
+  ```
+
+  - `id` is 16 hex, unique in the file. `reply_to` names a thread's first comment: replies are one
+    level deep.
+  - `by` is a GitHub login and the account's numeric id, since a login can pass to someone else; in
+    local mode it's `{ "name": … }`. `at` and `edited` are UTC times.
+  - `acl` is the page's audience when the comment was written, and `names` the pages its text linked
+    or named then, each with its audience then (the repository's own pages; not mirrored ones).
+  - `resolved`, on a first comment, holds each audience's last resolve or reopen (`"reopened": true`).
+    A reply newer than it opens the thread again.
+  - `deleted: true` marks a first comment taken back that has replies: its `text` is empty. Any other
+    deleted comment leaves the file.
+  - `on`, on a first comment, is the words of the page it's on: `exact`, up to 300 characters; `before`
+    and `after`, the 32 either side (fewer only at the page's start or end); and `version`, the hash git
+    gives the page's file as it was then. All four are what the server read in the page as the commenter
+    was shown it, a run of spaces and line breaks as one space, never what the browser sent.
+  - A file that isn't this shape, has a field this version doesn't know, or is over 512 KB or 1,000
+    comments isn't read or written over, and the page says so.
+- **Limits.** A comment is at most 4,000 characters, and a page's file 256 KB and 1,000 comments: past
+  that it takes no more text, though threads can still be resolved (up to 480 KB), and comments deleted.
+- **On words of the page.** They're looked for each time the page is shown, in what that reader is shown
+  of it. Spacing is ignored; everything else must be the same, and whole words and numbers stay whole
+  ("5%" isn't in "15%"). In more than one place, the one with all of `before` and `after` around it is
+  meant, if there's just one. In a single place, that's it, whatever is around it. Otherwise the comment
+  reads "On text that isn't on the page now", with a link to the page as it was where its history lists
+  that `version`. Nothing near enough is taken: it could put a comment on another step of a runbook. A
+  reply is where its thread is, and an edit doesn't move it.
+- **Text** is the page body's Markdown, its links read from the page's own place. The web app shows an
+  image as a link, and draws no diagram.
+- **Naming someone.** `@` and a login in the text, in any case: letters, digits, `-` and `_`, starting with a
+  letter or digit, at most 100, and all of them: `@bob-` names `bob-`. Not in code, a link or HTML, not right
+  after a letter, digit, `_`, `/` or another `@` (so not `sam@example.com`), and not right before any other
+  letter or digit, `/`, `@`, or a dot and a letter or digit (`@acme/platform`, `@example.com`). Nothing is stored
+  beside the text, and a team can't be named. The web app lists for each person the comments that name them
+  or answer them, for up to 30 days after the thread is resolved, and those in open threads on their teams'
+  pages; nothing is emailed or sent.
+- **Who may write.** Anyone who can see the page and push to the repository, where `policy.writes` and
+  `policy.tools.comment` allow it; in local mode, the folder's person. Its author edits a comment, and
+  its author or anyone on the page's owning team deletes it. Anyone who may comment resolves and
+  reopens.
+- **Who sees one.** Whoever can see the page, and could have when the comment was written: a comment
+  made while a page was a team's stays with that team if the page opens to everyone. One that names a
+  page the reader can't see, or couldn't when it was written, reads "This comment names a page you
+  can't see". A comment follows its page's id through a move, and is out of reach once the page is deleted.
+- **Readers read the clone,** as for verification records, from
+  `refs/remotes/<remote>/docsworth/comments`. Opening a page in the web app fetches the branch in the
+  background, at most once a minute.
+- **Taking a comment's text out of git history.** Deleting a comment on GitHub leaves its text in the
+  branch's history. If it was a secret, change the secret first. Then someone who may force-push
+  replaces the branch with one commit of what's there now, from any clone. If someone comments in
+  between, the second command is refused; run both again:
+
+  ```sh
+  git fetch origin docsworth/comments
+  ```
+
+  ```sh
+  git push origin --force-with-lease=docsworth/comments:$(git rev-parse FETCH_HEAD) "$(git commit-tree 'FETCH_HEAD^{tree}' -m 'Comments, without their history'):refs/heads/docsworth/comments"
+  ```
+
+  No branch reaches the old text then, and every server drops it at its next fetch. GitHub still shows
+  the old commit to someone who has its hash, until GitHub Support removes it.
 
 ## Sources
 
@@ -455,6 +626,20 @@ Pages over 64 KB, before or after, aren't polished.
 | Words with digits (`TLSv1.2`, `IPv4`, `RHEL8`, `p99`) | as a multiset |
 | Numbers (digits of any script) | each with its sign and the word after it (`-5 minutes`, `.5 seconds`, `3 retries`, `5-minute`) as a multiset, so swapping two numbers with different units is caught. Every run of digits in the visible text is compared too, whatever it's attached to (`on-c3`). A plural is the same unit. Case counts (`5 MB` isn't `5 Mb`, `500MB` isn't `500Mb`), except that a unit word of three letters or more may be capitalised (`5 Minutes`). Ordered-list markers aren't numbers where they surely start a list item (a `1`, after a blank line or a heading, or after list items at the same indentation), so renumbering a list is a polish; `retry\n3. times` is paragraph text in CommonMark, and its `3` is compared. The word may sit on the next line of the same paragraph; bold and italics are ignored |
 | Negation and modal words | the count of each, in any case: not, never, no, must, should, cannot, can't, don't, doesn't, won't, shouldn't, mustn't, isn't, aren't, only, without, unless, except, nor, none, neither, always, and every other "n't" (didn't, wasn't, …) counted together, counted twice: with emphasis markers taken out and with them read as breaks, since an unclosed `**` is text in CommonMark (`no**t` isn't `not`) |
+| Stated order, where clauses can be matched (below) | numbered steps keep their order, nested ones too, reworded, split or joined; "A, then B" isn't turned round; a condition written first in its sentence ("if", "when", "once", "unless") keeps the action it governs; and a numbered step stays under its headings, of those both versions have. Paragraphs may be split, steps numbered, conditions put first or last, and sections without code moved |
+
+**How order is compared.** Both versions are read as clauses: sentences, cut at "then" and
+after a condition that comes first ("if C, X"). A clause is known in the other version by its words,
+without their endings, common words left out. A word counts for less the more clauses hold it.
+For the order of numbered steps, half of a clause's words are enough, and more than half of the step's
+must be found, in clauses whose own first word is one of the step's; a code span is one word. The
+other three need three quarters of the words, both ways, and a step counts as moved to another heading
+only where every clause of it is found, none of them under the old one. A clause that could as well be
+another, or that holds most of another step's words, is matched to none, and nothing is refused for
+what isn't found, nor for steps joined into one, nor for a condition of one counted word ("if it
+fails"), nor for a "Then" that opens a sentence after more than one clause. "X if C" is read as one clause, since such an "if" may ask a question
+("see if C"). A word held by more than eight clauses (or steps, for their order) doesn't count toward a match, so a page with many
+steps alike is checked less.
 
 Because the frontmatter and every link target are unchanged, a polished page stays as
 valid as it was.
@@ -511,6 +696,38 @@ set `status: deprecated`.
   so it's taken on a page that hides links. Through `frontmatter`, a title or description
   that links to a page the caller can't see can't be replaced (or, for a description,
   removed) by them. A `supersedes` id that `read` leaves out stays in the file.
+
+## Page templates
+
+A new page in the web app starts from Docsworth's template for its type. A repo can have its
+own, in `.knowledge/templates/`:
+
+```markdown
+---
+title: Incident review   # required: what the web app's list shows, one line of up to 200 characters
+type: guide              # required: runbook, service, guide or policy
+dir: incidents           # optional: where the page starts, under the knowledge root
+---
+## What happened
+```
+
+- **The file's name is the template's,** in lowercase letters, digits and dashes. One named as a
+  type (`runbook.md`) is what new pages of that type start from, in place of Docsworth's, and its
+  `type` must be that one. Any other is one more choice.
+- **A template isn't a page.** It has no id, owner, audience or review date, no tool gives agents
+  one, and `lint` asks none of a page's rules of it. CODEOWNERS can still name the directory.
+- **Its links are written as from a page in its `dir`** (without one, where its type goes: a
+  service's as from `services/<name>/index.md`), and are rewritten for the new page's own directory as it's sent, as a move's are.
+- **Everyone is offered the same ones,** so a template may name only what everyone can see: one
+  whose text or title names a restricted page, or a page that isn't there, isn't offered, nor is
+  one whose `dir` holds only pages with a restricted `acl`.
+- **Limits:** the first 50 by name, 16 KB each, UTF-8, regular files directly in the directory. No
+  symbolic link is followed. Files that don't end in `.md`, or start with a dot, are ignored.
+- **`lint` reports each one that isn't offered** as an error (`template`), saying why, and warns of
+  a field that isn't one of the three. One case it can't see: a server that also serves mirrored
+  pages (`mirror.serve`) doesn't offer a template that links to a restricted one.
+
+A repo without the directory works as it did before, and an older Docsworth ignores it.
 
 ## New pages (`draft_page`)
 
@@ -593,11 +810,13 @@ definition's parentheses), the page is refused rather than read one way.
 It doesn't see a renamed service or team in prose, a command written as plain prose,
 a changed word that isn't a number's unit, a
 number spelled out (`five`), two numbers with the same unit trading places (`wait 5
-minutes`, `retry after 10 minutes`), steps without code put in another order, code
+minutes`, `retry after 10 minutes`), bullets or plain sentences put in another order, a
+step without code that was moved and also reworded, or taken out of its numbered list, an order
+stated any other way ("before", "after"), code
 moved across headings that were reworded in the same polish, a negation moved to
 another clause, or a reworded sentence that now means something else. That's why the PR goes to the owner team like any other, titled
-`polish(<id>): <title>`, with a body that lists what the guard compared and asks for
-the diff to be read.
+`polish(<id>): <title>`, with a body that lists what the guard compared, says which changes of
+order it can't see, and asks for the diff to be read.
 
 ## Attachments and moves
 
@@ -621,7 +840,8 @@ directory is still a page. A file belongs to the page whose `.assets/` is the ne
 - **Moving a page** (`propose_edit` with `move_to`) keeps its `id`, moves its `.assets/` with
   it (refused when that holds a page, another `.assets/` directory, a link or a submodule), and rewrites relative and root-relative Markdown links to either, in the page and in the
   pages the caller can see, so each names the same file. Links written as HTML or as docs-site
-  URLs aren't rewritten; `docsworth lint` reports any left broken.
+  URLs aren't rewritten; `docsworth lint` reports any left broken. Moving a folder in the web app does
+  the same for every page in it that the mover can see, in one change.
 
 ## Mirror namespace
 
@@ -640,7 +860,8 @@ questions). The MCP server then lists
 matching mirrored pages in search under `mirrored`, at most 3, apart from `results`, each
 with `citable: false`, its source URL and last edit. `read` takes a `mirror:` id and
 returns the page, its text included as context, with `citable: false` and `flags: ["mirrored"]`. Filters on page type
-or `applies_to` leave mirrored pages out; `owner_team` applies to them.
+or `applies_to` leave mirrored pages out; `owner_team` applies to them. The web app's index
+and people's search hold the repo's own pages alone, so none of their filters shows a mirrored page.
 
 - **Audience:** each space's `acl`, by the same rule as pages. A hidden and an unknown
   mirror id answer alike, and a team space's page taints the session like a team page.
@@ -674,6 +895,7 @@ github:
 sla:
   due_soon_days: 14
 usage_log: true             # page-id-only read log for the owner digest
+session_pages: [rb-deploy-prod, rb-rollback-deploy]   # optional, at most 50: ids the plugin's session pointer names, in order; only pages a reader on no team sees and can cite now (lint warns for the rest)
 frontmatter:
   extra_fields: [sidebar_label, sidebar_position]   # keys a site generator keeps in frontmatter; lint doesn't warn on them
 audit_log:                  # attributed audit log; off unless enabled
@@ -686,7 +908,8 @@ policy:                     # org policy; every default keeps v0.1 behaviour
   admins: kb-admins         # lint: CODEOWNERS must make this team own the config and CODEOWNERS
   tools:                    # per-tool allowlists (search, read, list, stale, propose_edit, verify, draft_page); an empty list disables a tool for everyone
     propose_edit: { teams: [platform, payments] }
-  writes: enabled           # disabled: propose_edit, verify and draft_page are not offered
+    comment: { teams: [] }  # people's comments in the web app; an empty list turns them off (a Docsworth before 0.9 refuses a config that names it)
+  writes: enabled           # disabled: propose_edit, verify, draft_page and comments are not offered
   require_human_approval: false   # true: Claude Code asks on every write call
   include_stale: allowed    # denied: search and read never return a gated page's text
   identity_cache_seconds: 300     # team-membership cache for reads (30-3600)

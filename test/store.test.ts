@@ -229,7 +229,12 @@ describe("the store's boundary: nothing sends git outside the folder", () => {
   for (const [name, plant] of [
     ["a commondir file", (root: string, gitDir: string) => writeFileSync(join(root, ".knowledge", "git", "commondir"), `${gitDir}\n`)],
     ["alternates", (root: string, gitDir: string) => write(root, { ".knowledge/git/objects/info/alternates": `${join(gitDir, "objects")}\n` })],
-    ["a link at objects/ab", (root: string, gitDir: string) => symlinkSync(join(gitDir, "objects"), join(root, ".knowledge", "git", "objects", "ab"))],
+    ["a link in objects", (root: string, gitDir: string) => {
+      // At a name no object has taken: the snapshot's commit is in a folder its id names, and the clock decides that.
+      const objects = join(root, ".knowledge", "git", "objects");
+      const free = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).find((name) => !existsSync(join(objects, name)))!;
+      symlinkSync(join(gitDir, "objects"), join(objects, free));
+    }],
     ["a link at refs/heads", (root: string, gitDir: string) => {
       rmSync(join(root, ".knowledge", "git", "refs", "heads"), { recursive: true });
       symlinkSync(join(gitDir, "refs", "heads"), join(root, ".knowledge", "git", "refs", "heads"));

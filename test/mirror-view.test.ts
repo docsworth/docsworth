@@ -13,7 +13,7 @@ import { ADDRESS_HOST, BARE_HOST, hostTests, type MirrorPage, redactHiddenLinks,
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService, MIRROR_LIMIT } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, bestInTurns, NOW } from "./helpers.js";
+import { acmeOnGitHub, asPr, bestInTurns, NOW } from "./helpers.js";
 import { ALL_SPACES, ENG_OTHER, ENG_PAGE, mirrorPage, PAY_PAGE, SEC_PAGE, serveMirror, writeMirror } from "./mirror-helpers.js";
 
 // v0.2 L2: mirrored pages served to agents as non-citable context, behind mirror.serve,
@@ -136,10 +136,24 @@ describe("mirror.serve on", () => {
     writeFileSync(path, readFileSync(path, "utf8").replace("## Checks", `Keys: ${SEC_PAGE.url}.\n\n## Checks`));
     const sam = service(user("sam", ["security"]));
     expect((await sam.uiPage({ id: "rb-deploy-prod" })).content).toContain(SEC_PAGE.url);
-    await expect(sam.proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "30 minutes", new: "45 minutes" }], reason: "r" })).rejects.toMatchObject({
+    await expect(sam.proposeEdit({ id: "rb-rollback-deploy", append: "More.", reason: "r" })).rejects.toMatchObject({
       code: "forbidden",
       message: expect.stringMatching(/^this session read pages restricted to @acme\/security;/),
     });
+  });
+
+  it("lets that page itself be edited, but not to say what its link does where others would read it", async () => {
+    const path = join(acme.root, "knowledge/runbooks/deploy-production.md");
+    writeFileSync(path, readFileSync(path, "utf8").replace("## Checks", `See [the payroll quarter](${SEC_PAGE.url}).\n\n## Checks`));
+    gh.push("main", "knowledge/runbooks/deploy-production.md", readFileSync(path, "utf8"));
+    expect((await service(user("pat", ["platform"])).uiPage({ id: "rb-deploy-prod" })).content).not.toContain("payroll");
+    const sam = service(user("sam", ["security"]));
+    expect(await sam.uiPage({ id: "rb-deploy-prod" })).not.toHaveProperty("blocked_by");
+    const edit = (text: string) => sam.proposeEdit({ id: "rb-deploy-prod", edits: [{ old: "30 minutes", new: text }], reason: "r" });
+    await expect(edit("30 minutes, or a payroll quarter,")).rejects.toMatchObject({ code: "forbidden", message: expect.stringContaining("people not on @acme/security") });
+    // A link to a mirrored page everyone can see, though the hidden one's address starts the same.
+    const saved = asPr(await edit(`45 minutes ([history](${ENG_OTHER.url}))`));
+    expect(gh.file("knowledge/runbooks/deploy-production.md", saved.branch)).toContain(ENG_OTHER.url);
   });
 
   it("taints the session after a team space's page, like a team page", async () => {
@@ -1232,6 +1246,90 @@ describe("redactHiddenLinks: a URL or id written another way a reader still foll
     ["a tiny link that only starts like it", `See https://acme.atlassian.net/wiki/x/${tinyId("900")}B first.`],
   ])("leaves %s alone", (_name, text) => {
     expect(redactMirror(mirrorPage("ENG", "555", "probe", text), hidden, RESTRICTED)).toBe(text);
+  });
+});
+
+// As a repo page's path is read (test/references.test.ts): with every mark gone, since a page shows
+// none it pairs, however far apart, and an agent reads past them all. Brackets hid every form here,
+// and any mark a tiny link.
+describe("redactHiddenLinks: a link cut up by marks", () => {
+  const far = "word ".repeat(60);
+  const id = "0f3a2b4c5d6e7f8091a2b3c4d5e6f708";
+  const plan = mirrorPage("SEC", "901234", "Key [draft] plan", "x", { acl: "security", url: "https://acme.atlassian.net/wiki/spaces/SEC/pages/901234/Key" });
+  // A tiny id with a `_` of its own, which a mark's can't be told from.
+  const under = mirrorPage("SEC", "8457984", "U", "x", { acl: "security", url: "https://acme.atlassian.net/wiki/spaces/SEC/pages/8457984/U" });
+  const old = mirrorPage("SEC", "55", "Old vault", "x", { acl: "security", url: "https://wiki.acme.example/display/SEC/Old+vault" });
+  const notion = mirrorPage("NOT", id, "N", "x", { source: "notion", acl: "security", url: `https://www.notion.so/N-${id}` });
+  const hidden = [plan, under, old, notion];
+  const tiny = tinyId("901234");
+  const LINKS: Record<string, [string, string]> = {
+    "a page's URL": ["https://acme.atlassian.net/wiki/spaces/SEC/pages/90", "1234/Key"],
+    "a path": ["/wiki/spaces/SEC/pages/90", "1234/Key"],
+    "a pageId": ["https://acme.atlassian.net/pages/viewpage.action?pageId=90", "1234"],
+    "a URL with a dot segment": ["https://acme.atlassian.net/wiki/spaces/SEC/pages/x/../90", "1234"],
+    "a tiny link": [`https://acme.atlassian.net/wiki/x/${tiny.slice(0, 2)}`, tiny.slice(2)],
+    "a tiny link with a _ of its own": [`https://acme.atlassian.net/wiki/x/${tinyId("8457984").slice(0, 2)}`, tinyId("8457984").slice(2)],
+    "a space and title": ["/display/SEC/Key+[dra", "ft]+plan"],
+    "a page's URL without an id": ["https://wiki.acme.example/display/SEC/Old+va", "ult"],
+    "a Notion id": [id.slice(0, 9), id.slice(9)],
+  };
+  const CUTS: Record<string, (a: string, b: string) => string> = {
+    "one mark": (a, b) => `${a}**${b}`,
+    "a pair far apart": (a, b) => `~~${far}${a}~~${b}`,
+    "marks that cross": (a, b) => `*x ${a}**${b}`,
+    "a code span": (a, b) => `\`${far}${a}\`${b}`,
+    "an escaped mark": (a, b) => `${a}\\*${b}`,
+    "a link's text": (a, b) => `[${far}${a}](https://example.com/ok)${b}`,
+    "an image's": (a, b) => `![${far}${a}](https://example.com/ok)${b}`,
+    "brackets": (a, b) => `${"[a ".repeat(6)}${a}${"]".repeat(6)}${b}`,
+    "an escaped bracket": (a, b) => `${a}\\[${b}`,
+  };
+  it.each(Object.keys(LINKS).flatMap((link) => Object.keys(CUTS).map((cut) => [link, cut] as const)))("%s, by %s", (link, cut) => {
+    const [a, b] = LINKS[link]!;
+    const text = `Before.\n\n${CUTS[cut]!(a, b)}\n\nAfter.`;
+    // In place, or with its line: neither half of it is left.
+    const out = redactMirror(mirrorPage("ENG", "555", "probe", text), hidden, RESTRICTED);
+    expect(out).toMatch(/^Before\.\n\n.*\[restricted page\].*\n\nAfter\.$/);
+    for (const half of [a, b]) expect(out).not.toContain(half);
+    // Someone who can see those pages sees the line.
+    expect(redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE], RESTRICTED)).toBe(text);
+  });
+
+  it("a tiny link whose id a _ opens, which pairs further off", () => {
+    expect(redactMirror(mirrorPage("ENG", "555", "probe", `/wiki/x/__${tiny} ${far}x__`), hidden, RESTRICTED)).toBe(RESTRICTED);
+  });
+
+  it("a tiny link whose id is all `_`, or has one, where only the resolved URL names it", () => {
+    for (const id of ["248", "57595", "8457984"]) {
+      const page = mirrorPage("SEC", id, "U", "x", { acl: "security", url: `https://acme.atlassian.net/wiki/spaces/SEC/pages/${id}/U` });
+      for (const text of [`/wiki/x/tmp/../${tinyId(id)}`, `<i title="https://acme.atlassian.net/wiki/x/y/..\n/${tinyId(id)}">`]) {
+        expect(redactMirror(mirrorPage("ENG", "555", "probe", text), [page], RESTRICTED), `${id}: ${text}`).not.toContain(`/${tinyId(id)}`);
+      }
+    }
+    // Cut up too, beside its own `_`.
+    expect(redactMirror(mirrorPage("ENG", "555", "probe", "/wiki/x/tmp/../AA**_B"), hidden, RESTRICTED)).toBe(RESTRICTED);
+  });
+
+  it("a title with brackets: with them or not, in linear time, and no other title for one with nothing else", () => {
+    const titled = (title: string) => (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [mirrorPage("SEC", "901234", title, "x", { acl: "security", url: "https://acme.atlassian.net/wiki/spaces/SEC/pages/901234/K" })], RESTRICTED);
+    for (const title of ["[WIP] Key plan", "Key [a] [b]", "[[Key]]", "Key[1][2] plan", "Key [ ] plan"]) {
+      for (const shown of [title, title.replace(/[[\]]/g, "")]) expect(titled(title)(`/display/SEC/${shown.trim().replace(/ +/g, "+")}`), `${title}: ${shown}`).not.toContain("Key");
+      expect(titled(title)("/display/SEC/Keyring+plan"), title).toBe("/display/SEC/Keyring+plan");
+    }
+    expect(titled("[]")("/display/SEC/Public+page")).toBe("/display/SEC/Public+page");
+    expect(titled("[]")("/display/SEC/ **is** its home")).toBe("/display/SEC/ **is** its home");
+    expect(titled("[]")("/display/SEC/[]")).toBe(RESTRICTED);
+    // Each bracket optional apart, 24 took seconds (Codex).
+    for (const run of ["[".repeat(24), "a[] ".repeat(8), "[] ".repeat(12), "[a".repeat(24)]) {
+      const [ms] = bestInTurns(titled(`${run}Secret`), [`/display/SEC/${run.replace(/ /g, "+").repeat(3)}Other`]);
+      expect(ms, `${run.slice(0, 8)}…: ${Math.round(ms)} ms`).toBeLessThan(100);
+    }
+  });
+
+  it("keeps a visible page's link beside them, and marks around other text", () => {
+    for (const text of [`see **${ENG_OTHER.url}** and [the ${far}plan](${ENG_OTHER.url})`, `/wiki/x/${tinyId("901235")}, \`pages/[90]\` and pages [1234]`, "/display/SEC/Key+plan **and** `pageId`=[90]1"]) {
+      expect(redactMirror(mirrorPage("ENG", "555", "probe", text), hidden, RESTRICTED)).toBe(text);
+    }
   });
 });
 

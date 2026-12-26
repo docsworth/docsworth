@@ -57,8 +57,9 @@ export interface Verification {
   verified: string;
   by: string;
   team: string;
-  /** The default branch's head when it was verified. */
+  /** The default branch's head when it was verified, and the page's path there. */
   commit: string;
+  path: string;
 }
 
 /** A record file's bytes as a record, or null: too big, not JSON, or any field missing, extra or malformed. */
@@ -119,7 +120,7 @@ export function applyRecords(pages: Page[], candidates: ReadonlyMap<string, read
     if (!chosen || chosen.verified < page.last_verified) continue;
     page.frontmatter_verified = page.last_verified;
     page.last_verified = chosen.verified;
-    page.verification = { verified: chosen.verified, by: chosen.by, team: chosen.team, commit: chosen.commit };
+    page.verification = { verified: chosen.verified, by: chosen.by, team: chosen.team, commit: chosen.commit, path: chosen.path };
     if (page.sources?.length && chosen.sources?.length) {
       const moved = page.sources.map((s) => {
         const pin = chosen.sources!.find((p) => p.repo.toLowerCase() === s.repo.toLowerCase() && p.path === s.path && p.from === s.commit);
@@ -143,7 +144,7 @@ export function applyRecords(pages: Page[], candidates: ReadonlyMap<string, read
 // single-branch checkout, say) reads none: the pages as their files say, never more citable.
 
 /** Never fetch a missing object: a partial clone's missing record is no record. */
-const NO_FETCH = { GIT_NO_LAZY_FETCH: "1" };
+export const NO_FETCH = { GIT_NO_LAZY_FETCH: "1" };
 const CONFIG_KEYS = "^(remote\\..*\\.(url|promisor|partialclonefilter)|extensions\\.partialclone)$";
 /** A remote name git can't read as an option, and that stays inside refs/remotes/. */
 const REMOTE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)*$/;
@@ -183,7 +184,22 @@ function pickRemote(config: string, githubRepo: string): string | null {
   return [...names].sort()[0] ?? null;
 }
 
-const recordsRefOf = (remote: string) => `refs/remotes/${remote}/${RECORDS_BRANCH}`;
+/** The clone's remote-tracking ref for `branch`. */
+export const trackingRef = (remote: string, branch: string) => `refs/remotes/${remote}/${branch}`;
+const recordsRefOf = (remote: string) => trackingRef(remote, RECORDS_BRANCH);
+
+/**
+ * The remote of the clone at `root` whose URL names `githubRepo`, and whether the clone's objects
+ * can be read with nothing fetched; null where `root` isn't in a git repository, or its config
+ * can't be read. For what else Docsworth keeps on a branch of its own (comments).
+ */
+export function cloneRemote(root: string, githubRepo: string, hooks: RecordsHooks = {}): { commonDir: string; remote: string | null; readable: boolean } | null {
+  const dir = gitAt(root, ["rev-parse", "--git-common-dir"], NO_FETCH);
+  if (dir.status !== 0 || !dir.stdout.trim()) return null;
+  const cfg = gitAt(root, ["config", "--get-regexp", CONFIG_KEYS], NO_FETCH);
+  if (cfg.status !== 0 && cfg.status !== 1) return null;
+  return { commonDir: resolve(root, dir.stdout.replace(/\n$/, "")), remote: pickRemote(cfg.stdout, githubRepo), readable: readable(root, cfg.stdout, hooks) };
+}
 
 /** A file's identity: git renames a ref, packed-refs or a reftable list into place, so an update changes the inode. */
 function statOf(abs: string): string {
@@ -195,15 +211,15 @@ function statOf(abs: string): string {
   }
 }
 const sharedStamp = (commonDir: string) => ["config", "packed-refs", "reftable/tables.list"].map((f) => statOf(join(commonDir, f))).join(",");
-const looseStamp = (commonDir: string, remote: string | null) => (remote ? statOf(join(commonDir, recordsRefOf(remote))) : "-");
+const looseStamp = (commonDir: string, remote: string | null, branch = RECORDS_BRANCH) => (remote ? statOf(join(commonDir, trackingRef(remote, branch))) : "-");
 
 /**
  * What says the records ref may have moved: the files git writes when it moves a ref or changes
  * a remote, under the clone's common directory. Taken before the ref is read (`readRecords`), as
- * the pages' stamp is before they are.
+ * the pages' stamp is before they are. `branch`: another of Docsworth's own.
  */
-export function recordsStamp(commonDir: string, remote: string | null): string {
-  return `${sharedStamp(commonDir)}|${looseStamp(commonDir, remote)}`;
+export function recordsStamp(commonDir: string, remote: string | null, branch?: string): string {
+  return `${sharedStamp(commonDir)}|${looseStamp(commonDir, remote, branch)}`;
 }
 
 export interface RecordsRead {
@@ -245,10 +261,49 @@ function readable(root: string, config: string, hooks: RecordsHooks): boolean {
   return !(isPartialClone(config) && lazyFetchUnsafe(config, hooks.gitVersion ?? parseGitVersion(gitAt(root, ["--version"], NO_FETCH).stdout)));
 }
 
-function resolveRef(root: string, remote: string): string | null {
-  const r = gitAt(root, ["rev-parse", "--verify", "--quiet", `${recordsRefOf(remote)}^{commit}`], NO_FETCH);
+/** The commit the clone has `branch` of `remote` at, or null: it has no such ref. */
+export function resolveBranch(root: string, remote: string, branch: string): string | null {
+  const r = gitAt(root, ["rev-parse", "--verify", "--quiet", `${trackingRef(remote, branch)}^{commit}`], NO_FETCH);
   const sha = r.stdout.trim();
   return r.status === 0 && COMMIT_RE.test(sha) ? sha : null;
+}
+const resolveRef = (root: string, remote: string) => resolveBranch(root, remote, RECORDS_BRANCH);
+
+/** The files directly under `dir` at `commit`, by name: each blob and its size (null where the clone lacks it, a partial one), nothing fetched; null when git couldn't list them. */
+export function filesAt(root: string, commit: string, dir: string): Map<string, { sha: string; size: number | null }> | null {
+  const r = gitBytesAt(root, ["ls-tree", "-l", "-z", commit, `${dir}/`], NO_FETCH);
+  if (r.status !== 0) return null;
+  const files = new Map<string, { sha: string; size: number | null }>();
+  for (const line of r.stdout.toString("utf8").split("\0")) {
+    const m = /^100(?:644|755) blob ([0-9a-f]+) +(\d+|BAD)\t(.+)$/.exec(line);
+    if (m && m[3]!.startsWith(`${dir}/`)) files.set(m[3]!.slice(dir.length + 1), { sha: m[1]!, size: m[2] === "BAD" ? null : Number(m[2]) });
+  }
+  return files;
+}
+
+/**
+ * The bytes of each of `shas`, blobs none larger than `max` (its caller asked their sizes), in one
+ * git call with nothing fetched; null when git couldn't read them. One git answers for otherwise
+ * than asked is left out.
+ */
+export function readBlobs(root: string, shas: readonly string[], max: number): Map<string, Buffer> | null {
+  const blobs = new Map<string, Buffer>();
+  if (!shas.length) return blobs;
+  // Never more than the blobs' own size, and their headers.
+  const read = gitBytesAt(root, ["cat-file", "--batch"], NO_FETCH, Buffer.from(shas.map((sha) => `${sha}\n`).join(""), "utf8"), shas.length * (max + 128));
+  if (read.status !== 0) return null;
+  let at = 0;
+  const out = read.stdout;
+  for (const sha of shas) {
+    const nl = out.indexOf(0x0a, at);
+    if (nl < 0) break;
+    const m = /^([0-9a-f]+) blob (\d+)$/.exec(out.subarray(at, nl).toString("utf8"));
+    if (!m) break;
+    const size = Number(m[2]);
+    if (m[1] === sha) blobs.set(sha, out.subarray(nl + 1, nl + 1 + size));
+    at = nl + 1 + size + 1;
+  }
+  return blobs;
 }
 
 /**
@@ -290,23 +345,10 @@ export function readRecords(root: string, githubRepo: string | undefined, ids: I
       if (m && Number(m[2]) <= RECORD_MAX_BYTES) blobs.push({ id: wanted[i]!, sha: m[1]! });
     });
   const records = new Map<string, VerificationRecord>();
-  if (!blobs.length) return { ...none, commit, records };
-  // Never more than the records' own size, and their headers: a file past it isn't read at all.
-  const most = blobs.length * (RECORD_MAX_BYTES + 128);
-  const read = gitBytesAt(root, ["cat-file", "--batch"], NO_FETCH, Buffer.from(blobs.map((b) => `${b.sha}\n`).join(""), "utf8"), most);
-  if (read.status !== 0) return { ...none, commit, records };
-  let at = 0;
-  const out = read.stdout;
+  const read = readBlobs(root, blobs.map((b) => b.sha), RECORD_MAX_BYTES);
   for (const { id, sha } of blobs) {
-    const nl = out.indexOf(0x0a, at);
-    if (nl < 0) break;
-    const m = /^([0-9a-f]+) blob (\d+)$/.exec(out.subarray(at, nl).toString("utf8"));
-    if (!m) break;
-    const size = Number(m[2]);
-    const body = out.subarray(nl + 1, nl + 1 + size);
-    at = nl + 1 + size + 1;
-    if (m[1] !== sha) continue;
-    const record = parseRecord(body);
+    const body = read?.get(sha);
+    const record = body ? parseRecord(body) : null;
     if (record && record.id === id) records.set(id, record);
   }
   return { commonDir, remote, commit, records, stamp };
@@ -337,17 +379,25 @@ export function fetchEnv(env: NodeJS.ProcessEnv = process.env): Record<string, s
 
 /**
  * Fetch the records branch into the clone's remote-tracking ref, in the background, after this
- * server wrote a record: other servers on this machine then count it too. The user's own git
- * credentials, with nothing of git's or ssh's that can ask (`fetchEnv`; a credential helper or
- * an SSH agent may, as for any git command), given up after `timeoutMs` while this process runs.
- * Resolves whether it fetched; never rejects.
+ * server wrote a record: other servers on this machine then count it too.
  */
 export function fetchRecords(root: string, remote: string, timeoutMs = 60_000): Promise<boolean> {
+  return fetchRef(root, remote, `+refs/heads/${RECORDS_BRANCH}:${recordsRefOf(remote)}`, { timeoutMs });
+}
+
+/**
+ * Fetch one refspec from `remote`, in the background. The user's own git credentials, with nothing
+ * of git's or ssh's that can ask (`fetchEnv`; a credential helper or an SSH agent may, as for any
+ * git command), given up after `timeoutMs` while this process runs. `prune`: drop what the
+ * refspec names here and the remote no longer has. Resolves whether it fetched; never rejects.
+ */
+export function fetchRef(root: string, remote: string, refspec: string, opts: { prune?: boolean; timeoutMs?: number } = {}): Promise<boolean> {
+  const { prune = false, timeoutMs = 60_000 } = opts;
   if (!REMOTE_NAME.test(remote)) return Promise.resolve(false);
   return new Promise((done) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn("git", ["-C", root, "fetch", "--quiet", "--no-tags", remote, `+refs/heads/${RECORDS_BRANCH}:${recordsRefOf(remote)}`], {
+      child = spawn("git", ["-C", root, "fetch", "--quiet", "--no-tags", ...(prune ? ["--prune"] : []), remote, refspec], {
         env: fetchEnv(),
         stdio: "ignore",
         detached: true,

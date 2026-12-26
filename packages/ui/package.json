@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/ui",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Docsworth's shared UI: the MCP client, the theme, safe markdown and the Preact components that the web app and the browser extension both use. Bundled into each; never published.",
   "type": "module",
@@ -10,9 +10,11 @@
     "./edit": "./src/edit.ts",
     "./link": "./src/link.ts",
     "./base": "./src/base.ts",
-    "./diff": "./src/components/diff.tsx",
+    "./comments": "./src/comments.ts",
+    "./diff": "./src/diff.ts",
     "./drafts": "./src/drafts.ts",
     "./highlight": "./src/highlight.ts",
+    "./move-folder": "./src/move-folder.ts",
     "./theme.css": "./src/theme.css"
   },
   "scripts": {
@@ -40,6 +42,7 @@
     "d3-force": "^3.0.1",
     "diff": "^9.0.0",
     "github-slugger": "1.5.0",
+    "mermaid": "13.0.0",
     "preact": "^11.2.0"
   }
 }

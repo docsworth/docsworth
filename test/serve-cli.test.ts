@@ -58,7 +58,7 @@ describe("docsworth serve (CLI)", () => {
     await client.connect(transport);
     const caps = await client.callTool({ name: "ui_capabilities", arguments: {} });
     // Local mode writes to the folder, as its local person, whose web app also discards a waiting change.
-    expect(caps.structuredContent).toMatchObject({ mode: "local", writes: true, write_tools: ["draft_page", "propose_edit", "ui_discard", "verify"] });
+    expect(caps.structuredContent).toMatchObject({ mode: "local", writes: true, write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_discard", "ui_move_folder", "ui_restore", "verify"] });
     await client.close();
 
     const file = join(stateDir(acme.root, { XDG_STATE_HOME: e.XDG_STATE_HOME }), TOKEN_FILE);

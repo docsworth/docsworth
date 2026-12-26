@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { loadRepo } from "../src/core/repo.js";
+import { loadRepo, type Repo } from "../src/core/repo.js";
 import { sessionContext, sessionContextAt } from "../src/core/session-context.js";
-import { ACME, acmeOnGitHub, makeRepo, NOW, page } from "./helpers.js";
+import { ACME, acmeOnGitHub, DEFAULT_CONFIG, makeRepo, NOW, page } from "./helpers.js";
 
 const CODEOWNERS = "/knowledge/ @acme/platform\n/knowledge/mobile/ @acme/mobile\n/knowledge/nightjar/ @acme/nightjar\n";
 const HIDDEN = {
@@ -96,6 +96,58 @@ describe("the session pointer", () => {
     const internal = acme.pages.filter((p) => p.acl === "internal" && p.status === "canonical").length;
     expect(out).toContain(`: ${internal} canonical pages (`);
     expect(out.length).toBeLessThan(1000);
+  });
+});
+
+describe("the pages the config picks (session_pages)", () => {
+  const SEARCH_END = "production access). ";
+  const picked = (ids: string) => `The team picked these pages for every session (\`read\` one by its id when its subject comes up): ${ids}. `;
+  const repos: (Repo & { cleanup: () => void })[] = [];
+  afterAll(() => repos.forEach((r) => r.cleanup()));
+  const withPages = (ids: string[]) => {
+    const r = makeRepo({ ...VISIBLE, ...HIDDEN }, { codeowners: CODEOWNERS, config: `${DEFAULT_CONFIG}session_pages: [${ids.join(", ")}]\n` });
+    repos.push(r);
+    return r;
+  };
+  // The pointer with no session_pages, which every case below is built on.
+  const unlisted = makeRepo({ ...VISIBLE, ...HIDDEN }, { codeowners: CODEOWNERS });
+  repos.push(unlisted);
+  const base = sessionContext(unlisted, NOW)!;
+
+  it("names the listed pages in the config's order, right after when to search, and changes nothing else", () => {
+    expect(base).toContain(SEARCH_END);
+    expect(sessionContext(withPages(["rollback", "index"]), NOW)).toBe(base.replace(SEARCH_END, SEARCH_END + picked("`rollback` and `index`")));
+    expect(sessionContext(withPages(["index", "rollback"]), NOW)).toBe(base.replace(SEARCH_END, SEARCH_END + picked("`index` and `rollback`")));
+  });
+
+  it("never names a citable page the config doesn't list", () => {
+    const text = sessionContext(withPages(["rollback"]), NOW)!;
+    expect(text).toBe(base.replace(SEARCH_END, SEARCH_END + picked("`rollback`")));
+    expect(text).not.toContain("`index`");
+  });
+
+  it("leaves out a listed page that's team-only, unknown, a draft, retired or overdue, and says nothing of a team-only one", () => {
+    const dropped = ["nightjar-breach-response", "ledger-key-ceremony", "nope", "release", "retired", "old"];
+    // None kept: the pointer is the unlisted one, so the hidden pages' ids, titles, teams and
+    // types stay out of it, as "says nothing of a team-only page" holds for that one.
+    expect(sessionContext(withPages(dropped), NOW)).toBe(base);
+    const text = sessionContext(withPages(["nightjar-breach-response", "rollback", "nope", "ledger-key-ceremony"]), NOW)!;
+    expect(text).toBe(base.replace(SEARCH_END, SEARCH_END + picked("`rollback`")));
+  });
+
+  it("past the page limit, names no page, listed or not", () => {
+    const r = withPages(["rollback", "index"]);
+    const uncounted = sessionContextAt(r.root, NOW, { DOCSWORTH_NO_GH_CLI: "1" }, 1);
+    expect(uncounted).toHaveProperty("text");
+    if (!("text" in uncounted)) return;
+    expect(uncounted.text).toContain(": more pages than it counts as a session starts. ");
+    expect(uncounted.text).not.toContain("The team picked");
+    expect(uncounted.text).not.toContain("`rollback`");
+  });
+
+  it("on the example, names the three runbooks acme's config picks", () => {
+    const out = sessionContext(loadRepo(ACME), NOW)!;
+    expect(out).toContain(SEARCH_END + picked("`rb-deploy-prod`, `rb-rollback-deploy` and `rb-sre-incident-response`"));
   });
 });
 

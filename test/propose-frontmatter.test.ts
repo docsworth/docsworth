@@ -8,7 +8,7 @@ import { IdentityProvider } from "../src/core/identity.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { EDITABLE_FIELDS, type FieldChanges } from "../src/core/writes.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, NOW } from "./helpers.js";
+import { acmeOnGitHub, NOW, readAndVerify } from "./helpers.js";
 
 // propose_edit's `frontmatter`: the server sets the fields on the page as it is on the default
 // branch, in a PR like any other write, and never says anything of a page the caller can't see.
@@ -158,7 +158,7 @@ describe("propose_edit with frontmatter", () => {
     const canonical = gh.file(DEPLOY)!;
     writeFileSync(join(acme.root, DEPLOY), canonical.replace("status: canonical", "status: draft"));
     gh.push("main", DEPLOY, canonical.replace("last_verified: 2026-10-15", "last_verified: 2026-11-02"));
-    expect(await failure(service("alice").verify({ id: "rb-deploy-prod" }))).toEqual({ code: "unavailable", message: "`rb-deploy-prod` on main isn't the text you read; update the checkout, read it again, then verify" });
+    expect(await failure(readAndVerify(service("alice"), "rb-deploy-prod"))).toEqual({ code: "unavailable", message: "`rb-deploy-prod` on main isn't the text you read; update the checkout (a change it has to the page must be merged first), read it again, then verify" });
     expect(gh.createdBranches.size).toBe(0);
   });
 

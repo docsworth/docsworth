@@ -1,0 +1,11 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../..",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    // The tests read the web app's own list of shortcuts, and use core's team fixture.
+    "paths": { "@docsworth/cli/host": ["../../src/core/host.ts"] }
+  },
+  "include": ["test", "vitest.config.ts"]
+}

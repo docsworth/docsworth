@@ -8,6 +8,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { copyAcme } from "../../../test/helpers.js";
 import { otherPng, png } from "../../../test/image-fixtures.js";
 import { App } from "../src/app.js";
+import { leave } from "./leave.js";
 
 // The write path in the web app (R11, R20–R22), against the real `docsworth serve` CLI on a copy of
 // examples/acme with a page that has attachments: the page view draws its images from
@@ -81,10 +82,8 @@ beforeAll(async () => {
 }, 30_000);
 
 let container: HTMLElement;
-afterEach(async () => {
-  render(null, container);
-  container.remove();
-  await new Promise((r) => setTimeout(r, 50));
+afterEach(() => {
+  leave(container);
   sessionStorage.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -141,9 +140,12 @@ describe("the page view draws a page's own attachments (R11)", () => {
       expect(drawn.every((img) => img.getAttribute("src"))).toBe(true);
     });
     const imgs = [...prose.querySelectorAll("img")];
+    // Once it's drawn, the app makes it a button that opens it full size: four attributes of its own.
+    await vi.waitFor(() => expect(imgs.every((img) => img.hasAttribute("role"))).toBe(true));
     for (const img of imgs) {
       expect(img.getAttribute("src")).toBe(`data:image/png;base64,${FLOW.toString("base64")}`);
-      expect(img.getAttributeNames().sort()).toEqual(["alt", "class", "data-dw-att", "src"]);
+      expect(img.getAttributeNames().sort()).toEqual(["alt", "aria-haspopup", "aria-label", "class", "data-dw-att", "role", "src", "tabindex"]);
+      expect(["aria-haspopup", "aria-label", "role", "tabindex"].map((name) => img.getAttribute(name))).toEqual(["dialog", `View full size: ${img.alt}`, "button", "0"]);
     }
     expect(imgs.map((i) => i.getAttribute("alt"))).toEqual(["The deploy flow", 'x" onerror="alert(1)']);
     // An image from elsewhere stays a link: nothing outside the repo is fetched.
@@ -315,6 +317,7 @@ describe("the edit screen's write path (R20–R22)", () => {
     attach(root, slow);
     await vi.waitFor(() => expect(button(root, "Open a PR").disabled).toBe(true));
     expect(root.textContent).toContain("Attaching files: the PR can be opened once they're linked.");
+    expect(root.querySelector("#dw-edit-why")!.textContent).toBe("Files are still being attached.");
     button(root, "Open a PR").click();
     await new Promise((r) => setTimeout(r, 20));
     expect(sent).toHaveLength(0);
@@ -385,6 +388,7 @@ describe("the edit screen's write path (R20–R22)", () => {
     type(root.querySelector<HTMLInputElement>("input[name=reason]")!, "r");
     await new Promise((r) => setTimeout(r, 0));
     expect(button(root, "Open a PR").disabled).toBe(true);
+    expect(root.querySelector("#dw-edit-why")!.textContent).toBe("Some files need attaching again.");
     // Its link gone, the change can go.
     const doc = view.state.doc.toString();
     const at = doc.indexOf("![chart](diagrams.assets/chart.png)");
@@ -472,6 +476,21 @@ describe("the edit screen's write path (R20–R22)", () => {
     expect(sent[0]!.pr_number).toBe(7);
     expect(JSON.stringify(sent[0]!.edits ?? sent[0]!.append)).toContain("And one more.");
     await vi.waitFor(() => expect(root.textContent).toContain("Added to your PR #12"));
+  });
+
+  it("opens the page itself for a move, whose path can be changed, with the caller's own PR open", async () => {
+    const { client, real } = clientWith({ propose_edit: answer, ...PRS("alice"), ui_pr_page: () => Promise.reject(new Error("the PR's version was asked for")) });
+    client.call = ((orig) => (async (name: string, args?: Record<string, unknown>) => (name === "ui_capabilities" ? writable(real) : orig(name, args))) as typeof client.call)(client.call);
+    const root = await open("/p/rb-diagrams/edit?move", "Edit “Deploy diagrams”", client);
+    const view = await editorView(root);
+    expect(view.state.doc.toString()).not.toContain("A line from PR 7.");
+    await vi.waitFor(() => expect(root.textContent).toContain("An open pull request already changes this page"));
+    const path = root.querySelector<HTMLInputElement>("input[name=path]")!;
+    expect([path.readOnly, document.activeElement === path]).toEqual([false, true]);
+    type(path, "runbooks/deploy/diagrams.md");
+    await submit(root, "Group the deploy pages.");
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toEqual({ id: "rb-diagrams", move_to: "runbooks/deploy/diagrams.md", reason: "Group the deploy pages." });
   });
 
   it("draws your PR's own files from that PR, and the default branch's apart (the merge gate's finding)", async () => {

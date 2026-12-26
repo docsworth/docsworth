@@ -1,11 +1,13 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent, TargetedMouseEvent } from "preact";
 import { downloadAttachment, drawAttachments, type LoadAttachment } from "../attachments.js";
 import { appPath, stripBase } from "../base.js";
 import { hashTarget, type Target, titleLine } from "../headings.js";
 import { renderMarkdown } from "../markdown.js";
+import { addSorting, printInPageOrder, sortBy } from "../table-sort.js";
 import { type AnyPage, isMirror, type SearchResponse, type UiReadResponse } from "../types.js";
 import { Link, type Navigate, PageMeta } from "./basics.js";
+import { FullSize, withdraw } from "./full-size.js";
 
 /**
  * A markdown snippet as plain text: link targets, heading marks, emphasis and code ticks taken
@@ -122,6 +124,8 @@ function scrollToFragment(root: HTMLElement, fragment: string, focus: boolean, s
   const heading = fragment === "" ? undefined : [...root.querySelectorAll<HTMLElement>("h2[id], h3[id], h4[id], h5[id], h6[id]")].find((h) => h.id === id);
   const box = standalone ? scrollerOf(root) : null;
   if (heading) {
+    // The collapsible sections around it, opened: a closed one shows no heading to scroll to.
+    for (let fold = heading.closest("details"); fold; fold = fold.parentElement!.closest("details")) fold.open = true;
     // From the top of the box's scrolling area (inside its border), less the heading's scroll margin.
     if (box) box.scrollTop += heading.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientTop - (parseFloat(getComputedStyle(heading).scrollMarginTop) || 0);
     else heading.scrollIntoView();
@@ -151,9 +155,9 @@ export function headingsIn(root: HTMLElement): PageHeading[] {
 }
 
 /**
- * The page view's tools, added to the rendered page: a copy button on each code block, and an
- * "Edit section" link beside each h2 and h3 to `sectionEdit(heading id)`. Both are labelled by
- * `aria-label` and drawn by CSS, so the code's and the heading's text stay as they are.
+ * The page view's tools, added to the rendered page: a copy button on each code block, a sort button in
+ * each table's headers, and an "Edit section" link beside each h2 and h3 to `sectionEdit(heading id)`.
+ * All are labelled by `aria-label` and drawn by CSS, so the page's text stays as it is.
  */
 function addTools(root: HTMLElement, sectionEdit: ((id: string) => string | null) | undefined): void {
   for (const pre of root.querySelectorAll("pre")) {
@@ -164,6 +168,7 @@ function addTools(root: HTMLElement, sectionEdit: ((id: string) => string | null
     copy.setAttribute("aria-label", "Copy code");
     pre.prepend(copy);
   }
+  addSorting(root);
   if (!sectionEdit) return;
   for (const h of root.querySelectorAll<HTMLElement>("h2[id], h3[id]")) {
     if (!h.id.startsWith("dw-h-") || h.querySelector(":scope > .dw-section-edit")) continue;
@@ -196,7 +201,8 @@ function copyCode(button: HTMLElement): void {
  *
  * Hosted (given a `target`, null included), a link within the page goes to `navigate`, and the
  * host sets the target; Prose scrolls to each target once, then calls `onTargetSettled`, found or
- * not. Standalone (an edit or capture preview), it scrolls within itself and navigates nowhere.
+ * not. Standalone (an edit or capture preview), it scrolls within itself and navigates nowhere,
+ * and its collapsible sections start open.
  */
 export function Prose(props: {
   markdown: string;
@@ -208,7 +214,7 @@ export function Prose(props: {
   hashLinks?: boolean;
   target?: Target | null;
   onTargetSettled?: (key: number) => void;
-  /** The page view's: copy buttons, and "Edit section" links where this gives an href. */
+  /** The page view's: copy and sort buttons, images opened full size, and "Edit section" links where this gives an href. */
   codeTools?: boolean;
   sectionEdit?: (id: string) => string | null;
   /** Called with the rendered page, once its HTML is in place (the rail reads its headings). */
@@ -235,6 +241,9 @@ export function Prose(props: {
   // Once per HTML: the tools go on the nodes it made, and the host reads them after.
   useLayoutEffect(() => {
     if (!box.current) return;
+    // A preview shows collapsible sections open: each edit renders it again, which would close
+    // the one being written.
+    if (target === undefined) for (const fold of box.current.querySelectorAll("details")) fold.open = true;
     if (props.codeTools) addTools(box.current, props.sectionEdit);
     props.onRendered?.(box.current);
   }, [html]);
@@ -243,7 +252,9 @@ export function Prose(props: {
   // source did (another version of the page, the same text): each image asks anew, so an answer
   // from the source before is dropped.
   useLayoutEffect(() => {
-    if (box.current && drawing && found.length) drawAttachments(box.current, found, (src) => load.current!(src));
+    if (!box.current) return;
+    withdraw(box.current);
+    if (drawing && found.length) drawAttachments(box.current, found, (src) => load.current!(src));
   }, [html, found, props.loadAttachment]);
   // Once per target, after its HTML is in place.
   useLayoutEffect(() => {
@@ -251,10 +262,13 @@ export function Prose(props: {
     scrollToFragment(box.current, target.fragment, target.focus === true);
     props.onTargetSettled?.(target.key);
   }, [target?.key]);
+  useEffect(() => (props.codeTools ? printInPageOrder(box.current!) : undefined), [props.codeTools]);
   // In-app links are rendered as plain anchors; route them without a reload.
   const onClick = (e: TargetedMouseEvent<HTMLDivElement>) => {
     const copy = (e.target as Element | null)?.closest?.(".dw-copy");
     if (copy) return copyCode(copy as HTMLElement);
+    const sort = (e.target as Element | null)?.closest?.(".dw-sort");
+    if (sort) return sortBy(sort);
     // An attachment link (its href is `#`): the file saved, never opened from page text.
     const file = (e.target as Element | null)?.closest?.("a[data-dw-att]");
     if (file) {
@@ -280,7 +294,12 @@ export function Prose(props: {
       }
     }
   };
-  return <div class="dw-prose" ref={box} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />;
+  return (
+    <>
+      <div class="dw-prose" ref={box} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />
+      {props.codeTools && <FullSize root={box} />}
+    </>
+  );
 }
 
 const NO_IDS: ReadonlyMap<string, string> = new Map();
@@ -307,6 +326,8 @@ export function PageView(props: {
   above?: ComponentChildren;
   /** Shown beside the title (the web app's page actions). */
   tools?: ComponentChildren;
+  /** Shown under the page's facts, less than its verified date (the web app's byline). */
+  byline?: ComponentChildren;
   /**
    * Shown under the page's status notice (the web app's Verify, on a draft). In a block of its own,
    * in the same place whether a notice shows or not, so what it holds isn't remounted when the
@@ -352,6 +373,7 @@ export function PageView(props: {
       ) : (
         <PageMeta page={page} navigate={navigate} />
       )}
+      {props.byline}
       {waiting ? (
         // The file is a draft, which agents don't cite; what they cite is the verified version, if they cite any.
         <div class="dw-note dw-waiting" role="status">
@@ -367,6 +389,10 @@ export function PageView(props: {
               </button>
             </>
           )}
+        </div>
+      ) : !isMirror(page) && page.changed_since_verified ? (
+        <div class="dw-note" role="status">
+          Changed since it was verified on {page.last_verified}. Agents still cite it, and are told it changed, until someone on {page.owner_team} verifies it.
         </div>
       ) : (
         page.gate_reason && <div class="dw-note">Agents won't cite this page: {page.gate_reason}.</div>

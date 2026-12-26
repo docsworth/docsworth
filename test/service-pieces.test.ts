@@ -9,8 +9,8 @@ import { startServer } from "../src/core/serve/server.js";
 import { ServiceClient, ServiceUnreachable } from "../src/core/service/client.js";
 import { Launchd, managerFor, type Run, Systemd } from "../src/core/service/manager.js";
 import { registryPath, serviceStateDir, writeAtomic } from "../src/core/service/paths.js";
-import { addRepo, privacyProtected, readRegistry, removeRepo, setPort } from "../src/core/service/registry.js";
-import { findOnPath, launchdPlist, recordedCommand, serviceEnv, serviceName, systemdUnit, unitEnv } from "../src/core/service/unit.js";
+import { addRepo, pageLinkAt, privacyProtected, readRegistry, removeRepo, setPort } from "../src/core/service/registry.js";
+import { appAround, findOnPath, heldPort, launchdPlist, recordedCommand, serviceEnv, serviceName, SOCKET_ON_STDIN, systemdUnit, unitEnv } from "../src/core/service/unit.js";
 import { copyAcme, fixedIdentity, NOW } from "./helpers.js";
 
 // The login service's pieces (R1, R8–R11, R7's proof): the registry, the unit files and their
@@ -98,6 +98,24 @@ describe("the registry (R1, R3)", () => {
     expect(text).toContain("# not 4747");
     expect(readRegistry(env)).toMatchObject({ port: 4800, repos: [] });
     expect(() => removeRepo("main", env)).toThrow("no repo named or at main is registered (see docsworth service status)");
+  });
+
+  it("gives a page's address where the service serves its folder, through a link to it too, and none otherwise", () => {
+    const dir = mkdtempSync(join(tmpdir(), "docsworth-page-link-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const env = { XDG_CONFIG_HOME: join(dir, "config") };
+    const kb = join(dir, "kb");
+    mkdirSync(kb);
+    symlinkSync(kb, join(dir, "link"));
+    const registry = (text: string) => writeAtomic(registryPath(env), text, 0o600);
+    expect(pageLinkAt(kb, "rb-x", env)).toBeNull(); // no registry
+    const served = `port: 4800\nrepos:\n  - path: ${kb}\n    name: main\n`;
+    registry(served);
+    expect([kb, join(dir, "link"), dir].map((d) => pageLinkAt(d, "rb-x", env))).toEqual(["http://127.0.0.1:4800/r/main/p/rb-x", "http://127.0.0.1:4800/r/main/p/rb-x", null]);
+    registry(`${served}team:\n  origin: https://docs.example.com\n`);
+    expect(pageLinkAt(kb, "rb-x", env)).toBeNull();
+    registry("repos: [");
+    expect(pageLinkAt(kb, "rb-x", env)).toBeNull();
   });
 
   it("refuses a registry the service couldn't serve, naming the file", () => {
@@ -189,12 +207,59 @@ describe("the unit (R8–R11)", () => {
     expect(serviceEnv(shell)).toEqual({ XDG_STATE_HOME: "/s", XDG_CONFIG_HOME: "/c", DOCSWORTH_GITHUB_API_URL: "https://ghe/api/v3", HOME: "/h", OTHER: "x" });
   });
 
+  it("from inside the Mac app, always looks where Homebrew installs, before the system only when its git doesn't work", () => {
+    const [node, sys] = ["/A.app/Contents/Helpers/node", "/usr/bin:/bin:/usr/sbin:/sbin"];
+    const path = (found: Parameters<typeof unitEnv>[1]) => unitEnv({}, found).vars.PATH;
+    expect(path({ node, gh: null, app: { systemGit: true } })).toBe(`/A.app/Contents/Helpers:${sys}:/opt/homebrew/bin:/usr/local/bin`);
+    expect(path({ node, gh: null, app: { systemGit: false } })).toBe(`/A.app/Contents/Helpers:/opt/homebrew/bin:/usr/local/bin:${sys}`);
+    expect(path({ node, gh: "/opt/homebrew/bin/gh", app: { systemGit: true } })).toBe(`/A.app/Contents/Helpers:/opt/homebrew/bin:${sys}:/usr/local/bin`);
+  });
+
+  it("knows the app a CLI is inside by the app's own Info.plist, and that one from npm is in none", () => {
+    const dir = tmp();
+    const app = join(dir, "Docs & Worth.app");
+    mkdirSync(join(app, "Contents/Resources/cli/dist"), { recursive: true });
+    const cli = join(app, "Contents/Resources/cli/dist/cli.js");
+    expect(appAround(cli)).toBeNull(); // no Info.plist to say which
+    writeFileSync(join(app, "Contents/Info.plist"), "<plist><dict><key>CFBundleName</key><string>Docsworth</string><key>CFBundleIdentifier</key>\n\t<string>com.example.docs</string></dict></plist>");
+    expect(appAround(cli)).toBe("com.example.docs");
+    for (const outside of ["/opt/homebrew/lib/node_modules/@docsworth/cli/dist/cli.js", join(app, "dist/cli.js"), join(dir, "Docs.application/Contents/dist/cli.js")]) expect(appAround(outside), outside).toBeNull();
+  });
+
+  it("names the app in the property list, and nothing where there's none", () => {
+    const spec = { name: "docsworth", node: "/n/node", cli: "/x/cli.js", env: { PATH: "/usr/bin" }, port: 4747 };
+    const named = launchdPlist({ ...spec, app: "com.example.docs" });
+    expect(named).toContain("\t<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t<string>com.example.docs</string>\n\t</array>\n");
+    expect(recordedCommand(named, "launchd")).toEqual({ node: "/n/node", cli: "/x/cli.js", path: "/usr/bin" });
+    expect(named.replace(/\t<key>AssociatedBundleIdentifiers<\/key>\n\t<array>\n.*\n\t<\/array>\n/, "")).toBe(launchdPlist(spec));
+  });
+
   it("writes a property list that keeps every path as it is", () => {
     const text = launchdPlist({ name: "docsworth", node: HOSTILE, cli: "/x/dist/cli.js", env: { PATH: `${HOSTILE}:/usr/bin` }, log: "/h/Library/Logs/docsworth/docsworth.log" });
     expect(text).toContain("<key>Label</key>\n\t<string>docsworth</string>");
     expect(text).toContain("<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>");
     expect(text).toContain("&lt;&gt;");
     expect(recordedCommand(text, "launchd")).toEqual({ node: HOSTILE, cli: "/x/dist/cli.js", path: `${HOSTILE}:/usr/bin` });
+  });
+
+  it("has launchd open the port and hand it over, and tells the server so; without a port, as it was", () => {
+    const spec = { name: "docsworth", node: "/n/node", cli: "/x/cli.js", env: { PATH: "/usr/bin" }, log: "/h/docsworth.log" };
+    const text = launchdPlist({ ...spec, port: 4800 });
+    // On 127.0.0.1 only, as the server listens itself.
+    expect(text).toContain(
+      "<key>Sockets</key>\n\t<dict>\n\t\t<key>Listeners</key>\n\t\t<dict>\n\t\t\t<key>SockNodeName</key>\n\t\t\t<string>127.0.0.1</string>\n\t\t\t<key>SockServiceName</key>\n\t\t\t<string>4800</string>\n\t\t\t<key>SockFamily</key>\n\t\t\t<string>IPv4</string>",
+    );
+    expect(text).toContain("<key>inetdCompatibility</key>\n\t<dict>\n\t\t<key>Wait</key>\n\t\t<true/>\n\t</dict>");
+    expect(text).toContain(`<key>${SOCKET_ON_STDIN}</key>\n\t\t<string>1</string>`);
+    expect([heldPort(text), recordedCommand(text, "launchd")]).toEqual([4800, { node: "/n/node", cli: "/x/cli.js", path: "/usr/bin" }]);
+
+    const before = launchdPlist(spec);
+    expect(before).not.toMatch(/Sockets|inetdCompatibility|DOCSWORTH_/);
+    expect(heldPort(before)).toBeNull();
+    // systemd's is unchanged: nothing holds the port there.
+    const systemd = systemdUnit({ ...spec, port: 4800 });
+    expect(systemd).toBe(systemdUnit(spec));
+    expect(heldPort(systemd)).toBeNull();
   });
 
   it("writes a systemd unit whose % and $ systemd can't expand, and reads it back", () => {
@@ -225,7 +290,7 @@ describe("the unit (R8–R11)", () => {
 });
 
 describe("the service managers (R8, R9)", () => {
-  function fakeRun(answers: Record<string, { status: number; stdout?: string; stderr?: string }[]> = {}) {
+  function fakeRun(answers: Record<string, { status: number | null; stdout?: string; stderr?: string }[]> = {}) {
     const calls: string[] = [];
     const run: Run = (cmd, args) => {
       const line = [cmd, ...args].join(" ");
@@ -251,6 +316,44 @@ describe("the service managers (R8, R9)", () => {
     expect(m.logs).toBe(join(home, "Library/Logs/docsworth/docsworth.log"));
   });
 
+  it("launchd: restarts in place, or unloads and loads the unit as it is", () => {
+    const home = tmp();
+    const { run, calls } = fakeRun({ "launchctl bootstrap": [{ status: 0 }, { status: 5 }, { status: 0 }] });
+    const m = new Launchd("docsworth", home, 501, run, () => undefined);
+    m.install("<plist/>");
+    calls.length = 0;
+    m.restart();
+    expect(calls).toEqual(["launchctl kickstart -k gui/501/docsworth"]);
+    calls.length = 0;
+    m.reload();
+    const plist = join(home, "Library/LaunchAgents/docsworth.plist");
+    expect(calls).toEqual(["launchctl bootout gui/501/docsworth", ...Array(2).fill(`launchctl bootstrap gui/501 ${plist}`)]);
+    expect(readFileSync(plist, "utf8")).toBe("<plist/>");
+  });
+
+  it("launchd: waits for as long as the old one is still ending, up to half a minute, and no longer than a second for anything else", () => {
+    const busy = { status: 5, stderr: "Bootstrap failed: 5: Input/output error" };
+    const install = (refusals: number, ending: number) => {
+      const { run } = fakeRun({
+        "launchctl bootstrap": [...Array(refusals).fill(busy), { status: 0 }],
+        "launchctl print": [...Array(ending).fill({ status: 0, stdout: "\tstate = SIGTERMed\n" }), { status: 113 }],
+      });
+      let slept = 0;
+      const m = new Launchd("docsworth", tmp(), 501, run, (ms) => void (slept += ms));
+      try {
+        m.install("<plist/>");
+      } catch (err) {
+        return [slept, (err as Error).message];
+      }
+      return [slept, "started"];
+    };
+    expect(install(60, 60)).toEqual([12_000, "started"]);
+    // Gone between the last try and asking after it: tried once more.
+    expect(install(5, 0)).toEqual([800, "started"]);
+    expect(install(60, 0)).toEqual([800, "launchctl couldn't start the service: Bootstrap failed: 5: Input/output error"]);
+    expect(install(1000, 1000)).toEqual([29_800, "launchctl couldn't start the service: Bootstrap failed: 5: Input/output error"]);
+  });
+
   it("launchd: says what launchctl said when it never starts", () => {
     const { run } = fakeRun({ "launchctl bootstrap": [{ status: 5, stderr: "Bootstrap failed: 5: Input/output error\nmore" }] });
     const m = new Launchd("docsworth", tmp(), 501, run, () => undefined);
@@ -270,6 +373,18 @@ describe("the service managers (R8, R9)", () => {
     const gone = new Launchd("docsworth", tmp(), 501, fakeRun({ "launchctl bootout": [{ status: 3 }], "launchctl print": [{ status: 113 }] }).run);
     expect(gone.uninstall()).toBe(false);
     expect(gone.state()).toEqual({ installed: false, loaded: false, running: false, pid: null });
+  });
+
+  it("launchd: a launchctl that never answers isn't a service that isn't loaded", () => {
+    const m = new Launchd("docsworth", tmp(), 501, fakeRun({ "launchctl print": [{ status: null, stderr: "spawnSync launchctl ETIMEDOUT" }] }).run, () => undefined);
+    expect(() => m.state()).toThrow("launchctl didn't answer: spawnSync launchctl ETIMEDOUT");
+  });
+
+  it("launchd: uninstall keeps the agent when launchctl won't say whether it's still loaded", () => {
+    const m = new Launchd("docsworth", tmp(), 501, fakeRun({ "launchctl bootout": [{ status: null, stderr: "ETIMEDOUT" }], "launchctl print": [{ status: null }] }).run, () => undefined);
+    m.install("<plist/>");
+    expect(() => m.uninstall()).toThrow("launchctl couldn't stop the service: ETIMEDOUT");
+    expect(m.unitText()).toBe("<plist/>");
   });
 
   it("systemd: writes the user unit, reloads, enables and restarts it; reads its state", () => {
@@ -323,7 +438,8 @@ describe("the CLI's client: a proof before the token (R7)", () => {
     const s = await realServer();
     const c = new ServiceClient(s.port, TOKEN);
     expect(await c.prove()).toBe("ok");
-    expect((await c.listRepos()).map((r) => r.state)).toEqual(["ready"]);
+    expect((await c.state()).repos.map((r) => r.state)).toEqual(["ready"]);
+    expect((await c.state()).portHeld).toBeNull(); // nothing told this one to expect a socket
     expect(await c.issueCode()).toMatch(/^[A-Za-z0-9_-]{22}$/);
   });
 
@@ -337,12 +453,12 @@ describe("the CLI's client: a proof before the token (R7)", () => {
     cleanups.push(() => new Promise<void>((r) => impostor.close(() => r())));
     const port = (impostor.address() as AddressInfo).port;
     const c = new ServiceClient(port, TOKEN);
-    await expect(c.listRepos()).rejects.toThrow(`something on port ${port} answers, but isn't the Docsworth service with this token`);
+    await expect(c.state()).rejects.toThrow(`something on port ${port} answers, but isn't the Docsworth service with this token`);
     await expect(c.issueCode()).rejects.toThrow("isn't the Docsworth service with this token");
     expect(seen).toEqual([undefined]); // the proof's request alone, without the token
 
     const wrong = await realServer();
-    await expect(new ServiceClient(wrong.port, "w".repeat(43)).listRepos()).rejects.toThrow("isn't the Docsworth service with this token");
+    await expect(new ServiceClient(wrong.port, "w".repeat(43)).state()).rejects.toThrow("isn't the Docsworth service with this token");
   });
 
   it("says when nothing answers", async () => {
@@ -350,7 +466,7 @@ describe("the CLI's client: a proof before the token (R7)", () => {
     await new Promise<void>((r) => closed.listen(0, "127.0.0.1", () => r()));
     const port = (closed.address() as AddressInfo).port;
     await new Promise<void>((r) => closed.close(() => r()));
-    await expect(new ServiceClient(port, TOKEN).listRepos()).rejects.toBeInstanceOf(ServiceUnreachable);
+    await expect(new ServiceClient(port, TOKEN).state()).rejects.toBeInstanceOf(ServiceUnreachable);
   });
 
   it("keeps the token in the state directory's service folder", () => {

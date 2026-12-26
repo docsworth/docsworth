@@ -36,7 +36,7 @@ export function gitBytesAt(cwd: string, args: string[], env?: Record<string, str
  * repository's gpg.program), no rename following and no quoted names whatever the user's
  * config, and no fetch of a missing object.
  */
-const READ_ONLY = ["--no-optional-locks", "--literal-pathspecs", "-c", "log.showSignature=false", "-c", "log.follow=false", "-c", "core.quotePath=false"];
+export const READ_ONLY = ["--no-optional-locks", "--literal-pathspecs", "-c", "log.showSignature=false", "-c", "log.follow=false", "-c", "core.quotePath=false"];
 const NO_FETCH = { GIT_NO_LAZY_FETCH: "1" };
 
 export interface GitResult {

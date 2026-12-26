@@ -9,11 +9,11 @@ import { IdentityProvider } from "../src/core/identity.js";
 import { NOT_NOTED } from "../src/core/landing.js";
 import { forgetPrFiles, KnowledgeService, resetSourceCaches } from "../src/core/service.js";
 import { PrLedger } from "../src/core/team/ledger.js";
-import { CANT_READ, teamWrites } from "../src/core/team/writes.js";
+import { CANT_READ, CommentLimit, teamWrites } from "../src/core/team/writes.js";
 import { parseRecord, RECORDS_BRANCH, recordPath } from "../src/core/verifications.js";
 import { FakeGitHub } from "./fake-github.js";
 import { FakeSourceRepos } from "./fake-source-repos.js";
-import { acmeOnGitHub, asPr, NOW, page } from "./helpers.js";
+import { acmeOnGitHub, asPr, NOW, page, overHttp, readAndVerify } from "./helpers.js";
 import { png } from "./image-fixtures.js";
 
 // Team mode's writes (R21–R24): the person is checked as the caller is today, and the server's
@@ -70,8 +70,8 @@ function teamFixture(opts: { serverPush?: boolean } = {}) {
     const u = gh.users[login]!;
     const who: Identity = { mode: "github", login, teams: new Set(u.teams), repoAccess: true, canWrite: u.push };
     const person = { userId: IDS[login]!, login, tokenId: `tok-${login}` };
-    const writes = teamWrites({ person, ledger: o.ledger ?? ledger, gh: () => server, serverLogin: SERVER, serverCanWrite: opts.serverPush ?? true, now: () => NOW });
-    return new KnowledgeService(acme.root, { get: async () => who, fresh: async () => who, github: server }, () => NOW, undefined, writes);
+    const writes = teamWrites({ person, ledger: o.ledger ?? ledger, gh: () => server, serverLogin: SERVER, serverCanWrite: opts.serverPush ?? true, now: () => NOW, comments: new CommentLimit() });
+    return overHttp(new KnowledgeService(acme.root, { get: async () => who, fresh: async () => who, github: server }, () => NOW, undefined, writes)); // team mode is HTTP only
   };
   /** Set a file on main and in the checkout alike. */
   const both = (path: string, content: string) => {
@@ -110,8 +110,8 @@ describe("writes as the server's account, crediting the person (R21, R22)", () =
     const opened = asPr(await alice.proposeEdit({ id: "rb-deploy-prod", append: "![soak](deploy-production.assets/soak.png)", attachments: [{ name: "soak.png", data: png().toString("base64") }], reason: "r" }));
     await alice.proposeEdit({ id: "rb-deploy-prod", pr_number: opened.pr_number, append: "One more line.", reason: "r" });
     await alice.draftPage({ type: "runbook", title: "Drain a node", owner_team: "platform", body: "# Drain a node\n\nSteps.\n", reason: "r" });
-    await alice.verify({ id: "rb-warm-cache" });
-    await alice.verify({ id: "rb-scale-cluster" });
+    await readAndVerify(alice, "rb-warm-cache");
+    await readAndVerify(alice, "rb-scale-cluster");
     const messages = t.since(before);
     // The change, the update, the draft, the verify by PR, and the record.
     expect(messages.length).toBeGreaterThanOrEqual(5);
@@ -138,6 +138,24 @@ describe("writes as the server's account, crediting the person (R21, R22)", () =
     await expect(t.as("alice").draftPage({ type: "runbook", title: "Drain a node", owner_team: "platform", body: "# Drain\n", reason: "r" })).rejects.toThrow(unavailable);
     expect(gh.heads).toEqual(heads);
     expect((await t.as("alice").read({ id: "rb-deploy-prod" })).id).toBe("rb-deploy-prod");
+  });
+
+  // The person can't update the server's checkout, so the refusal says who can.
+  it("records only the text she read, and says whose the server's checkout is to update", async () => {
+    const t = teamFixture();
+    const path = "knowledge/runbooks/scale-k8s-cluster.md";
+    const alice = t.as("alice");
+    const page = await alice.uiPage({ id: "rb-scale-cluster" });
+    if (!("version" in page) || !page.version) throw new Error("ui_page gives a page's version");
+    const read = gh.file(path)!;
+    gh.push("main", path, `${read}\nA step nobody on this server has read.\n`);
+    await expect(alice.verify({ id: "rb-scale-cluster", version: page.version })).rejects.toThrow(
+      refusal("`rb-scale-cluster` on main isn't the text you read; ask whoever runs this server to update its checkout, then read the page again and verify", "unavailable"),
+    );
+    expect(gh.heads.has(RECORDS_BRANCH)).toBe(false);
+    gh.push("main", path, read);
+    await alice.verify({ id: "rb-scale-cluster", version: page.version });
+    expect(parseRecord(Buffer.from(gh.file(recordPath("rb-scale-cluster"), RECORDS_BRANCH)!, "utf8"))?.commit).toBe(gh.heads.get("main"));
   });
 
   it("refuses verify to a person not on the owning team", async () => {
@@ -246,6 +264,21 @@ describe("a person's own PR, by the ledger (R23)", () => {
     ]);
   });
 
+  it("lists in ui_my_changes the PRs the ledger says are the caller's, not every one the server's account opened", async () => {
+    const t = teamFixture();
+    const opened = asPr(await t.as("alice").proposeEdit(soak));
+    // The server's account's and bob's own: neither is in the ledger for alice, whatever its branch.
+    gh.rawPull({ head: RAW, user: SERVER, files: [{ filename: DEPLOY, status: "modified", content: "x" }] });
+    gh.rawPull({ head: RAW.replace("abc123", "abc124"), user: "alice", files: [{ filename: DEPLOY, status: "modified", content: "x" }] });
+    const mine = async (login: string) => {
+      const r = await t.as(login).uiMyChanges();
+      if (!r.checked || "folder" in r) throw new Error("not asked");
+      return r.changes.map((c) => c.number);
+    };
+    expect(await mine("alice")).toEqual([opened.pr_number]);
+    expect(await mine("bob")).toEqual([]);
+  });
+
   it("in local mode, says a PR is the caller's by its author, with no `for`", async () => {
     const t = teamFixture();
     const local = (token: string) => new KnowledgeService(t.root, new IdentityProvider(loadConfig(t.root), new GitHubClient(token, { fetch: gh.fetch, sleep: async () => {} })), () => NOW);
@@ -341,7 +374,7 @@ describe("sources, only from repositories the person can read (R24)", () => {
 
   it("moves only the pins the person can read when they verify by record, and says why the others stay", async () => {
     const { t, pins, reads } = withSources();
-    const r = await t.as("bob").verify({ id: "rb-sourced" });
+    const r = await readAndVerify(t.as("bob"), "rb-sourced");
     expect(reads("acme/secret-svc")).toEqual([]);
     const record = parseRecord(Buffer.from(gh.file(recordPath("rb-sourced"), RECORDS_BRANCH)!, "utf8"))!;
     const moved = (record.sources ?? []).map((s) => s.repo);
@@ -352,7 +385,7 @@ describe("sources, only from repositories the person can read (R24)", () => {
 
   it("moves only the pins the person can read when they verify by PR, and says why the others stay", async () => {
     const { t, pins, reads } = withSources();
-    const r = asPr(await t.as("bob").verify({ id: "rb-sourced-draft" }));
+    const r = asPr(await readAndVerify(t.as("bob"), "rb-sourced-draft"));
     expect(reads("acme/secret-svc")).toEqual([]);
     const text = gh.file("knowledge/runbooks/sourced-draft.md", r.branch)!;
     expect(text).toContain(pins["acme/secret-svc"]!);

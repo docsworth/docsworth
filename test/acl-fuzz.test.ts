@@ -106,7 +106,7 @@ describe("link redaction of routes, fuzzed against an independent model of Docus
 
 /**
  * A random repo: the acme example plus pages with random audiences, links and supersedes, and
- * titles that may name a random page by its path, as free text does.
+ * titles that may name a random page by its path, as free text does, a third of them with a mark in it.
  */
 function randomRepo(r: Rng) {
   const acme = acmeOnGitHub();
@@ -125,7 +125,10 @@ function randomRepo(r: Rng) {
   const paths = [...base.pages.map((p) => p.path), ...base.invalid.map((p) => p.path), ...extra.map((p) => p.path)];
   // Mostly a page that may be a team's: the extra pages, whose audience is random, and acme's team pages.
   const teamPaths = [...extra.map((p) => p.path), ...base.pages.filter((p) => p.acl !== "internal").map((p) => p.path)];
-  for (const p of extra) if (r() < 0.75) p.title += ` see ${pick(r() < 0.8 ? teamPaths : paths)}`;
+  for (const p of extra) if (r() < 0.75) {
+    const path = pick(r() < 0.8 ? teamPaths : paths);
+    p.title += ` see ${r() < 0.33 ? `${path.slice(0, -6)}${pick(["**", "~", "`", "["])}${path.slice(-6)}` : path}`;
+  }
   for (const p of extra) {
     const verified = pick(["2026-10-20", "2026-01-05"]); // fresh, or past its SLA
     const supersedes = Array.from({ length: Math.floor(r() * 3) }, () => pick(ids));
@@ -141,11 +144,14 @@ function randomRepo(r: Rng) {
 
 const traces = (p: Page) => [p.id, p.title, p.path, p.path.slice("knowledge/".length), p.description].filter((s): s is string => Boolean(s));
 
-/** Every string in a response, read as a person would. */
+/** A text read past its marks, as an agent reads one: all but a `_`, which can be a name's own. */
+const past = (s: string) => s.replace(/[*~`[\]]/g, "");
+
+/** Every string in a response, read as a person would, and past its marks. */
 function readable(value: unknown, out: string[] = []): string[] {
   if (typeof value === "string") {
     const text = decodeHTML(value).replace(/\\([!-/:-@[-`{-~])/g, "$1");
-    out.push(text, text.replace(/(?:%[0-9a-f]{2})+/gi, (s) => {
+    out.push(text, past(text), text.replace(/(?:%[0-9a-f]{2})+/gi, (s) => {
       try {
         return decodeURIComponent(s);
       } catch {
@@ -181,7 +187,7 @@ describe("every tool, on random repos", () => {
         const hidden = repo.pages.filter((p) => !canSee(p, who));
         const visible = repo.pages.filter((p) => canSee(p, who));
         hiddenSeen += hidden.length;
-        titlesNaming += visible.filter((v) => hidden.some((h) => v.title.includes(h.path))).length;
+        titlesNaming += visible.filter((v) => hidden.some((h) => past(v.title).includes(h.path))).length;
         const check = (what: string, response: unknown) => {
           const strings = readable(response);
           for (const p of hidden)

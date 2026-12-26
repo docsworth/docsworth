@@ -85,10 +85,22 @@ export function adopt(tab: Storage, token: string): void {
   write(tab, TOKEN, token);
 }
 
+const DISCONNECTED = "docsworth-disconnected";
+
+/** Whether someone disconnected this browser, and nothing has connected it since. */
+export const wasDisconnected = (browser: Storage) => read(browser, DISCONNECTED) !== null;
+
 /** A token this tab got itself: marked here, and kept in the browser for every tab. */
 export function publish(tab: Storage, browser: Storage, token: string): void {
   adopt(tab, token);
   write(browser, TOKEN, token);
+  write(browser, DISCONNECTED, null);
+}
+
+/** Takes the token out of the browser, marked as disconnected first: whoever finds it gone finds why. */
+function forgetToken(browser: Storage): void {
+  write(browser, DISCONNECTED, "1");
+  write(browser, TOKEN, null);
 }
 
 /**
@@ -96,7 +108,7 @@ export function publish(tab: Storage, browser: Storage, token: string): void {
  * unmounting screen writes afterwards is forgotten at the next connect, whatever its token.
  */
 export function disconnect(tab: Storage, browser: Storage): void {
-  write(browser, TOKEN, null);
+  forgetToken(browser);
   write(tab, TOKEN, null);
 }
 
@@ -106,7 +118,7 @@ export function disconnect(tab: Storage, browser: Storage): void {
  */
 export function forgetRevoked(browser: Storage, tokens: readonly string[]): void {
   const held = read(browser, TOKEN);
-  if (held !== null && tokens.includes(held)) write(browser, TOKEN, null);
+  if (held === null || tokens.includes(held)) forgetToken(browser);
 }
 
 const DISPLACED = "docsworth-displaced";
@@ -146,6 +158,9 @@ export const browserToken = (browser: Storage) => read(browser, TOKEN);
 
 /** The storage key the browser keeps the token under, for the `storage` event. */
 export const TOKEN_KEY = TOKEN;
+
+/** The keys that change only why a connect screen shows: the mark, and the tokens still to revoke. */
+export const REASON_KEYS: readonly string[] = [DISCONNECTED, DISPLACED];
 
 /** The token from the URL fragment (then cleared from it), or null. */
 export function takeToken(loc: Here, history: Pick<History, "replaceState">): string | null {
@@ -226,10 +241,59 @@ export async function revokeToken(token: string, fetchFn: typeof fetch = fetch, 
   }
 }
 
-/** A short name for this browser, for the admin's `service people`: "Chrome on macOS". Never more of the user agent. */
-export function browserLabel(ua: string): string {
-  const browser = /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "A browser";
-  const os = /iPhone|iPad/.test(ua) ? "iOS" : /Android/.test(ua) ? "Android" : /Macintosh|Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : /Linux|CrOS/.test(ua) ? "Linux" : null;
+/** Where the app runs: the system, and whether from an icon of its own, as an installed app. */
+export interface Place {
+  system: "ios" | "android" | "computer";
+  installed: boolean;
+}
+
+type Named = { userAgent: string; maxTouchPoints?: number; standalone?: boolean };
+
+/** An iPad calls itself a Mac, and no Mac has a touch screen. `standalone` is an iPhone's own word for installed. */
+export function runningIn(nav: Named | undefined = globalThis.navigator, installed = globalThis.matchMedia?.("(display-mode: standalone)").matches ?? false): Place {
+  const ua = nav?.userAgent ?? "";
+  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && (nav?.maxTouchPoints ?? 0) > 1);
+  return { system: ios ? "ios" : /Android/.test(ua) ? "android" : "computer", installed: installed || nav?.standalone === true };
+}
+
+/**
+ * On the home screen of an iPhone or iPad: an app whose storage is apart from the browser's, and which a
+ * tapped link never opens. (Chrome's on Android shares Chrome's storage, and opens its links.)
+ */
+export const onHomeScreen = (at: Place): boolean => at.system === "ios" && at.installed;
+
+/**
+ * Whether the page reaches under an iPhone's home bar: from the home screen, on one with no button below its
+ * screen. Every iPhone with a button is 16:9, and none without is, zoomed (Settings' Larger Text) or not.
+ * (Every iPad counts as having the bar; for one with a button that's a little space lost.) The bar's own
+ * height can't be asked for: `env(safe-area-inset-bottom)` is 0, unless the page takes the camera's side too
+ * when the phone is on its side.
+ */
+export function overHomeBar(at: Place, { width, height }: { width: number; height: number } = globalThis.screen): boolean {
+  return onHomeScreen(at) && Math.abs(Math.max(width, height) / Math.min(width, height) - 16 / 9) > 0.02;
+}
+
+/**
+ * Whether the browser forgets what a site keeps after seven days of use without that site: WebKit does, so
+ * Safari, and every browser on an iPhone or iPad. An app on the home screen is let off.
+ */
+export function forgetsUnused(at: Place, ua = globalThis.navigator?.userAgent ?? ""): boolean {
+  return !at.installed && (at.system === "ios" || browserLabel(ua, at).startsWith("Safari"));
+}
+
+/**
+ * Asks for what an installed app keeps, its token first, to outlast the device running short of room. Only
+ * there: from a tab, Firefox would put the question to the person. A refusal changes nothing.
+ */
+export function askToKeep(at = runningIn(), storage: Pick<StorageManager, "persist"> | undefined = globalThis.navigator?.storage): void {
+  if (at.installed) void storage?.persist?.().catch(() => undefined);
+}
+
+/** A short name for this browser, for the admin's `service people`: "Chrome on macOS", "Docsworth app on macOS". Never more of the user agent. */
+export function browserLabel(ua: string, at: Place = runningIn({ userAgent: ua }, false)): string {
+  if (onHomeScreen(at)) return "Home screen on iOS";
+  const browser = /\bDocsworthApp\//.test(ua) ? "Docsworth app" : /Edg\//.test(ua) ? "Edge" : /Firefox\//.test(ua) ? "Firefox" : /Chrome\//.test(ua) ? "Chrome" : /Safari\//.test(ua) ? "Safari" : "A browser";
+  const os = at.system === "ios" ? "iOS" : /Android/.test(ua) ? "Android" : /Macintosh|Mac OS X/.test(ua) ? "macOS" : /Windows/.test(ua) ? "Windows" : /Linux|CrOS/.test(ua) ? "Linux" : null;
   return os ? `${browser} on ${os}` : browser;
 }
 

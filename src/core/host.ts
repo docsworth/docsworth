@@ -26,6 +26,10 @@
  * 9: team mode's people. KnowledgeService takes a person's TeamWrites (team mode's writes, as the
  *    server's account), and ui_page_prs says of each PR whether it's the caller's (`yours`);
  *    GitHubClient gains getUserByLogin and getUserById.
+ * 10: GitHubClient.getUserPermissionFor names the user's role (`role`), and GITHUB_LOGIN, the
+ *    rule for a GitHub login, is here: pro's access review uses both.
+ * 11: listChanged, whose StaleEntry has the reason "changed": the digest lists the pages that
+ *    changed since they were verified.
  */
 import type { AuditActor, AuditLog, AuditSink } from "./audit-log.js";
 import type { Config } from "./config.js";
@@ -34,7 +38,7 @@ import type { MirrorPage } from "./mirror-view.js";
 import type { Repo } from "./repo.js";
 import type { PageType } from "./schema.js";
 
-export const HOST_API = 9;
+export const HOST_API = 11;
 
 export { canSee, type Identity, visiblePages } from "./acl.js";
 export { type AuditActor, type AuditEvent, type AuditLog, type AuditSink, actorOf, resolveAuditDir, writeAll } from "./audit-log.js";
@@ -46,7 +50,7 @@ export { isUserError, UserError } from "./errors.js";
 export { splitFrontmatter } from "./frontmatter.js";
 export { pageStatus } from "./gate.js";
 export { type FetchLike, type GitHubClient, GitHubError } from "./github.js";
-export { IdentityProvider, LOCAL_IDENTITY, resolveToken } from "./identity.js";
+export { GITHUB_LOGIN, IdentityProvider, LOCAL_IDENTITY, resolveToken } from "./identity.js";
 export { INSTRUCTIONS, readDescription, searchDescription } from "./mcp/text.js";
 export { buildNewPage, NEW_PAGE_PREFIX, slugify } from "./new-page.js";
 export {
@@ -66,7 +70,7 @@ export { isPage, type Page, parsePage, type Repo, resolveLink } from "./repo.js"
 export { ACL_INTERNAL, type PageType } from "./schema.js";
 export { SearchIndex, snippet, tokenize } from "./search.js";
 export { KnowledgeService, ToolError } from "./service.js";
-export { listStale, type StaleEntry } from "./stale.js";
+export { listChanged, listStale, type StaleEntry } from "./stale.js";
 export { insecureUrl, urlForError } from "./url.js";
 export { openPagePr, type PrResult } from "./writes.js";
 

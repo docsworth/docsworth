@@ -26,7 +26,7 @@ export const INSTRUCTIONS = [
  */
 export const LOCAL_INSTRUCTIONS = [
   ...READING,
-  "This knowledge base is a folder with no GitHub repository: `propose_edit` and `draft_page` change its files at once. A canonical page they change becomes a draft whose change isn't cited until a person on its owning team verifies it, in the web app or with `docsworth verify`; meanwhile `search` and `read` give its last verified version, marked `pending`, cited as before. `verify` is that person's, never an agent's.",
+  "This knowledge base is a folder with no GitHub repository: `propose_edit` and `draft_page` change its files at once. A canonical page they change becomes a draft whose change isn't cited until a person on its owning team verifies it, in the web app or with `docsworth verify`; meanwhile `search` and `read` give its last verified version, marked `pending`, cited as before. `verify` changes nothing here: it gives you a link to the page, and a command, to pass to that person, who reads the change and verifies it.",
 ].join(" ");
 
 /** The descriptions of the write tools in local mode; GitHub mode's are server.ts's, unchanged. */
@@ -34,17 +34,17 @@ export const LOCAL_WRITE_TOOLS = {
   propose_edit: {
     title: "Edit a page (writes the folder)",
     description:
-      "Change a page. This knowledge base is a folder with no GitHub repository, so the change is written to the page's file at once. A canonical page it changes becomes a draft whose change isn't cited until a person on its owning team verifies it, in the web app or with `docsworth verify`; meanwhile `search` and `read` give the page's last verified version, marked `pending` (`read` with `include_stale` gives the change too, as `draft_content`), and the answer says so in `note`. Give one of: `edits` (exact old\u2192new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`; every other byte of the frontmatter is kept. id, owner_team, acl and last_verified cannot be changed here, and nothing but a person's verification makes a page canonical. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it. To rename or move the page, give `move_to`; to add images or PDFs, `attachments`. There are no pull requests here, so `pr_number` is refused.",
+      "Change a page. This knowledge base is a folder with no GitHub repository, so the change is written to the page's file at once. A canonical page it changes becomes a draft whose change isn't cited until a person on its owning team verifies it, in the web app or with `docsworth verify`; meanwhile `search` and `read` give the page's last verified version, marked `pending` (`read` with `include_stale` gives the change too, as `draft_content`), and the answer says so in `note`. For a page that doesn't exist yet, use `draft_page`. To change a page's text, give one of: `edits` (exact old\u2192new replacements, each `old` must match once), a new `body` (everything after the frontmatter, as `read` returns it; the frontmatter is kept), the full new `content`, frontmatter included, or `append` (a section added at the end of the page as it is now). To rewrite a page marked `pending`, `read` it with `include_stale` and write a `body` from its `draft_content`, never a whole `content`: the verified text leaves out the change that waits. `frontmatter` sets the page's title, type, status, review_every or description, alone or with `edits`, `body` or `append`. id, owner_team, acl and last_verified cannot be changed here, and nothing but a person's verification makes a page canonical. To retire a page, set `frontmatter: { status: \"deprecated\" }`: a deprecated page is never cited, `search` lists it under `excluded`, and `stale` stops listing it. To rename or move the page, give `move_to`; to add images or PDFs, `attachments`. There are no pull requests here, so `pr_number` is refused.",
   },
   draft_page: {
     title: "Draft a new page (writes the folder)",
     description:
-      "Create a new knowledge page in this knowledge base's folder (it has no GitHub repository): it's written at once as `status: draft`, so it can't be cited until a person on its owning team verifies it in the web app. No review follows the write, so `verified` is refused, and there are no pull requests, so `pr_number` is refused. The server picks its id and file name from the title: its whole words, up to 40 characters, numbered `-2`, `-3` when a page or an open draft has the name, so lead the title with the words that name the page. CODEOWNERS must assign `owner_team` where it lands: the type's directory (runbooks/, services/, guides/, policies/) or `dir`, or, where CODEOWNERS routes that directory by file name (`runbooks/payments-*`), a name starting `<owner_team>-`, which the server tries when the plain name is another team's.",
+      "Create a new knowledge page. `search` for the subject first: to change or add to a page that exists, use `propose_edit`. This knowledge base is a folder with no GitHub repository, so the page is written there at once, as `status: draft`: it can't be cited until a person on its owning team verifies it (`verify` gives you what to pass them). Returns the page's `id` and `path`. `verified` and `pr_number` are refused here: they're for pull requests. The server picks its id and file name from the title: its whole words, up to 40 characters, numbered `-2`, `-3` when a page or an open draft has the name, so lead the title with the words that name the page. It lands in the type's directory (runbooks/, services/, guides/, policies/) or `dir`, where CODEOWNERS must assign `owner_team`. Where CODEOWNERS routes that directory by file name (`runbooks/payments-*`) and gives the plain name to another team, the server tries one starting `<owner_team>-`.",
   },
   verify: {
-    title: "Verify a page (a person, in the web app)",
+    title: "Ask a person to verify a page",
     description:
-      "Not for agents here: this knowledge base is a folder with no GitHub repository, and a person on the page's owning team verifies it, in the web app or with `docsworth verify`, which makes a draft citable again. An agent's call is refused. To change a page, use `propose_edit`, then tell the user it needs their verification.",
+      "For a page whose owning team the user is on: get what they need to verify it. This knowledge base is a folder with no GitHub repository, so a person verifies a page, once they've read it, which makes a draft citable again. This changes nothing and answers `needs_person: true` with `url` (the page in the web app, which shows the change and has Verify; absent when the login service doesn't serve this folder) and `command` (for their terminal). Give the user the link, never run the command yourself, and don't say the page is verified until they have done it: `read` then no longer marks it `pending`. Use it after `propose_edit`, or for a page past its review date that the user has confirmed is still true.",
   },
 } as const;
 
@@ -58,6 +58,18 @@ export const NOT_CITABLE_NOTE =
  */
 export const PENDING_NOTE =
   "A page marked `pending` has a change waiting for its owning team to verify it. What you were given is the version they last verified, and it is citable as it says; the change isn't, until a person verifies it.";
+
+/** Sent beside it where the change was given too (`include_stale`): of the two texts, the one a rewrite starts from. */
+export const DRAFT_NOTE =
+  "`draft_content` is the page's file as it is now, with that change in it: write a new `body` from it, not from `content`, or the change is lost.";
+
+/** Sent with a `read` of a page whose text changed since it was verified (GitHub mode, `changed_since_verified`). */
+export const changedNote = (verified: string) =>
+  `Changed since it was verified on ${verified}: its owning team hasn't confirmed the page as it is now. You may still cite it; if you do, say that it changed since that date.`;
+
+/** The same, sent once with a search that returns such pages. */
+export const CHANGED_NOTE =
+  "A result marked `changed_since_verified` changed after its `last_verified` date: its owning team hasn't confirmed it as it is now. You may still cite it; if you do, say that it changed since that date.";
 
 /** Sent with every `read` of a page that isn't citable, in place of its text. */
 export const WITHHELD_NOTE =
@@ -90,11 +102,11 @@ export function polishPrompt(id: string, local = false): string {
     "   - each task-list item's box and text, as written",
     "   - every number together with the word after it (`5 minutes`, `3 retries`)",
     "   - how many times each of these words appears: not, never, no, must, should, cannot, can't, don't, doesn't, won't, shouldn't, mustn't, isn't, aren't, only, without, unless, except, nor, none, neither, always",
-    "4. Don't add facts, and don't drop any. Keep steps in their order. If something looks wrong or out of date, leave it and mention it in the reason instead.",
+    "4. Don't add facts, and don't drop any. Keep steps in their order and under their headings, and each condition with the action it governs, in bullets and plain sentences too: the server refuses only some of these changes. If something looks wrong or out of date, leave it and mention it in the reason instead.",
     `5. Call \`propose_edit\` with id \`${id}\`, \`polish: true\`, the rewritten text as \`body\` (the server keeps the frontmatter), and a \`reason\` that says what you restructured.`,
     "6. If it refuses, its message names each change it saw. Put those back and try again. If it says the page links to pages you can't see, stop and tell the user: that page can't be polished from this session. Report the PR URL when it opens.",
     "",
-    "The guard checks structure, not meaning, so the owning team still reads the diff before it merges.",
+    "The guard checks structure and some of the order, not meaning, so the owning team still reads the diff before it merges.",
   ].join("\n");
 }
 

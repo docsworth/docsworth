@@ -3,6 +3,7 @@
  * affiliates. MIT License: see THIRD-PARTY-NOTICES.txt. */
 import { Node } from "commonmark";
 import { parseGfm } from "../../../src/core/gfm.js";
+import { box as boxOf, type BoxStyle, trackFolds } from "../../../src/core/gfm-blocks.js";
 
 // Docusaurus's admonitions (`:::tip` … `:::`) as boxes in the page view. Page text is untrusted,
 // so a box is built only by moving blocks commonmark.js already parsed into nodes whose only
@@ -29,13 +30,12 @@ import { parseGfm } from "../../../src/core/gfm.js";
 //   - Where a paragraph is split at a fence, the lines after it start a new paragraph, as in
 //     micromark: they must read as one when parsed alone (`2. item` after an opener is a list
 //     to Docusaurus, text to CommonMark), or the box stays text, and so does every box around it.
+//   - A box and a collapsible section (core's gfm-blocks.ts) nest, or the box stays text.
 //   - A title holding a link made of its brackets, a `[restricted page]` placeholder (whose
 //     brackets a label would drop) or a brace (an MDX expression) leaves its box as text.
 
-type Style = "note" | "tip" | "info" | "warning" | "danger";
-
 /** Docusaurus's keywords, and the box each renders as (`Admonition/Types` in theme-classic). */
-const TYPES: ReadonlyMap<string, Style> = new Map([
+const TYPES: ReadonlyMap<string, BoxStyle> = new Map([
   ["note", "note"],
   ["tip", "tip"],
   ["info", "info"],
@@ -92,14 +92,6 @@ function readOpener(line: string): { colons: number; name: string; label: string
   }
   if (!/^[ \t]*$/.test(rest)) return null;
   return { colons: m[1]!.length, name: m[2]!, label };
-}
-
-/** A node rendering as fixed tags around its children, as core's tables are. */
-function custom(type: "custom_block" | "custom_inline", onEnter: string, onExit: string): Node {
-  const n = new Node(type);
-  n.onEnter = onEnter;
-  n.onExit = onExit;
-  return n;
 }
 
 /** A paragraph's inline nodes, split at its line breaks (`breaks[k]` ends segment k). */
@@ -318,6 +310,11 @@ export function regroupAdmonitions(doc: Node, markdown: string): void {
       for (const b of f.closes ?? []) b.failed = true;
     }
   });
+  // A box that opens in one collapsible section and ends in another, or outside it: their tags
+  // would cross.
+  const folds: Node[] = [];
+  const fold = blocks.map((b) => (trackFolds(b, folds), folds.at(-1)));
+  for (const box of boxes) if (fold[box.open.block] !== (box.close ? fold[box.close.block] : undefined)) box.failed = true;
   for (const box of boxes) if (box.failed) for (let p = box.parent; p && !p.failed; p = p.parent) p.failed = true;
   // And the boxes that close at its closer: without it they'd run to the end, and with it the
   // failed box would show its opener as text but not its closer.
@@ -393,17 +390,8 @@ export function regroupAdmonitions(doc: Node, markdown: string): void {
     if ("node" in t) into().appendChild(t.node);
     else if ("open" in t) {
       const b = t.open;
-      const style = TYPES.get(b.open.opener!.name)!;
-      const node = custom("custom_block", OPEN[style], "</div>");
-      const heading = custom("custom_inline", HEADING, "</div>");
-      if (b.title!.length === 0) {
-        const name = new Node("text");
-        name.literal = b.open.opener!.name;
-        heading.appendChild(name);
-      } else for (const n of b.title!) heading.appendChild(n);
-      node.appendChild(heading);
-      const content = custom("custom_block", CONTENT, "</div>");
-      node.appendChild(content);
+      const { name } = b.open.opener!;
+      const { node, content } = boxOf(TYPES.get(name)!, b.title!.length === 0 ? name : b.title!);
       into().appendChild(node);
       stack.push({ box: b, node, content });
     } else {
@@ -468,15 +456,5 @@ function sameInlines(a: ReturnType<typeof lineOf>, b: ReturnType<typeof lineOf>)
   return true;
 }
 
-// The markup: constants only, keyed by style. The icon is drawn by the stylesheet (theme.css).
-const OPEN: Record<Style, string> = {
-  note: '<div class="dw-admonition dw-admonition-note">',
-  tip: '<div class="dw-admonition dw-admonition-tip">',
-  info: '<div class="dw-admonition dw-admonition-info">',
-  warning: '<div class="dw-admonition dw-admonition-warning">',
-  danger: '<div class="dw-admonition dw-admonition-danger">',
-};
 /** Core's table (src/core/gfm.ts). */
 const TABLE = '<div class="dw-table-scroll"><table>';
-const HEADING = '<div class="dw-admonition-heading"><span class="dw-admonition-icon" aria-hidden="true"></span>';
-const CONTENT = '<div class="dw-admonition-content">';

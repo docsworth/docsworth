@@ -1,27 +1,32 @@
-import type { TargetedEvent } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { AttachmentResponse } from "../attachments.js";
 import { DocsworthError } from "../client.js";
 import { draftKey, type DraftStore, DraftKeeper, fingerprint, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
 import { bodyChanged, EditRefused, matchedTwice, type Proposal, proposePage } from "../edits.js";
 import { firstHeadingText } from "../headings.js";
+import type { Drawer } from "../diagrams.js";
 import { resolveRelative } from "../markdown.js";
 import type { MountedEditor } from "../codemirror.js";
 import type { LinkTarget } from "../page-links.js";
 import { syncScroll } from "../scroll-sync.js";
 import { sectionLines } from "../sections.js";
+import { shortcutAria, shortcutLabel } from "../shortcuts.js";
+import { SMALL_TOUCH, useMedia } from "../touch.js";
 import { prepareUpload, toBase64, type Upload, uploadMarkdown } from "../uploads.js";
 import type { Capabilities, FieldChanges, ReadResponse, UiReadResponse, WriteResult } from "../types.js";
-import { ErrorNotice, type Navigate } from "./basics.js";
+import type { Navigate } from "./basics.js";
+import { CannotSave, WriteError } from "./start-again.js";
 import { type Details, DetailsForm, detailProblems, detailsOf, fieldChanges } from "./details.js";
 import { type LoadEditor, MarkdownEditor } from "./editor.js";
 import { writeBlocked } from "./forms.js";
-import { Prose } from "./pages.js";
+import { Preview } from "./preview.js";
+import { SaveLine } from "./save-line.js";
 
 // The edit screen: a page's details (./details.tsx) and its Markdown in the editor, beside the
 // preview the page view would show (the same safe renderer), a reason, and a PR for the owning
 // team. What changed goes in one propose_edit call: the text's change as `edits` (../edits.ts),
-// the fields as `frontmatter`.
+// the fields as `frontmatter`. All but the reason and Save is in an area that scrolls, with them
+// under it (theme.css), so they're always in reach and never over the text.
 
 export const CONFLICT_HINT =
   "Part of what you changed doesn't match the page on GitHub: it changed there since this copy was loaded, the server's checkout is behind, or it's next to a link to a page you can't see. Pull the knowledge repository, reload this page and make the change again; if it still fails, change less around that spot.";
@@ -103,7 +108,7 @@ const linkedNames = (text: string) => new Set([...text.matchAll(/\.assets\/([a-z
 export interface PagePr {
   number: number;
   url: string | null;
-  kind: "propose" | "verify" | "draft";
+  kind: "propose" | "verify" | "draft" | "move";
   author: string | null;
   opened: string;
   draft: boolean;
@@ -122,7 +127,7 @@ export interface PagePr {
  */
 export type PagePrs = { id: string; checked: true; prs: PagePr[]; /** More PRs were open than were checked. */ truncated: boolean } | { id: string; checked: false; why: string };
 
-const KIND: Record<PagePr["kind"], string> = { propose: "a change", verify: "a verification", draft: "a new page" };
+const KIND: Record<PagePr["kind"], string> = { propose: "a change", verify: "a verification", draft: "a new page", move: "a folder's move" };
 
 /**
  * The open PRs on the page but the one being added to, while editing it: nothing when there's no
@@ -178,7 +183,7 @@ function hintFor(error: unknown): string | null {
 }
 
 export function EditPage(props: {
-  page: ReadResponse & { links: Record<string, string> } & Partial<Pick<UiReadResponse, "description" | "description_redacted" | "title_redacted" | "verified">>;
+  page: ReadResponse & { links: Record<string, string> } & Partial<Pick<UiReadResponse, "description" | "description_redacted" | "title_redacted" | "verified" | "blocked_by">>;
   caps: Capabilities | null;
   navigate: Navigate;
   /** Fields already changed when the screen opens (Retire this page sets the status). */
@@ -211,8 +216,11 @@ export function EditPage(props: {
   session?: string | null;
   /** A heading's id (as the page view gives it) to open the editor at: "edit this section". */
   section?: string | null;
-  /** For tests: how the editor loads. */
+  /** Opens at the page's path, to change it: Move. */
+  move?: boolean;
+  /** For tests: how the editor loads, and what draws the preview's diagrams. */
   load?: LoadEditor;
+  drawer?: () => Drawer;
 }) {
   const { page } = props;
   // What the edits are worked out from: the text as it was opened, whatever re-renders after.
@@ -259,7 +267,8 @@ export function EditPage(props: {
     told.current = d;
     props.onDirty?.(d);
   };
-  useEffect(() => tell(dirty), [dirty]);
+  // At once, not a frame later: whoever is told asks before the change is lost.
+  useLayoutEffect(() => tell(dirty), [dirty]);
   // A PR still being opened when the person leaves still opens. Nothing here acts on it then:
   // not onDone, which would bring them back to this page.
   const live = useRef(true);
@@ -297,7 +306,19 @@ export function EditPage(props: {
   });
   // Files being readied (a photo re-encoded): until they're linked, a PR would go without them.
   const [preparing, setPreparing] = useState(0);
-  const ready = !blocked && !busy && !preparing && dirty && !problems.length && !moveProblem && !lostLinked.length && Boolean(why.trim());
+  // Why Save can't be used, if it can't: what the button, Cmd-S and the line beside them all go by.
+  const askWhy = `To ${local ? "save" : "open a PR"}, say what changed and why.`;
+  const missing = blocked
+    ? [`Saving is off here: ${blocked}.`]
+    : page.blocked_by
+      ? ["You can't save from this tab: see the note at the top."]
+      : preparing
+        ? ["Files are still being attached."]
+        : !dirty
+          ? ["Nothing is changed yet."]
+          : [...problems, ...(moveProblem ? [moveProblem] : []), ...(lostLinked.length ? ["Some files need attaching again."] : []), ...(why.trim() ? [] : [askWhy])];
+  const ready = !busy && !missing.length;
+  const line = busy ? "" : missing.length ? missing.join(" ") : `Ready to ${local ? "save" : "open the PR"}.`;
   const busyNow = useRef(busy);
   busyNow.current = busy;
 
@@ -451,9 +472,9 @@ export function EditPage(props: {
     };
   }, []);
 
-  const submit = async (e: TargetedEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (!ready) return;
+  const save = async () => {
+    // Two presses before a render are one change.
+    if (!ready || busyNow.current) return;
     if (linked.length > MAX_ATTACHMENTS || linked.reduce((n, u) => n + u.bytes.length, 0) > MAX_ATTACHMENTS_BYTES) {
       setError(new EditRefused(`At most ${MAX_ATTACHMENTS} files, and 10 MiB in all, go with one change: remove some of their links, and attach them in another.`));
       return;
@@ -493,167 +514,184 @@ export function EditPage(props: {
     }
   };
 
+  const whyField = useRef<HTMLInputElement>(null);
+  // On a phone the page is one flow, the text as long as it is, and Save and Cancel stay at the foot of the
+  // screen (theme.css). What changed is above them, a long way down, so Save there can always be pressed,
+  // and does what Cmd-S does.
+  const small = useMedia(SMALL_TOUCH);
+  const press = useRef(() => {});
+  // Cmd-S goes to the reason once that's all there is.
+  const waitsFor = (
+    <SaveLine id="dw-edit-why" line={line} save={ready ? () => void save() : null} unmet={() => missing.length === 1 && missing[0] === askWhy && whyField.current?.focus()} press={press} came={error} />
+  );
   const hint = hintFor(error);
   // Local mode: whether agents cite the version verified before the change while it waits (one past
   // its review date, say, they don't): the page's verified copy's, or the page's own.
   const cited = page.verified ? page.verified.citable : page.status === "canonical" && page.citable;
   return (
     <article class="dw-edit-page">
-      <h1>Edit “{page.title}”</h1>
-      <p class="dw-sub">
-        {local
-          ? cited
-            ? `Your change is saved to the folder at once. A canonical page becomes a draft until someone on ${page.owner_team} verifies the change; till then agents cite the version verified before it.`
-            : `Your change is saved to the folder at once. A canonical page becomes a draft, which agents don't cite, until someone on ${page.owner_team} verifies it.`
-          : `Your change opens a pull request for ${page.owner_team} to review; nothing changes until they merge it.`}{" "}
-        Its owner, audience and last-verified date aren't changed here.
-      </p>
-      {blocked && <div class="dw-note">Saving is off here: {blocked}.</div>}
-      {props.notice && (
-        <div class="dw-note" role="status">
-          {props.notice}
-        </div>
-      )}
-      {props.pr ? (
-        <>
-          <div class="dw-note dw-your-pr" role="status">
-            You're changing this page as your open{" "}
-            {props.pr.url ? (
-              <a href={props.pr.url} target="_blank" rel="noopener noreferrer">
-                PR #{props.pr.number}
-              </a>
-            ) : (
-              `PR #${props.pr.number}`
-            )}{" "}
-            has it: your change goes into that PR as one more commit.{" "}
-            {props.onNewPr && (
-              <button type="button" class="secondary" disabled={busy} onClick={props.onNewPr}>
-                Open a new PR instead
-              </button>
-            )}
+      <div class="dw-edit-scroll">
+        <header class="dw-edit-head">
+          <h1>Edit “{page.title}”</h1>
+          <p class="dw-sub">
+            {local
+              ? cited
+                ? `Your change is saved to the folder at once. A canonical page becomes a draft until someone on ${page.owner_team} verifies the change; till then agents cite the version verified before it.`
+                : `Your change is saved to the folder at once. A canonical page becomes a draft, which agents don't cite, until someone on ${page.owner_team} verifies it.`
+              : `Your change opens a pull request for ${page.owner_team} to review; nothing changes until they merge it.`}
+          </p>
+        </header>
+        {blocked && <div class="dw-note">Saving is off here: {blocked}.</div>}
+        {!blocked && page.blocked_by && <CannotSave teams={page.blocked_by} />}
+        {props.notice && (
+          <div class="dw-note" role="status">
+            {props.notice}
           </div>
-          {/* Another person's open PR on this page can still conflict with yours: on a team's
-              server everyone's PRs are on one page, so they're listed here too. */}
-          <PendingPrs pending={othersThan(pending, props.pr.number)} blocked={false} />
-        </>
-      ) : local ? null : (
-        <PendingPrs pending={pending} blocked={Boolean(blocked)} />
-      )}
-      {offer?.fits && (
-        <div class="dw-note dw-draft" role="status">
-          You changed this page in this tab at {keptAt(offer.draft.saved)} and didn't {local ? "save them" : "open a PR"}. Restore those changes, or discard them; changing anything here
-          instead discards them.{" "}
-          <button type="button" onClick={() => restore(offer.draft)}>
-            Restore those changes
-          </button>{" "}
-          <button type="button" class="secondary" onClick={discard}>
-            Discard them
-          </button>
-        </div>
-      )}
-      {offer && !offer.fits && (
-        <div class="dw-note dw-draft" role="status">
-          You changed this page in this tab at {keptAt(offer.draft.saved)}, but{" "}
-          {offer.draft.base === baseMark && offer.draft.acl === page.acl ? "this tab's session with the server has ended since" : "the page has changed since"}, so those changes can't
-          be restored here; changing anything here discards them.{" "}
-          <button type="button" class="secondary" onClick={discard}>
-            Discard them
-          </button>
-        </div>
-      )}
-      <DetailsForm page={page} loaded={loaded} value={details} onChange={setDetails} descriptionLocked={locked} titleLocked={titleLocked} heading={firstHeadingText(text)} readOnly={busy} />
-      {where !== null && (
-        <fieldset class="dw-fields dw-file" disabled={busy}>
-          <legend>File</legend>
-          <label>
-            <span>
-              Path<span class="dw-muted"> · under {root}/ · change it to move the page; links to it in pages you can see follow it</span>
-            </span>
-            <input name="path" autocomplete="off" spellcheck={false} value={movePath} readOnly={Boolean(props.pr)} onInput={(e) => setMovePath(e.currentTarget.value)} />
-          </label>
-          {props.pr && <p class="dw-muted">A change to your PR can't move the page: open a new PR to move it.</p>}
-          {moveProblem && (
-            <div class="dw-note dw-error" role="alert">
-              {moveProblem}
+        )}
+        {props.pr ? (
+          <>
+            <div class="dw-note dw-your-pr" role="status">
+              You're changing this page as your open{" "}
+              {props.pr.url ? (
+                <a href={props.pr.url} target="_blank" rel="noopener noreferrer">
+                  PR #{props.pr.number}
+                </a>
+              ) : (
+                `PR #${props.pr.number}`
+              )}{" "}
+              has it: your change goes into that PR as one more commit.{" "}
+              {props.onNewPr && (
+                <button type="button" class="secondary" disabled={busy} onClick={props.onNewPr}>
+                  Open a new PR instead
+                </button>
+              )}
             </div>
-          )}
-        </fieldset>
-      )}
-      {base.trim() === "" && (
-        <div class="dw-note">
-          This page has no text yet. What you write is added after its frontmatter, after a blank line, without the whitespace at its start and end (so a first
-          line that's indented, as a code block is, loses its indent).
+            {/* Another person's open PR on this page can still conflict with yours: on a team's
+                server everyone's PRs are on one page, so they're listed here too. */}
+            <PendingPrs pending={othersThan(pending, props.pr.number)} blocked={false} />
+          </>
+        ) : local ? null : (
+          <PendingPrs pending={pending} blocked={Boolean(blocked)} />
+        )}
+        {offer?.fits && (
+          <div class="dw-note dw-draft" role="status">
+            You changed this page in this tab at {keptAt(offer.draft.saved)} and didn't {local ? "save them" : "open a PR"}. Restore those changes, or discard them; changing anything here
+            instead discards them.{" "}
+            <button type="button" onClick={() => restore(offer.draft)}>
+              Restore those changes
+            </button>{" "}
+            <button type="button" class="secondary" onClick={discard}>
+              Discard them
+            </button>
+          </div>
+        )}
+        {offer && !offer.fits && (
+          <div class="dw-note dw-draft" role="status">
+            You changed this page in this tab at {keptAt(offer.draft.saved)}, but{" "}
+            {offer.draft.base === baseMark && offer.draft.acl === page.acl ? "this tab's session with the server has ended since" : "the page has changed since"}, so those changes can't
+            be restored here; changing anything here discards them.{" "}
+            <button type="button" class="secondary" onClick={discard}>
+              Discard them
+            </button>
+          </div>
+        )}
+        <DetailsForm
+          page={page}
+          loaded={loaded}
+          value={details}
+          onChange={setDetails}
+          descriptionLocked={locked}
+          titleLocked={titleLocked}
+          heading={firstHeadingText(text)}
+          path={where !== null && root !== null ? { root, loaded: where, value: movePath, onChange: setMovePath, readOnly: Boolean(props.pr), problem: moveProblem } : undefined}
+          move={props.move}
+          readOnly={busy}
+        />
+        {base.trim() === "" && (
+          <div class="dw-note">
+            This page has no text yet. What you write is added after its frontmatter, after a blank line, without the whitespace at its start and end (so a first
+            line that's indented, as a code block is, loses its indent).
+          </div>
+        )}
+        <div class="dw-edit">
+          <section aria-label="Markdown">
+            {/* Held still while a PR is being opened from it: a change typed then would be in neither. */}
+            <MarkdownEditor
+              value={base}
+              replace={replace}
+              onChange={setText}
+              label={`Markdown of ${page.title}`}
+              readOnly={busy}
+              pageLinks={pageLinks}
+              initialLine={initialLine}
+              onMounted={setEditor}
+              load={props.load}
+              insert={insert}
+              onFiles={blocked ? undefined : (files) => void addFiles(files)}
+            />
+            {preparing > 0 && (
+              <p class="dw-hint" role="status">
+                Attaching files: the PR can be opened once they're linked.
+              </p>
+            )}
+            {lostLinked.length > 0 && (
+              <div class="dw-note dw-error" role="alert">
+                Files attached before aren't kept with a draft: {lostLinked.join(", ")}. Remove their links, then attach the files again.
+              </div>
+            )}
+            {uploadProblem && (
+              <div class="dw-note dw-error" role="alert">
+                {uploadProblem}
+              </div>
+            )}
+            {linked.length > 0 && (
+              <p class="dw-hint">
+                Attached with this change: {linked.map((u) => u.name).join(", ")}. Removing a link here drops its file.
+              </p>
+            )}
+            {(pageLinks || editor) && (
+              <p class="dw-hint">
+                {pageLinks && (linksOff ? `Pages can't be suggested here: ${linksOff}` : "Type [[ to link to a page. Only pages every reader of this one can see are offered.")}
+                {/* CodeMirror's: in the plain text box, Tab leaves as anywhere. */}
+                {editor && " Escape, then Tab, leaves the text."}
+              </p>
+            )}
+          </section>
+          <Preview at={preview} drawer={props.drawer} markdown={text} pagePath={page.path} pageIds={pageIds} navigate={props.navigate} knowledgeRoot={root} loadAttachment={previewAttachment} />
         </div>
-      )}
-      <div class="dw-edit">
-        <section aria-label="Markdown">
-          {/* Held still while a PR is being opened from it: a change typed then would be in neither. */}
-          <MarkdownEditor
-            value={base}
-            replace={replace}
-            onChange={setText}
-            label={`Markdown of ${page.title}`}
-            readOnly={busy}
-            pageLinks={pageLinks}
-            initialLine={initialLine}
-            onMounted={setEditor}
-            load={props.load}
-            insert={insert}
-            onFiles={blocked ? undefined : (files) => void addFiles(files)}
-          />
-          {preparing > 0 && (
-            <p class="dw-hint" role="status">
-              Attaching files: the PR can be opened once they're linked.
-            </p>
-          )}
-          {lostLinked.length > 0 && (
-            <div class="dw-note dw-error" role="alert">
-              Files attached before aren't kept with a draft: {lostLinked.join(", ")}. Remove their links, then attach the files again.
-            </div>
-          )}
-          {uploadProblem && (
-            <div class="dw-note dw-error" role="alert">
-              {uploadProblem}
-            </div>
-          )}
-          {linked.length > 0 && (
-            <p class="dw-hint">
-              Attached with this change: {linked.map((u) => u.name).join(", ")}. Removing a link here drops its file.
-            </p>
-          )}
-          {pageLinks && (
-            <p class="dw-hint">
-              {linksOff ? `Pages can't be suggested here: ${linksOff}` : "Type [[ to link to a page. Only pages every reader of this one can see are offered."}
-            </p>
-          )}
-        </section>
-        <section aria-label="Preview" class="dw-edit-preview" ref={preview}>
-          <Prose markdown={text} pagePath={page.path} pageIds={pageIds} navigate={props.navigate} knowledgeRoot={root} loadAttachment={previewAttachment} />
-        </section>
       </div>
-      <form class="dw-form" onSubmit={submit}>
+      <form
+        class="dw-form dw-edit-save"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (small) press.current();
+          else void save();
+        }}
+      >
         <label>
           <span>
             What changed and why{!local && <span class="dw-muted"> · goes in the PR</span>}
           </span>
-          <input name="reason" autocomplete="off" value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
+          <input ref={whyField} name="reason" autocomplete="off" aria-describedby="dw-edit-why" value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
         </label>
-        {error instanceof EditRefused ? (
-          <div class="dw-note" role="alert">
-            {error.message}
-          </div>
-        ) : error ? (
-          <ErrorNotice error={error} />
-        ) : null}
-        {hint && <div class="dw-note">{hint}</div>}
         <div class="dw-actions">
-          <button type="submit" disabled={!ready}>
+          <button type="submit" title={`${local ? "Save" : "Open a PR"} (${shortcutLabel("save")})`} aria-keyshortcuts={shortcutAria("save")} disabled={small ? busy : !ready} aria-disabled={small && !ready ? true : undefined}>
             {local ? (busy ? "Saving…" : "Save") : busy ? "Opening the PR…" : "Open a PR"}
           </button>
           <button type="button" class="secondary" onClick={cancel}>
             Cancel
           </button>
+          {small && waitsFor}
         </div>
+        {!small && waitsFor}
+        {error instanceof EditRefused ? (
+          <div class="dw-note" role="alert">
+            {error.message}
+          </div>
+        ) : error ? (
+          <WriteError error={error} />
+        ) : null}
+        {hint && <div class="dw-note">{hint}</div>}
       </form>
     </article>
   );

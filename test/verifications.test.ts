@@ -88,7 +88,7 @@ describe("applyRecords: what counts (R8)", () => {
     apply(p, rec());
     expect(p.last_verified).toBe("2026-11-01");
     expect(p.frontmatter_verified).toBe("2026-08-01");
-    expect(p.verification).toEqual({ verified: "2026-11-01", by: "alice", team: "platform", commit: SHA_A });
+    expect(p.verification).toEqual({ verified: "2026-11-01", by: "alice", team: "platform", commit: SHA_A, path: "knowledge/runbooks/x.md" });
   });
 
   it("a record from another team than the page's owner counts for nothing", () => {

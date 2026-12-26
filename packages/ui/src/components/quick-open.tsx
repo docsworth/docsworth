@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { rangesOf, rankPages } from "../fuzzy.js";
 import { pageRoute } from "../markdown.js";
+import { MAC, pressed, shortcutAria, shortcutLabel } from "../shortcuts.js";
+import { TOUCH, useMedia } from "../touch.js";
 import type { PageSummary } from "../types.js";
 import type { Navigate } from "./basics.js";
 import { Highlighted, PAGE_TYPES, searchHref } from "./search.js";
@@ -19,10 +21,11 @@ export async function listVisiblePages(client: { call<T>(name: string, args?: Re
 }
 
 const ROWS = 12;
-const isMacLike = () => typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
-export function QuickOpen({ loadPages, navigate, isMac = isMacLike() }: { loadPages: () => Promise<QuickPage[]>; navigate: Navigate; isMac?: boolean }) {
+export function QuickOpen({ loadPages, navigate, isMac = MAC }: { loadPages: () => Promise<QuickPage[]>; navigate: Navigate; isMac?: boolean }) {
   const [open, setOpen] = useState(false);
+  // Escape closes it where there are keys.
+  const touch = useMedia(TOUCH);
   const [pages, setPages] = useState<QuickPage[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [q, setQ] = useState("");
@@ -58,14 +61,7 @@ export function QuickOpen({ loadPages, navigate, isMac = isMacLike() }: { loadPa
   // Listening from the first render (a layout effect runs before paint), so a key pressed at once works.
   useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Not while an input method composes, nor once something nearer took the key (the editor's
-      // Mod-K), nor for a held key's repeats. The K key: by its letter, or by its place on a layout
-      // whose letter there isn't Latin (Russian's types "\u043b"); a Latin layout's letter there is
-      // that letter's own (Dvorak's "t", and Cmd-T).
-      const name = (e.key ?? "").toLowerCase();
-      const isK = name === "k" || (!/^[a-z]$/.test(name) && e.code === "KeyK");
-      if (e.defaultPrevented || e.isComposing || e.repeat || e.altKey || e.shiftKey || !isK) return;
-      if (isMac ? !e.metaKey || e.ctrlKey : !e.ctrlKey || e.metaKey) return;
+      if (!pressed("open", e, isMac)) return;
       // The editor keeps its own Mod-K (a link, say). It sits in a shadow root, so the event's
       // target out here is its host: look along the composed path.
       if (e.composedPath().some((n) => n instanceof Element && n.classList.contains("cm-editor"))) return;
@@ -85,7 +81,7 @@ export function QuickOpen({ loadPages, navigate, isMac = isMacLike() }: { loadPa
   const rows = ranked.length + (q.trim() ? 1 : 0);
   const choose = (i: number) => {
     close();
-    navigate(i < ranked.length ? pageRoute(ranked[i]!.page.id) : searchHref({ q: q.trim(), type: "", team: "", stale: false }));
+    navigate(i < ranked.length ? pageRoute(ranked[i]!.page.id) : searchHref({ q: q.trim() }));
   };
   const onKeyDown = (e: KeyboardEvent) => {
     // An input method's Enter confirms what it's composing; its arrows and Escape are its own too.
@@ -103,14 +99,13 @@ export function QuickOpen({ loadPages, navigate, isMac = isMacLike() }: { loadPa
     } else if (e.key === "Tab") e.preventDefault(); // focus stays in the dialog
   };
 
-  const shortcut = isMac ? "\u2318K" : "Ctrl K";
   return (
     <>
-      <button type="button" class="dw-qo-open secondary" onClick={show} aria-keyshortcuts={isMac ? "Meta+K" : "Control+K"} title="Open a page by its title or id">
+      <button type="button" class="dw-qo-open secondary" onClick={show} aria-keyshortcuts={shortcutAria("open", isMac)} title="Open a page by its title or id">
         <span>
           Find<span class="dw-wide"> a page</span>
         </span>{" "}
-        <kbd>{shortcut}</kbd>
+        <kbd>{shortcutLabel("open", isMac)}</kbd>
       </button>
       {open && (
         <div class="dw-qo-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
@@ -133,6 +128,7 @@ export function QuickOpen({ loadPages, navigate, isMac = isMacLike() }: { loadPa
               }}
               onKeyDown={onKeyDown}
             />
+            {touch && <button type="button" class="dw-qo-close secondary" aria-label="Close" onClick={close} />}
             <ul id="dw-qo-list" role="listbox" aria-label="Pages">
               {ranked.map((r, i) => (
                 <li key={r.page.id} id={`dw-qo-${i}`} role="option" aria-selected={i === Math.min(active, rows - 1)} onMouseMove={() => setActive(i)} onClick={() => choose(i)}>

@@ -184,14 +184,14 @@ async function people(ctx: TeamContext): Promise<PersonListing[]> {
 }
 
 /** The admin's routes, with the server token (checked by the server, as is the Host). */
-export async function handleAdmin(req: IncomingMessage, res: ServerResponse, pathname: string, ctx: TeamContext, repos: () => Promise<unknown>): Promise<void> {
+export async function handleAdmin(req: IncomingMessage, res: ServerResponse, pathname: string, ctx: TeamContext, repos: () => Promise<object>): Promise<void> {
   const send = sender(res, ctx);
   const want = pathname === "/admin/people" || pathname === "/admin/repos" ? "GET" : "POST";
   if (req.method !== want) return send(405, error("method_not_allowed", `use ${want}`), { allow: want });
   return guarded(send, ctx, pathname, async () => {
     if (pathname === "/admin/repos") {
       req.resume();
-      return send(200, { repos: await repos() });
+      return send(200, await repos());
     }
     if (pathname === "/admin/people") {
       req.resume();

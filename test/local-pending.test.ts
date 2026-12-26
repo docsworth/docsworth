@@ -13,7 +13,7 @@ import { extractLinks, loadRepo, type Page, parsePage, resolveLink, served } fro
 import { IdentityProvider } from "../src/core/identity.js";
 import { localFilePath } from "../src/core/local-identity.js";
 import { lintRepo } from "../src/core/lint.js";
-import { INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, PENDING_NOTE, polishPrompt } from "../src/core/mcp/text.js";
+import { DRAFT_NOTE, INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, PENDING_NOTE, polishPrompt } from "../src/core/mcp/text.js";
 import { createMcpServer } from "../src/core/mcp/server.js";
 import { KnowledgeService, type ReadPage, RepoLoader } from "../src/core/service.js";
 import { sessionContext } from "../src/core/session-context.js";
@@ -644,10 +644,13 @@ describe("agents are answered from the verified copy while the change waits (A3,
     expect(r.content).toContain("Argo Rollouts canary");
     expect(r.draft_content).toContain("bluegreen");
     expect(r.draft_content).not.toContain("Argo Rollouts canary");
+    // Of the two texts, it says which one a rewrite starts from.
+    expect(r.note).toBe(`${PENDING_NOTE} ${DRAFT_NOTE}`);
     writeFileSync(abs(".knowledge/config.yaml"), `${readFileSync(abs(".knowledge/config.yaml"), "utf8")}policy:\n  include_stale: denied\n`);
     const denied = await readPage(s, { id: "rb-deploy-prod", include_stale: true });
     expect(denied.citable).toBe(true);
     expect(denied.draft_content).toBeUndefined();
+    expect(denied.note).toBe(PENDING_NOTE);
   });
 
   it("search: the copy's text is what matches and what's cut, marked pending; the change's words find nothing", async () => {
@@ -771,6 +774,21 @@ describe("agents are answered from the verified copy while the change waits (A3,
     expect(sessionContext(loadRepo(f.root, loadConfig(f.root), { now: NOW }), NOW)).not.toBe(before);
   });
 
+  it("the session hook names a listed page with a change waiting, and lint judges it the same way: by its verified copy", async () => {
+    const f = folder();
+    await f.service().proposeEdit({ id: "rb-deploy-prod", append: "x", reason: "r" });
+    const repo = () => loadRepo(f.root, loadConfig(f.root), { now: NOW });
+    const warned = () => lintRepo(repo(), NOW).diagnostics.filter((d) => d.rule === "session-pages");
+    expect(sessionContext(repo(), NOW)).toContain("`rb-deploy-prod`");
+    expect(warned()).toEqual([]);
+    // Without its copy it's a draft: left out, and lint says so.
+    unlinkSync(f.abs(COPY));
+    expect(sessionContext(repo(), NOW)).not.toContain("`rb-deploy-prod`");
+    expect(warned()).toEqual([
+      { severity: "warning", path: ".knowledge/config.yaml", rule: "session-pages", message: "session_pages lists `rb-deploy-prod`, which the session pointer leaves out: it's a draft" },
+    ]);
+  });
+
   it("an answer from an edited copy names another snapshot; in a checkout the copy makes it dirty", async () => {
     const { s, abs, root } = await changed();
     const first = s.snapshot();
@@ -787,6 +805,210 @@ describe("agents are answered from the verified copy while the change waits (A3,
     writeFileSync(abs(COPY), readFileSync(abs(COPY), "utf8").replace("Shipyard.", "Shipyard!"));
     s.reload();
     expect(s.snapshot().dirty).toBe(true);
+  });
+});
+
+describe("a whole new text doesn't replace a waiting change its session wasn't given", () => {
+  const ROLLBACK = "knowledge/runbooks/rollback-deploy.md";
+  const ID = "rb-rollback-deploy";
+  const WAITS = `\`${ID}\` has a change waiting for its owning team to verify, and`;
+  const READ_IT = `${WAITS} a whole new \`body\` would replace it: \`read\` it with \`include_stale: true\` and write the \`body\` from its \`draft_content\`, the file's text as it is now, or use \`edits\` or \`append\`, which keep the rest of the page`;
+  const NO_CONTENT = `${WAITS} a whole new \`content\` would replace it and the frontmatter, which \`read\` doesn't show: \`read\` it with \`include_stale: true\` and write a \`body\` (and set fields with \`frontmatter\`) from its \`draft_content\`, the file's text as it is now, or use \`edits\` or \`append\`, which keep the rest of the page`;
+  const DENIED = `${WAITS} this knowledge base's policy (\`include_stale: denied\`) keeps it from agents, so a whole new text can't be written over it: use \`append\`, or \`edits\`, which keep the rest of the page, or ask someone on its owning team (platform) to rewrite it in the web app`;
+
+  const outcome = (s: KnowledgeService, args: Record<string, unknown>) =>
+    s.proposeEdit({ id: ID, reason: "r", ...args }).then(
+      () => "taken" as const,
+      (err: { code: string; message: string }) => ({ code: err.code, message: err.message }),
+    );
+  /** `rb-rollback-deploy` with FIRST CHANGE waiting on it, by the session given back. */
+  async function first() {
+    const f = folder();
+    const s = f.service();
+    await s.proposeEdit({ id: ID, append: "FIRST CHANGE", reason: "r" });
+    return { ...f, s };
+  }
+  const deny = (f: { abs: (rel: string) => string }) => writeFileSync(f.abs(".knowledge/config.yaml"), `${readFileSync(f.abs(".knowledge/config.yaml"), "utf8")}policy:\n  include_stale: denied\n`);
+
+  it("refuses a body written from the verified version, then takes one written from draft_content", async () => {
+    const { s, text } = await first();
+    const got = await readPage(s, { id: ID });
+    expect(got).toMatchObject({ pending: true });
+    expect(got.content).not.toContain("FIRST CHANGE");
+    const before = text(ROLLBACK);
+    expect(await outcome(s, { body: `${got.content}\n\nSECOND CHANGE\n` })).toEqual({ code: "invalid", message: READ_IT });
+    expect(text(ROLLBACK)).toBe(before);
+    const asked = await readPage(s, { id: ID, include_stale: true });
+    expect(await outcome(s, { body: `${asked.draft_content}\n\nSECOND CHANGE\n` })).toBe("taken");
+    expect(text(ROLLBACK)).toMatch(/FIRST CHANGE[^]*SECOND CHANGE/);
+    // Neither is cited: agents are still answered from the version a person verified.
+    expect(await readPage(s, { id: ID })).toMatchObject({ citable: true, pending: true, content: got.content });
+  });
+
+  it("refuses a whole new file even then: a waiting title isn't shown, and a body keeps it", async () => {
+    const f = folder();
+    const s = f.service();
+    const whole = f.text(ROLLBACK);
+    await s.proposeEdit({ id: ID, frontmatter: { title: "WAITING TITLE" }, reason: "r" });
+    const got = await readPage(s, { id: ID, include_stale: true });
+    // Nothing read gives says that the title changed.
+    expect(JSON.stringify(got)).not.toContain("WAITING TITLE");
+    expect(await outcome(s, { content: `${whole.replace("status: canonical", "status: draft")}\nSECOND CHANGE\n` })).toEqual({ code: "invalid", message: NO_CONTENT });
+    expect(await outcome(s, { body: `${got.draft_content}\n\nSECOND CHANGE\n` })).toBe("taken");
+    expect(f.text(ROLLBACK)).toMatch(/title: "?WAITING TITLE[^]*SECOND CHANGE/);
+  });
+
+  it("refuses the session that made the change, whether it read the page before it or wrote the whole of it", async () => {
+    const f = folder();
+    const s = f.service();
+    const { content } = await readPage(s, { id: ID });
+    // The page is canonical, so nothing waits yet: taken, its verified version kept.
+    expect(await outcome(s, { body: `${content}\n\nFIRST CHANGE\n` })).toBe("taken");
+    expect(await outcome(s, { body: `${content}\n\nSECOND CHANGE\n` })).toEqual({ code: "invalid", message: READ_IT });
+    expect(f.text(ROLLBACK)).toContain("FIRST CHANGE");
+  });
+
+  it("goes by the text last given: the verified version read again since, or the file changed since, is refused", async () => {
+    const f = await first();
+    const { draft_content } = await readPage(f.s, { id: ID, include_stale: true });
+    await readPage(f.s, { id: ID });
+    expect(await outcome(f.s, { body: `${draft_content}\n\nX\n` })).toEqual({ code: "invalid", message: READ_IT });
+    await readPage(f.s, { id: ID, include_stale: true });
+    await f.service().proposeEdit({ id: ID, append: "ANOTHER SESSION'S CHANGE", reason: "r" });
+    expect(await outcome(f.s, { body: `${draft_content}\n\nX\n` })).toEqual({ code: "invalid", message: READ_IT });
+    expect(f.text(ROLLBACK)).toContain("ANOTHER SESSION'S CHANGE");
+  });
+
+  it("refuses a server that started again until the page is read again", async () => {
+    const f = await first();
+    const { draft_content } = await readPage(f.s, { id: ID, include_stale: true });
+    const again = f.service();
+    expect(await outcome(again, { body: `${draft_content}\n\nX\n` })).toEqual({ code: "invalid", message: READ_IT });
+    await readPage(again, { id: ID, include_stale: true });
+    expect(await outcome(again, { body: `${draft_content}\n\nX\n` })).toBe("taken");
+  });
+
+  it("where the policy withholds the change, says what can be done, and so does an edit that misses", async () => {
+    const f = await first();
+    deny(f);
+    const got = await readPage(f.s, { id: ID, include_stale: true });
+    expect(got.draft_content).toBeUndefined();
+    for (const args of [{ body: `${got.content}\n\nX\n` }, { body: `${got.content}\n\nX\n`, polish: true }, { content: "---\nid: x\n---\n" }]) expect(await outcome(f.s, args)).toEqual({ code: "invalid", message: DENIED });
+    expect(await outcome(f.s, { edits: [{ old: "not on the page", new: "x" }] })).toEqual({
+      code: "invalid",
+      message: `edit 1: \`old\` text not found in the current page; ${WAITS} this knowledge base's policy (\`include_stale: denied\`) keeps it from agents, so its file isn't the verified version \`read\` returns: use \`append\`, or ask someone on its owning team (platform) to make the change in the web app`,
+    });
+    // What it names works, and keeps the change.
+    expect(await outcome(f.s, { append: "APPENDED" })).toBe("taken");
+    const line = got.content!.split("\n").find((l) => l.trim().length > 20 && f.text(ROLLBACK).split(l).length === 2)!;
+    expect(await outcome(f.s, { edits: [{ old: line, new: "EDITED" }] })).toBe("taken");
+    expect(f.text(ROLLBACK)).toMatch(/EDITED[^]*FIRST CHANGE[^]*APPENDED/);
+  });
+
+  it("holds a polish to it before the guard compares it with the file", async () => {
+    const f = folder();
+    const s = f.service();
+    await s.proposeEdit({ id: ID, append: "Run `first-change --now`.", reason: "r" });
+    const { content } = await readPage(s, { id: ID });
+    expect(await outcome(s, { body: content, polish: true })).toEqual({ code: "invalid", message: READ_IT });
+    const { draft_content } = await readPage(s, { id: ID, include_stale: true });
+    expect(await outcome(s, { body: `${draft_content}\n\n`.replace("Run `first-change --now`.", "Now run `first-change --now`."), polish: true })).toBe("taken");
+  });
+
+  it("holds a move or an attachment with a new body to it, and writes nothing", async () => {
+    const f = await first();
+    const { content } = await readPage(f.s, { id: ID });
+    const before = f.text(ROLLBACK);
+    expect(await outcome(f.s, { body: `${content}\n\nX\n`, move_to: "runbooks/rollback.md" })).toEqual({ code: "invalid", message: READ_IT });
+    const body = `${content}\n\n![x](rollback-deploy.assets/x.png)\n`;
+    expect(await outcome(f.s, { body, attachments: [{ name: "x.png", data: png().toString("base64") }] })).toEqual({ code: "invalid", message: READ_IT });
+    expect(f.text(ROLLBACK)).toBe(before);
+    expect(existsSync(f.abs("knowledge/runbooks/rollback.md"))).toBe(false);
+    expect(existsSync(f.abs("knowledge/runbooks/rollback-deploy.assets"))).toBe(false);
+  });
+
+  for (const [how, step, more] of [
+    ["alone", "land", {}],
+    ["with an attachment", "landMany", { attachments: [{ name: "x.png", data: png().toString("base64") }] }],
+  ] as const)
+    it(`refuses a body, ${how}, over a change that landed after this session's look at the page`, async () => {
+      const f = folder();
+      const s = f.service();
+      const { content } = await readPage(s, { id: ID });
+      // Another agent's write, whole, between this one's load (the page canonical, no copy) and its lock.
+      const writer = s as unknown as Record<"land" | "landMany", (...args: unknown[]) => Promise<unknown>>;
+      const land = writer[step].bind(s);
+      let raced = 0;
+      writer[step] = async (...args) => {
+        if (!raced++) await f.service().proposeEdit({ id: ID, append: "FIRST CHANGE", reason: "r" });
+        return land(...args);
+      };
+      expect(await outcome(s, { body: `${content}\n\n![x](rollback-deploy.assets/x.png)\n`, ...more })).toEqual({ code: "invalid", message: READ_IT });
+      expect(raced).toBe(1);
+      expect(f.text(ROLLBACK)).toContain("FIRST CHANGE");
+    });
+
+  it("a page only others can see is refused as one that isn't there", async () => {
+    const f = folder(["security", "platform"]);
+    await f.service().proposeEdit({ id: "rb-rotate-db-creds", append: "FIRST CHANGE", reason: "r" });
+    writeFileSync(localFilePath(f.env), `name: Luke\nrepos:\n  - path: ${f.root}\n    teams: [platform]\n`);
+    const s = f.service();
+    const [hidden, unknown] = [await outcome(s, { id: "rb-rotate-db-creds", body: "x" }), await outcome(s, { id: "rb-no-such-page", body: "x" })] as { code: string; message: string }[];
+    expect(hidden!.code).toBe("not_found");
+    expect(hidden!.message.replaceAll("rb-rotate-db-creds", "ID")).toBe(unknown!.message.replaceAll("rb-no-such-page", "ID"));
+  });
+
+  it("a page that links to one the reader can't see still says so first: no whole body is taken there, read or not", async () => {
+    const f = folder();
+    await f.service().proposeEdit({ id: ID, append: "FIRST CHANGE", reason: "r" });
+    writeFileSync(f.abs(ROLLBACK), `${f.text(ROLLBACK)}\nSee [the rotation runbook](../security/rotate-db-credentials.md).\n`);
+    const s = f.service();
+    for (const read of [false, true]) {
+      if (read) expect((await readPage(s, { id: ID, include_stale: true })).draft_content).toContain("[restricted page]");
+      expect(await outcome(s, { body: "x" })).toMatchObject({ code: "invalid", message: expect.stringMatching(/^this page links to pages you can't see .* propose specific changes with `edits` instead$/) });
+    }
+  });
+
+  it("counts a change whose copy no longer stands for its page: refused until the file's text is read", async () => {
+    const f = await first();
+    // A person gives the page to another audience by hand: agents aren't answered from the copy now.
+    writeFileSync(f.abs(ROLLBACK), f.text(ROLLBACK).replace("owner_team: platform\n", "owner_team: platform\nacl: platform\n"));
+    const s = f.service();
+    expect(await outcome(s, { body: "# Rolled back\n\nX\n" })).toEqual({ code: "invalid", message: READ_IT });
+    const got = await readPage(s, { id: ID, include_stale: true });
+    expect(got).toMatchObject({ content: expect.stringContaining("FIRST CHANGE") });
+    expect(got).not.toHaveProperty("pending");
+    expect(await outcome(s, { body: `${got.content}\n\nSECOND CHANGE\n` })).toBe("taken");
+    expect(f.text(ROLLBACK)).toMatch(/FIRST CHANGE[^]*SECOND CHANGE/);
+  });
+
+  it("on GitHub, where a change waits in its pull request, a body is proposed over a draft whatever .knowledge/verified holds", async () => {
+    const acme = acmeOnGitHub();
+    cleanups.push(acme.cleanup);
+    const page = join(acme.root, ROLLBACK);
+    const canonical = readFileSync(page, "utf8");
+    writeFileSync(page, canonical.replace("status: canonical", "status: draft"));
+    mkdirSync(join(acme.root, COPIES_DIR), { recursive: true });
+    writeFileSync(join(acme.root, COPIES_DIR, `${ID}.md`), canonical);
+    const gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
+    const s = new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch })), () => NOW);
+    cleanups.push(() => s.close());
+    expect(await outcome(s, { body: "# Roll back\n\nWritten again.\n" })).toBe("taken");
+    expect(gh.violations).toEqual([]);
+  });
+
+  it("leaves the rest as it was: the web app, a draft never verified, a canonical page with an old copy beside it", async () => {
+    const f = await first();
+    // A person's surface: its own screens send no whole body, and a restore checks its version.
+    expect(await outcome(f.service("http"), { body: "# Rolled back\n\nBy a person.\n" })).toBe("taken");
+    const copy = readFileSync(f.abs(`${COPIES_DIR}/${ID}.md`), "utf8");
+    // The copy gone, the file is a draft like any other.
+    unlinkSync(f.abs(`${COPIES_DIR}/${ID}.md`));
+    expect(await outcome(f.service(), { body: "# A draft\n\nWritten again.\n" })).toBe("taken");
+    // The page canonical again, by hand, with the copy left there.
+    writeFileSync(f.abs(ROLLBACK), copy);
+    writeFileSync(f.abs(`${COPIES_DIR}/${ID}.md`), copy);
+    expect(await outcome(f.service(), { body: "# All new\n\nText.\n" })).toBe("taken");
   });
 });
 
@@ -1520,6 +1742,6 @@ describe("Discard puts the verified version back (A10)", () => {
     const listed = (await client.listTools()).tools.map((t) => t.name);
     expect(listed).toContain("ui_page");
     expect(listed).not.toContain("ui_discard");
-    expect(await f.service("http").uiCapabilities()).toMatchObject({ mode: "local", write_tools: ["draft_page", "propose_edit", "ui_discard", "verify"] });
+    expect(await f.service("http").uiCapabilities()).toMatchObject({ mode: "local", write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_discard", "ui_move_folder", "ui_restore", "verify"] });
   });
 });

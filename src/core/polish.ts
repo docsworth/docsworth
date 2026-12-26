@@ -7,11 +7,13 @@
 //   - struck-through text, as a multiset
 //   - each number (with its sign) and the word after it ("5 minutes"), so swaps show
 //   - the count of each negation and modal word ("not", "never", "must", ...)
+//   - the order the page states, where its clauses can be matched (polish-order.ts)
 // What it can't see (a renamed service, two same-unit numbers trading places, a command
-// in plain prose, a reworded sentence that now means something else) is why the PR
-// still goes to the owner team.
+// in plain prose, bullets in another order, a reworded sentence that now means something
+// else) is why the PR still goes to the owner team.
 
 import { type Blocks, FENCE_MARK, codeBlocks } from "./blocks.js";
+import { orderChanges } from "./polish-order.js";
 
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/;
 // An HTML comment renders as nothing, so it's compared on its own and kept out of every
@@ -960,6 +962,7 @@ export function polishChanges(before: string, after: string): string[] {
     for (const w of changed) out.push(`changed how often "${w}" appears (${was[w]} → ${now[w]})`);
     if (changed.length) break;
   }
+  out.push(...orderChanges(before.slice(a.frontmatter.length), after.slice(b.frontmatter.length)));
   return out;
 }
 

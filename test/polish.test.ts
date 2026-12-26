@@ -649,6 +649,8 @@ describe("propose_edit with polish: true", () => {
     const r = await service().proposeEdit({ id: "rb-deploy-prod", content: polished, reason: "Rewrapped the intro.", polish: true });
     expect(gh.pulls[0]).toMatchObject({ head: r.branch, title: "polish(rb-deploy-prod): Deploy to production" });
     expect(gh.pulls[0]?.body).toContain(`**Polish guard:** ${polishSummary(current)}.`);
+    // What it can't see is said where the owners approve.
+    expect(gh.pulls[0]?.body).toMatch(/It can't tell:\n\n- whether bullets or plain sentences changed order.*\n- whether a condition written after its action \("X if C"\) moved to another;\n- when a reworded sentence now means something else\.\n\nSo please read the diff before approving, the order of the steps above all\./);
     expect(gh.pulls[0]?.body).toMatch(/please read the diff before approving/);
     expect(gh.file(DEPLOY, r.branch)).toBe(polished);
   });

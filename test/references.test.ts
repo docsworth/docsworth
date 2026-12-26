@@ -11,11 +11,12 @@ import { ConfigSchema } from "../src/core/config.js";
 import { parseGfm } from "../src/core/gfm.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { pageLinks } from "../src/core/links.js";
-import { ASCII_REFERENCES, cutKeepingReading, gfmTableLines, INVISIBLE_REFERENCES, linesWhere, namingLines, pageNames, withinBlocks } from "../src/core/references.js";
+import { ASCII_REFERENCES, cutKeepingReading, gfmTableLines, INVISIBLE_REFERENCES, linesWhere, namingLines, pageNames, tableRows, withinBlocks } from "../src/core/references.js";
 import { extractLinks, type InvalidPage, isPage, loadRepo, parsePage } from "../src/core/repo.js";
-import { KnowledgeService } from "../src/core/service.js";
+import { KnowledgeService, RepoLoader } from "../src/core/service.js";
 import { body, labelsLeft, leaks, rng, titlesLeft } from "./acl-oracle.js";
-import { FUZZ_IDENTITIES, fuzzRepo } from "./acl-fuzz-fixture.js";
+import { FUZZ_IDENTITIES, fuzzRepo, routeRepo } from "./acl-fuzz-fixture.js";
+import { gitAt } from "./git-fixture.js";
 import { ACME, acmeOnGitHub, bestInTurns, copyAcme, DEFAULT_CONFIG, INDEX, makeRepo, NOW, page } from "./helpers.js";
 import { mirrorPage, serveMirror, writeMirror } from "./mirror-helpers.js";
 
@@ -131,6 +132,7 @@ const HIDDEN: [string, string][] = [
   // Merge gate, PR 13, round 4: a GitHub URL into the repo (github.repo) to a path under the
   // root that is no page fails closed too, on any branch and however it's written.
   ["a GitHub URL into the repo, to no page", "[x](https://github.com/acme/knowledge/blob/main/knowledge/gone/away.md)"],
+  ["the same, encoded, past a % that starts no escape", "[x](https://github.com/acme/knowledge/blob/100%/knowledg%65/security/not-loaded.md)"],
   ["a GitHub URL on another branch, to a page that isn't on this one", "[x](https://github.com/acme/knowledge/blob/feature/new/knowledge/security/not-loaded.md)"],
   ["a raw URL into the repo, to no page", '<img src="https://raw.githubusercontent.com/acme/knowledge/main/knowledge/gone/away.md">'],
   ["a bare URL into the repo, to no page", "see https://github.com/acme/knowledge/blob/main/knowledge/gone/away.md now"],
@@ -1730,7 +1732,9 @@ describe("link redaction: an anchor reads past what a GFM table holds", () => {
     ["a link from the line before the table into its header row", `<a href="${H}">Tok1 [x\n| y](https://example.com/ok) | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`],
     ["a link whose destination runs from the line before the table into its header row", `<a href="${H}">Tok1 [x](\n|y) | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`],
     ["a reference whose label runs from the line before the table into its header row", `<a href="${H}">Tok1 [x][a\n| b] | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7\n\n[a | b]: https://example.com/ok`],
-    ["an anchor from the line before the table into its header row", `<a href="${H}">Tok1 <a href="https://example.com/ok"\ntitle="q">x | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`],
+    // (To a renderer with tables alone, as written here. GitHub also links the bare URL left on the
+    // line before, which ends the anchor there.)
+    ["an anchor from the line before the table into its header row", `<a href="${H}">Tok1 <a href="https://example.com/ok"\ntitle="q">x | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`, `<p><a href="${H}">Tok1 &lt;a href=&quot;https://example.com/ok&quot;</p>\n<table>\n<thead>\n<tr>\n<th>title=&quot;q&quot;&gt;x</th>\n<th>Tok2</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>Tok5</td>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n<p>Tok7</p>\n`],
     ["a `</a>` from the line before the table into its header row", `<a href="${H}">Tok1 </a\n    >x | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`],
     // And an anchor CommonMark reads as code or a comment, one that runs from the line before the
     // table into its header row, renders to GFM, which reads that line alone; so does one GFM reads
@@ -1830,13 +1834,13 @@ describe("link redaction: an anchor reads past what a GFM table holds", () => {
     ["an anchor never closed, at a link after a table", `<a href="${H}">Tok1\n\n${table("| [x](https://example.com/ok) | Tok5 |")}\n\nTok7\n\n[Public](https://example.com) Kept.`, `${Array(8).fill(RESTRICTED).join("\n")}\n\n[Public](https://example.com) Kept.`],
     // In its own cell, on its tag's line, its `</a>` ends it: a cell's end would, and the line goes
     // whole. (The pass in place leaves it to the sweep.)
-    ["an anchor closed in its cell", `| <a href="${H}">Tok1</a> x | b |\n|---|---|\n| c | d |\n\nKept.`, `${RESTRICTED}\n|---|---|\n| c | d |\n\nKept.`],
+    ["an anchor closed in its cell", `| <a href="${H}">Tok1</a> x | b |\n|---|---|\n| c | d |\n\nKept.`, `| ${RESTRICTED} | |\n|---|---|\n| c | d |\n\nKept.`],
     // Its tag over two lines, its `</a>` on the tag's last line: GFM reads the tag whole in one block
     // or not at all. (Past a list item from `2.`, the table's lines run to the end.)
     ["an anchor whose tag runs over two lines, closed on its last", `| a | b |\n|---|---|\n2. y\n<a\n  href="${H}">Tok1</a>\n\nKept.`, `| a | b |\n|---|---|\n2. y\n${RESTRICTED}\n  ${RESTRICTED}\n\nKept.`],
     // An escaped `\<a` is text, to GFM too: it reads to its first `</a>` as written, as before.
-    ["an escaped anchor, its first `</a>` in the header row", `\\<a href="${H}">Tok1\n| x </a> | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`, `${RESTRICTED}\n${RESTRICTED}\n|---|---|\n| Tok5 | c |\n\nTok7`],
-    ["an anchor closed in a body row's cell", `| a | b |\n|---|---|\n| <a href="${H}">Tok1</a> | d |\n| e | f |\n\nKept.`, `| a | b |\n|---|---|\n${RESTRICTED}\n| e | f |\n\nKept.`],
+    ["an escaped anchor, its first `</a>` in the header row", `\\<a href="${H}">Tok1\n| x </a> | Tok2 |\n|---|---|\n| Tok5 | c |\n\nTok7`, `${RESTRICTED}\n| ${RESTRICTED} | |\n|---|---|\n| Tok5 | c |\n\nTok7`],
+    ["an anchor closed in a body row's cell", `| a | b |\n|---|---|\n| <a href="${H}">Tok1</a> | d |\n| e | f |\n\nKept.`, `| a | b |\n|---|---|\n| ${RESTRICTED} |\n| e | f |\n\nKept.`],
   ])("keeps the text after %s", (_name, text, redacted) => {
     expect(redactLinks(text, from, site, nina)).toBe(redacted);
   });
@@ -1951,6 +1955,11 @@ describe("link redaction: full URLs to the docs site (site_url)", () => {
     ["as a protocol-relative link", "[HSM](//docs.example.com/docs/sec/hsm)"],
     ["as an href", '<a href="https://docs.example.com/docs/sec/hsm">HSM</a>'],
     ["a route on the site naming nothing", "[Gone](https://docs.example.com/docs/guides/gone)"],
+    // A renderer percent-encodes it, and so does the parser that says what a page links (the ACL fuzz, with tables).
+    ["the same, with a character its link writes encoded", "[Gone](https://docs.example.com/docs/guides/intro<br/>)"],
+    ["the same, its host encoded too", "[Gone](https://docs%2eexampl%65.com/docs/guides/intro<br/>)"],
+    ["the same, as an autolink", "<https://docs%2Eexample.com/docs/guides/café>"],
+    ["the same, with a letter not in ASCII", "[Gone](https://docs.example.com/docs/guides/café)"],
     ["an autolink to a slug holding a parenthesis, beside a visible page at the shorter route", "<https://docs.example.com/docs/handbook(v1)>"],
     ["a bare URL to a slug ending in an underscore", "see https://docs.example.com/docs/handbook_ now"],
     // Code review, round 3, rebutted: a URL elsewhere holding the site's URL to a hidden page
@@ -2525,6 +2534,185 @@ describe("link redaction: what goes", () => {
   });
 });
 
+// The page view draws a `<br>`, as GitHub does: what a break ends, or starts, stands on a line of its
+// own. Read only as dropped, `one<br>security/**x**.md` was the path `onesecurity/x.md`, no page's.
+describe("link redaction: a line break written as HTML", () => {
+  const nina = FUZZ_IDENTITIES[1]!;
+  const sam = FUZZ_IDENTITIES[3]!;
+  const P = "security/**rotate**-db-credentials.md";
+  const routes = routeRepo();
+  afterAll(routes.cleanup);
+  const PATHS: [string, string][] = [
+    ["a path a break starts, cut up by marks", `one<br>${P}`],
+    ["the same before another", `one<br>${P}<br>two`],
+    ["closed", `one<br/>${P}`],
+    ["in capitals, with a space", `one<BR />${P}`],
+    ["cut up by tags", "one<br>security/<b>rotate</b>-db-credentials.md"],
+    ["cut up by a link", "one<br>security/[rotate](#x)-db-credentials.md"],
+    ["marks around the break", "**one<br>security/rotate**-db-credentials.md"],
+    ["a mark that opens right before it", "**<br>security/rot**ate-db-credentials.md"],
+    ["with an attribute, as GitHub draws one", `one<br class="x">${P}`],
+    ["an end tag, which a browser breaks the line at too", `one</br>${P}`],
+    ["in a table's cell", `| one<br>${P} | two |`],
+    ["in a summary, where it shows as a space", `<summary>one<br>security/<b>rotate</b>-db-credentials.md</summary>`],
+    ["a name with a space, drawn over two lines at it", "one<br>knowledge/security/on<br>call (old).md"],
+    ["over two lines", "Runbook<br>security/<br>rotate-db-credentials.md"],
+    ["with a line's end in the tag", "one<br\n>security/**rotate**-db-credentials.md"],
+    ["over four", "Runbook<br>security/<br>rotate-<br>db-<br>credentials.md<br>then"],
+    ["over two, cut up by marks", "Runbook<br>**secu**rity/<br>rotate-~~db~~-credentials.md"],
+    ["a mark longer than the sweep pairs", `one<br>**${"word ".repeat(60)}end<br>secu**rity/rotate-db-credentials.md`],
+    ["over a break on each of two lines, with words after both", "one<br>**security**/on<br>two\nthree<br>security/**rotate**-db-credentials.md<br>four"],
+    ["over a break, then a line's end at a space", "one<br>security/on\n**call** (old).md"],
+  ];
+  it.each(PATHS)("%s", (_what, line) => {
+    const out = redactLinks(`Before.\n\n${line}\n\nAfter.`, FROM, repo, nina);
+    expect(out.startsWith("Before.\n\n")).toBe(true);
+    expect(out).toContain(RESTRICTED);
+    expect(out).toMatch(/\n\nAfter\.$/);
+    expect(out).not.toMatch(/rot|call/);
+    // Someone who can see the page sees the line.
+    expect(redactLinks(line, FROM, repo, sam)).toBe(line);
+  });
+
+  // An address ends where its line does, too: glued to the word after, it was another route.
+  const S = "https://docs.example.com/docs";
+  const ROUTES: [string, string][] = [
+    ["a break after it", `${S}/**broken**-route<br>two`],
+    ["one before and one after (the page content fuzz, seed 1)", `one<br/>![${S}/br](#x)oken-route<BR />two`],
+    ["one after, right where a link's text ends (the same)", `- ![${S}/s](#x)ecurity<br>zulu then`],
+    ["with no scheme", "one<br>docs.example.com/docs/**broken**-route<br>two"],
+    ["over two lines", `one<br>${S}/<br>broken-route<br>two`],
+    ["over two, cut up by marks", `one<br>${S}/**bro**<br>ken-route<br>two`],
+    ["to a file on GitHub that is no page", "one<br>https://github.com/acme/knowledge/blob/main/knowledge/<br>gone/**x**.md<br>two"],
+  ];
+  it.each(ROUTES)("an address: %s", (_what, line) => {
+    expect(redactLinks(`Before.\n\n${line}\n\nAfter.`, "knowledge/guides/setup.md", routes.repo, nina)).toMatch(/^Before\.\n\n(?:- )?\[restricted page\]\n\nAfter\.$/);
+  });
+
+  it("is read as dropped too, as before: a path or an address it stands inside", () => {
+    for (const line of ["knowledge/secu<br>rity/rotate-db-credentials.md", "../security/rotate-<br>db-<br>cre<br>den<br>ti<br>als.md"]) expect(redactLinks(line, FROM, repo, nina), line).toBe(RESTRICTED);
+    expect(redactLinks(`${S}/bro<br>ken-<br>route`, "knowledge/guides/setup.md", routes.repo, nina)).toBe(RESTRICTED);
+  });
+
+  it("keeps breaks between visible pages, other words, and paths that only touch a hidden one's", () => {
+    for (const line of ['one<span title="<br>">security/**rotate**</span>-db-credentials.md', "| one<br>two<BR/>three<br />four | runbooks/deploy-legacy.md<br>**now** |", "Rotate<br>**security** keys<br>rotate-db", `\`a<br>b\` and **c**<br>${S}/guides/intro<br>d`]) expect(redactLinks(line, FROM, repo, nina), line).toBe(line);
+    for (const line of [`one<br>${S}/guides/**intro**<br>two`, `one<br>${S}/<br>guides/intro<br>two`]) expect(redactLinks(line, "knowledge/guides/setup.md", routes.repo, nina), line).toBe(line);
+  });
+});
+
+// A path typed in a cell hides its own row, and no more. The words before a path are read with it, for a
+// folder with spaces in its name, and in a table those were the row above's, or the delimiter row's: with
+// that gone, no reader saw a table.
+describe("link redaction: a path typed in a table's row", () => {
+  const nina = FUZZ_IDENTITIES[1]!;
+  const P = "security/rotate-db-credentials.md";
+  const read = (text: string) => redactLinks(text, FROM, repo, nina);
+  const H = "| Page | Note |\n| --- | --- |";
+  const GONE = `| ${RESTRICTED} |`;
+  const CASES: [string, string, string][] = [
+    ["the first cell of a row", `${H}\n| one | a |\n| ${P} | b |\n| three | c |`, `${H}\n| one | a |\n${GONE}\n| three | c |`],
+    ["the first cell of the first row", `${H}\n| ${P} | b |\n| three | c |`, `${H}\n${GONE}\n| three | c |`],
+    ["another cell", `${H}\n| one | ${P} |\n| three | c |`, `${H}\n${GONE}\n| three | c |`],
+    ["the header, which keeps its number of cells", `| ${P} | Note | More |\n|---|:-:|--:|\n| three | c | d |`, `| ${RESTRICTED} | | |\n|---|:-:|--:|\n| three | c | d |`],
+    ["a header of one cell", `| ${P} |\n| --- |\n| three |`, `${GONE}\n| --- |\n| three |`],
+    ["a header with a pipe in a cell", `| a \\| b | ${P} |\n| --- | --- |\n| three | c |`, `| ${RESTRICTED} | |\n| --- | --- |\n| three | c |`],
+    ["a header right under a line", `Which pages there are.\n| ${P} | Note |\n| --- | --- |\n| three | c |`, `Which pages there are.\n| ${RESTRICTED} | |\n| --- | --- |\n| three | c |`],
+    ["two rows, one after the other", `${H}\n| one | a |\n| ${P} | b |\n| ${P} | c |\n| four | d |`, `${H}\n| one | a |\n${GONE}\n${GONE}\n| four | d |`],
+    ["a row in a quote", `> | Page | Note |\n> | --- | --- |\n> | one | a |\n> | ${P} | b |`, `> | Page | Note |\n> | --- | --- |\n> | one | a |\n> ${GONE}`],
+    ["a row in a list", `1. | Page | Note |\n   | --- | --- |\n   | one | a |\n   | ${P} | b |`, `1. | Page | Note |\n   | --- | --- |\n   | one | a |\n   ${GONE}`],
+    ["a header in a list", `- | ${P} | Note |\n  | --- | --- |\n  | one | a |`, `- | ${RESTRICTED} | |\n  | --- | --- |\n  | one | a |`],
+    ["with a tab, and no space by its pipes", `|Page|Note|\n|---|---|\n|one|a|\n|\t${P}|b|`, `|Page|Note|\n|---|---|\n|one|a|\n${GONE}`],
+    ["past a <br> in a row above, which no reader reads on from", `${H}\n| one<br>two | a<br/>b |\n| ${P} | b |`, `${H}\n| one<br>two | a<br/>b |\n${GONE}`],
+    ["after a <br> in its own cell", `${H}\n| one | a |\n| two<br />${P} | b |`, `${H}\n| one | a |\n${GONE}`],
+    ["under a link the first pass replaced", `See [HSM](../${P}).\n\n${H}\n| ${P} | b |\n| three | c |`, `See ${RESTRICTED}.\n\n${H}\n${GONE}\n| three | c |`],
+    ["under a row with one", `${H}\n| [HSM](../${P}) | a |\n| ${P} | b |`, `${H}\n| ${RESTRICTED} | a |\n${GONE}`],
+    ["lines that end with \\r\\n", `${H}\n| one | a |\n| ${P} | b |\n| three | c |`.replaceAll("\n", "\r\n"), `${`${H}\n| one | a |\n`.replaceAll("\n", "\r\n")}${GONE}\n| three | c |`],
+  ];
+  it.each(CASES)("%s", (_what, text, want) => {
+    expect(read(text)).toBe(want);
+    // Read again (an old version is, against the pages as they were then), nothing more goes.
+    expect(read(want)).toBe(want);
+    // The page view draws a table with as many rows as before.
+    const rows = (t: string) => {
+      let n = 0;
+      const walker = parseGfm(t).walker();
+      for (let e = walker.next(); e; e = walker.next()) if (e.entering && e.node.onEnter === "<tr>") n++;
+      return n;
+    };
+    expect(rows(want)).toBe(rows(text));
+  });
+
+  // Only where every reader sees a row. Elsewhere what went before still goes: the line above, with its words.
+  const UNSURE: [string, string][] = [
+    ["no table: no delimiter row", `| one | a |\n| ${P} | b |`],
+    ["a delimiter row of another number of cells", `| Page | Note |\n| --- |\n| one | a |\n| ${P} | b |`],
+    ["a delimiter row with something else in it", `| Page | Note |\n| --- | -x- |\n| one | a |\n| ${P} | b |`],
+    ["a delimiter row no other reader takes", `| Page | Note |\n| --- | \u00a0--- |\n| one | a |\n| ${P} | b |`],
+    ["a header whose cells two readers count otherwise", `| Page \\\\| x | Note |\n| --- | --- |\n| one | a |\n| ${P} | b |`],
+    ["a header that ends with a space GitHub takes for a cell", `| Page | Note |\u00a0\n| --- | --- |\n| one | a |\n| ${P} | b |`],
+    ["a delimiter row with no pipe before it", `| Page | Note |\n--- | ---\n| one | a |\n| ${P} | b |`],
+    ["a row past a | alone, which ends the table on GitHub", `${H}\n|\n| one | a |\n| ${P} | b |`],
+    ["a header of a | alone, which is none there", `|\n| - |\n| one |\n| ${P} |`],
+    ["a header with no pipe before it", `Page | Note\n| --- | --- |\n| one | a |\n| ${P} | b |`],
+    ["a row with no pipe before it, above", `${H}\none | a\n| ${P} | b |`],
+    ["a row with none, below", `${H}\n| one | a |\n| ${P} | b |\nthree | c`],
+    ["a row that isn't in the table's column", `${H}\n| one | a |\n  | ${P} | b |`],
+    ["a row that isn't in the table's quote", `> | Page | Note |\n> | --- | --- |\n> | one | a |\n| ${P} | b |`],
+    ["a table that isn't in the list item whose line is above it", `- text\n| Page | Note |\n| --- | --- |\n| one | a |\n| ${P} | b |`],
+    ["code", `\`\`\`\n${H}\n| one | a |\n| ${P} | b |\n\`\`\``],
+    ["raw HTML", `<div>\n${H}\n| one | a |\n| ${P} | b |\n</div>`],
+    ["a tag above that a browser may read on from", `${H}\n| one | <b title="x">a</b> |\n| ${P} | b |`],
+    ["a table past one that a block may have ended", `${H}\n| x | y |\n<div>\n\n${H}\n| one | a |\n| ${P} | b |`],
+  ];
+  it.each(UNSURE)("not where a reader may see none: %s", (_what, text) => {
+    const out = read(text).split("\n");
+    const at = text.split("\n").findIndex((l) => l.includes(P));
+    // (A row that goes with it is still written as a row, where it's one to every reader.)
+    for (const l of [at, at - 1]) expect(out[l]).toMatch(/^(?:> )?\s*(?:\[restricted page\]|\| \[restricted page\] \|)$/);
+  });
+
+  it("takes none in a text with a lone carriage return, which ends CommonMark's lines and not these", () => {
+    const text = "| a | b |\n| - | - |\n| - | - |\n| x | y |";
+    expect([...tableRows(text)]).toEqual([[0, 2], [2, 0], [3, 0]]);
+    expect([...tableRows(`a\rb\n\n${text}`)]).toEqual([]);
+  });
+
+  it("every row it takes for one, the page view draws as one: random tables, and what looks like them", { timeout: 60_000 }, () => {
+    const LINES = ["| a | b |", "| --- | --- |", "|---|:-:|", "| - |", "| a |", "a | b", "| a \\| b | c |", "|", "| <br> | x |", "", "- | a | b |", "  | --- | --- |", "  | c | d |", "> | a | b |", "> | --- | --- |", "> | c | d |", "    | a | b |", "    | --- | --- |", "---", "===", "```", "<div>", "Text", "2. x", "- x", "\t| a | b |", "   | a | b |", "   | --- | --- |", "[x]: y", "# T", "| a |\t| b |", "1. | a | b |"];
+    const r = rng(7);
+    let [sure, tables] = [0, 0];
+    for (let i = 0; i < 20_000; i++) {
+      const lines = Array.from({ length: 2 + Math.floor(r() * 7) }, () => LINES[Math.floor((r() < 0.5 ? r() * 0.4 : r()) * LINES.length)]!);
+      const text = lines.join("\n");
+      const rows = tableRows(text);
+      if (!rows.size) continue;
+      tables++;
+      // Each line the page view draws as a row, and how many cells the header's has.
+      const drawn = new Map<number, number>();
+      const walker = parseGfm(text).walker();
+      for (let e = walker.next(); e; e = walker.next()) {
+        if (!e.entering || !e.node.onEnter?.includes("<table>")) continue;
+        const first = e.node.sourcepos![0][0] - 1;
+        const inner = e.node.walker();
+        let at = first;
+        for (let f = inner.next(); f && !(f.node === e.node && !f.entering); f = inner.next()) {
+          if (!f.entering || f.node.onEnter !== "<tr>") continue;
+          let cells = 0;
+          for (let c = f.node.firstChild; c; c = c.next) cells++;
+          drawn.set(at, at === first ? cells : 0);
+          at += at === first ? 2 : 1;
+        }
+      }
+      for (const [l, cells] of rows) {
+        sure++;
+        expect(drawn.get(l), `line ${l + 1} of\n${text}`).toBe(cells);
+      }
+    }
+    expect(tables).toBeGreaterThan(300);
+    expect(sure).toBeGreaterThan(800);
+  });
+});
+
 describe("the sweep's own reading", () => {
   it("decodes exactly the named references that stand for ASCII, as the `entities` package does", () => {
     const named = createRequire(import.meta.url)("entities/lib/maps/entities.json") as Record<string, string>;
@@ -2542,7 +2730,7 @@ describe("the sweep's own reading", () => {
 
   it("reads a text with nothing to decode as it reads the same text decoded", () => {
     // Text with no `&`, `%` or `\` takes a faster path. Appending a line holding `&` forces
-    // the full reading, and that line can name nothing.
+    // the full reading, and that line can name nothing (past a blank one, or it would go on a table's last row).
     const names = pageNames(repo, (p) => !canSee(p, LOCAL_IDENTITY));
     const r = rng(7);
     const targets = [...repo.pages.map((p) => p.path), ...repo.invalid.map((p) => p.path)];
@@ -2551,7 +2739,7 @@ describe("the sweep's own reading", () => {
       const from = repo.pages[Math.floor(r() * repo.pages.length)]!.path;
       const text = body(r, from, targets, "knowledge").replace(/[&%\\]/g, "");
       const fast = [...namingLines(text, from, names)];
-      expect(fast, text).toEqual([...namingLines(`${text}\n&`, from, names)]);
+      expect(fast, text).toEqual([...namingLines(`${text}\n\n&`, from, names)]);
       if (fast.length) named++;
     }
     expect(named).toBeGreaterThan(200);
@@ -2591,6 +2779,7 @@ describe("link redaction: input size", () => {
     ["brackets that never close", fill("[a")],
     ["anchors that never close", fill('<a href="x">')],
     ["markup that never pairs", fill("*a _b `c ~d ")],
+    ["a path cut up on every line, a _ in each block that may be a mark", fill("a_ _b knowledge/sec**urity_/x.md\n\n")],
     // A run of markers was retried at every shorter length: 1.7 s.
     ["a line of backticks", fill("`")],
     // commonmark.js's fence check read to the line's end once for each backtick of the run it
@@ -3007,5 +3196,255 @@ describe("linesWhere: what a SUB stands for", () => {
     // A control: without its `;`, the legacy name is read in views of its own.
     expect(reads("See /display/SEC/a&nbspb now.")).toBe(2 * plain);
     expect(reads("See /display/SEC/a&nbsp;b&nbspc now.")).toBe(2 * plain);
+  });
+});
+
+// The web app shows `~~` struck and `*` as emphasis wherever GFM pairs them, however far apart
+// and however they cross. The sweep pairs marks its own, bounded way (`PAIRED`), so a path those
+// marks cut up could show whole there. And an agent, which gets the markdown, reads past any mark:
+// `in**dex.md` hid nothing from one (2026-12-23). So a path is also read with every mark gone.
+describe("link redaction: a path cut up by marks", () => {
+  const far = "word ".repeat(60);
+  const CUT: [string, string][] = [
+    ["a strike longer than the sweep pairs", `knowledge/sec~~urity/${far}~~ and knowledge/sec~~urity/rotate-db-credentials.md ${far}~~`],
+    ["emphasis longer than that", `**${far}x knowledge/sec**urity/rotate-db-credentials.md`],
+    ["a lone ~ before", "~a knowledge/sec~~urity/rotate-db-cre~~dentials.md"],
+    ["a lone * before", "*a knowledge/sec**urity/rotate-db-cre**dentials.md"],
+    ["strikes that cross", "~~x~ knowledge/sec~~urity/rotate-db-cre~~dentials.md b~"],
+    ["its own mark, beside those cut", "~a knowledge/sec~~urity/break\\_gl~~ass.md"],
+    ["a reference beside them", "~a knowledge/sec~~urity/rotate-db&#45;cre~~dentials.md"],
+    ["a _ that pairs further off", "_a knowledge/_security_/rotate-db-credentials.md"],
+    ["from this page", "~a ../sec~~urity/rotate-db-cre~~dentials.md"],
+    ["one that pairs with nothing", "knowledge/security/rotate-db-cre**dentials.md"],
+    ["one of one character", "knowledge/security/rotate-db-cre*dentials.md"],
+    ["an escaped one", "knowledge/security/rotate-db-cre\\*dentials.md"],
+    ["a code span longer than the sweep pairs", `\`${far}knowledge/security/rotate\`-db-credentials.md`],
+    ["a _ longer than that", `__${far}knowledge/security__/rotate-db-credentials.md`],
+    ["a link's text longer than that", `[${far}knowledge/security/rotate](https://example.com/ok)-db-credentials.md`],
+    ["an image's", `![${far}knowledge/security/rotate](https://example.com/ok)-db-credentials.md`],
+    ["a \\ between folders, its mark after it", "knowledge\\~security\\rotate-db-cre*dentials.md"],
+    ["a run of marks after one", "knowledge\\**security\\~~rotate-db-credentials.md"],
+    ["brackets deeper than it goes", `${"[a ".repeat(6)}knowledge/security/rotate${"]".repeat(6)}-db-credentials.md`],
+    // A `~` is a folder's own character too (`ops~old`), so no path was read as starting after one.
+    // Nor after a character written as a reference, which code and a bare URL show as it's written.
+    ["right after a reference to a character of a path, in code", "`old&#45;security/rotate-db-credentials.md`"],
+    ["the same, in a bare URL", "https://a.example/~&#95;security/rotate-db-credentials.md"],
+    ["struck, right after a word", "old~~security/rotate-db-credentials.md~~"],
+    ["right after a ~ that shows, alone", "old~security/rotate-db-credentials.md"],
+    ["the same, after a folder's name", "knowledge/__~security/rotate-db-credentials.md"],
+    ["the same, a tag inside the path and a ~~ after it", "a~~ b~~c~~security/rotate-<b></b>db-credentials.md, then a~~"],
+  ];
+  const nina = FUZZ_IDENTITIES[1]!;
+
+  it.each(CUT)("%s", (_what, line) => {
+    const text = `Before.\n\n${line}\n\nAfter.`;
+    expect(redactLinks(text, FROM, repo, nina)).toBe(`Before.\n\n${RESTRICTED}\n\nAfter.`);
+    // Someone who can see the page sees the line.
+    expect(redactLinks(text, FROM, repo, FUZZ_IDENTITIES[3]!)).toBe(text);
+  });
+
+  // A run of `_` gives up as many as it needs, so what it leaves can be the page's own; and a mark
+  // of the page's own can be written as a reference, which shows and pairs with nothing.
+  const L = `${"a".repeat(150)}/${"b".repeat(150)}`;
+  it.each([
+    ["two of three, the page's own left", "_keys", `knowledge/___ke~~ys~~/${L}/x__.md`],
+    ["one of two", "_keys", `knowledge/__ke~~ys~~/${L}/x_.md`],
+    ["two of three at the end", "keys_", `__knowledge/ke~~ys~~___/${L}/x.md`],
+    ["the page's own as a reference", "_keys", `~a knowledge/&#95;ke~~ys/${L}/x~~.md`],
+    ["the page's own as a named one, and an escape", "a_b~c", `~a knowledge/a&lowbar;b\\~c/${"a".repeat(150)}/~~${"b".repeat(150)}/x~~.md`],
+    ["the page's own escaped, which a lone one before it can't pair with", "ke~ys", `~a knowledge/ke\\~ys/${L}/x~.md`],
+    ["none, but a code span whose edge spaces go", "keys", `~~a ${"far ".repeat(80)}knowledge/ke~~ys/${"a".repeat(150)}/\` ${"b".repeat(150)}/x.md \``],
+    ["one written and one a reference", "_k_eys", `~a knowledge/&#95;k_e~~ys/${L}/x~~.md`],
+    ["a ~ of the page's own as a reference", "ke~ys", `~a knowledge/ke&#126;y~~s/${L}/x~~.md`],
+    ["a reference between letters beyond ASCII", "k\u00e9_\u00e8ys", `~a knowledge/k\u00e9&#95;\u00e8y~~s/${L}/x~~.md`],
+    ["none, but a comment that ends sooner in a browser", "keys", `~a knowledge/ke<!--x--!>ys/${L}/x~.md <!-- -->`],
+    ["a folder named with a mark alone", "_", `~a knowledge/_/${"a".repeat(150)}/~~${"b".repeat(150)}/x~~.md`],
+    ["the page's own percent-encoded", "_keys", `~a https://github.com/acme/knowledge/blob/main/knowledge/%5Fke~~ys/${L}/x~~.md`],
+    ["letters beyond ASCII on both sides of a mark", "k\u00e9\u00e8y", `~a knowledge/k\u00e9~~\u00e8y/${L}/x~~.md`],
+  ])("where the page's own name holds what a mark is made of: %s", (_what, dir, line) => {
+    const r = makeRepo({ ...INDEX, [`knowledge/${dir}/${L}/x.md`]: page({ id: "x", owner_team: "security", acl: "security" }) });
+    try {
+      expect(redactLinks(`Before.\n\n${line}\n\nAfter.`, "knowledge/index.md", r, nina)).toBe(`Before.\n\n${RESTRICTED}\n\nAfter.`);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("a ~ that is a hidden folder's own, whatever page the path after it names", () => {
+    const hidden = { owner_team: "security", acl: "security" };
+    const r = makeRepo({ ...INDEX, "knowledge/ops~sec/x.md": page({ id: "a", ...hidden }), "knowledge/team/sec/x.md": page({ id: "b" }), "knowledge/team/y.md": page({ id: "c" }), "knowledge/team/z.md": page({ id: "d", ...hidden }), "knowledge/sec/x.md": page({ id: "e", ...hidden }) });
+    const read = (text: string) => redactLinks(text, "knowledge/team/y.md", r, nina);
+    try {
+      // `sec/x.md` is the reader's own page from here, and says nothing of the folder.
+      for (const line of ["See knowledge/ops~sec/x.md", "See ops~sec/x.md", "old~ops~sec/x.md", "old~~ops~sec/x.md~~", "old~~z.md~~", "old~../sec/x.md", "`old&#95;z.md`"]) expect(read(line), line).toBe(RESTRICTED);
+      for (const line of ["old~sec/x.md", "old~~sec/x.md~~", "old~y.md", "`old&#45;sec/x.md`"]) expect(read(line), line).toBe(line);
+      // A `/` decoded goes on with the path: the reader's own page, not the hidden one its end spells.
+      for (const line of ["See knowledge/team&#47;sec/x.md", "See knowledge/team%2Fsec/x.md"]) expect(redactLinks(line, "knowledge/index.md", r, nina), line).toBe(line);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("keeps a visible page's path that a hidden one's differs from by a `_` the line doesn't hold", () => {
+    const hidden = { owner_team: "security", acl: "security" };
+    const r = makeRepo(
+      { ...INDEX, "knowledge/ops/setup.md": page({ id: "setup" }), "knowledge/ops/setup_.md": page({ id: "setup-old", slug: "/ops/setup_", ...hidden }), "knowledge/_ops/index.md": page({ id: "ops-old", ...hidden }) },
+      { config: `${DEFAULT_CONFIG}site_url: https://docs.example.com/docs/\n` },
+    );
+    try {
+      for (const line of ["~~Old~~ knowledge/ops/setup.md", "**See** knowledge/ops/set~~up~~.md", "*See* https://docs.example.com/docs/ops/setup now", "~a docs.example.com/docs/ops/set~~up~~", "~a &amp; **b** 5%25: docs.example.com/docs/ops/set~~up~~", "On_call.\n\n~a knowledge/ops/set~~up~~.md"]) expect(redactLinks(line, "knowledge/index.md", r, nina), line).toBe(line);
+      for (const line of ["knowledge/ops/set~~up~~\\_.md", "~a docs.example.com/docs/ops/set~~up~~&#95;"]) expect(redactLinks(line, "knowledge/index.md", r, nina), line).toBe(RESTRICTED);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("a route on a docs site whose own address holds a mark", () => {
+    const hidden = { owner_team: "security", acl: "security" };
+    const r = makeRepo({ ...INDEX, "knowledge/_keys/hsm.md": page({ id: "c", ...hidden }), "knowledge/_/notes.md": page({ id: "notes", ...hidden }) }, { config: `${DEFAULT_CONFIG}site_url: https://our_docs.example.com/~team/my_docs/\n` });
+    try {
+      const site = "our_docs.example.com/~team/my_docs";
+      for (const line of [`~a ${site}/_ke~~ys/hs~~m`, `${site}/___ke~~ys~~/hsm__`, `~a ${site}/%5Fke~~ys/hs~~m`, `~a ${site}/_/no~~te~~s`, `~a our&#95;docs.example.com/~team/my_docs/_ke~~ys/hs~~m`]) expect(redactLinks(line, "knowledge/index.md", r, nina), line).toBe(RESTRICTED);
+      const other = `~a ${site}/in~~d~~ex`;
+      expect(redactLinks(other, "knowledge/index.md", r, nina)).toBe(other);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("keeps a name's own `_` where none can be a mark: alone, between letters, escaped or decoded", () => {
+    const hidden = { owner_team: "security", acl: "security" };
+    const r = makeRepo({ ...INDEX, "knowledge/ops/on_call.md": page({ id: "a" }), "knowledge/ops/oncall.md": page({ id: "b", ...hidden }), "knowledge/ops/_plan.md": page({ id: "c" }), "knowledge/ops/plan.md": page({ id: "d", ...hidden }), "knowledge/ops/_keys.md": page({ id: "e", ...hidden }) }, { config: `${DEFAULT_CONFIG}site_url: https://docs.example.com/docs/\n` });
+    const read = (text: string) => redactLinks(text, "knowledge/index.md", r, nina);
+    try {
+      for (const text of ["**See** knowledge/ops/on_call.md", "`knowledge/ops/on_call.md` and snake_case_names", "knowledge/ops/on\\_call.md", "*x* knowledge/ops/on&#95;call.md", "~a knowledge/ops/_plan.md", "_Emphasis_ here.\n\nknowledge/ops/on_call.md", "docs.example.com/docs/ops/on_call **now**", "\\_a knowledge/ops/on_call.md b_", "a_ knowledge/ops/on_call.md _b", "_a_ x\n\n*b docs.example.com/docs/ops/on_call now"]) expect(read(text), text).toBe(text);
+      // Where one can, it may not show, and the page it would name is hidden. And a hidden page's own.
+      for (const text of ["_a knowledge/ops_/plan.md", "__a\nknowledge/ops__/plan.md", "~a knowledge/ops/_ke**ys.md", "knowledge/ops/\\_ke*ys.md"]) expect(read(text), text).not.toMatch(/plan|ke\**ys/);
+      // Which is so of its whole block, and no further: a page alike but for a `_` goes with it.
+      expect(read("_a_ knowledge/ops/on_call.md\n\nknowledge/ops/on_call.md")).toBe(`${RESTRICTED}\n\nknowledge/ops/on_call.md`);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("reads a line with no mark in it as written, and an encoded one as a mark", () => {
+    const hidden = { owner_team: "security", acl: "security" };
+    const r = makeRepo({ ...INDEX, "knowledge/ops/ab.md": page({ id: "a" }), "knowledge/ops/a~b.md": page({ id: "b", ...hidden }), "knowledge/sec/hsm.md": page({ id: "c", ...hidden }) }, { config: `${DEFAULT_CONFIG}site_url: https://docs.example.com/docs/\n` });
+    const read = (text: string) => redactLinks(text, "knowledge/index.md", r, nina);
+    try {
+      for (const text of ["See knowledge/ops/ab.md.", "See docs.example.com/docs/ops/ab now", "See ops/ab.md.\n\n**Then** deploy."]) expect(read(text), text).toBe(text);
+      for (const cut of ["se**c/hsm", "se%2A%2Ac/hsm", "se&#42;c/hsm", "se%7Ec/hs%60m"]) {
+        for (const line of [`https://docs.example.com/docs/${cut}`, `knowledge/${cut}.md`]) expect(read(`Before.\n\n${line}\n\nAfter.`), line).toBe(`Before.\n\n${RESTRICTED}\n\nAfter.`);
+      }
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("redacts a URL to a file the repo doesn't have (on another branch, its ACL can't be read), and keeps one to a page", () => {
+    // Its names hold a `_` too: the repo's and the root's. And a reader nothing is hidden from is treated alike.
+    const config = "format: 1\nknowledge_root: my_docs\ngithub:\n  org: acme\n  repo: acme/my_kb\n";
+    const files = { "my_docs/index.md": page({ id: "index" }), "my_docs/ops/on_call.md": page({ id: "a" }), "my_docs/ops/a*b.md": page({ id: "c" }) };
+    const [open, closed] = [makeRepo(files, { config }), makeRepo({ ...files, "my_docs/x.md": page({ id: "x", owner_team: "security", acl: "security" }) }, { config })];
+    const url = "https://github.com/acme/my_kb/blob/main/my_docs/";
+    try {
+      for (const r of [open, closed]) {
+        const read = (text: string) => redactLinks(text, "my_docs/index.md", r, nina);
+        for (const line of [`\`${far}${url}ops/n\`ew.md`, `[${far}${url}ops/n](https://example.com/ok)ew.md`, `~a ${url}o~~ps/n~ew.md`, `_a ${url}ops_/n**ew.md b_`, `__${far}${url}ops__/new.md`, `_${far}https://github.com/acme/my_kb/blob/main/my_docs_/ops/new.md`]) {
+          expect(read(`Before.\n\n${line}\n\nAfter.`), line).toBe(`Before.\n\n${RESTRICTED}\n\nAfter.`);
+        }
+        for (const line of [`\`${far}${url}ops/on\`_call.md`, `**${url}ops/on_call.md**s`, `[${url}ops/on_call.md][x]`, `${url}ops/on_call.md[^1]`, `\`${url}ops/on_call.md\`-based`, `_a_ ${url}ops/on_call.md`, `_a ${url}ops/on_call.md b_`, `${url}ops/**now**`, `~a ${url}ops/a%2Ab.md`, `**See** ${url}ops/a%2Ab.md`, `_a_ ${url}ops/on%5Fcall.md`]) expect(read(line), line).toBe(line);
+      }
+    } finally {
+      open.cleanup();
+      closed.cleanup();
+    }
+  });
+
+  it("keeps globs and names in brackets", () => {
+    for (const text of ["`knowledge/**/*.md`, `**/index.md` and `security/*`", "knowledge/security/*.md", "- [ ] knowledge/runbooks/[slug].md", "| `*.md` | **knowledge/** | _security_ |"]) expect(redactLinks(text, FROM, repo, nina)).toBe(text);
+  });
+
+  it("reads a site on an IPv6 host, whose brackets are its own", () => {
+    const r = makeRepo({ ...INDEX, "knowledge/sec/hsm.md": page({ id: "hsm", owner_team: "security", acl: "security" }) }, { config: `${DEFAULT_CONFIG}site_url: http://[::1]:8080/docs/\n` });
+    try {
+      expect(redactLinks("*a http://[::1]:8080/docs/se**c/hs**m", "knowledge/index.md", r, nina)).toBe(RESTRICTED);
+      expect(redactLinks("*a http://[::1]:8080/docs/in**de**x", "knowledge/index.md", r, nina)).toBe("*a http://[::1]:8080/docs/in**de**x");
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("reads a text whose lines end with \\r\\n", () => {
+    expect(redactLinks(`Before.\r\n\r\n${CUT[2]![1]}\r\n`, FROM, repo, nina)).toBe(`Before.\r\n\r\n${RESTRICTED}\n`);
+  });
+
+  it("a page whose own name holds a mark, and its route on a docs site", () => {
+    const secret = (id: string, over = {}) => page({ id, owner_team: "security", acl: "security", ...over });
+    const r = makeRepo({ ...INDEX, "knowledge/_keys/plan.md": secret("a"), "knowledge/keys/pl~an.md": secret("b"), "knowledge/keys/hsm.md": secret("c") }, { config: `${DEFAULT_CONFIG}site_url: https://docs.example.com/docs/\n` });
+    try {
+      for (const line of ["~a knowledge/_ke~~ys/pl~~an.md", "~a knowledge/ke~~ys/p~~l~an.md", "~a docs.example.com/docs/ke~~ys/hs~~m"]) expect(redactLinks(line, "knowledge/index.md", r, nina), line).toBe(RESTRICTED);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("keeps a visible page's path, and marks around other text", () => {
+    for (const text of ["~a knowledge/run~~books/rollback-de~~ploy.md", "~~security~~ *rotate* `db` [credentials] a_b*c", "team_secret and ~~knowledge~~ / *security*"]) expect(redactLinks(text, FROM, repo, nina)).toBe(text);
+  });
+
+  it("is what the web app's service answers, and what an agent is sent", async () => {
+    const line = "~a knowledge/sec~~urity/rotate-db-cre~~dentials.md";
+    const copy = copyAcme();
+    const abs = join(copy.root, "knowledge/runbooks/rollback-deploy.md");
+    writeFileSync(abs, `${readFileSync(abs, "utf8")}\n${line}\n`);
+    const who: Identity = { ...nina, mode: "local", login: null }; // the example's folder, on no GitHub
+    const identity = { get: async () => who, fresh: async () => who, github: null };
+    const [agent, web] = [new KnowledgeService(copy.root, identity, () => NOW), new KnowledgeService(copy.root, identity, () => NOW)];
+    web.surface = "http";
+    try {
+      const read = (await agent.read({ id: "rb-rollback-deploy" })) as { content: string };
+      const shown = (await web.uiPage({ id: "rb-rollback-deploy" })) as { content: string };
+      expect(read.content).toContain(`\n${RESTRICTED}\n`);
+      expect(read.content).not.toContain("urity");
+      expect(shown.content).toBe(read.content);
+      // Nor does a search there find the page by a word of it.
+      const serve = new KnowledgeService(copy.root, identity, () => NOW, new RepoLoader(copy.root, { positions: true, now: () => NOW }));
+      serve.surface = "http";
+      expect(((await serve.uiSearch({ query: "urity", include_stale: true })) as { results: unknown[] }).results).toEqual([]);
+      serve.close();
+      expect((await agent.search({ query: "urity", include_stale: true })).results).toEqual([]);
+      // So a whole new body isn't taken from either: it would write the placeholder into the page.
+      for (const s of [agent, web]) await expect(s.proposeEdit({ id: "rb-rollback-deploy", body: "new", reason: "r" })).rejects.toThrow("this page links to pages you can't see");
+    } finally {
+      agent.close();
+      web.close();
+      copy.cleanup();
+    }
+  });
+
+  it("is what the web app shows of an old version, and both of a mirrored page", async () => {
+    const line = "~a knowledge/sec~~urity/x~~.md";
+    const r = makeRepo({ "knowledge/index.md": page({ id: "index", title: "Index" }, `# Index\n\n${line}\n`), "knowledge/security/x.md": page({ id: "x", owner_team: "security", acl: "security" }) }, { config: `${DEFAULT_CONFIG}mirror:\n  serve: true\n` });
+    const g = gitAt(r.root);
+    g.commit("2026-10-01");
+    g.write({ "knowledge/index.md": page({ id: "index", title: "Index" }, "# Index\n\nGone.\n") });
+    const sha = g.commit("2026-10-02");
+    await writeMirror(r.root, { ENG: [mirrorPage("ENG", "101", "Old wiki", `See ${line} there.`)] });
+    const who: Identity = { ...nina, mode: "local", login: null };
+    const identity = { get: async () => who, fresh: async () => who, github: null };
+    const [agent, web] = [new KnowledgeService(r.root, identity, () => NOW), new KnowledgeService(r.root, identity, () => NOW)];
+    web.surface = "http";
+    try {
+      const change = JSON.stringify(await web.uiHistory({ id: "index", commit: sha }));
+      expect(change).toContain(RESTRICTED);
+      expect(change).not.toContain("urity");
+      expect(JSON.stringify(await web.read({ id: "mirror:confluence:ENG:101" }))).toContain(RESTRICTED);
+      expect(JSON.stringify(await agent.read({ id: "mirror:confluence:ENG:101" }))).toContain(RESTRICTED);
+    } finally {
+      agent.close();
+      web.close();
+      r.cleanup();
+    }
   });
 });

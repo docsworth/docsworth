@@ -208,7 +208,7 @@ export class DocsworthClient {
         jsonrpc: "2.0",
         id: ++this.nextId,
         method: "initialize",
-        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.8.0" } },
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.9.0" } },
       });
       if (!res.ok) throw await this.failure(res);
       const session = res.headers.get("mcp-session-id");
@@ -300,6 +300,12 @@ export class DocsworthClient {
     this.session = null;
     this.starting = null;
     this.opts.onSessionLost?.();
+  }
+
+  /** Ends this session here and on the server, for the reload that follows to start one that has read nothing. */
+  async startAgain(): Promise<void> {
+    await this.close();
+    this.end();
   }
 
   /** Ends the session on the server. */

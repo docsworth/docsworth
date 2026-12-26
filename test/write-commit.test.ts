@@ -189,6 +189,15 @@ describe("updatePr: one commit on an open PR, fast-forward only", () => {
 });
 
 describe("commitFiles", () => {
+  it("sends a text with the tree where asked to, and anything that isn't text as a blob, byte for byte", async () => {
+    const latin = Buffer.concat([Buffer.from("Caf"), Buffer.from([0xe9])]);
+    gh.requests.length = 0;
+    const commit = await commitFiles(client(), REPO, gh.heads.get("main")!, [{ path: "knowledge/a.md", bytes: Buffer.from("Café\n") }, { path: "knowledge/b.md", bytes: latin }], "m", { inline: true });
+    expect(gh.requests.filter((r) => r.path.endsWith("/git/blobs")).length).toBe(1);
+    expect(gh.commits.get(commit)?.files.get("knowledge/a.md")?.content).toBe("Café\n");
+    expect(gh.commits.get(commit)?.files.get("knowledge/b.md")?.bytes).toEqual(latin);
+  });
+
   it("removes a file with a tree entry of no blob, and keeps bytes as given", async () => {
     const c = client();
     const head = gh.heads.get("main")!;

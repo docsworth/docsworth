@@ -16,7 +16,9 @@ usually past its review date, and without the flag `read` leaves such a page's t
 `owner_team` and offer the overdue pages oldest first, then the pages that are due soon.
 Show the page's `owner_team`, `last_verified`, `due` and `flags` before starting. If `stale`
 lists the page with `reason: source_changed`, a file it describes changed since it was last
-verified: walk through the page against that change (`compare_url`) in step 2.
+verified: walk through the page against that change (`compare_url`) in step 2. With `reason: changed`,
+the page's own text changed since it was verified. Agents still cite it, and verifying it clears that:
+walk through all of it, not only what changed.
 
 ## 2. Walk through it with the owner
 
@@ -36,9 +38,17 @@ Record every answer. Anything wrong or out of date becomes an edit in step 3.
 ## 3. Fix first, then verify
 
 - **If anything needs changing:** call `propose_edit` with the exact edits and a
-  `reason` that says it came from verification. Verify only once those changes are
-  merged: `check_pr` with the edit's `pr_number` says whether it is. Verifying a page you know is wrong defeats the gate.
-- **If everything is still true:** call `verify` with the page id. For a canonical page it
+  `reason` that says it came from verification. Verifying a page you know is wrong defeats the
+  gate, so the edit comes first:
+  - it answered with a `pr_number`: verify only once that's merged, which `check_pr` says;
+  - it answered `applied: true` (a folder with no GitHub repository): there is no PR to wait
+    for. Call `verify` now, for the link the owner verifies the change at.
+- **If `verify` answers `needs_person: true`:** the knowledge base is a folder with no GitHub
+  repository, where only a person verifies. Nothing has changed yet. Give the owner the `url`
+  (or, without one, what `message` says) to read the page and click Verify; an edit you made
+  is shown there under "Show the change". Never run `command` yourself: offer it
+  as theirs to run. Once they say it's done, `read` the page to confirm before reporting it.
+- **If everything is still true:** call `verify` with the page id. On GitHub, for a canonical page it
   records the verification at once, with no PR (`recorded`: the record's commit and link), and
   the page is citable again; for a draft it opens a PR that sets `last_verified` to today. Either
   way it moves each of the page's `sources` to its repository's current commit. A source that's
@@ -56,8 +66,16 @@ Record every answer. Anything wrong or out of date becomes an edit in step 3.
   If it's refused because the user isn't on the owning
   team, say which team can verify it and stop.
 
+  On GitHub it covers only the text `read` gave you in this session. If it's refused because the
+  page changed, because you haven't read it in this session (the server may have restarted
+  since), or because the default branch's page isn't the text you read, nothing was recorded. Do
+  what the refusal says (often, ask the user to update the checkout), `read` the page again, and
+  go through what changed with the owner before calling `verify` again. Never retry it without
+  that: the owner hasn't seen the new text. If the refusal says to verify it in the web app,
+  `read` can't give you this page's text: tell the owner to read and verify it there, and stop.
+
 ## 4. Report
 
-Give the record's link or the PR URL, the edit PRs, the new review due date, and anything the
+Give the record's link or the PR URL (in a folder with no GitHub repository, the page's link, and whether they have verified it yet), the edit PRs, the new review due date, and anything the
 owner was unsure about. Log the unsure items as `TODO(owner):` lines in a proposed edit rather than
 dropping them.

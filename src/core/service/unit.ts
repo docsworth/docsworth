@@ -1,4 +1,4 @@
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { UserError } from "../errors.js";
 
@@ -27,9 +27,18 @@ export interface UnitSpec {
   env: Record<string, string>;
   /** launchd only: where its output goes. */
   log?: string;
+  /** launchd only: the port it opens on 127.0.0.1, and hands to each process it starts. */
+  port?: number;
+  /** launchd only: the Mac app this node and CLI are inside, which System Settings then names. */
+  app?: string | null;
 }
 
+/** Set in a unit whose launchd hands over the port: the listening socket is the server's standard input. */
+export const SOCKET_ON_STDIN = "DOCSWORTH_SOCKET_ON_STDIN";
+
 export const SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+/** Where Homebrew puts commands: on Apple silicon, and on Intel (and other installers' too). */
+export const HOMEBREW_PATH = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 /** Kept from the installing shell when set, so the service and the CLI agree on where things are. */
 const CARRIED = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "DOCSWORTH_GITHUB_API_URL"] as const;
@@ -65,9 +74,28 @@ export function findOnPath(cmd: string, path: string | undefined): string | null
   return null;
 }
 
-/** The unit's environment, and what the installer should hear about the shell's. */
-export function unitEnv(env: NodeJS.ProcessEnv, found: { node: string; gh: string | null }): { vars: Record<string, string>; warnings: string[] } {
-  const path = [...new Set([dirname(found.node), ...(found.gh ? [dirname(found.gh)] : []), ...SYSTEM_PATH])].join(":");
+/**
+ * The identifier of the Mac app a CLI is inside, from that app's Info.plist (ours is XML), or null:
+ * one installed from npm is in none, and its unit is what it always was.
+ */
+export function appAround(cli: string): string | null {
+  const app = /^(.+?\.app)\/Contents\//.exec(cli)?.[1];
+  if (!app) return null;
+  try {
+    return /<key>CFBundleIdentifier<\/key>\s*<string>([A-Za-z0-9.-]+)<\/string>/.exec(readFileSync(join(app, "Contents/Info.plist"), "utf8"))?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The unit's environment, and what the installer should hear about the shell's. An app has no
+ * shell's PATH to go by, so its service always looks where Homebrew installs, and first there
+ * when macOS's own git is only the stub that offers the developer tools.
+ */
+export function unitEnv(env: NodeJS.ProcessEnv, found: { node: string; gh: string | null; app?: { systemGit: boolean } }): { vars: Record<string, string>; warnings: string[] } {
+  const system = !found.app ? SYSTEM_PATH : found.app.systemGit ? [...SYSTEM_PATH, ...HOMEBREW_PATH] : [...HOMEBREW_PATH, ...SYSTEM_PATH];
+  const path = [...new Set([dirname(found.node), ...(found.gh ? [dirname(found.gh)] : []), ...system])].join(":");
   const vars: Record<string, string> = { PATH: path };
   for (const k of CARRIED) if (env[k]) vars[k] = env[k]!;
   const warnings: string[] = [];
@@ -91,20 +119,37 @@ const command = (spec: UnitSpec) => [checked(spec.node, "node's path"), checked(
 
 export function launchdPlist(spec: UnitSpec): string {
   const s = (v: string) => `<string>${xml(v)}</string>`;
-  const env = Object.entries(spec.env).map(([k, v]) => `\t\t<key>${xml(k)}</key>\n\t\t${s(checked(v, k))}`);
+  const held = spec.port !== undefined;
+  const env = Object.entries({ ...spec.env, ...(held ? { [SOCKET_ON_STDIN]: "1" } : {}) }).map(([k, v]) => `\t\t<key>${xml(k)}</key>\n\t\t${s(checked(v, k))}`);
   const log = spec.log ? [`\t<key>StandardOutPath</key>\n\t${s(checked(spec.log, "the log's path"))}`, `\t<key>StandardErrorPath</key>\n\t${s(spec.log)}`] : [];
+  // launchd holds the port for as long as the service is loaded, so it stays taken between two
+  // processes. `Wait` hands over the listening socket itself, not each connection to it.
+  const socket = held
+    ? [
+        "\t<key>Sockets</key>\n\t<dict>\n\t\t<key>Listeners</key>\n\t\t<dict>",
+        `\t\t\t<key>SockNodeName</key>\n\t\t\t${s("127.0.0.1")}`,
+        `\t\t\t<key>SockServiceName</key>\n\t\t\t${s(String(spec.port))}`,
+        `\t\t\t<key>SockFamily</key>\n\t\t\t${s("IPv4")}`,
+        `\t\t\t<key>SockType</key>\n\t\t\t${s("stream")}`,
+        "\t\t</dict>\n\t</dict>",
+        "\t<key>inetdCompatibility</key>\n\t<dict>\n\t\t<key>Wait</key>\n\t\t<true/>\n\t</dict>",
+      ]
+    : [];
   return [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0">',
     "<dict>",
     `\t<key>Label</key>\n\t${s(spec.name)}`,
+    ...(spec.app ? [`\t<key>AssociatedBundleIdentifiers</key>\n\t<array>\n\t\t${s(checked(spec.app, "the app's identifier"))}\n\t</array>`] : []),
     `\t<key>ProgramArguments</key>\n\t<array>\n${command(spec).map((a) => `\t\t${s(a)}`).join("\n")}\n\t</array>`,
     `\t<key>EnvironmentVariables</key>\n\t<dict>\n${env.join("\n")}\n\t</dict>`,
     "\t<key>RunAtLoad</key>\n\t<true/>",
-    // Started again when it fails (a crash, a port in use), never when it stopped cleanly.
+    // Started again when it fails (a crash, a port in use), not when it stopped cleanly; then,
+    // where launchd holds the port, the next connection to it does.
     "\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>",
     "\t<key>ThrottleInterval</key>\n\t<integer>30</integer>",
+    ...socket,
     ...log,
     "</dict>",
     "</plist>",
@@ -159,6 +204,12 @@ function unquoted(q: string, inCommand: boolean): string {
 /** Each double-quoted value on a systemd line, as written by `quoted`. */
 function quotedValues(line: string): string[] {
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1]!);
+}
+
+/** The port a unit has launchd hold, or null: one written before that, or systemd's. */
+export function heldPort(text: string): number | null {
+  const port = /<key>SockServiceName<\/key>\s*<string>(\d+)<\/string>/.exec(text)?.[1];
+  return port === undefined ? null : Number(port);
 }
 
 /** The command and PATH a unit this module wrote records, or null if it can't be read. */
