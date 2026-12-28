@@ -71,7 +71,7 @@ type ToolResult = { isError?: boolean; structuredContent?: Record<string, any>; 
 const PERSON_REFUSED = "the server no longer takes this browser's token: ask its admin for a new invite";
 
 const sessionExpired = () =>
-  new DocsworthError("session_expired", "This tab's session with docsworth serve ended (it was idle for 30 minutes, the server restarted, or it was idle longest when the server needed room for another tab). Reload the page to start a new one.");
+  new DocsworthError("session_expired", "This tab's session with docsworth serve ended (it was unused for a day, the server restarted, or it was idle longest when the server needed room for another tab). Reload the page to start a new one.");
 
 export class DocsworthClient {
   private session: string | null = null;
@@ -208,7 +208,7 @@ export class DocsworthClient {
         jsonrpc: "2.0",
         id: ++this.nextId,
         method: "initialize",
-        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.9.0" } },
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.9.1" } },
       });
       if (!res.ok) throw await this.failure(res);
       const session = res.headers.get("mcp-session-id");
@@ -239,7 +239,7 @@ export class DocsworthClient {
    * Calls a tool and returns its structured result, or throws its structured error.
    *
    * The server's taint check is per session, and so per tab (docs/security-model.md). When
-   * the server no longer knows the session (idle for 30 minutes, reclaimed for another tab, or restarted), a new one
+   * the server no longer knows the session (idle for a day, reclaimed for another tab, or restarted), a new one
    * holds none of the reads behind what this tab shows. So a new session is started only
    * while nothing has been shown: a reloaded tab whose kept session had expired. Once a call
    * has been answered, a lost session ends the tab: this call and every later one, writes
@@ -291,6 +291,19 @@ export class DocsworthClient {
   async ping(): Promise<void> {
     if (this.lost || !this.session) return;
     await this.send("POST", { jsonrpc: "2.0", id: ++this.nextId, method: "ping" }).catch(() => undefined);
+  }
+
+  /**
+   * Whether the session behind what this tab shows is still there: false only where the server says it
+   * isn't, undefined where it couldn't be asked. For someone coming back to the tab, before they write
+   * what couldn't be sent. Asking changes nothing: the next call still ends the tab.
+   */
+  async sessionLives(): Promise<boolean | undefined> {
+    if (this.lost) return false;
+    const asked = this.sessionId;
+    if (!asked) return true; // nothing shown yet: the next call starts another
+    const res = await this.send("POST", { jsonrpc: "2.0", id: ++this.nextId, method: "ping" }).catch(() => null);
+    return !res || res.status >= 500 ? undefined : res.status !== 404;
   }
 
   /** The session is gone and the tab has shown what it said: nothing more runs until a reload. */

@@ -203,6 +203,11 @@ export class Service {
         if (pid) process.kill(pid, "SIGKILL");
         return pid;
       },
+      /** Ended as by `kill`, and then unloaded: launchd would start another, which would have the port first. */
+      end: () => {
+        process.kill(this.pid()!, "SIGKILL");
+        execFileSync("launchctl", ["bootout", this.target]);
+      },
       bootout: () => void execFileSync("launchctl", ["bootout", this.target]),
       unit: () => this.unitText(),
       cli: (args) => this.cli(...args.split(" ")),

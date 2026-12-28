@@ -32,6 +32,7 @@ export interface SessionOptions {
   includeQueries: boolean;
   now: () => Date;
   maxSessions?: number;
+  /** How long a session may be quiet before it's closed (SESSION_IDLE_MS). */
   idleMs?: number;
   log?: (msg: string) => void;
   /** Docsworth pro's commands when pro is installed and loads, for `ui_capabilities` (none otherwise). */
@@ -71,7 +72,13 @@ export const MAX_TEAM_SESSIONS = 256;
 const MAX_START_BYTES = 64 * 1024;
 /** The largest `/mcp` request: 10 MiB of attachments is about 13.4 MB of base64, and the rest of the call. */
 export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
-export const SESSION_IDLE_MS = 30 * 60_000;
+/**
+ * A session quiet for a day is closed. Not sooner: a phone sleeps for hours with a page open, and what
+ * someone wrote on it can be sent only in the session they wrote it in, which knows what they'd read.
+ */
+export const SESSION_IDLE_MS = 24 * 60 * 60_000;
+/** One quiet for this long gives way sooner, where the repo is full: a closed tab never says so. */
+export const SESSION_YIELD_MS = 30 * 60_000;
 
 function json(res: ServerResponse, status: number, body: object): void {
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -186,7 +193,7 @@ export class SessionTable {
     // tells the server, so refusing would lock the user out until it expired. Only when
     // every slot is busy (answering, or still starting) is a new one refused. In team mode a
     // person at their own cap makes room among their own sessions; at the repo's cap with
-    // room of their own, nobody else's session is closed for them.
+    // room of their own, someone else's is closed for them only if it has been quiet for a while.
     let reclaimed: Session | undefined;
     const full = this.sessions.size + this.starting >= this.max;
     if (person) {
@@ -195,7 +202,11 @@ export class SessionTable {
         reclaimed = this.idlest((s) => s.userId === person.userId);
         if (!reclaimed)
           return json(res, 503, { error: { code: "unavailable", message: `you have ${this.perPerson} sessions open on this repository, all busy; try again in a moment` } });
-      } else if (full) return json(res, 503, { error: { code: "unavailable", message: `this repository is answering ${this.max} sessions at once; try again in a moment` } });
+      } else if (full) {
+        const quiet = Date.now() - SESSION_YIELD_MS;
+        reclaimed = this.idlest((s) => s.lastUsed < quiet);
+        if (!reclaimed) return json(res, 503, { error: { code: "unavailable", message: `this repository is answering ${this.max} sessions at once; try again in a moment` } });
+      }
     } else if (full) {
       reclaimed = this.idlest();
       if (!reclaimed)

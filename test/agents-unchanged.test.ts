@@ -13,7 +13,8 @@ import { acmeOnGitHub, copyAcme, fixedIdentity, NOW } from "./helpers.js";
 // them, on the same service, and may not change them. A hash here changes only in a PR that means to
 // change what agents see, and says so. (`search` has its own: agent-search-unchanged.test.ts.) The tools'
 // were last changed in their words alone: which tool to use, every top-level argument described, no PR promised in a
-// folder, and a pending page rewritten from its `draft_content`. These answers didn't move. What `read`,
+// folder, a pending page rewritten from its `draft_content`, and a folder's `verify` said to write nothing and
+// when it's refused. These answers didn't move. What `read`,
 // `search` and `list` add for a page changed since it was verified is in changed-since-answers.test.ts.
 
 const cleanups: (() => void)[] = [];
@@ -53,8 +54,8 @@ async function reads(client: Client): Promise<unknown[]> {
 describe("what agents are given", () => {
   it("the tools, their descriptions and their arguments are as they were", async () => {
     expect({ github: sha(await (await agent(true, LOCAL_IDENTITY)).listTools()), local: sha(await (await agent(false, LOCAL_IDENTITY)).listTools()) }).toEqual({
-      github: "3c7cf09dca269d55c229101470f698e1a78090bc13677341e46b6866bcc5da13",
-      local: "fce3754fb834e2ef986d00304bbd9f8595c36e7447ca225ab4acd8cbf6644c05",
+      github: "77794301672ed680afeb36d776c55e7765dd260564d5782279d2d05b3527208c",
+      local: "56ea567cdbd42770e15e294f7d7baaed9d397751f5ba0e15757bcb686178e4f5",
     });
   });
 

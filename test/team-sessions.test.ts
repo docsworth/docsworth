@@ -290,6 +290,30 @@ describe("sessions per person (R27)", () => {
     expect((await inSession(port, bob, b1)).status).toBe(200);
   });
 
+  it("past the repo's cap, closes a session quiet for over half an hour, whoever's it is, and none quiet for less", async () => {
+    const { port, table } = await teamServer({ perPerson: 3, max: 3 });
+    const alice = await connect(port, "alice");
+    const bob = await connect(port, "bob");
+    const a1 = sidOf(await open(port, alice));
+    const a2 = sidOf(await open(port, alice));
+    const b1 = sidOf(await open(port, bob));
+    const quiet = async (sid: string, minutes: number) => {
+      const s = (table() as unknown as { sessions: Map<string, { active: number; lastUsed: number }> }).sessions.get(sid)!;
+      await expect.poll(() => s.active).toBe(0); // its answer may arrive here first
+      s.lastUsed = Date.now() - minutes * 60_000;
+    };
+    await quiet(a1, 31);
+    await quiet(a2, 29);
+    expect((await open(port, bob)).status).toBe(200); // under his own cap, and the repo is full
+    expect(table().size).toBe(3);
+    expect((await inSession(port, alice, a1)).json.error).toEqual(NO_SESSION);
+    await quiet(a2, 29);
+    const refused = await open(port, bob);
+    expect(refused.status).toBe(503);
+    expect(refused.json.error).toEqual(REPO_BUSY(3));
+    for (const [who, sid] of [[alice, a2], [bob, b1]] as const) expect((await inSession(port, who, sid)).status).toBe(200);
+  });
+
   it("refuses a person whose every session is busy, and serves them once one is idle", async () => {
     const { port } = await teamServer({ perPerson: 1, max: 10 });
     const alice = await connect(port, "alice");

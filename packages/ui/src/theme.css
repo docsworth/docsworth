@@ -799,6 +799,8 @@ html:has(dialog.dw-dialog[open]) { overflow: hidden; }
   .dw-editor { --dw-mono: 16px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
 
   .dw :is(button, select, textarea, a.dw-button, input:not([type="checkbox"], [type="radio"])) { min-width: 44px; min-height: 44px; }
+  /* An iPhone puts a least height of its own on a select, in place of the one above. */
+  .dw select { height: 44px; }
   .dw a.dw-button { display: inline-flex; align-items: center; justify-content: center; }
   .dw .dw-linklike { display: inline-flex; align-items: center; }
   .dw .dw-linklike.dw-comment-quote { display: block; }

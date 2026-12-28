@@ -3,14 +3,15 @@
 # disagree, that names a package other than @docsworth/cli, that's a prerelease, or that
 # has no release notes.
 #
-# Two jobs. `verify` has read access only: before installing anything it refuses a tag
-# that isn't on main or can't be ours, then it installs, tests, packs exactly one
-# tarball, checks that tarball's own manifest, and installs it as a customer would.
-# `publish` holds the release rights and the npm token, runs no install or project
-# code, and publishes that exact tarball. Then it lists the release on the MCP registry,
-# signed in through GitHub's OIDC. Each of its steps can run again: a tarball already on
-# npm is checked, not published twice, an existing release is updated, and a version
-# the registry lists already isn't published to it again.
+# Three jobs. `verify` has read access only: before installing anything it refuses a tag
+# that isn't on main or can't be ours, then it installs, packs exactly one tarball,
+# checks that tarball's own manifest, and installs it as a customer would. `test`, once
+# `verify` has passed, runs `npm test`'s suites as CI does, each on a runner of its own.
+# `publish`, once both have, holds the release rights and the npm token, runs no install
+# or project code, and publishes that exact tarball. Then it lists the release on the MCP
+# registry, signed in through GitHub's OIDC. Each of its steps can run again: a tarball
+# already on npm is checked, not published twice, an existing release is updated, and a
+# version the registry lists already isn't published to it again.
 #
 # A tag runs the workflow file of the commit it points at, so a check in this file can't
 # stop a tag on a branch whose workflow was edited. What can, and the owner sets up
@@ -35,7 +36,7 @@ concurrency:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
@@ -67,9 +68,6 @@ jobs:
       - run: npm ci
       - name: Refuse unless this tag can be published as ours
         run: npx tsx scripts/release-guard.ts "$GITHUB_REF_NAME"
-      - run: npm test
-        env:
-          DOCSWORTH_NO_GH_CLI: "1"
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
       - name: Build, pack exactly one tarball, check it, SBOM
@@ -103,8 +101,40 @@ jobs:
         env:
           TARBALL: ${{ steps.pack.outputs.tarball }}
 
-  publish:
+  # The suites, as ci.yml runs them (test/ci-workflow.test.ts holds the two lists equal). All
+  # of `npm test` on one runner took the timing tests past their bounds: the 0.9.0 release's
+  # verify failed twice on a commit CI had passed whole. Only once verify has refused a tag
+  # that isn't ours, since `npm ci` runs the tag's install scripts. A suite that fails can be
+  # re-run alone ("Re-run failed jobs"), and publish then waits for it.
+  test:
     needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false # one suite's failure doesn't stop the others
+      matrix:
+        suite:
+          - test:core -- --shard=1/3
+          - test:core -- --shard=2/3
+          - test:core -- --shard=3/3
+          - test:web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the whole history: some tests read commits before HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.12"
+          cache: npm
+      - run: npm ci
+      - run: npm run ${{ matrix.suite }}
+        env:
+          DOCSWORTH_NO_GH_CLI: "1"
+
+  publish:
+    needs: [verify, test]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: release

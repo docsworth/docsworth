@@ -1,6 +1,6 @@
 import { hasDrafts } from "@docsworth/ui/drafts";
 import type { ComponentChildren } from "preact";
-import { useState } from "preact/hooks";
+import { useLayoutEffect, useState } from "preact/hooks";
 import { forgetsUnused, onHomeScreen, runningIn } from "./auth.js";
 import { asksToLeave } from "./router.js";
 
@@ -118,6 +118,59 @@ let reloading = false;
 export const isReloading = () => reloading;
 
 const UNSENT = "You have a change you haven't sent. It's usually back after a reload, but not if the server has restarted since you began. To be safe, copy it first. Reload now?";
+
+/** When a question counts as unanswered, and how long to wait before each next one: about a minute in all. */
+const ASKING = { giveUp: 5000, again: [1000, 2000, 4000, 8000, 16_000] };
+
+const wait = (ms: number) => new Promise<undefined>((r) => setTimeout(r, ms));
+
+/**
+ * Coming back to the app, on a phone after hours, may find its session gone (the server restarted, or a
+ * day has passed). The page still shows, but nothing written on it can be sent. So the app asks as it's
+ * come back to, and reloads there and then, before anything is written; never over what already is.
+ * A phone often wakes before its network does, so where the server can't be asked, it asks again.
+ */
+export function useFreshSession(client: { sessionLives(): Promise<boolean | undefined> }, reload = () => location.reload(), { giveUp, again }: typeof ASKING = ASKING): void {
+  // A layout effect, so that it stops as the app goes, not a frame later.
+  useLayoutEffect(() => {
+    let done = false;
+    let returns = 0;
+    const typedIn = new Set<HTMLInputElement | HTMLTextAreaElement>();
+    const onInput = ({ target: at }: Event) => {
+      if (at instanceof HTMLTextAreaElement || (at instanceof HTMLInputElement && !at.matches("[type=checkbox], [type=radio]"))) typedIn.add(at);
+      for (const field of typedIn) if (!field.isConnected) typedIn.delete(field);
+    };
+    /** What a reload would lose: a draft, a screen that would ask, or words in any field typed in. */
+    const unsent = () => hasDrafts() || asksToLeave() || [...typedIn].some((field) => field.isConnected && field.value.trim());
+    /** One sent as the network went may never be answered: that's no answer too. */
+    const ask = () => Promise.race([client.sessionLives(), wait(giveUp)]);
+    // Each return asks, even while an earlier one still waits.
+    const back = async () => {
+      if (document.visibilityState !== "visible") return;
+      const mine = ++returns;
+      let lives = await ask();
+      for (const ms of again) {
+        if (lives !== undefined) break;
+        await wait(ms);
+        if (done || mine !== returns || document.visibilityState !== "visible") return; // the next return asks for itself
+        lives = await ask();
+      }
+      if (lives !== false || done || unsent()) return;
+      done = true; // once
+      // The page may show for seconds yet, and would lose what's typed on it, or in a dialog, which the page's own doesn't reach.
+      for (const el of [document.body, ...document.querySelectorAll<HTMLElement>("dialog[open]")]) el.inert = true;
+      reload();
+    };
+    const onChange = () => void back();
+    document.addEventListener("input", onInput, true);
+    document.addEventListener("visibilitychange", onChange);
+    return () => {
+      done = true;
+      document.removeEventListener("input", onInput, true);
+      document.removeEventListener("visibilitychange", onChange);
+    };
+  }, [client]);
+}
 
 /** Reload, where the app has no other: it asks first while there's an unsent change. */
 export function ReloadButton({ reload = () => location.reload() }: { reload?: () => void }) {

@@ -43,9 +43,15 @@ import WebKit
   try await t.loadsAgain(window) { window.reloadPage(nil) }
   try await t.until("the editor") { try await t.editorIsThere(window) }
   // Nor when where it was going can't be shown, as this file of the server's can't. The page stays, and is still asked about.
+  // Looked at once the load has begun, after the server proves itself (2 s on GitHub's smallest Mac), and ended: till
+  // then macOS 26 gives the window the address it's going to.
+  var began = false
+  let watch = window.webView?.observe(\.isLoading) { view, _ in if view.isLoading { began = true } }
   try await t.js(window, "location.assign('/THIRD-PARTY-NOTICES.txt'); 0")
-  await t.pause(.seconds(2))
+  try await t.until("the load has begun and ended") { began && window.webView?.isLoading == false }
+  watch?.invalidate()
   try t.equal(window.path, "/r/acme/p/rb-deploy-prod/edit")
+  try t.equal(try await t.js(window, "location.pathname") as? String, "/r/acme/p/rb-deploy-prod/edit")
   // With no page to stay on, the window says so.
   let empty = t.shell.open(.thisMac, "/THIRD-PARTY-NOTICES.txt")
   try await t.until("it says why") { empty.notice??.title == "This Mac sent something the app can\u{2019}t show" }

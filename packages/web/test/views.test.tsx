@@ -125,6 +125,29 @@ describe("web app views against a real serve (R13)", () => {
     assertNoHiddenPage(root);
   });
 
+  it("loads again as someone comes back to it, once the server has let its session go, and not while it's there", async () => {
+    const client = new DocsworthClient({ url: origin, token: TOKEN });
+    const root = await open("/p/svc-payments", "Payments API", client);
+    await vi.waitFor(() => expect(root.querySelector(".dw-prose")).not.toBeNull());
+    const reload = vi.spyOn(location, "reload").mockImplementation(() => {});
+    const asked = vi.spyOn(client, "sessionLives");
+    const back = async () => {
+      document.dispatchEvent(new Event("visibilitychange")); // to a tab that shows
+      await asked.mock.results.at(-1)?.value;
+    };
+    try {
+      await back();
+      expect([asked.mock.calls.length, reload.mock.calls.length]).toEqual([1, 0]);
+      const gone = await fetch(`${origin}/mcp`, { method: "DELETE", headers: { authorization: `Bearer ${TOKEN}`, "mcp-session-id": client.sessionId! } });
+      expect(gone.status).toBe(200);
+      await back();
+      await vi.waitFor(() => expect(reload.mock.calls.length).toBe(1));
+    } finally {
+      reload.mockRestore();
+      document.body.inert = false;
+    }
+  });
+
   it("search: snippets cut from the page as a reader sees it, names as written", async () => {
     const root = await open("/search?q=insufficient%20balance%20refund", "Refund failures");
     // Asked as text: `insufficient_balance` keeps its underscore (a markdown snippet lost it).

@@ -386,6 +386,21 @@ describe("docsworth serve: MCP sessions (R11)", () => {
     await c.close();
   });
 
+  it("keeps a session quiet for most of a day: a phone sleeps for hours, and what was typed can only be sent in the session it was typed in", async () => {
+    const { s } = await serve();
+    const sid = sidOf(await start(s.port)); // as the web app asks: no stream held open
+    // Its answer may arrive here before the server counts it as done, and one still under way never expires.
+    const done = () => expect.poll(() => (s.sessions as unknown as { sessions: Map<string, { active: number }> }).sessions.get(sid)?.active).toBe(0);
+    await done();
+    await s.sessions.sweep(Date.now() + 23 * 3_600_000);
+    expect(s.sessions.size).toBe(1);
+    expect((await inSession(s.port, sid)).status).toBe(200);
+    await done();
+    await s.sessions.sweep(Date.now() + 25 * 3_600_000);
+    expect(s.sessions.size).toBe(0);
+    expect((await inSession(s.port, sid)).status).toBe(404);
+  });
+
   it("never expires a session while one of its requests is still in flight", async () => {
     const { s } = await serve({ idleMs: 1000 });
     const init = await raw(s.port, { method: "POST", path: "/mcp", headers: { ...MCP_HEADERS, authorization: `Bearer ${TOKEN}` }, body: INIT });

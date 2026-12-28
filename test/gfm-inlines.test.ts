@@ -42,8 +42,6 @@ describe("a page of nothing but marks costs what it would without them", () => {
   const SIZE = 256 * 1024;
   const cases: [string, string, string?][] = [
     ["runs of ~ among * and _", "*~~_a"],
-    ["strikes that open and never close", "~~a ~b"],
-    ["one closer after another", "~a~~b~"],
     ["www. in one long name", "_www.a"],
     ["https:// in one address, which the placeholder makes text", "https://", "[restricted page]"],
     ["hosts with an underscore", "https://a_b "],
@@ -56,6 +54,26 @@ describe("a page of nothing but marks costs what it would without them", () => {
     const benign = hostile.replaceAll("~", "x").replaceAll("www.", "wwx.").replaceAll("https:", "xttpx:");
     const [marks, plain] = bestInTurns(parseGfm, [hostile, benign]);
     expect(marks, `${Math.round(marks)} ms against ${Math.round(plain)} ms`).toBeLessThan(Math.max(250, 8 * plain));
+  });
+});
+
+// A page of `~` alone has no rest of the work: made letters, it parses in a millisecond, so the
+// bound above was 250 ms flat, and a busy runner took these to 261 ms (the 0.9.0 release). Held
+// instead against the same marks in paragraphs of a kilobyte: the same delimiters, pairs and nodes,
+// but no search can reach past its paragraph, so none grows with the page. About 1× when linear,
+// and up to 2.3× by the wall clock with every core busy; with the opener search's floors deleted,
+// the strikes took 64×, and with each `~` searching its paragraph again, both took 11×.
+describe("a page of nothing but `~` costs what the same marks do in short paragraphs", () => {
+  const SIZE = 256 * 1024;
+  it.each([
+    ["strikes that open and never close", "~~a ~b"],
+    ["one closer after another", "~a~~b~"],
+  ])("%s", { timeout: 60_000 }, (_what, unit) => {
+    const page = unit.repeat(Math.ceil(SIZE / unit.length));
+    const per = Math.ceil(1024 / unit.length);
+    const paragraphs = `${unit.repeat(per)}\n\n`.repeat(Math.ceil(SIZE / (per * unit.length)));
+    const [one, short] = bestInTurns(parseGfm, [page, paragraphs]);
+    expect(one, `${Math.round(one)} ms against ${Math.round(short)} ms in short paragraphs`).toBeLessThan(5 * short);
   });
 });
 

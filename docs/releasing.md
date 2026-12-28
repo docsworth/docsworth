@@ -30,11 +30,16 @@ GitHub release, and lists the release on the MCP registry.
 - **Before anything is installed**, with Node alone: the tag is on `main`, is a plain
   release version, and matches `package.json`; the package is `@docsworth/cli`; the
   release notes exist. Then the release guard.
-- **`verify`** has read access only. It runs the suite and the production-dependency
-  audit, packs exactly one tarball, checks that tarball's own manifest, and installs it as
-  a customer would.
-- **`publish`** holds the release rights and the npm token, and runs no install or
-  project code. It re-checks that the tarball is the bytes `verify` checked, then runs
+- **`verify`** has read access only. It runs the production-dependency audit, packs
+  exactly one tarball, checks that tarball's own manifest, and installs it as a customer
+  would.
+- **`test`**, once `verify` has passed, runs `npm test`'s suites as CI does: core in three
+  parts, then web and pro, each on a runner of its own, with read access only. All of them
+  on one runner took the timing tests past their bounds (the 0.9.0 release's `verify` failed
+  twice on a commit CI had passed). A suite that fails can be re-run alone with "Re-run failed
+  jobs", and `publish` then waits for it.
+- **`publish`**, once both have passed, holds the release rights and the npm token, and runs
+  no install or project code. It re-checks that the tarball is the bytes `verify` checked, then runs
   `npm publish --ignore-scripts --provenance`. Last, it lists the release on the MCP
   registry, signed in through GitHub Actions' OIDC (below).
 - **Both can run again** after a partial release. A version already on npm is left alone

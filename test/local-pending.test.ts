@@ -13,7 +13,7 @@ import { extractLinks, loadRepo, type Page, parsePage, resolveLink, served } fro
 import { IdentityProvider } from "../src/core/identity.js";
 import { localFilePath } from "../src/core/local-identity.js";
 import { lintRepo } from "../src/core/lint.js";
-import { DRAFT_NOTE, INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, PENDING_NOTE, polishPrompt } from "../src/core/mcp/text.js";
+import { DRAFT_FIELDS_NOTE, DRAFT_NOTE, INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, PENDING_NOTE, polishPrompt } from "../src/core/mcp/text.js";
 import { createMcpServer } from "../src/core/mcp/server.js";
 import { KnowledgeService, type ReadPage, RepoLoader } from "../src/core/service.js";
 import { sessionContext } from "../src/core/session-context.js";
@@ -644,13 +644,84 @@ describe("agents are answered from the verified copy while the change waits (A3,
     expect(r.content).toContain("Argo Rollouts canary");
     expect(r.draft_content).toContain("bluegreen");
     expect(r.draft_content).not.toContain("Argo Rollouts canary");
-    // Of the two texts, it says which one a rewrite starts from.
-    expect(r.note).toBe(`${PENDING_NOTE} ${DRAFT_NOTE}`);
+    // Of the two texts, it says which one a rewrite starts from, and what the title it gives is.
+    expect(r).toMatchObject({ title: "Deploy to production", draft_frontmatter: { title: "Deploying to production" } });
+    expect(r.note).toBe(`${PENDING_NOTE} ${DRAFT_NOTE} ${DRAFT_FIELDS_NOTE}`);
     writeFileSync(abs(".knowledge/config.yaml"), `${readFileSync(abs(".knowledge/config.yaml"), "utf8")}policy:\n  include_stale: denied\n`);
     const denied = await readPage(s, { id: "rb-deploy-prod", include_stale: true });
     expect(denied.citable).toBe(true);
     expect(denied.draft_content).toBeUndefined();
     expect(denied.note).toBe(PENDING_NOTE);
+    expect(JSON.stringify(denied)).not.toContain("Deploying");
+  });
+
+  describe("the fields that wait (`draft_frontmatter`)", () => {
+    const stale = (s: KnowledgeService) => readPage(s, { id: "rb-deploy-prod", include_stale: true });
+    /** A folder whose rb-deploy-prod has `was` in its verified copy and `now` in its file, each a change to the page's bytes. */
+    function between(was: (page: string) => string, now: (page: string) => string, teams?: string[]) {
+      const f = folder(teams);
+      const page = f.text(DEPLOY);
+      mkdirSync(f.abs(COPIES_DIR), { recursive: true });
+      writeFileSync(f.abs(COPY), was(page));
+      writeFileSync(f.abs(DEPLOY), now(page).replace("status: canonical", "status: draft"));
+      return f.service();
+    }
+    const title = (v: string) => (page: string) => page.replace(/^title: .*$/m, `title: ${JSON.stringify(v)}`);
+    const description = (v: string) => (page: string) => page.replace(/^description: .*$/m, `description: ${JSON.stringify(v)}`);
+
+    it("gives each field propose_edit sets, as the file has it, beside the verified ones; and not status, which the change didn't choose", async () => {
+      const f = folder();
+      const s = f.service();
+      const fields = { title: "Ship to production", type: "guide", review_every: "30d", description: "How we ship." } as const;
+      await s.proposeEdit({ id: "rb-deploy-prod", frontmatter: { ...fields }, reason: "r" });
+      const r = await stale(s);
+      expect(r.draft_frontmatter).toEqual(fields);
+      expect(r).toMatchObject({ title: "Deploy to production", type: "runbook", status: "canonical", citable: true, pending: true });
+      expect(r.review_every).not.toBe("30d");
+      expect(r.note).toBe(`${PENDING_NOTE} ${DRAFT_NOTE} ${DRAFT_FIELDS_NOTE}`);
+      // It's the change, given only when asked for.
+      const plain = await readPage(s, { id: "rb-deploy-prod" });
+      expect(plain).not.toHaveProperty("draft_frontmatter");
+      expect(plain.note).toBe(PENDING_NOTE);
+      expect(JSON.stringify(plain)).not.toMatch(/Ship to production|How we ship/);
+    });
+
+    it("gives only what differs, null for a description the change removes, and nothing for a change to the text alone", async () => {
+      const removed = between((page) => page, (page) => page.replace(/^description: .*\n/m, ""));
+      expect((await stale(removed)).draft_frontmatter).toEqual({ description: null });
+      const text = between((page) => page, (page) => `${page}\nOne more line.\n`);
+      const r = await stale(text);
+      expect(r.draft_content).toContain("One more line.");
+      expect(r).not.toHaveProperty("draft_frontmatter");
+      expect(r.note).toBe(`${PENDING_NOTE} ${DRAFT_NOTE}`);
+      // Nor on a page with no change waiting.
+      const none = await readPage(folder().service(), { id: "rb-deploy-prod", include_stale: true });
+      expect(none).not.toHaveProperty("draft_frontmatter");
+    });
+
+    it("shows a reader a link to a page they can't see as the text does, and its team the link", async () => {
+      const LINK = "See [the vault steps](../security/rotate-db-credentials.md)";
+      for (const [field, set] of [["title", title(LINK)], ["description", description(LINK)]] as const) {
+        const seen = await stale(between((page) => page, set));
+        expect(seen.draft_frontmatter, field).toEqual({ [field]: "See [restricted page]" });
+        expect(JSON.stringify(seen), field).not.toMatch(/rotate-db-credentials|vault steps/);
+        const team = await stale(between((page) => page, set, ["platform", "security"]));
+        expect(team.draft_frontmatter, field).toEqual({ [field]: LINK });
+      }
+    });
+
+    it("says nothing of a change to only what a reader can't see", async () => {
+      const link = (label: string) => `See [${label}](../security/rotate-db-credentials.md)`;
+      for (const [field, set] of [["title", title], ["description", description]] as const) {
+        const r = await stale(between(set(link("old label")), set(link("new label"))));
+        expect(r, field).toMatchObject({ pending: true });
+        expect(r, field).not.toHaveProperty("draft_frontmatter");
+        expect(r.note, field).toBe(`${PENDING_NOTE} ${DRAFT_NOTE}`);
+        // Its team is told.
+        const team = await stale(between(set(link("old label")), set(link("new label")), ["platform", "security"]));
+        expect(team.draft_frontmatter, field).toEqual({ [field]: link("new label") });
+      }
+    });
   });
 
   it("search: the copy's text is what matches and what's cut, marked pending; the change's words find nothing", async () => {
@@ -813,7 +884,7 @@ describe("a whole new text doesn't replace a waiting change its session wasn't g
   const ID = "rb-rollback-deploy";
   const WAITS = `\`${ID}\` has a change waiting for its owning team to verify, and`;
   const READ_IT = `${WAITS} a whole new \`body\` would replace it: \`read\` it with \`include_stale: true\` and write the \`body\` from its \`draft_content\`, the file's text as it is now, or use \`edits\` or \`append\`, which keep the rest of the page`;
-  const NO_CONTENT = `${WAITS} a whole new \`content\` would replace it and the frontmatter, which \`read\` doesn't show: \`read\` it with \`include_stale: true\` and write a \`body\` (and set fields with \`frontmatter\`) from its \`draft_content\`, the file's text as it is now, or use \`edits\` or \`append\`, which keep the rest of the page`;
+  const NO_CONTENT = `${WAITS} a whole new \`content\` would replace it and the frontmatter, which \`read\` doesn't show in full: \`read\` it with \`include_stale: true\` and write a \`body\` (and set fields with \`frontmatter\`) from its \`draft_content\`, the file's text as it is now, or use \`edits\` or \`append\`, which keep the rest of the page`;
   const DENIED = `${WAITS} this knowledge base's policy (\`include_stale: denied\`) keeps it from agents, so a whole new text can't be written over it: use \`append\`, or \`edits\`, which keep the rest of the page, or ask someone on its owning team (platform) to rewrite it in the web app`;
 
   const outcome = (s: KnowledgeService, args: Record<string, unknown>) =>
@@ -845,14 +916,13 @@ describe("a whole new text doesn't replace a waiting change its session wasn't g
     expect(await readPage(s, { id: ID })).toMatchObject({ citable: true, pending: true, content: got.content });
   });
 
-  it("refuses a whole new file even then: a waiting title isn't shown, and a body keeps it", async () => {
+  it("refuses a whole new file even then: it would replace every field, and a body keeps them", async () => {
     const f = folder();
     const s = f.service();
     const whole = f.text(ROLLBACK);
     await s.proposeEdit({ id: ID, frontmatter: { title: "WAITING TITLE" }, reason: "r" });
     const got = await readPage(s, { id: ID, include_stale: true });
-    // Nothing read gives says that the title changed.
-    expect(JSON.stringify(got)).not.toContain("WAITING TITLE");
+    expect(got.draft_frontmatter).toEqual({ title: "WAITING TITLE" });
     expect(await outcome(s, { content: `${whole.replace("status: canonical", "status: draft")}\nSECOND CHANGE\n` })).toEqual({ code: "invalid", message: NO_CONTENT });
     expect(await outcome(s, { body: `${got.draft_content}\n\nSECOND CHANGE\n` })).toBe("taken");
     expect(f.text(ROLLBACK)).toMatch(/title: "?WAITING TITLE[^]*SECOND CHANGE/);

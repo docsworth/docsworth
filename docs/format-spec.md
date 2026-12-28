@@ -122,13 +122,15 @@ land there.
   a person verified, at `.knowledge/verified/<id>.md`, and agents' `search`, `read`, `list` and
   `stale` answer from that copy while the page's file is a draft: it's cited as any canonical page
   is, by its own review date, and marked `pending: true` (`read` with `include_stale` adds the
-  draft's text as `draft_content`). The answer to the write says so in `note`. A copy is used only
+  draft's text as `draft_content` and, as `draft_frontmatter`, what it sets of `title`, `type`,
+  `review_every` and `description`, `null` for one it removes: only those that differ, as the reader
+  is shown them). The answer to the write says so in `note`. A copy is used only
   while the page's file says `draft` and the copy is `canonical` with the page's `id`,
   `owner_team` and `acl`; otherwise the page answers as its file does. The web app shows the file,
   marked as changed since the version agents cite, and the change between the two.
   Over a change that waits, an agent's `propose_edit` takes a whole new `body` only when the file's
   text as it is now (`draft_content`) is what its session was last given, and no `content`, which
-  would replace frontmatter `read` doesn't show: a text written from the verified version would drop
+  would replace frontmatter `read` doesn't show in full: a text written from the verified version would drop
   the change. (One waits while the file is a draft with a copy kept, used or not.) The refusal
   (`invalid`) says to `read` with `include_stale`, or, where the policy denies that, to use `append` or
   `edits` or ask a person. Those two keep the rest of the page, and are taken as before.

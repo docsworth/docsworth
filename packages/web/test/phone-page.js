@@ -104,7 +104,10 @@ window.__phone = (() => {
         const control = e.matches(CONTROL);
         if (!control && (!e.matches("a[href]") || e.matches(IN_TEXT))) continue;
         for (let p = e; p; p = up(p)) if (getComputedStyle(p).opacity === "0") { found.hidden.push(name(e)); break; }
+        // An iPhone puts a least height of its own on a select in place of ours, so ours can't be what makes it tall enough.
+        if (e.matches("select")) e.style.minHeight = "0";
         const wrong = press(e, control ? { width: 44, height: 44 } : { width: 0, height: 24 });
+        if (e.matches("select")) e.style.minHeight = "";
         if (wrong) found.targets.push(wrong);
       }
       scrollTo(...scrolled);

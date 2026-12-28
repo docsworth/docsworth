@@ -167,7 +167,7 @@ export function fingerprint(text: string): string {
 }
 
 /**
- * While `on`, pings every `ms` (10 minutes: sessions go idle after 30), so a screen holding unsent
+ * While `on`, pings every `ms` (10 minutes: a full server may close one quiet for 30), so a screen holding unsent
  * changes keeps its session, and the draft it keeps stays restorable. Returns the cleanup.
  */
 export function keepAlive(ping: () => Promise<unknown>, ms = 10 * 60_000): () => void {

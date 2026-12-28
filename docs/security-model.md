@@ -1382,7 +1382,9 @@ no hosted service.
 - **Sessions.** Each tab or extension gets its own MCP session with its own service, so the
   taint check is per tab. A session that saw a team page anywhere, the graph included,
   can't write into a broader page; a fresh session can. At most 16 sessions; idle ones
-  close after 30 minutes. A closed tab never tells the server, so a full server makes room
+  close after a day. Not sooner: a phone sleeps for hours with a page open, and what someone
+  wrote on it can be sent only in the session that knows what they had read. A closed tab
+  never tells the server, so a full server makes room
   for a new one by closing the session idle longest, never one with a request in flight.
   All sessions share one load of the repo; taint is each session's own.
 - **The same rules.** The tools are the stdio server's, plus the web app's views, which exist
@@ -1496,9 +1498,11 @@ no hosted service.
   ping: no tool runs, nothing is audited). A draft opened as a PR, or cancelled, is removed.
   A tab duplicated from it, or opened from it, starts with a copy of that storage, and so
   shares its session and its taint: that is stricter, never looser. When the server no longer
-  knows a tab's session (idle for 30 minutes, reclaimed for another tab, or restarted), the tab doesn't carry on in a new
+  knows a tab's session (idle for a day, reclaimed for another tab, or restarted), the tab doesn't carry on in a new
   one, which would hold none of its taint: every call, a write included, is refused until the
-  page reloads and reads its views again. The one exception is a reloaded tab whose kept
+  page reloads and reads its views again. A tab come back to asks whether its session is still
+  there (a ping, sent again for about a minute while no answer comes), and reloads at once if it isn't and nothing
+  unsent is in it. The one exception is a reloaded tab whose kept
   session had expired, which has shown nothing yet. A token pasted into the connect screen
   starts a new session too: the app starts again from nothing, as a reload does. Each view asks only for what it shows (`ui_page` for a page with the ids of the visible
   pages it links to, `ui_graph` for one team or all), so a tab is tainted only by what it
@@ -1777,8 +1781,8 @@ and runs the CLI it carries. What it holds itself to:
   - **What's left.** The app hears of the end a moment after it. Tried with a page calling without a pause and a
     program taking the port at once: its calls got through for 13 to 54 ms, each with the token (the app
     was 141 ms late at worst on a CI runner short of CPU), and an ordinary page would seldom send one. macOS slows an app whose windows are hidden, and on a busy Mac it then
-    acted up to half a second late, so it asks to be slowed less while it has a page of this Mac's. On a Mac too busy to run WebKit's network process, some calls
-    the page was already waiting for can follow. Between a proof and the page's first bytes, about a tenth
+    acted up to half a second late, so it asks to be slowed less while it has a page of this Mac's. On a Mac too busy to run WebKit's processes, calls the page was
+    already waiting for can follow, nearly all of them at worst. Between a proof and the page's first bytes, about a tenth
     of a second, a program that took the port would get that one request, which carries no token. A
     browser's tab in the same cases is as exposed as it was.
 - **It signs in the way `docsworth open` does,** with a single-use code, put in the page's address by
@@ -1895,7 +1899,8 @@ addition to the login service's.
 - **Sessions are their token's.** A session id is found only with the token that opened it;
   with any other token, even the same person's, it is unknown. Taint stays per session. A person
   holds at most 16 sessions per repo (at the cap, their own idlest is reclaimed, never someone
-  else's), and a repo at most 256.
+  else's), and a repo at most 256: past that, the one quiet longest is closed for a new one if it has
+  been quiet for over 30 minutes, whoever's it is, and else the new one is refused.
 - **Writes as the server's account, crediting the person.** Every check made today on the
   caller is made on the person: push access, the owner team, the policy's allowlists, taint,
   protected fields. The server's account makes the commits and opens the PRs, with its own
