@@ -118,6 +118,8 @@ describe("tool registry", () => {
   it("tells an agent in local mode that its verify asks a person", () => {
     expect(LOCAL_INSTRUCTIONS).toContain("`verify` changes nothing here");
     expect(LOCAL_WRITE_TOOLS.verify.description).toMatch(/needs_person: true.*never run the command yourself/);
+    // What it does without a person, who it refuses, and what to do where it has no link to give.
+    expect(LOCAL_WRITE_TOOLS.verify.description).toMatch(/This tool writes nothing.*refused when the user isn't on the page's owning team.*for a deprecated page.*where there's none, `message` says how they can open it/);
     expect(INSTRUCTIONS).not.toContain("needs_person");
   });
 

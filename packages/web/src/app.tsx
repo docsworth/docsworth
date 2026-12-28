@@ -101,7 +101,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/ho
 import { keepAlive, tabDrafts } from "@docsworth/ui/drafts";
 import { highlightIn } from "@docsworth/ui/highlight";
 import { type Claimed, type Mode, onHomeScreen, pastedInvite, pastedToken, runningIn } from "./auth.js";
-import { CopyLink, CouldntLoad, isReloading, LinkField, ReloadApp, ReloadButton, staysConnected, thisOne, ToHomeScreen, WhereToPaste } from "./home-screen.js";
+import { CopyLink, CouldntLoad, isReloading, LinkField, ReloadApp, ReloadButton, staysConnected, thisOne, ToHomeScreen, useFreshSession, WhereToPaste } from "./home-screen.js";
 import { usePageTitle } from "./page-state.js";
 import { type PairView, WebConnector } from "./pair.js";
 import { mayLeaveApp, type Route, type RouteNavigate, type Scroll, setLeaveGuard, useRoute } from "./router.js";
@@ -1860,6 +1860,7 @@ interface Connection {
 
 function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, team, personal }: { client: DocsworthClient } & Connection) {
   const [route, navigate, scroll, entry] = useRoute();
+  useFreshSession(client);
   const caps = useCall(() => client.call<Capabilities>("ui_capabilities"), "caps");
   const refused = caps.error instanceof DocsworthError && caps.error.code === "unauthorized";
   useEffect(() => {

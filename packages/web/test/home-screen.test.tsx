@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Invite, NoToken, type NoTokenReason } from "../src/app.js";
 import { askToKeep, browserLabel, type Claimed, overHomeBar, type Place, runningIn } from "../src/auth.js";
 import { booter, memoryStorage } from "../src/boot.js";
-import { CouldntLoad, ReloadApp, ReloadButton, staysConnected } from "../src/home-screen.js";
+import { CouldntLoad, ReloadApp, ReloadButton, staysConnected, useFreshSession } from "../src/home-screen.js";
 import { setLeaveGuard } from "../src/router.js";
 
 // The app where a phone's home screen has a say: what it's called in the admin's list, which way it
@@ -307,5 +307,224 @@ describe("Reload (R20)", () => {
     button("Reload")!.click();
     setLeaveGuard(null);
     expect([asked.length, reloads]).toEqual([3, 2]);
+  });
+});
+
+describe("coming back to the app", () => {
+  let hidden = false;
+  /** Leaves the app, and comes back to it. */
+  const away = () => {
+    for (hidden of [true, false]) document.dispatchEvent(new Event("visibilitychange"));
+  };
+  const settled = () => new Promise((r) => setTimeout(r, 20));
+  /** Comes to `want`, however slow the machine, and goes no further. */
+  const stays = async (now: () => unknown, want: unknown) => {
+    await vi.waitFor(() => expect(now()).toEqual(want));
+    await settled();
+    expect(now()).toEqual(want);
+  };
+  /** The app with a session that `lives` says is there, or not; what it asked, and how often it reloaded. */
+  function app(lives: () => boolean | undefined | Promise<boolean | undefined>, giveUp = 5000, again = [5, 5, 5]) {
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => (hidden ? "hidden" : "visible"));
+    const did = { asked: 0, reloads: 0 };
+    const client = { sessionLives: async () => (did.asked++, lives()) };
+    const Screen = () => (useFreshSession(client, () => void did.reloads++, { giveUp, again }), (<input type="search" />));
+    render(<Screen />, root);
+    return did;
+  }
+  beforeEach(() => void (hidden = false));
+  afterEach(() => {
+    render(null, root);
+    vi.restoreAllMocks();
+    setLeaveGuard(null);
+    sessionStorage.clear();
+    document.body.inert = false;
+  });
+
+  it("reloads at once where the server no longer has its session, before anything is typed that couldn't be sent", async () => {
+    const did = app(() => false);
+    await settled();
+    expect(did).toEqual({ asked: 0, reloads: 0 }); // nobody left yet
+    away();
+    await settled();
+    expect(did).toEqual({ asked: 1, reloads: 1 });
+    expect(document.body.inert).toBe(true); // nothing more goes in a page on its way out
+  });
+
+  it("stays as it is where the session is still there, however often someone comes back", async () => {
+    const did = app(() => true);
+    away();
+    await settled();
+    away();
+    await settled();
+    expect(did).toEqual({ asked: 2, reloads: 0 });
+    expect(document.body.inert).toBeFalsy();
+  });
+
+  it("asks nothing as it's left", async () => {
+    const did = app(() => false);
+    hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settled();
+    expect(did).toEqual({ asked: 0, reloads: 0 });
+  });
+
+  it.each<[string, () => void]>([
+    ["a kept draft", () => sessionStorage.setItem("docsworth-draft:alpha:capture", "{}")],
+    ["a screen that asks before it's left", () => setLeaveGuard(() => true)],
+    ["words in a field, left since", () => {
+      const field = root.querySelector("input")!;
+      field.value = "half a thought";
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      field.blur();
+    }],
+  ])("never reloads over %s, typed before or while it asked", async (_what, type) => {
+    const before = app(() => false);
+    type();
+    away();
+    await settled();
+    expect(before.reloads).toBe(0);
+    render(null, root);
+    sessionStorage.clear();
+    setLeaveGuard(null);
+    const during = app(async () => (type(), false));
+    away();
+    await settled();
+    expect(during).toEqual({ asked: 1, reloads: 0 });
+  });
+
+  it("reloads over a field emptied again, or gone from the page, and one only ticked", async () => {
+    const did = app(() => false);
+    const field = root.querySelector("input")!;
+    const type = (value: string, at = field) => {
+      at.value = value;
+      at.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    type("a word");
+    type(" ");
+    const tick = root.appendChild(Object.assign(document.createElement("input"), { type: "checkbox" }));
+    tick.dispatchEvent(new Event("input", { bubbles: true }));
+    away();
+    await settled();
+    expect(did.reloads).toBe(1);
+    render(null, root);
+    const next = app(() => false);
+    const gone = root.appendChild(document.createElement("textarea"));
+    gone.value = "a word";
+    gone.dispatchEvent(new Event("input", { bubbles: true }));
+    gone.remove();
+    away();
+    await settled();
+    expect(next.reloads).toBe(1);
+  });
+
+  it("never reloads over words in one field for another typed in since, emptied or gone", async () => {
+    const did = app(() => false);
+    const type = (at: HTMLInputElement | HTMLTextAreaElement, value: string) => {
+      at.value = value;
+      at.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const words = root.appendChild(document.createElement("textarea"));
+    const find = root.querySelector("input")!;
+    const closed = root.appendChild(document.createElement("input"));
+    type(words, "half a thought");
+    type(closed, "a page");
+    closed.remove();
+    type(find, "a page");
+    type(find, "");
+    away();
+    await settled();
+    expect(did).toEqual({ asked: 1, reloads: 0 });
+    type(words, ""); // the control: those words were all that kept it
+    away();
+    await settled();
+    expect(did).toEqual({ asked: 2, reloads: 1 });
+  });
+
+  it("asks again where it couldn't ask, as on a phone waking before its network, and not for ever", async () => {
+    const answers = [undefined, undefined, false];
+    const woke = app(() => answers.shift());
+    away();
+    await stays(() => woke, { asked: 3, reloads: 1 });
+    render(null, root);
+    document.body.inert = false;
+    const offline = app(() => undefined);
+    away();
+    await stays(() => offline, { asked: 4, reloads: 0 });
+  });
+
+  it("waits before it asks again, for a network that isn't up yet", async () => {
+    vi.useFakeTimers();
+    try {
+      const did = app(() => undefined, 5000, [1000, 2000]);
+      away();
+      for (const [ms, asked] of [[999, 1], [1, 2], [1999, 2], [1, 3], [60_000, 3]] as const) {
+        await vi.advanceTimersByTimeAsync(ms);
+        expect(did.asked).toBe(asked);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("asks again where a question is never answered, as one sent as the network went", async () => {
+    const hung = app(() => new Promise(() => {}), 5);
+    away();
+    await stays(() => hung, { asked: 4, reloads: 0 });
+  });
+
+  it("takes nothing more in an open dialog either, which the page's own inertness doesn't reach", async () => {
+    const did = app(() => false);
+    const box = root.appendChild(document.createElement("dialog"));
+    box.showModal();
+    away();
+    await stays(() => did.reloads, 1);
+    expect(box.inert).toBe(true);
+  });
+
+  it("stops asking again once it's left, or its screen has gone", async () => {
+    const left = app(() => undefined);
+    away();
+    hidden = true;
+    await settled();
+    expect(left.asked).toBe(1);
+    hidden = false;
+    away(); // and the next return asks for itself
+    await stays(() => left.asked, 5);
+    render(null, root);
+    const twice = app(() => undefined);
+    away();
+    away(); // the second return asks from here on, and the first no more
+    await stays(() => twice.asked, 5);
+    render(null, root);
+    const gone = app(() => (render(null, root), undefined));
+    away();
+    await settled();
+    expect(gone.asked).toBe(1);
+  });
+
+  it("asks at each return, though an earlier one is still unanswered, and reloads once", async () => {
+    const answers: ((lives: boolean) => void)[] = [];
+    const did = app(() => new Promise<boolean>((r) => answers.push(r)));
+    away(); // as the phone wakes, its network not up yet
+    away();
+    await settled();
+    expect(did).toEqual({ asked: 2, reloads: 0 });
+    answers[1]!(false);
+    await settled();
+    expect(did.reloads).toBe(1);
+    answers[0]!(false);
+    await settled();
+    expect(did.reloads).toBe(1);
+  });
+
+  it("does nothing once the screen has gone", async () => {
+    const did = app(async () => (render(null, root), false));
+    away();
+    await settled();
+    expect(did).toEqual({ asked: 1, reloads: 0 });
+    away();
+    await settled();
+    expect(did.asked).toBe(1);
   });
 });

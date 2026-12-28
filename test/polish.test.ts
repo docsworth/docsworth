@@ -478,25 +478,34 @@ describe("polish guard: input size", () => {
     }
   });
 
-  it("refuses a page over the cap, and checks a hostile one at the cap quickly", () => {
+  it("refuses a page over the cap", () => {
     const big = `${fm}${"x".repeat(POLISH_MAX_CHARS)}\n`;
     expect(polishChanges(big, big)).toEqual(["is over 64 KB, too large to check as a polish; propose specific changes with `edits` instead"]);
-    // Unclosed openers that a lazy pattern would rescan to the end for, each repeated up
-    // to the cap. Every one measured quadratic before (7 s at 256 KB for `<a b `).
-    const nested = (n: number) => `[a${"](".repeat(n)}${")".repeat(n)}\n`;
+  });
+
+  // Unclosed openers that a lazy pattern would rescan to the end for, each repeated up
+  // to the cap. Every one measured quadratic before (7 s at 256 KB for `<a b `).
+  // Each a test of its own: `expectLinear` times a unit seven times, not once, when its first
+  // run passes 250 ms, so on a busy runner, where most do, the 38 in one test did several
+  // times the work and ran out of time (16 s and 25 s against 20, in the 0.9.0 release;
+  // 4 to 15 s in CI). The checks are linear: each takes about twice as long at twice the size.
+  const nested = (n: number) => `[a${"](".repeat(n)}${")".repeat(n)}\n`;
+  const units = [
     // Nested `](` to the cap: quadratic (4.7 s at 30 KB) without the depth cap and the
     // skip past a parsed link (merge gate, PR 3, round 30); either alone keeps it linear.
-    for (const unit of [nested(Math.floor((POLISH_MAX_CHARS - 200) / 3)), nested(20), "# a `x`\n", "# a\n## a `x`\n", "](a) ", "[a](b) ", "<a b ", "<?a ", "<!--a ", "<![CDATA[a ", "<!a ", "<s>a ", "``a ", "[a ", "\n[a ", "~~a ", "](a \"",
-      // Container markers that can split their spaces two ways backtracked exponentially
-      // (found alongside merge gate round 32).
-      `${"> ".repeat(40)}\n`, `${">  ".repeat(30)}[a]\n`, `${"-  ".repeat(30)}[a]\n`, `${"> ".repeat(30)}[a]: b\n${"> ".repeat(30)}"t\n`, '[a]: b "x\n', "[a]:\n", "[a]: b\n(x\n", `${"- > ".repeat(30)}\n`, "a\n-\n", "\t\t\t\t#x\n", `${"- ".repeat(40)}[ ] x\n`, `${"> - ".repeat(30)}x\n`, "3. x\n", "      x\n3. y\n", "- ~~~\nx\n",
-      // Links that don't parse, each `](` scanning to the line's end (1.9 GB of heap before).
-      "[a](b ", "[a](<b ", '[a](b "t ', "[[a](b ",
-      // Titles that never close, each scanned to the paragraph's end (1.8 s before).
-      "[a](b (t ", "[a](<b> (t "]) {
-      const hostile = `${fm}${unit.repeat(Math.floor((POLISH_MAX_CHARS - 100) / unit.length))}\n`;
-      expectLinear(hostile, JSON.stringify(unit));
-    }
+    nested(Math.floor((POLISH_MAX_CHARS - 200) / 3)), nested(20), "# a `x`\n", "# a\n## a `x`\n", "](a) ", "[a](b) ", "<a b ", "<?a ", "<!--a ", "<![CDATA[a ", "<!a ", "<s>a ", "``a ", "[a ", "\n[a ", "~~a ", "](a \"",
+    // Container markers that can split their spaces two ways backtracked exponentially
+    // (found alongside merge gate round 32).
+    `${"> ".repeat(40)}\n`, `${">  ".repeat(30)}[a]\n`, `${"-  ".repeat(30)}[a]\n`, `${"> ".repeat(30)}[a]: b\n${"> ".repeat(30)}"t\n`, '[a]: b "x\n', "[a]:\n", "[a]: b\n(x\n", `${"- > ".repeat(30)}\n`, "a\n-\n", "\t\t\t\t#x\n", `${"- ".repeat(40)}[ ] x\n`, `${"> - ".repeat(30)}x\n`, "3. x\n", "      x\n3. y\n", "- ~~~\nx\n",
+    // Links that don't parse, each `](` scanning to the line's end (1.9 GB of heap before).
+    "[a](b ", "[a](<b ", '[a](b "t ', "[[a](b ",
+    // Titles that never close, each scanned to the paragraph's end (1.8 s before).
+    "[a](b (t ", "[a](<b> (t ",
+  ];
+  const named = (unit: string) => (unit.length > 200 ? `${JSON.stringify(unit.slice(0, 12))}… (${unit.length} characters)` : JSON.stringify(unit));
+  it.each(units.map((unit) => [named(unit), unit]))("checks a hostile page at the cap quickly: %s", { timeout: 60_000 }, (what, unit) => {
+    const hostile = `${fm}${unit.repeat(Math.floor((POLISH_MAX_CHARS - 100) / unit.length))}\n`;
+    expectLinear(hostile, what);
   });
 });
 

@@ -18,7 +18,7 @@ import { CONFIG_PATH, type Config, loadConfig, parseConfig } from "./config.js";
 import { formatDate, parseDuration, subtractDuration, utcToday } from "./duration.js";
 import { pageStatus } from "./gate.js";
 import { polishChanges, polishSummary } from "./polish.js";
-import { CHANGED_NOTE, changedNote, DRAFT_NOTE, MIRRORED_NOTE, NOT_CITABLE_NOTE, PENDING_NOTE, WITHHELD_BY_POLICY_NOTE, WITHHELD_NOTE } from "./mcp/text.js";
+import { CHANGED_NOTE, changedNote, DRAFT_FIELDS_NOTE, DRAFT_NOTE, MIRRORED_NOTE, NOT_CITABLE_NOTE, PENDING_NOTE, WITHHELD_BY_POLICY_NOTE, WITHHELD_NOTE } from "./mcp/text.js";
 import { DRAFT_NUMBERS, draftSlug, flatIndex, numbered } from "./draft-name.js";
 import { addTakenOnGitHub, idHeldOnDisk, isTaken, NameTaken, takenInRepo } from "./draft-taken.js";
 import { ANYONE, pageTemplates } from "./page-templates.js";
@@ -366,8 +366,13 @@ export interface ReadPage extends PageSummary {
   content?: string;
   /** A page answered from its verified copy (`pending`), with `include_stale`: the file's text, the change that waits, never citable. */
   draft_content?: string;
+  /** Beside it, where the change sets any: the fields `propose_edit`'s `frontmatter` sets, as the file has them. Never citable either. */
+  draft_frontmatter?: WaitingFields;
   note?: string;
 }
+
+/** The fields a change that waits sets, but `status`, which is `draft` on every such page; `description` is null where it removes it. */
+export type WaitingFields = Omit<FieldChanges, "status">;
 
 export interface SearchResult extends PageSummary {
   snippet: string;
@@ -1334,6 +1339,9 @@ export class KnowledgeService {
     const denied = repo.config.policy.include_stale === "denied";
     const withText = s.citable || alwaysText || (Boolean(args.include_stale) && !denied);
     const pending = page !== file;
+    // The change that waits, for an agent to build on: asked for, as any text that isn't citable is.
+    const change = pending && Boolean(args.include_stale) && !denied;
+    const fields = change ? this.waitingFields(file, page, who) : undefined;
     const shown: ReadPage = {
       ...this.summary(page, who, file),
       review_every: page.review_every,
@@ -1348,18 +1356,36 @@ export class KnowledgeService {
       ...(s.citable ? {} : { gate_reason: s.gate_reason }),
       // A page that isn't citable: its owner and why, never its text, as search's `excluded`.
       ...(withText ? { content: this.pageText(page, who) } : {}),
-      // The change that waits, for an agent to build on: asked for, as any text that isn't citable is.
-      ...(pending && args.include_stale && !denied ? { draft_content: this.pageText(file, who) } : {}),
+      ...(change ? { draft_content: this.pageText(file, who) } : {}),
+      ...(fields ? { draft_frontmatter: fields } : {}),
     };
-    const notes = [...(withText ? [] : [args.include_stale && denied ? WITHHELD_BY_POLICY_NOTE : WITHHELD_NOTE]), ...(pending ? [PENDING_NOTE] : []), ...(shown.draft_content !== undefined ? [DRAFT_NOTE] : []), ...(shown.changed_since_verified ? [changedNote(shown.last_verified)] : [])];
+    const notes = [...(withText ? [] : [args.include_stale && denied ? WITHHELD_BY_POLICY_NOTE : WITHHELD_NOTE]), ...(pending ? [PENDING_NOTE] : []), ...(change ? [DRAFT_NOTE] : []), ...(fields ? [DRAFT_FIELDS_NOTE] : []), ...(shown.changed_since_verified ? [changedNote(shown.last_verified)] : [])];
     if (notes.length) shown.note = notes.join(" ");
     // The description as `who` may see it, for ui_page: free text, so a link in it to a page
     // they can't see is redacted as the body's is. From this same look at the repo.
     const description = typeof page.description === "string" ? this.pageText(page, who, page.description) : null;
     // The file's text where the change that waits was given too, else that of the version answered from.
-    const given = shown.draft_content !== undefined ? file : withText ? page : null;
+    const given = change ? file : withText ? page : null;
     if (given?.blob) this.textGiven.set(page.id, given.blob);
     return { kind: "page" as const, shown, page, who, repo, description };
+  }
+
+  /**
+   * The fields `file`'s change sets, against `page`, the version agents are answered from: those
+   * `propose_edit`'s `frontmatter` replaces without naming what was there (any other changes only by
+   * `edits`, which must match the file). Each as `who` is shown it, and compared so: a change to
+   * nothing but a link they can't see isn't told. Undefined when there are none.
+   */
+  private waitingFields(file: Page, page: Page, who: Identity): WaitingFields | undefined {
+    const as = (p: Page): Required<WaitingFields> => ({
+      title: this.titleOf(p, who),
+      type: p.type,
+      review_every: p.review_every,
+      description: typeof p.description === "string" ? this.pageText(p, who, p.description) : null,
+    });
+    const was = as(page);
+    const set = Object.entries(as(file)).filter(([field, value]) => value !== was[field as keyof WaitingFields]);
+    return set.length ? (Object.fromEntries(set) as WaitingFields) : undefined;
   }
 
   /**
@@ -3898,9 +3924,10 @@ export class KnowledgeService {
    * waits in it that the text wasn't written from. `read` gives an agent the verified version, so
    * the change would go unseen, and over a draft nothing keeps what a write replaces. A `body` may
    * replace the file's text this session was last given (`draft_content`). A `content` never: it
-   * replaces the frontmatter too, and `read` doesn't show the file's. Whether one waits is read from
-   * the disk, under the write's lock: another agent's write may have landed since the load. A copy
-   * that doesn't stand for the page (`servedCopy`) counts: the file still holds a change nobody verified.
+   * replaces the frontmatter too, and `read` shows only some of the file's (`draft_frontmatter`).
+   * Whether one waits is read from the disk, under the write's lock: another agent's write may have
+   * landed since the load. A copy that doesn't stand for the page (`servedCopy`) counts: the file
+   * still holds a change nobody verified.
    */
   private refuseUnread(page: Page, args: ProposalText, current: string): void {
     const whole = args.content !== undefined ? "content" : args.body !== undefined ? "body" : null;
@@ -3914,7 +3941,7 @@ export class KnowledgeService {
       "invalid",
       whole === "body"
         ? `${changeWaits(page)}, and a whole new \`body\` would replace it: ${how("the `body`")}`
-        : `${changeWaits(page)}, and a whole new \`content\` would replace it and the frontmatter, which \`read\` doesn't show: ${how("a `body` (and set fields with `frontmatter`)")}`,
+        : `${changeWaits(page)}, and a whole new \`content\` would replace it and the frontmatter, which \`read\` doesn't show in full: ${how("a `body` (and set fields with `frontmatter`)")}`,
     );
   }
 

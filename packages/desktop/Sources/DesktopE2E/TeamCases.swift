@@ -167,8 +167,12 @@ import WebKit
   Task { await t.shell.remove(team) }
   try await t.until("the team's page") { t.shell.windows.count == 1 }
   let removing = t.shell.windows[0]
+  // As a person finds it, who takes longer to answer than the page to fail.
+  try await t.until("it can't be reached") { (removing.notice ?? nil)?.actions == [.tryAgain] }
   try await t.press("Go On", on: removing)
-  try await t.until("it can't be reached") { (removing.notice ?? nil)?.actions == [.tryAgain, .removeAnyway] }
+  try await t.until("it can be removed anyway") { removing.bar?.actions == [.removeAnyway, .cancelRemoval] }
+  removing.act(.tryAgain)
+  try await t.until("it still can't be reached") { (removing.notice ?? nil)?.actions == [.tryAgain, .removeAnyway] }
   try t.equal(t.shell.connections.teams, [team])
   removing.act(.removeAnyway)
   try await t.until("the team is gone", .seconds(40)) { t.shell.connections.teams.isEmpty && t.shell.connections.storesToDelete.isEmpty }

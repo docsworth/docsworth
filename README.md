@@ -537,7 +537,8 @@ release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-no
 [0.3.2](docs/release-notes/v0.3.2.md), [0.3.3](docs/release-notes/v0.3.3.md),
 [0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
 [0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md),
-[0.8.0](docs/release-notes/v0.8.0.md) and [0.9.0](docs/release-notes/v0.9.0.md).
+[0.8.0](docs/release-notes/v0.8.0.md), [0.9.0](docs/release-notes/v0.9.0.md) and
+[0.9.1](docs/release-notes/v0.9.1.md).
 
 ## License
 

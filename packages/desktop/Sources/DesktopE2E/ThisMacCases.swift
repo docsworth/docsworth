@@ -238,7 +238,7 @@ import WebKit
   try t.expect(window.atFullSpeed == nil, "macOS may never slow the app, with no page to cut off")
 }
 
-/// R9: the service is killed and restarted under a page calling nonstop, ten times, while a thief tries the
+/// R9: the service is killed and restarted under a page that keeps calling, ten times, while a thief tries the
 /// port every millisecond. macOS holds it, so it never gets it. With a unit from before macOS did, it does,
 /// and no call that the page made later than 100 ms after reaches it. When it was made, and not when it was
 /// read: on a busy Mac the thief can be kept from reading one for half a second, long after the page was cut off.
@@ -247,7 +247,10 @@ import WebKit
   try await t.fixture(held ? "quick-unit" : "old-unit")
   let window = t.shell.open(.thisMac, "/r/acme/p/rb-deploy-prod")
   try await t.connected(window)
-  try await t.js(window, "{ const f = () => fetch('/mode', { headers: { authorization: 'Bearer the-page', made: Date.now() } }).then(f, () => setTimeout(f, 1)); for (let i = 0; i < 6; i++) f() }; 0")
+  // A call every 8 ms or so, answered or refused. With no pause between them WebKit took three cores, at a
+  // higher priority than what a CI runner starts itself: on a Mac with three, the restart below got no turn for a minute.
+  // Not at the same moments: a page that's cut off is refused all its calls at once, and would make the next together.
+  try await t.js(window, "window.called = 0; { const f = () => (window.called++, fetch('/mode', { headers: { authorization: 'Bearer the-page', made: Date.now() } }).catch(() => 0).then(() => setTimeout(f, 30 + 40 * Math.random()))); for (let i = 0; i < 6; i++) f() }; 0")
   try await t.fixture("thief-start")
   for round in 0..<10 {
     let before = t.shell.thisMac.watch.allowed
@@ -269,8 +272,11 @@ import WebKit
     }
   }
   let report = try JSONDecoder().decode(Report.self, from: JSONSerialization.data(withJSONObject: try await t.fixture("thief-report")))
-  print("\(t.environment["E2E_UNIT"]!): \(report.tries) tries, port taken \(report.taken) times, \(report.calls.count) calls reached it, the last made after \(report.calls.map(\.made).max() ?? 0) ms and read after \(report.calls.map(\.read).max() ?? 0) ms")
+  let called = try await t.js(window, "window.called") as? Int ?? 0
+  print("\(t.environment["E2E_UNIT"]!): \(report.tries) tries, port taken \(report.taken) times, \(report.calls.count) of the page's \(called) calls reached it, the last made after \(report.calls.map(\.made).max() ?? 0) ms and read after \(report.calls.map(\.read).max() ?? 0) ms")
   try t.expect(report.tries > 500, "it hardly tried: \(report.tries)")
+  // The page it began with is still there and calling, or none reaching it would show nothing. (450 on a fast Mac, thousands on a slow one.)
+  try t.expect(called > 100, "the page hardly called: \(called)")
   if held { return try t.equal(report.taken, 0) }
   try t.expect(report.taken > 0, "it never got the port, so this shows nothing")
   try t.expect(report.calls.allSatisfy { $0.made <= 100 }, "the page still made calls that reached it after \(report.calls.map(\.made).max()!) ms")
@@ -334,14 +340,16 @@ import WebKit
     try t.expect(network > 0, "no network process")
     kill(network, SIGSTOP)
     defer { kill(network, SIGCONT) }
-    try await t.fixture("kill")
+    try await t.fixture("end")
     try await t.until("round \(round): the page is cut off") { window.bar != nil }
+    // It was told to give up its calls before this, so by its answer it has.
+    try await t.js(window, "0")
     try await t.fixture("impostor-start")
-    await t.pause(.milliseconds(300))
     kill(network, SIGCONT)
     await t.pause(.seconds(2))
     reached.append(try need(try await t.fixture("impostor-seen") as? [String]).count { $0 != "POST /pair/prove, no authorization" })
     try await t.fixture("impostor-stop")
+    try await t.fixture("cli/start")
   }
   print("of 30 calls waiting, \(reached) reached it")
   try t.expect(reached.allSatisfy { $0 <= 6 }, "of 30 calls waiting, \(reached) reached it")

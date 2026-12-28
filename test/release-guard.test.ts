@@ -109,34 +109,40 @@ describe("release guard", () => {
 
 describe("release workflow", () => {
   type Step = { name?: string; run?: string; uses?: string; env?: Record<string, string>; id?: string; with?: Record<string, unknown> };
-  type Job = { permissions: Record<string, string>; environment?: string; needs?: string; steps: Step[] };
+  type Job = { permissions: Record<string, string>; environment?: string; needs?: string | string[]; steps: Step[] };
   const wf = parseYaml(readFileSync(".github/workflows/release.yml", "utf8")) as {
     on: { push: { tags: string[] } };
     permissions: Record<string, string>;
-    jobs: { verify: Job; publish: Job };
+    jobs: { verify: Job; test: Job & { strategy: { matrix: { suite: string[] } } }; publish: Job };
   };
-  const { verify, publish } = wf.jobs;
+  const { verify, test: suites, publish } = wf.jobs;
   const at = (job: Job, re: RegExp) => job.steps.findIndex((s) => re.test(s.run ?? ""));
 
-  it("runs only on a version tag; verifying reads, and only publishing writes, from the release environment", () => {
+  it("runs only on a version tag; verifying and testing read, and only publishing writes, from the release environment", () => {
     expect(wf.on).toEqual({ push: { tags: ["v*.*.*"] } });
     expect(wf.permissions).toEqual({ contents: "read" });
-    expect(verify.permissions).toEqual({ contents: "read" });
-    expect(verify.environment).toBeUndefined();
-    expect(publish.needs).toBe("verify");
+    for (const job of [verify, suites]) {
+      expect(job.permissions).toEqual({ contents: "read" });
+      expect(job.environment).toBeUndefined();
+    }
+    expect(publish.needs).toEqual(["verify", "test"]);
     expect(publish.environment).toBe("release");
     expect(publish.permissions).toEqual({ contents: "write", "id-token": "write" });
   });
 
-  it("verifies first: the guard, the suite, one tarball with its manifest checked, a clean install", () => {
+  it("verifies first: the guard, one tarball with its manifest checked, a clean install; then the suites", () => {
     const guard = at(verify, /scripts\/release-guard\.ts "\$GITHUB_REF_NAME"$/);
-    const test = at(verify, /^npm test$/);
     const pack = verify.steps.findIndex((s) => s.id === "pack");
     const smoke = at(verify, /scripts\/smoke-install\.ts "\$TARBALL"/);
     expect(guard).toBe(at(verify, /^npm ci$/) + 1); // right after npm ci
-    expect([guard < test, test < pack, pack < smoke]).toEqual([true, true, true]);
+    expect([guard < pack, pack < smoke]).toEqual([true, true]);
     expect(verify.steps[pack]!.run).toMatch(/\[ "\$count" -eq 1 \]/);
     expect(verify.steps[pack]!.run).toMatch(/release-guard\.ts "\$GITHUB_REF_NAME" --tarball "\$tarball"/);
+    // The suites' `npm ci` runs the tag's install scripts: only once verify has refused a tag
+    // that isn't ours. (Which suites, and that each runs whole: test/ci-workflow.test.ts.)
+    expect(suites.needs).toBe("verify");
+    expect(suites.steps.filter((s) => s.run).map((s) => s.run)).toEqual(["npm ci", "npm run ${{ matrix.suite }}"]);
+    expect((suites.steps[0] as { with?: Record<string, unknown> }).with?.["fetch-depth"]).toBe(0);
   });
 
   it("publishes only that tarball, and runs no install or project code with the token", () => {

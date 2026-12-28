@@ -44,7 +44,7 @@ export const LOCAL_WRITE_TOOLS = {
   verify: {
     title: "Ask a person to verify a page",
     description:
-      "For a page whose owning team the user is on: get what they need to verify it. This knowledge base is a folder with no GitHub repository, so a person verifies a page, once they've read it, which makes a draft citable again. This changes nothing and answers `needs_person: true` with `url` (the page in the web app, which shows the change and has Verify; absent when the login service doesn't serve this folder) and `command` (for their terminal). Give the user the link, never run the command yourself, and don't say the page is verified until they have done it: `read` then no longer marks it `pending`. Use it after `propose_edit`, or for a page past its review date that the user has confirmed is still true.",
+      "Get the link and the terminal command a person needs to verify a page: to confirm, once they've read it, that it's true. This knowledge base is a folder with no GitHub repository, so only a person verifies. This tool writes nothing, and the page stays as it is until they do. Use it after `propose_edit` or `draft_page`, so that the change or the new page can be cited, or for a page past its review date that the user has confirmed is still true. If something on the page is wrong, use `propose_edit` first. Give the page's `id`, as `search`, `list` or `stale` returned it. It's refused when the user isn't on the page's owning team (the error names the team), and for a deprecated page. Returns `needs_person: true`, `url`, `command` and `message`. Give the user `url`, which opens the page in the web app to read and verify; where there's none, `message` says how they can open it. `command` verifies the page without showing it: never run the command yourself. Don't say the page is verified until they have done it: `read` then shows the new `last_verified`, and no longer marks the page `pending`.",
   },
 } as const;
 
@@ -63,6 +63,10 @@ export const PENDING_NOTE =
 export const DRAFT_NOTE =
   "`draft_content` is the page's file as it is now, with that change in it: write a new `body` from it, not from `content`, or the change is lost.";
 
+/** Sent after it where the change sets fields too (`draft_frontmatter`): what setting one again does. */
+export const DRAFT_FIELDS_NOTE =
+  "`draft_frontmatter` holds the frontmatter fields that change sets, as the page's file has them now (null: it removes the field): a `frontmatter` you send replaces any it names.";
+
 /** Sent with a `read` of a page whose text changed since it was verified (GitHub mode, `changed_since_verified`). */
 export const changedNote = (verified: string) =>
   `Changed since it was verified on ${verified}: its owning team hasn't confirmed the page as it is now. You may still cite it; if you do, say that it changed since that date.`;
@@ -79,9 +83,9 @@ export const WITHHELD_NOTE =
 export const WITHHELD_BY_POLICY_NOTE =
   "This page is not citable (see `gate_reason`), so its text is left out: this knowledge base's policy (`include_stale: denied`) withholds the text of pages that aren't citable. Don't answer from it: tell the user it was excluded and which team owns it (`owner_team`).";
 
-export const SEARCH_DESCRIPTION = `Search canonical, team-owned pages verified within their review SLA (BM25). Gated matches (draft, deprecated, past review date, unowned) are listed under \`excluded\` with the reason and owning team; set include_stale to get them inline, labeled. ${DATA_NOTE}`;
+export const SEARCH_DESCRIPTION = `Search canonical, team-owned pages verified within their review SLA (BM25). Gated matches (draft, deprecated, past review date, unowned) are listed under \`excluded\` with the reason and owning team; set include_stale to get them inline, labeled. Results hold snippets, not whole pages: \`read\` one by its id before you cite it. To browse by directory or type, use \`list\`. ${DATA_NOTE}`;
 
-export const READ_DESCRIPTION = `A page by id with ownership and freshness metadata, and its text in \`content\`. A page that must not be cited (\`flags\` past_sla/draft/deprecated/unowned) comes back without \`content\`, with \`gate_reason\` and its \`owner_team\`; set include_stale only to update such a page. ${DATA_NOTE}`;
+export const READ_DESCRIPTION = `Read one page by its \`id\` (from \`search\`, \`list\` or \`stale\`): its text in \`content\`, with its owner and review dates. A page that must not be cited (\`flags\` past_sla/draft/deprecated/unowned) comes back without \`content\`, with \`gate_reason\` and its \`owner_team\`; set include_stale only to update such a page. To find a page by what it says, use \`search\`. ${DATA_NOTE}`;
 
 /** The `polish(id)` prompt: how an agent tidies a page without changing what it says. */
 /**

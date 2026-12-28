@@ -283,6 +283,38 @@ describe("DocsworthClient", () => {
     expect(s.sessions()).toBe(1);
   });
 
+  it("asks whether the session it showed a page in is still there, and only a server that says it isn't counts as no", async () => {
+    let answer: () => Response | Promise<Response> = () => json(200, { jsonrpc: "2.0", id: 1, result: {} });
+    const s = fakeServer({ "tools/call": (b) => toolResult(b.id, { structuredContent: {} }), ping: () => answer() });
+    let lost = 0;
+    const c = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl, onSessionLost: () => lost++ });
+    expect(await c.sessionLives()).toBe(true); // nothing shown yet, so nothing asked
+    expect(s.seen).toEqual([]);
+    await c.call("ui_page", { id: "a" });
+    expect(await c.sessionLives()).toBe(true);
+    expect(s.seen.at(-1)).toMatchObject({ method: "ping", headers: { "mcp-session-id": "s1" } });
+    // Offline, or the server busy or broken: it couldn't say.
+    answer = () => Promise.reject(new TypeError("Failed to fetch"));
+    expect(await c.sessionLives()).toBeUndefined();
+    answer = () => json(503, { error: { code: "unavailable", message: "starting" } });
+    expect(await c.sessionLives()).toBeUndefined();
+    answer = () => json(404, { error: { code: "not_found", message: "no such session" } });
+    expect(await c.sessionLives()).toBe(false);
+    expect([lost, c.sessionId]).toEqual([0, "s1"]); // asking ends nothing
+  });
+
+  it("says a session it already knows is lost isn't there, and asks no one", async () => {
+    let gone = false;
+    const s = fakeServer({ "tools/call": (b) => (gone ? json(404, {}) : toolResult(b.id, { structuredContent: {} })) });
+    const c = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl });
+    await c.call("ui_page", { id: "a" });
+    gone = true;
+    await expect(c.call("ui_comment", {})).rejects.toMatchObject({ code: "session_expired" });
+    const sent = s.seen.length;
+    expect(await c.sessionLives()).toBe(false);
+    expect(s.seen.length).toBe(sent);
+  });
+
   it("ends the session with DELETE", async () => {
     const s = fakeServer({ "tools/call": (b) => toolResult(b.id, { structuredContent: {} }) });
     const c = new DocsworthClient({ url: "http://127.0.0.1:4747", token: "t", fetch: s.fetchImpl });
