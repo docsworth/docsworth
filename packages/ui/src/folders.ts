@@ -24,6 +24,8 @@ const FOLDER_TYPES: Readonly<Record<string, PageType>> = { runbooks: "runbook", 
 export interface NewPagePlace {
   dir: string;
   type: CaptureType | "";
+  /** Its title, where someone searched for it and found none. */
+  title?: string;
 }
 
 /**
@@ -38,11 +40,26 @@ export function newPageHref(folder: string): string | null {
   return `/capture?${new URLSearchParams({ ...(folder === "services" ? {} : { dir: folder }), ...(type ? { type } : {}) })}`;
 }
 
+const MAX_TITLE = 200;
+/** What someone searched for, as a title: on one line, without the quotes that keep words together. */
+const titleOf = (words: string) => words.replace(/"/g, " ").replace(/[\s\p{Cc}]+/gu, " ").trim().slice(0, MAX_TITLE).trim();
+
+/** Capture for a page no search found, `words` its title, in the folder and of the type searched where Capture takes them; null for no words. */
+export function startPageHref(words: string, { folder, type }: { folder: string; type: string }): string | null {
+  const title = titleOf(words);
+  if (!title) return null;
+  const q = new URLSearchParams((folder && newPageHref(folder)?.split("?")[1]) || "");
+  if (CAPTURE_TYPES.includes(type as CaptureType)) q.set("type", type);
+  q.set("title", title);
+  return `/capture?${q}`;
+}
+
 /** The place a Capture URL names, each part dropped unless it could be one: a link can come from anywhere. */
 export function newPagePlace(search: string): NewPagePlace {
   const q = new URLSearchParams(search);
   const dir = q.get("dir") ?? "";
   const type = q.get("type") as CaptureType;
   const clean = dir.length <= 200 && !dir.includes("\\") && dir.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
-  return { dir: clean ? dir : "", type: CAPTURE_TYPES.includes(type) ? type : "" };
+  const title = titleOf(q.get("title") ?? "");
+  return { dir: clean ? dir : "", type: CAPTURE_TYPES.includes(type) ? type : "", ...(title ? { title } : {}) };
 }

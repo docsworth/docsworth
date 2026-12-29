@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/extension",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "private": true,
   "description": "The Docsworth browser extension (Chromium, Manifest V3): a side panel over `docsworth serve`, saving a page or a selection (the context menu and the panel) and a Gmail button. Built into packages/extension/dist and loaded unpacked; never published.",
   "type": "module",
@@ -13,13 +13,11 @@
   "dependencies": {
     "@docsworth/ui": "*",
     "@mozilla/readability": "^0.6.0",
-    "preact": "^11.2.0",
-    "turndown": "^7.2.5"
+    "preact": "^11.2.0"
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.6",
     "@types/chrome": "0.3.6",
-    "@types/turndown": "^5.0.6",
     "happy-dom": "^21.0.4",
     "vite": "^8.3.6"
   }

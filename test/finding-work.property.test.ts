@@ -14,7 +14,7 @@ import { body, leaks, type Rng, rng } from "./acl-oracle.js";
 import { FakeGitHub, type RawPullFile } from "./fake-github.js";
 import { fixedIdentity, NOW, page } from "./helpers.js";
 
-// ui_tasks, ui_folder and ui_my_changes over generated pages and pull requests, for five readers. Every page's text, and some titles
+// ui_tasks, ui_folder and ui_my_changes (the reader's own, and what waits for their review) over generated pages and pull requests, for five readers. Every page's text, and some titles
 // and descriptions, name random pages, hidden ones too, in the ACL fuzz's forms (acl-oracle.ts), in
 // and out of tasks. What a view gives must hold no page its reader can't see, be the page's own
 // words, and taint as the page does; by itself it must taint nothing.
@@ -317,6 +317,103 @@ describe("open tasks and folders over generated pages", () => {
     expect(left).toBeGreaterThan(10);
     expect(untold).toBeGreaterThan(10);
     expect(tainted).toBeGreaterThan(0);
+  }, LONG);
+
+  it("give for review the others' pull requests on pages the reader's teams own and they can see, and taint as those pages' titles do", async () => {
+    const met = { listed: 0, fresh: 0, left: 0, untold: 0, tainted: 0, own: 0 };
+    for (const seed of SEEDS) {
+      const { repo, root } = generated(seed);
+      const at = repo.config.knowledge_root;
+      const r = rng(seed + 2000);
+      const paths = repo.pages.map((p) => p.path);
+      const people = FUZZ_IDENTITIES.filter((w) => w.mode === "github");
+      forgetPrFiles();
+      const gh = new FakeGitHub(repo.config.github.repo!, "acme", Object.fromEntries(people.map((w) => [w.login!, { login: w.login!, teams: [...w.teams], push: true }])), root);
+      const text = (p: string) => readFileSync(join(root, p), "utf8");
+      const teams = ["platform", "payments", "security", "devex"];
+      /** Each pull request: who opened it, its files, and of the pages it adds, whose each is and for whom. */
+      const pulls = new Map<number, { by: string; files: RawPullFile[]; adds: { owner: string; acl: string }[] }>();
+      for (let n = 0; n < 40; n++) {
+        const adds: { owner: string; acl: string }[] = [];
+        const files = Array.from({ length: r() < 0.4 ? 2 : 1 }, (_, k): RawPullFile[] => {
+          const path = pick(r, paths);
+          const to = `${at}/runbooks/made-${n}-${k}.md`;
+          const as = r();
+          if (as < 0.5) return [{ filename: path, status: "modified", content: text(path) }];
+          const add = { owner: pick(r, teams), acl: pick(r, ["internal", "internal", "payments", "security"]) };
+          adds.push(add);
+          // A page moved, and given to a team, its id kept or not, as a rename or as a deletion and an addition; or a new one.
+          const moved = page({ id: r() < 0.5 ? repo.byPath.get(path)!.id : `moved-${n}-${k}`, title: `Was ${path}`, owner_team: add.owner, acl: add.acl });
+          if (as < 0.6) return [{ filename: to, previous_filename: path, status: "renamed", content: moved }];
+          if (as < 0.7) return [{ filename: path, status: "removed", content: text(path) }, { filename: to, status: "added", content: moved }];
+          const title = r() < 0.5 ? "A new page" : `New ${body(r, to, paths, root, 1).replace(/\s+/g, " ").trim().slice(0, 180)}`;
+          return [{ filename: to, status: "added", content: page({ id: `made-${n}-${k}`, title, owner_team: add.owner, acl: add.acl }) }];
+        }).flat();
+        const by = pick(r, people).login!;
+        pulls.set(gh.rawPull({ head: `docsworth/propose/any-20261102T090000-${String(n).padStart(6, "0")}`, files, user: by }), { by, files, adds });
+      }
+      for (const who of people) {
+        const seen = (p: string | undefined) => (p !== undefined && repo.byPath.has(p) && canSee(repo.byPath.get(p)!, who) ? [repo.byPath.get(p)!] : []);
+        const touched = (files: readonly RawPullFile[]) => files.flatMap((f) => [...seen(f.filename), ...seen(f.previous_filename)]);
+        const github = new GitHubClient(who.login!, { fetch: gh.fetch, sleep: async () => {} });
+        const ask = async (args: { reviews_all?: boolean; reviews_limit?: number }) => {
+          const s = service(root, who, github);
+          const a = await s.uiMyChanges({ reviews: true, reviews_limit: 1000, limit: 1000, ...args });
+          if (!a.checked || "folder" in a) throw new Error(JSON.stringify(a));
+          if (!a.reviews) return null;
+          if (!a.reviews.checked) throw new Error(a.reviews.why);
+          for (const c of a.changes) expect(pulls.get(c.number)!.by).toBe(who.login);
+          met.own += a.changes.length;
+          return { ...a.reviews, taint: taintOf(s) };
+        };
+        const own = await ask({});
+        if (!who.teams.size) {
+          expect(own).toBeNull();
+          continue;
+        }
+        const all = (await ask({ reviews_all: true }))!;
+        expect(own!.taint).toEqual([]);
+        expect([all.others, all.total, all.changes.length]).toEqual([0, own!.total + own!.others, all.total]);
+        met.left += own!.others;
+        for (const c of own!.changes) for (const p of touched(pulls.get(c.number)!.files)) expect(p.acl, `#${c.number}`).toBe("internal");
+        const listed = new Set(all.changes.map((c) => c.number));
+        for (const c of all.changes) {
+          const { by, files, adds } = pulls.get(c.number)!;
+          expect(c.by).toBe(by);
+          expect(by).not.toBe(who.login);
+          met.listed++;
+          const visible = touched(files);
+          const named = visible.find((p) => p.id === c.page.id);
+          if (c.page.id !== undefined) expect(who.teams.has(named!.owner_team), `#${c.number}`).toBe(true);
+          else {
+            // Known by its head alone: one their team would own and they could see, from a pull request that takes away or changes none they can't.
+            met.fresh++;
+            expect(adds.some((a) => who.teams.has(a.owner) && (a.acl === "internal" || who.teams.has(a.acl))), `#${c.number}`).toBe(true);
+            expect(files.filter((f) => f.status !== "added").flatMap((f) => (seen(f.previous_filename ?? f.filename).length ? [] : [f])), `#${c.number}`).toEqual([]);
+            const was = /^Was (.*)$/.exec(c.page.title);
+            if (was) expect(seen(was[1]), c.page.title).toHaveLength(1);
+          }
+          expect(leaks(c.page.title, named?.path ?? `${at}/runbooks/made.md`, repo, who), c.page.title).toEqual([]);
+        }
+        // None is missing: each of someone else's that changes a page their team owns, which they can see, is there; and none about pages they can't.
+        for (const [n, { by, files, adds }] of pulls) {
+          if (by === who.login) continue;
+          const theirs = touched(files).some((p) => who.teams.has(p.owner_team));
+          if (theirs) expect(listed.has(n), `#${n}`).toBe(true);
+          else if (!adds.length) {
+            met.untold++;
+            expect(listed.has(n), `#${n}`).toBe(false);
+          }
+        }
+        // The newest alone taints with every page of it they can see, as listing those pages' titles does.
+        const one = (await ask({ reviews_all: true, reviews_limit: 1 }))!;
+        const titles = service(root, who);
+        await titles.uiTitles({ ids: one.changes[0] ? touched(pulls.get(one.changes[0].number)!.files).map((p) => p.id) : [] });
+        expect(one.taint).toEqual(expect.arrayContaining(taintOf(titles)));
+        met.tainted += taintOf(titles).length;
+      }
+    }
+    expect([met.listed > 80, met.fresh > 15, met.left > 10, met.untold > 20, met.tainted > 0, met.own > 20], JSON.stringify(met)).toEqual([true, true, true, true, true, true]);
   }, LONG);
 
   it("answer as they would with the hidden pages never written", async () => {

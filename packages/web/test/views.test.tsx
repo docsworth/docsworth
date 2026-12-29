@@ -15,7 +15,7 @@ import { fingerprint } from "@docsworth/ui/drafts";
 import { MAC } from "../../ui/src/shortcuts.js";
 import { booter, followBrowser, memoryStorage, storageOr } from "../src/boot.js";
 import { asksToLeave, setLeaveGuard } from "../src/router.js";
-import { adopt, browserToken, claimCode, disconnect, pastedToken, publish, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
+import { adopt, browserToken, claimCode, disconnect, forgetTab, pastedToken, publish, reloadOnNewToken, takeCode, takeToken } from "../src/auth.js";
 import { leave } from "./leave.js";
 import { renderMarkdown } from "../../ui/src/markdown.js";
 
@@ -293,7 +293,7 @@ describe("web app views against a real serve (R13)", () => {
         if (tool === "ui_capabilities") return { mode: "local", login: null, org: "acme", repo: null, writes: false, write_tools: [], teams: [], pro: [] };
         if (tool === "ui_filters") return { labels: [], folders: [], others: { labels: 0, folders: 0 } };
         // The overview's lists asked for beside it (finding-work.test.tsx).
-        if (tool === "ui_tasks" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
+        if (tool === "ui_tasks" || tool === "ui_dead_links" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
         asked.push(args);
         return overview(args.list_limit === undefined ? 300 : (args.list_limit as number));
       },
@@ -330,7 +330,7 @@ describe("web app views against a real serve (R13)", () => {
         if (tool === "ui_capabilities") return { mode: "github", login: "sam", org: "acme", repo: "acme/knowledge", writes: false, write_tools: [], teams: [], pro: [] };
         if (tool === "ui_filters") return { labels: [], folders: [], others: { labels: 0, folders: 0 } };
         // The overview's lists asked for beside it (finding-work.test.tsx).
-        if (tool === "ui_tasks" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
+        if (tool === "ui_tasks" || tool === "ui_dead_links" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
         asked.push(args);
         return overview(args);
       },
@@ -359,7 +359,7 @@ describe("web app views against a real serve (R13)", () => {
       call: async (tool: string, args: Record<string, unknown> = {}) => {
         if (tool === "ui_capabilities") return { mode: "github", login: "sam", org: "acme", repo: "acme/knowledge", writes: false, write_tools: [], teams: [], pro: [] };
         if (tool === "ui_filters") return { labels: [], folders: [], others: { labels: 0, folders: 0 } };
-        if (tool === "ui_tasks" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
+        if (tool === "ui_tasks" || tool === "ui_dead_links" || tool === "ui_my_changes" || tool === "ui_for_you") throw new DocsworthError("error", `Tool ${tool} not found`);
         asked.push(args);
         const all = Boolean(args.changed_all);
         return { as_of: "2026-11-12", totals: { pages: 3, citable: 3, overdue: 0, due_soon: 0, draft: 0, deprecated: 0 }, teams: [], due_soon: [], stale: all ? [entry("a"), entry("b"), entry("c")] : [entry("a")], stale_total: all ? 3 : 1, changed_others: all ? 0 : 2 };
@@ -1677,6 +1677,21 @@ describe("drafts and the token", () => {
       expect([tab.getItem("docsworth-draft:edit:rb-x"), tab.getItem("docsworth-draft:capture"), tab.getItem("docsworth-session:two"), tab.getItem("other"), tab.getItem("docsworth-token")]).toEqual([null, null, null, "kept", "b".repeat(43)]);
       tab.clear();
     }
+  });
+
+  it("a new token drops the list this tab was going through, as a Disconnect does; the same token keeps it", () => {
+    const PILE = JSON.stringify({ v: 1, ids: ["a", "b"], done: [] });
+    const tab = memoryStorage();
+    const piles = () => ["docsworth-pile:", "docsworth-pile:two"].map((k) => tab.getItem(k));
+    adopt(tab, "a".repeat(43));
+    for (const k of ["docsworth-pile:", "docsworth-pile:two"]) tab.setItem(k, PILE);
+    adopt(tab, "a".repeat(43));
+    expect(piles()).toEqual([PILE, PILE]);
+    adopt(tab, "b".repeat(43));
+    expect(piles()).toEqual([null, null]);
+    tab.setItem("docsworth-pile:", PILE);
+    forgetTab(tab); // what a Disconnect does to its tab (boot.tsx)
+    expect(piles()).toEqual([null, null]);
   });
 
   it("adopting marks only the tab; publishing keeps the token in the browser too; disconnecting forgets both", () => {

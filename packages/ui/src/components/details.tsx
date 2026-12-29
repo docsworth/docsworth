@@ -105,6 +105,8 @@ const cadence = (every: string) => {
   return `${n || "?"} ${n === "1" ? units.slice(0, -1) : units}`;
 };
 const labelOf = (of: readonly [string, string][], value: string) => of.find(([v]) => v === value)?.[1] ?? value;
+/** A field's value as the form words it. */
+export const wordsFor = (field: keyof Details | "path", value: string) => (field === "type" ? labelOf(TYPES, value) : field === "status" ? labelOf(STATUSES, value) : field === "review_every" ? cadence(value) : value);
 
 export function DetailsForm(props: {
   page: { owner_team: string; acl: string; last_verified: string };
@@ -145,9 +147,9 @@ export function DetailsForm(props: {
   const changes = fieldChanges(loaded, value, { descriptionLocked: props.descriptionLocked, titleLocked: props.titleLocked });
   const problems = [...detailProblems(changes), ...(path?.problem ? [path.problem] : [])];
   const facts: [name: string, value: string, changed: boolean][] = [
-    ["Type", labelOf(TYPES, value.type), "type" in changes],
-    ["Status", labelOf(STATUSES, value.status), "status" in changes],
-    ["Review every", cadence(value.review_every), "review_every" in changes],
+    ["Type", wordsFor("type", value.type), "type" in changes],
+    ["Status", wordsFor("status", value.status), "status" in changes],
+    ["Review every", wordsFor("review_every", value.review_every), "review_every" in changes],
     ...(path ? [["Path", path.value.trim() || "none", path.value.trim() !== path.loaded] as [string, string, boolean]] : []),
     ["Description", value.description.trim() || (props.descriptionLocked ? "not shown" : "none"), "description" in changes],
   ];

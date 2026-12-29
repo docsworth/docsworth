@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 
 // Code repositories a page's `sources` name, as GitHub's REST API shows them to the check:
-// the repo, a branch's head, commit objects and trees. Trees are built from files the way git
+// the repo, a branch's head, commit objects, trees and blobs. Trees are built from files the way git
 // builds them (a blob per file, a tree per directory, modes 100644, 100755, 120000, 160000),
 // so an entry's type and mode are what the check must read, not a guess.
 
-export type FakeFile = string | { executable: string } | { symlink: string } | { gitlink: string };
+/** `bytes`: a file that isn't UTF-8. */
+export type FakeFile = string | { bytes: Buffer } | { executable: string } | { symlink: string } | { gitlink: string };
 
 interface TreeEntry {
   path: string;
@@ -31,16 +32,20 @@ interface RepoRec {
 
 export interface FakeAnswer {
   status: number;
-  json: unknown;
+  json?: unknown;
+  /** The body as it is, for a blob asked for raw. */
+  raw?: string | Buffer;
   headers?: Record<string, string>;
 }
 
 const sha1 = (s: string) => createHash("sha1").update(s).digest("hex");
-export const blobSha = (content: string) => createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest("hex");
+export const blobSha = (content: string | Buffer) => createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest("hex");
 
 export class FakeSourceRepos {
   private readonly repos = new Map<string, RepoRec>();
   private readonly trees = new Map<string, TreeEntry[]>();
+  /** Every file's content, by blob sha. */
+  private readonly blobs = new Map<string, string | Buffer>();
   /** A renamed repository's old slug, lowercased, to its record: GitHub redirects, and fetch follows. */
   private readonly aliases = new Map<string, RepoRec>();
   /** Trees GitHub would answer `truncated: true` for. */
@@ -86,6 +91,12 @@ export class FakeSourceRepos {
     return r;
   }
 
+  private blob(content: string | Buffer): string {
+    const sha = blobSha(content);
+    this.blobs.set(sha, content);
+    return sha;
+  }
+
   private build(files: Record<string, FakeFile>): string {
     const dirs = new Map<string, Record<string, FakeFile>>();
     const here: TreeEntry[] = [];
@@ -95,9 +106,10 @@ export class FakeSourceRepos {
         const sub = dirs.get(first!) ?? {};
         sub[rest.join("/")] = file;
         dirs.set(first!, sub);
-      } else if (typeof file === "string") here.push({ path: first!, mode: "100644", type: "blob", sha: blobSha(file) });
-      else if ("executable" in file) here.push({ path: first!, mode: "100755", type: "blob", sha: blobSha(file.executable) });
-      else if ("symlink" in file) here.push({ path: first!, mode: "120000", type: "blob", sha: blobSha(file.symlink) });
+      } else if (typeof file === "string") here.push({ path: first!, mode: "100644", type: "blob", sha: this.blob(file) });
+      else if ("bytes" in file) here.push({ path: first!, mode: "100644", type: "blob", sha: this.blob(file.bytes) });
+      else if ("executable" in file) here.push({ path: first!, mode: "100755", type: "blob", sha: this.blob(file.executable) });
+      else if ("symlink" in file) here.push({ path: first!, mode: "120000", type: "blob", sha: this.blob(file.symlink) });
       else here.push({ path: first!, mode: "160000", type: "commit", sha: file.gitlink });
     }
     for (const [name, sub] of dirs) here.push({ path: name, mode: "040000", type: "tree", sha: this.build(sub) });
@@ -117,7 +129,7 @@ export class FakeSourceRepos {
   readonly fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
     const u = new URL(url);
     const a = this.handle((init.method ?? "GET").toUpperCase(), u.pathname, u.search) ?? { status: 404, json: { message: "Not Found" } };
-    return new Response(JSON.stringify(a.json), { status: a.status, headers: { "content-type": "application/json", ...a.headers } });
+    return new Response(typeof a.raw === "object" ? new Uint8Array(a.raw) : (a.raw ?? JSON.stringify(a.json)), { status: a.status, headers: { "content-type": "application/json", ...a.headers } });
   };
 
   /** The answer for a path under one of these repos; null for any other path. */
@@ -151,6 +163,12 @@ export class FakeSourceRepos {
     if (commit) {
       const tree = repo.commits.get(commit[1]!);
       return tree ? { status: 200, json: { sha: commit[1], tree: { sha: tree } } } : { status: 404, json: { message: "Not Found" } };
+    }
+    // Only ever asked for raw (GitHubClient.getBlob).
+    const blob = /^\/git\/blobs\/([0-9a-f]+)$/.exec(rest);
+    if (blob) {
+      const raw = this.blobs.get(blob[1]!);
+      return raw === undefined ? { status: 404, json: { message: "Not Found" } } : { status: 200, raw };
     }
     const tree = /^\/git\/trees\/([0-9a-f]+)$/.exec(rest);
     if (tree) {

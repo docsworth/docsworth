@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdtempSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,6 +63,7 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
         for (const rule of Object.keys(RULES) as Rule[]) found[rule].push(...now[rule].map((f) => `${screen} at ${size.join("x")}: ${f}`));
       };
       await walk(screens(served.from, served.to), served.origin, [tab, await Tab.open(chrome), await Tab.open(chrome)], seen);
+      await tab.run("sessionStorage.removeItem('docsworth-pile:')"); // the list one screen goes through
       // Joining: the connect screen, an invite, and the repositories once it's taken.
       // The invite's has no field: only its fragment is new, so the connect screen is there until the app reloads.
       await walk([["connect", "/", [".dw-connect input"]], ["invite", `/${new URL(team.invite("bob")).hash}`, [".dw-connect:not(:has(input)) button"]]], team.origin, [tab], seen);
@@ -82,7 +83,7 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
 
     for (const [rule, does] of Object.entries(RULES) as [Rule, string][]) {
       it(does, () => {
-        expect(walked.size).toBe(30);
+        expect(walked.size).toBe(38);
         expect(found[rule]).toEqual([]);
       });
     }
@@ -123,8 +124,73 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
     italic: ["/p/gd-phone/edit", ".dw-toolbar [aria-label=Italic]"],
     code: ["/p/gd-phone/edit", ".dw-toolbar [aria-label=Code]"],
     link: ["/p/gd-phone/edit", ".dw-toolbar [aria-label=Link]"],
+    find: ["/p/gd-phone/edit", ".dw-toolbar .dw-tool-find"],
+    findNext: ["/p/gd-phone/edit", ".dw-toolbar .dw-tool-find"], // whose bar has its own, measured with the screens
     save: ["/p/gd-phone/edit", ".dw-edit-save button[type=submit]"],
   };
+  it("keeps a long table's header in view, in the page where the table fits and in a box of its own where it's wider", async () => {
+    // Where each table's header is with its 30th row in the middle of the screen: what's over it, and how far under what it sticks to.
+    const heads = `(async () => {
+      const out = [];
+      for (const table of document.querySelectorAll(".dw-prose table")) {
+        const row = table.querySelectorAll("tbody tr")[29];
+        row.scrollIntoView({ block: "center" });
+        await __phone.frames();
+        const th = table.querySelector("th");
+        const { left, top, bottom } = th.getBoundingClientRect();
+        const box = table.parentElement;
+        const wide = box.classList.contains("dw-wide");
+        const under = wide ? box.getBoundingClientRect().top : document.querySelector(".dw-header").getBoundingClientRect().bottom;
+        const middle = row.getBoundingClientRect();
+        out.push({
+          wide,
+          gap: Math.round(Math.abs(top - under)),
+          seen: th.contains(document.elementFromPoint(Math.max(left, box.getBoundingClientRect().left) + 8, (top + bottom) / 2)),
+          row: middle.top > bottom && middle.bottom < innerHeight,
+        });
+      }
+      return out;
+    })()`;
+    await tab.resize(PHONE);
+    await tab.go(`${served.origin}/p/gd-tables`, [".dw-table-filter > input", "#dw-comments textarea"]);
+    const fits = { wide: false, gap: 0, seen: true, row: true };
+    const boxed = { ...fits, wide: true };
+    expect(await tab.run(heads)).toEqual([fits, boxed]);
+    // In a window wide enough for it, the other sticks to the page too; and back.
+    await tab.resize([1600, 900]);
+    await tab.run("__phone.frames()");
+    expect(await tab.run(heads)).toEqual([fits, fits]);
+    await tab.resize(SIDEWAYS);
+    await tab.run("__phone.frames()");
+    expect(await tab.run(heads)).toMatchObject([fits, { seen: true, gap: 0 }]);
+
+    // Worked through, its tasks have one box each, the reader's own, and no bullet: with a blank line between them too.
+    const tasks = `[...document.querySelectorAll(".dw-prose li:has(.dw-task)")].map((li) => [getComputedStyle(li.querySelector(".dw-task")).display, getComputedStyle(li).listStyleType, li.querySelectorAll(".dw-step").length].join())`;
+    expect(await tab.run(tasks)).toEqual(["inline-block,none,0", "inline-block,none,0"]);
+    await tab.run(button("Work through the steps").press);
+    await tab.until([".dw-step"]);
+    expect(await tab.run(tasks)).toEqual(["none,none,1", "none,none,1"]);
+    await tab.run(button("Stop").press);
+
+    // On paper: every row, whatever the filter leaves out, and a page's steps without their boxes.
+    const shown = (path: string) => tab.run<number>(`[...document.querySelectorAll(${JSON.stringify(path)})].filter((el) => getComputedStyle(el).display !== "none").length`);
+    await tab.run(`(() => { const field = document.querySelector(".dw-table-filter > input"); field.value = "host-7"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+    const print = (media: string) => chrome.send("Emulation.setEmulatedMedia", { media }, tab.session);
+    try {
+      expect([await shown("tbody tr"), await shown(".dw-table-filter")]).toEqual([41, 2]);
+      await print("print");
+      expect([await shown("tbody tr"), await shown(".dw-table-filter"), await tab.run(`document.querySelector(".dw-prose th").computedStyleMap().get("position").toString()`)]).toEqual([80, 0, "static"]);
+      await print("");
+      await tab.go(`${served.origin}/p/rb-deploy-prod`, [".dw-steps button"]);
+      if (!(await shown(".dw-step"))) await tab.run(button("Work through the steps").press);
+      await tab.until([".dw-step"]);
+      await print("print");
+      expect([await shown(".dw-step"), await shown(".dw-steps")]).toEqual([0, 0]);
+    } finally {
+      await print("");
+    }
+  }, 60_000);
+
   it("has a control for every keyboard shortcut", async () => {
     expect(Object.keys(CONTROLS).sort()).toEqual(Object.keys(SHORTCUTS).sort());
     for (const path of new Set(Object.values(CONTROLS).map(([p]) => p))) {
@@ -149,6 +215,31 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
     const box = await tab.run<[boolean, number, number]>(`(() => { const b = document.querySelector("#dw-comments form textarea"), r = b.getBoundingClientRect(); return [document.activeElement === b, r.top, r.bottom]; })()`);
     // Under the header, and over the tallest keyboard and what's on it.
     expect([box[0], box[1] > 52, box[2] < PHONE[1] - 500], String(box)).toEqual([true, true, true]);
+  });
+
+  it("keeps where you are in a list at the foot of the screen, Comment over it, and lets go of the foot while you write", async () => {
+    await at("/pages?type=guide", ".dw-go-through button");
+    await tab.run(button("Go through these").press);
+    await tab.until([".dw-pile", ".dw-prose p", "#dw-comments textarea"]);
+    await tab.run("__phone.settle()");
+    const box = (selector: string) => tab.run<{ top: number; bottom: number }>(`document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect().toJSON()`);
+    expect(await tab.run("document.documentElement.scrollHeight > innerHeight + 200")).toBe(true); // it has somewhere to scroll
+    const bar = await box(".dw-pile");
+    expect(bar.bottom).toBe(PHONE[1]);
+    await tab.run(`(() => { const p = document.querySelector(".dw-prose p"); p.scrollIntoView({ block: "center" }); getSelection().setBaseAndExtent(p.firstChild, 0, p.firstChild, 4); })()`);
+    await tab.until([".dw-comment-float button"]);
+    expect((await box(".dw-comment-float button")).bottom).toBeLessThanOrEqual((await box(".dw-pile")).top);
+    await tab.run(`(getSelection().removeAllRanges(), document.querySelector("#dw-comments textarea").focus())`);
+    expect(await tab.run(`getComputedStyle(document.querySelector(".dw-pile")).position`)).toBe("static");
+    // Under the page, the rail is as long as it is: the bar makes a box of it, which scrolls by itself, only beside one.
+    const rail = () => tab.run<string>(`getComputedStyle(document.querySelector(".dw-rail")).maxHeight`);
+    await tab.resize([932, 430]);
+    expect(await rail()).toBe("none");
+    await tab.resize([1440, 900], false);
+    expect(await rail()).toBe(`${900 - 60 - 76}px`);
+    await tab.resize(PHONE);
+    await tab.run(`document.querySelector(".dw-pile-stop").click()`);
+    await tab.until(["body:not(:has(.dw-pile))"]);
   });
 
   interface Editor {
@@ -340,6 +431,56 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
     await shown("End");
     await press("Home", 36);
     await shown("Home");
+  });
+
+  it.each([["upright", PHONE, 460], ["on its side", SIDEWAYS, 200]] as const)("finds and replaces %s, its bar over the keyboard and what's found between that and the toolbar", async (_, size, keyboard) => {
+    try {
+      await tab.resize(size);
+      await at("/p/gd-long/edit", ".dw-editor-host:not([hidden])", ".dw-tool-find");
+      await tab.run(`document.querySelector(".dw-tool-find").click()`);
+      const root = `document.querySelector(".dw-editor-host").shadowRoot`;
+      expect(await tab.run(`${root}.activeElement?.getAttribute("aria-label")`)).toBe("Find");
+      await tab.run(`__phone.keyboard(${keyboard})`);
+      const typed = (label: string, text: string) => tab.run(`(() => { const f = ${root}.querySelector('.cm-find [aria-label="${label}"]'); f.focus(); f.value = ${JSON.stringify(text)}; f.dispatchEvent(new Event("input", { bubbles: true })); return __phone.settle(); })()`);
+      // Far past the lines the editor had drawn.
+      await typed("Find", "Section 60");
+      const found = await tab.run<{ top: number; bottom: number }>(`(() => { const from = visualViewport.pageTop - scrollY, r = ${root}.querySelector(".cm-searchMatch-selected").getBoundingClientRect(); return { top: r.top - from, bottom: r.bottom - from }; })()`);
+      const e = await editor();
+      const [top, bottom] = e.table!; // the find bar's panel
+      const places = JSON.stringify({ found, bar: e.table, toolbar: e.toolbar, shows: e.shows });
+      expect([bottom <= e.shows, top > 0, found.top >= Math.max(0, e.toolbar[1]) - 1, found.bottom <= top + 1], places).toEqual([true, true, true, true]);
+      await typed("Replace with", "Part 60");
+      await tab.run(`${root}.querySelector('.cm-find [aria-label="Replace all"]').click(), __phone.settle()`);
+      expect(await tab.run(`${root}.querySelector(".cm-find [role=status]").textContent`)).toBe("1 replaced");
+      expect(await tab.run(`[...document.querySelectorAll(".dw-edit-preview h2")].some((h) => h.textContent === "Part 60")`)).toBe(true);
+      await tab.run("__phone.keyboard(0)");
+    } finally {
+      await tab.resize(PHONE);
+    }
+  });
+
+  it("shows both sides of a line someone else changed too, to choose from by touch, at every size", async () => {
+    const was = readFileSync(served.probe, "utf8");
+    try {
+      await at("/p/gd-phone/edit", ".dw-editor-host:not([hidden])");
+      await tab.run("__phone.caretAt(0)");
+      await type(" and more");
+      await tab.run(`(() => { const f = document.querySelector("input[name=reason]"); f.value = "more"; f.dispatchEvent(new Event("input", { bubbles: true })); })()`);
+      writeFileSync(served.probe, was.replace("\n# A page for the phone test\n", `\n# A page for the phone test, ${"changed-by-someone-else".repeat(4)}\n`));
+      await tab.run(`document.querySelector(".dw-edit-save button[type=submit]").click()`);
+      await tab.until(["dialog[open] .dw-clash pre"]);
+      for (const size of SIZES) {
+        await tab.resize(size);
+        await tab.run("__phone.frames()");
+        expect(await tab.run<Found>("__phone.measure()"), size.join("x")).toEqual({ sideways: [], fields: [], targets: [], hidden: [] });
+      }
+      await tab.resize(PHONE);
+      await tab.run(`document.querySelector("dialog input[value=mine]").click(), document.querySelector("dialog button[type=submit]").click()`);
+      await tab.until([".dw-edit-save > .dw-note[role=status]", "body:not(:has(dialog))"]);
+    } finally {
+      writeFileSync(served.probe, was);
+      await tab.resize(PHONE);
+    }
   });
 
   it("brings the caret no further than between the bars, where positions follow a scroll late", async () => {

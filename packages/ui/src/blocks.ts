@@ -42,15 +42,17 @@ export const WORD = "word";
 
 /**
  * How the page reads around a word put at `at`, where that's a paragraph of its own; null where it isn't.
- * An alert or an admonition with nothing in it yet shows otherwise once it has something.
+ * An alert or an admonition with nothing in it yet shows otherwise once it has something. `read` is how it's read.
  */
-export function withWord(doc: string, at: number): string | null {
+export function withWord(doc: string, at: number): string | null;
+export function withWord<T>(doc: string, at: number, read: (root: Node, skip: Node) => T): T | null;
+export function withWord(doc: string, at: number, read: (root: Node, skip: Node) => unknown = reading): unknown {
   const tree = pageTree(doc.slice(0, at) + WORD + doc.slice(at));
   const line = doc.slice(0, at).split("\n").length;
   const walker = tree.walker();
   for (let e = walker.next(); e; e = walker.next()) {
     const { node } = e;
-    if (e.entering && node.type === "paragraph" && linesOf(node)?.[1] === line && node.firstChild?.literal === WORD) return reading(tree, node);
+    if (e.entering && node.type === "paragraph" && linesOf(node)?.[1] === line && node.firstChild?.literal === WORD) return read(tree, node);
   }
   return null;
 }

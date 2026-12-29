@@ -9,14 +9,17 @@
 // CSS and JavaScript grammars to highlight code inside fences. Page text is shown as text:
 // nothing in the editor renders it as HTML.
 import { autocompletion, type Completion, type CompletionContext, type CompletionResult, startCompletion } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, isolateHistory } from "@codemirror/commands";
 import { deleteMarkupBackward, insertNewlineContinueMarkup, markdownLanguage } from "@codemirror/lang-markdown";
 import { HighlightStyle, LanguageSupport, syntaxHighlighting, syntaxTree } from "@codemirror/language";
-import { Compartment, EditorSelection, EditorState, Prec } from "@codemirror/state";
+import { Compartment, EditorSelection, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import { type Command, drawSelection, EditorView, keymap, tooltips, ViewPlugin } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import { cellsIn, pastedTable } from "./cells.js";
+import { apart } from "./apart.js";
+import { findTools, openFind } from "./find.js";
 import { applyFormat, type FormatOp } from "./format.js";
+import { hasWords, pastedMarkdown, placed } from "./html/paste.js";
 import { insertMenu } from "./insert-menu.js";
 import { type LinkTarget, linkMarkdown, relativeLink } from "./page-links.js";
 import { editorKey } from "./shortcuts.js";
@@ -41,6 +44,11 @@ export interface EditorOptions {
   initialLine?: number;
   /** Files pasted or dropped into the editor (attachments): they're the host's, and insert nothing themselves. */
   onFiles?: (files: File[]) => void;
+  /** Lines with this in them can't be saved changed, so no replacement is made there (find.ts). */
+  held?: string;
+  /** Which of its host's texts `doc` was made from (`basis`, below), and a new one, told before the text it's of. */
+  basis?: number;
+  onBasis?: (basis: number) => void;
 }
 
 export interface MountedEditor {
@@ -53,8 +61,10 @@ export interface MountedEditor {
   startPageLink(): void;
   /** Opens the insert menu (as `/` on an empty line does) for the block the cursor is in. */
   startInsert(): void;
-  /** Replaces the whole text, as one change that undoes. */
-  setDoc(text: string): void;
+  /** Opens the find bar, on what's selected. */
+  startFind(): void;
+  /** Replaces the whole text, as one change that undoes; with `basis`, one made from another of the host's texts. */
+  setDoc(text: string, basis?: number): void;
   /** Puts `text` where the cursor is, in place of any selection, and the cursor after it. */
   insertText(text: string): void;
   /** The element that scrolls. */
@@ -311,33 +321,50 @@ function filesHandler(onFiles: (files: File[]) => void) {
 }
 
 /**
- * Cells copied from a spreadsheet, pasted as a table (cells.ts). They go in as text first, as any
- * paste does, then the table takes their place in a step of its own: undo gives the text back. Only the
- * clipboard's plain text is read. A spreadsheet copies a picture of its cells too, so text with a tab in
- * it is pasted before `filesHandler` sees that; any other is left to the editor.
+ * Text pasted that's more than text: cells copied from a spreadsheet, as a table (cells.ts), or a page's or a
+ * document's headings, links and lists, as Markdown (html/paste.ts). It goes in as text first, as any paste does, then
+ * what it's made into takes its place in a step of its own: undo gives the text back. Copied text may come with a
+ * picture of itself, so this is before `filesHandler` sees that; any other is left to the editor.
  */
-const cellsHandler = EditorView.domEventHandlers({
+const richHandler = EditorView.domEventHandlers({
   paste: (e, view) => {
     const text = e.clipboardData?.getData("text/plain") ?? "";
-    if (!text.includes("\t") || view.state.readOnly) return false;
-    const cells = cellsIn(text);
-    if (!cells && !e.clipboardData!.files.length) return false;
+    if (!text || view.state.readOnly) return false;
+    // Cells are read from the plain text alone, so a table copied from a page, without its links, is one too.
+    const cells = text.includes("\t") ? cellsIn(text) : null;
+    const html = cells ? "" : e.clipboardData!.getData("text/html");
+    const markdown = html ? pastedMarkdown(html, text) : null;
+    // Text with tabs and a picture is still a spreadsheet's, and so are words with one: the picture is of them. (One copied by itself may come with its name, or its address.)
+    const files = [...e.clipboardData!.files];
+    if (!cells && markdown === null && !(files.length && (text.includes("\t") || (hasWords(html) && !files.some((file) => file.name === text.trim()))))) return false;
     e.preventDefault();
     const { from } = view.state.selection.main;
     view.dispatch(view.state.replaceSelection(text), { userEvent: "input.paste", scrollIntoView: true });
-    const table = cells && pastedTable(view.state.doc.toString(), from, view.state.selection.main.head, cells);
-    if (table)
+    const [doc, to] = [view.state.doc.toString(), view.state.selection.main.head];
+    const made = cells ? pastedTable(doc, from, to, cells) : markdown === null ? null : placed(doc, from, to, markdown);
+    // Where that's what the text is already, undo has nothing to give back.
+    if (made?.text === doc) view.dispatch({ selection: { anchor: made.selection.from }, scrollIntoView: true });
+    else if (made)
       view.dispatch({
-        changes: table.change,
-        selection: { anchor: table.selection.from },
+        changes: made.change,
+        selection: { anchor: made.selection.from },
         scrollIntoView: true,
-        userEvent: "input.table",
+        userEvent: cells ? "input.table" : "input.markdown",
         annotations: isolateHistory.of("full"),
-        effects: EditorView.announce.of("Pasted as a table; undo for the plain text"),
+        effects: EditorView.announce.of(`Pasted ${cells ? "as a table" : "with its formatting"}; undo for the plain text`),
       });
     return true;
   },
 });
+
+/**
+ * What the text was made from, as the host numbers it: the edit screen's page, which someone else may change and
+ * whose new version is then joined in. The history keeps it with the text, so undo past that gives back both: a
+ * text left standing on a version it wasn't made from would, saved, put back what they changed.
+ */
+const setBasis = StateEffect.define<number>();
+const basis = StateField.define<number>({ create: () => 0, update: (now, tr) => tr.effects.reduce((n, e) => (e.is(setBasis) ? e.value : n), now) });
+const basisInHistory = invertedEffects.of((tr) => (tr.effects.some((e) => e.is(setBasis)) ? [setBasis.of(tr.startState.field(basis))] : []));
 
 /** Mounts an editor holding `doc` in `host`'s (new or existing) open shadow root. */
 export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEditor {
@@ -352,11 +379,14 @@ export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEdit
       doc: opts.doc,
       extensions: [
         history(),
+        basis.init(() => opts.basis ?? 0),
+        basisInHistory,
         drawSelection(),
         // Enter continues a list or quote; Backspace at its start removes the marker.
         keymap.of([{ key: "Enter", run: insertNewlineContinueMarkup }, { key: "Backspace", run: deleteMarkupBackward }, ...defaultKeymap, ...historyKeymap, indentWithTab]),
         formatKeys,
         tableTools(),
+        findTools(opts.held),
         autocompletion({ override: [inserting.source, ...(opts.pageLinks ? [pageLinkSource(opts.pageLinks)] : [])], icons: false }),
         new LanguageSupport(markdownLanguage),
         syntaxHighlighting(highlight),
@@ -367,9 +397,11 @@ export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEdit
         // Spellcheck stays off (CodeMirror's default): some browsers send a field's text to a
         // cloud service to check it, and this can be a team-only page.
         EditorView.contentAttributes.of({ "aria-label": opts.label }),
-        cellsHandler,
+        richHandler,
         ...(opts.onFiles ? [filesHandler(opts.onFiles)] : []),
         EditorView.updateListener.of((u) => {
+          const from = u.state.field(basis);
+          if (from !== u.startState.field(basis)) opts.onBasis?.(from);
           if (u.docChanged) opts.onChange(u.state.doc.toString());
         }),
         theme,
@@ -401,7 +433,16 @@ export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEdit
       view.dispatch(view.state.replaceSelection(text), { userEvent: "input", scrollIntoView: true });
     },
     // Its own step in the history, so undo takes back the replacement alone.
-    setDoc: (text) => view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, annotations: isolateHistory.of("full") }),
+    // Only the stretch that differs, so a cursor before it, and what's on screen there, stay where they are.
+    setDoc: (text, from) => {
+      const was = view.state.doc.toString();
+      const { head, tail, text: insert } = apart(text, was);
+      view.dispatch({
+        changes: { from: head, to: was.length - tail, insert },
+        ...(from === undefined ? {} : { effects: setBasis.of(from) }),
+        annotations: isolateHistory.of("full"),
+      });
+    },
     // `[[` before a selected word, which then narrows the suggestions; after a selection that
     // can't (it spans lines, or holds a `]`), which is left as it was.
     startPageLink: () => {
@@ -415,6 +456,7 @@ export function mountEditor(host: HTMLElement, opts: EditorOptions): MountedEdit
       startCompletion(view);
     },
     startInsert: () => inserting.open(view),
+    startFind: () => void openFind(view),
     destroy: () => view.destroy(),
   };
 }

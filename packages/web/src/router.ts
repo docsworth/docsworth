@@ -23,7 +23,7 @@ export type Route =
   | { name: "pages"; type: string; team: string; label: string; status: string; sort: string; path: string }
   /** A folder's page, by its path under the knowledge root; `.` for the root. */
   | { name: "folder"; path: string }
-  /** `dir`, `type`: where a "New page here" starts it; `from`: the page it starts as a copy of; each "" where the URL doesn't say. */
+  /** `dir`, `type`: where a "New page here" starts it; `title`: what a search found no page called; `from`: the page it starts as a copy of; "" or absent where the URL doesn't say. */
   | ({ name: "capture"; from: string } & NewPagePlace)
   | { name: "settings" }
   | { name: "missing" };

@@ -279,6 +279,38 @@ describe("a person's own PR, by the ledger (R23)", () => {
     expect(await mine("bob")).toEqual([]);
   });
 
+  it("gives a person to review what the server opened for someone else, by whom, and never what they opened with their own account", async () => {
+    const t = teamFixture();
+    const opened = asPr(await t.as("alice").proposeEdit(soak));
+    const files = [{ filename: DEPLOY, status: "modified", content: "x" }];
+    // In no ledger: opened by the server's account for nobody it knows, and by alice on GitHub herself.
+    const raw = gh.rawPull({ head: RAW, user: SERVER, files });
+    const direct = gh.rawPull({ head: RAW.replace("abc123", "abc124"), user: "alice", files });
+    const reviews = async (login: string) => {
+      const r = await t.as(login).uiMyChanges({ reviews: true });
+      if (!r.checked || "folder" in r) throw new Error("not asked");
+      if (!r.reviews) return null;
+      if (!r.reviews.checked) throw new Error(r.reviews.why);
+      return Object.fromEntries(r.reviews.changes.map((c) => [c.number, c.by]));
+    };
+    expect(await reviews("alice")).toEqual({ [raw]: SERVER });
+    expect(await reviews("bob")).toEqual({ [opened.pr_number]: "alice", [raw]: SERVER, [direct]: "alice" });
+    expect(await reviews("sam")).toEqual({}); // security owns none of it
+    expect(await reviews("carl")).toBeNull(); // on no team
+    // The server's account can be a person's too: what it opened for others is still theirs to review.
+    gh.users[SERVER]!.teams = ["platform"];
+    expect(await reviews(SERVER)).toEqual({ [opened.pr_number]: "alice", [raw]: SERVER, [direct]: "alice" });
+  });
+
+  it("says a page can be verified only where the server's account could write that", async () => {
+    for (const serverPush of [true, false]) {
+      const t = teamFixture({ serverPush });
+      const can = async (login: string) => ((await t.as(login).uiPage({ id: "rb-deploy-prod" })) as { can_verify?: true }).can_verify === true;
+      // Alice is on its team; nopush is too, and can't write; sam isn't.
+      expect([await can("alice"), await can("nopush"), await can("sam")]).toEqual([serverPush, false, false]);
+    }
+  });
+
   it("in local mode, says a PR is the caller's by its author, with no `for`", async () => {
     const t = teamFixture();
     const local = (token: string) => new KnowledgeService(t.root, new IdentityProvider(loadConfig(t.root), new GitHubClient(token, { fetch: gh.fetch, sleep: async () => {} })), () => NOW);
@@ -327,6 +359,17 @@ describe("sources, only from repositories the person can read (R24)", () => {
       { state: "unchecked", reason: CANT_READ },
     ]);
     expect(reads("acme/hidden")).toEqual([]);
+  });
+
+  it("shows a changed file's lines only from a repository the person can read", async () => {
+    const { t, reads } = withSources();
+    expect(await t.as("bob").uiSourceChange({ id: "rb-sourced", source: 0 })).toEqual({ state: "unchecked", reason: CANT_READ });
+    expect(reads("acme/secret-svc")).toEqual([]);
+    expect(await t.as("alice").uiSourceChange({ id: "rb-sourced", source: 0 })).toMatchObject({ repo: "acme/secret-svc", state: "changed", before: "A", after: "A2" });
+    // Alice's read warmed nothing of hers for Bob.
+    const n = reads("acme/secret-svc").length;
+    expect(await t.as("bob").uiSourceChange({ id: "rb-sourced", source: 0 })).toEqual({ state: "unchecked", reason: CANT_READ });
+    expect(reads("acme/secret-svc")).toHaveLength(n);
   });
 
   it("asks for the person by their id, never by a login someone with access has since taken", async () => {

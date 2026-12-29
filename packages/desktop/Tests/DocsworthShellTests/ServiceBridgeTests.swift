@@ -35,9 +35,10 @@ private func bridge(_ cli: any CommandRunning, environment: [String: String] = [
     try await service.install(folder: folder, port: 4800)
     try await service.install()
     try await service.setUp(folder: folder)
+    try await service.takeOver()
     #expect(cli.ran.map(\.arguments) == [
       ["service", "start"], ["service", "restart"], ["service", "uninstall"], ["service", "add", folder],
-      ["service", "install", "--no-open", "--port", "4800", folder], ["service", "install", "--no-open"], ["init", folder, "--local"],
+      ["service", "install", "--no-open", "--port", "4800", folder], ["service", "install", "--no-open"], ["init", folder, "--local"], ["service", "take-over"],
     ].map { ["/A.app/cli.js"] + $0 })
     for command in cli.ran {
       #expect(command.executable == "/A.app/node")

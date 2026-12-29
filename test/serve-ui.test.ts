@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -10,6 +10,7 @@ import { type AuditEvent, AuditLog, type AuditSink } from "../src/core/audit-log
 import { loadConfig } from "../src/core/config.js";
 import { GitHubClient } from "../src/core/github.js";
 import { IdentityProvider, LOCAL_IDENTITY } from "../src/core/identity.js";
+import { localFilePath } from "../src/core/local-identity.js";
 import { auditTransport } from "../src/core/mcp/audit-transport.js";
 import { createMcpServer } from "../src/core/mcp/server.js";
 import { loadRepo } from "../src/core/repo.js";
@@ -21,9 +22,9 @@ import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
 
 const TOKEN = "u".repeat(43);
-const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_byline", "ui_capabilities", "ui_comment", "ui_comments", "ui_copy_links", "ui_filters", "ui_folder", "ui_for_you", "ui_gone", "ui_graph", "ui_history", "ui_link_targets", "ui_links_out", "ui_move_folder", "ui_my_changes", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_related", "ui_restore", "ui_search", "ui_sources", "ui_tasks", "ui_templates", "ui_titles", "ui_tree"];
+const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_byline", "ui_capabilities", "ui_comment", "ui_comments", "ui_copy_links", "ui_dead_links", "ui_filters", "ui_folder", "ui_for_you", "ui_gone", "ui_graph", "ui_history", "ui_link_check", "ui_link_targets", "ui_links_out", "ui_move_folder", "ui_my_changes", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_related", "ui_restore", "ui_search", "ui_source_change", "ui_sources", "ui_tasks", "ui_templates", "ui_titles", "ui_tree"];
 /** The web app's views that answer to `read`, not `list`: a page's own. */
-const UI_READ_TOOLS = ["ui_attachment", "ui_byline", "ui_comments", "ui_for_you", "ui_gone", "ui_history", "ui_links_out", "ui_my_changes", "ui_page", "ui_page_prs", "ui_pr_page", "ui_sources", "ui_tasks"];
+const UI_READ_TOOLS = ["ui_attachment", "ui_byline", "ui_comments", "ui_dead_links", "ui_for_you", "ui_gone", "ui_history", "ui_links_out", "ui_my_changes", "ui_page", "ui_page_prs", "ui_pr_page", "ui_source_change", "ui_sources", "ui_tasks"];
 const STDIO_TOOLS = ["check_pr", "draft_page", "list", "propose_edit", "read", "search", "stale", "verify"];
 
 class MemorySink implements AuditSink {
@@ -61,6 +62,52 @@ async function httpClient(port: number) {
   };
   return { client, call };
 }
+
+describe("a server that's stopped while someone saves", () => {
+  /** A save that has reached the server and is being checked: it waits to be told whose it is, which `tell` does. */
+  async function saving() {
+    const acme = copyAcme();
+    cleanups.push(acme.cleanup);
+    const home = mkdtempSync(join(tmpdir(), "docsworth-saving-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: join(home, "config") };
+    mkdirSync(join(home, "config/docsworth"), { recursive: true });
+    writeFileSync(localFilePath(env), `name: Luke\nrepos:\n  - path: ${acme.root}\n    teams: [platform]\n`);
+    const real = IdentityProvider.fromEnv(loadConfig(acme.root), env, {}, acme.root);
+    const who = await real.get();
+    let asked: Promise<void> | null = null;
+    let [tell, reached] = [() => {}, () => {}];
+    const wait = async () => {
+      reached();
+      await asked;
+      return who;
+    };
+    const { s } = await serveAt(acme.root, { identity: Object.assign(Object.create(real) as IdentityProvider, { get: wait, fresh: wait }), who });
+    const { call } = await httpClient(s.port);
+    asked = new Promise((done) => (tell = done));
+    const here = new Promise<void>((done) => (reached = done));
+    const answer = call("propose_edit", { id: "rb-deploy-prod", append: "Written as the server stopped.", reason: "r" }).catch(() => null);
+    await here;
+    return { s, tell, answer, saved: () => readFileSync(join(acme.root, "knowledge/runbooks/deploy-production.md"), "utf8").includes("Written as the server stopped.") };
+  }
+
+  // The service stops whenever a folder is added to it, and after each update of the Mac app.
+  it("has finished the save by then", async () => {
+    const { s, tell, answer, saved } = await saving();
+    setTimeout(tell, 200);
+    await s.close();
+    expect(saved()).toBe(true);
+    await answer;
+  });
+
+  it("doesn't wait for ever for one that can't finish", async () => {
+    const { s, tell, answer, saved } = await saving();
+    await s.close();
+    expect(saved()).toBe(false);
+    tell();
+    await answer;
+  });
+});
 
 describe("ui tools: the HTTP surface and its policy (R4)", () => {
   it("are listed on HTTP sessions only, next to the stdio tools", async () => {

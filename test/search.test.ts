@@ -4,7 +4,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { canSee, type Identity } from "../src/core/acl.js";
 import { pageStatus } from "../src/core/gate.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
-import { WITHHELD_NOTE } from "../src/core/mcp/text.js";
+import { SUPERSEDED_NOTE, WITHHELD_NOTE } from "../src/core/mcp/text.js";
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { acmeOnGitHub, copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
@@ -19,7 +19,7 @@ describe("search: R11 citation gate", () => {
     const r = await service().search({ query: "deploy to production Jenkins" });
     expect(r.results.map((x) => x.id)).toContain("rb-deploy-prod");
     expect(r.results.map((x) => x.id)).not.toContain("rb-deploy-legacy");
-    expect(r.excluded).toContainEqual({ id: "rb-deploy-legacy", title: "Deploy with Jenkins (legacy)", owner_team: "platform", reason: "status is deprecated" });
+    expect(r.excluded).toContainEqual({ id: "rb-deploy-legacy", title: "Deploy with Jenkins (legacy)", owner_team: "platform", reason: "status is deprecated", superseded_by: ["rb-deploy-prod"] });
     expect(r.note).toMatch(/not citable/);
   });
 
@@ -202,7 +202,7 @@ describe("read: no gate hands an agent the page's text by default", () => {
     for (const p of gated) {
       const r = await s.read({ id: p.id });
       expect("content" in r, p.id).toBe(false);
-      expect(r, p.id).toMatchObject({ id: p.id, citable: false, owner_team: p.owner_team, gate_reason: pageStatus(p, repo, NOW).gate_reason, note: WITHHELD_NOTE });
+      expect(r, p.id).toMatchObject({ id: p.id, citable: false, owner_team: p.owner_team, gate_reason: pageStatus(p, repo, NOW).gate_reason, note: p.id === "rb-deploy-legacy" ? `${WITHHELD_NOTE} ${SUPERSEDED_NOTE}` : WITHHELD_NOTE });
       const json = JSON.stringify(r);
       expect(lines(p.body).length, p.id).toBeGreaterThan(0);
       for (const line of lines(p.body)) expect(json, `${p.id}: ${line}`).not.toContain(JSON.stringify(line).slice(1, -1));

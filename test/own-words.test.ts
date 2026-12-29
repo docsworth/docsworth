@@ -430,54 +430,72 @@ describe("whoever reads it", () => {
   const subsets = (of: string[]) => Array.from({ length: 2 ** of.length }, (_, n) => of.filter((_, i) => n & (1 << i)));
   const as = (teams: string[]) => ({ mode: "github" as const, login: "x", teams: new Set(teams), repoAccess: true, canWrite: true });
 
-  it("a save is refused exactly when it would show someone words the page hides from them", { timeout: 60_000 }, async () => {
-    const ledger = readFileSync(join(acme.root, "knowledge/services/ledger/index.md"), "utf8");
-    for (const acl of ["devex", "sre"]) writeFileSync(join(acme.root, `knowledge/services/ledger/plan-${acl}.md`), ledger.replace(/^id: .*$/m, `id: plan-${acl}`).replace(/^acl: .*$/m, `acl: ${acl}`));
-    const users = Object.fromEntries(subsets(TEAMS).map((teams) => [teams.join("-") || "none", { login: teams.join("-") || "none", teams, push: true }]));
-    const path = file("own-link");
-    const head = readFileSync(join(acme.root, path), "utf8").replace(/\n---\n[^]*$/, "\n---\n");
-    const count = { refused: 0, saved: 0, either: 0 };
-    for (let seed = 1; seed <= 100; seed++) {
-      const r = rng(seed);
-      const pick = <T,>(of: readonly T[]): T => of[Math.floor(r() * of.length)]!;
-      const part = () => (r() < 0.2 ? pick(LABELS) : r() < 0.2 ? pick(PATHS) : `[${pick(LABELS)}](${pick(TARGETS)})`);
-      const line = () => `See ${Array.from({ length: pick([1, 1, 2, 2, 3]) }, part).join(" and ")}.`;
-      const before = `# Own words\n\n${line()}\n\n${line()}\n\n${LAST}\n`;
-      // Half the time the branch has another version by the save, which this tab wasn't shown.
-      const now = r() < 0.5 ? before : r() < 0.5 ? before.replace(LAST, `${line()}\n\n${LAST}`) : `# Own words\n\n${line()}\n\n${LAST}\n`;
-      const added = line();
-      const after = now.replace(LAST, added);
-      writeFileSync(join(acme.root, path), head + before);
-      gh = new FakeGitHub("acme/knowledge", "acme", users, acme.root);
-      const opened = pick(subsets(TEAMS).filter((t) => t.length > 1));
-      // Now and then they've left a team by the save: what this tab was shown, it was shown.
-      const editor = r() < 0.7 ? opened : opened.filter((t) => t !== pick(opened));
-      const login = opened.join("-");
-      const accounts = { ...users };
-      gh = new FakeGitHub("acme/knowledge", "acme", accounts, acme.root);
-      const s = service(login);
-      await open(s, "own-link");
-      accounts[login] = { login, teams: editor, push: true };
-      if (now !== before) gh.push("main", path, head + now);
-      const said = await s.proposeEdit(edit("own-link", added)).then(() => "saved", (e: Error) => e.message);
-      const repo = loadRepo(acme.root);
-      const labels = (text: string, teams: string[]) => LABELS.filter((l) => redactLinks(text, path, repo, as(teams)).includes(l));
-      // What either version shows the editor and keeps from `teams`: what the save could tell them.
-      const kept = (teams: string[]) => [[before, opened] as const, [now, editor] as const].flatMap(([text, seen]) => labels(text, seen).filter((l) => !labels(text, teams).includes(l)));
-      // Where nothing it was shown is kept from anyone, the session is held to nothing, as before.
-      const holds = redactLinks(before, path, repo, as(opened)) !== redactLinks(before, path, repo, as([]));
-      const leaks = subsets(TEAMS).flatMap((teams) => labels(after, teams).filter((l) => kept(teams).includes(l) && !labels(now, teams).includes(l)));
-      const what = JSON.stringify({ seed, opened, editor, before, now, added, leaks });
-      if (!holds) expect(said, what).toBe("saved");
-      else if (leaks.length) {
-        expect(said, what).toContain("hides from them");
-        count.refused++;
-      } else if (redactLinks(added, path, repo, as(editor)) === added && !PATHS.some((p) => (before + now).includes(p))) {
-        expect(said, what).toBe("saved");
-        count.saved++;
-      } else count.either++; // a line the editor isn't shown whole counts as shown to all, and every word beside a path as hidden with it
-    }
-    expect([count.refused > 10, count.saved > 10], JSON.stringify(count)).toEqual([true, true]);
+  // A hundred seeds, ten to a test: run in one, they took a minute on a slow runner, and their time
+  // grows with the runner's. Each test starts from its own copy of the example (`beforeEach`), as no seed
+  // reads what another left, and the last test counts what all hundred came to.
+  const SEEDS = 100;
+  const outcomes = new Map<number, "free" | "refused" | "saved" | "either">();
+  describe("a save is refused exactly when it would show someone words the page hides from them", () => {
+    it.each(Array.from({ length: SEEDS / 10 }, (_, i) => [i * 10 + 1, i * 10 + 10]))("seeds %i to %i", { timeout: 30_000 }, async (first, last) => {
+      const ledger = readFileSync(join(acme.root, "knowledge/services/ledger/index.md"), "utf8");
+      for (const acl of ["devex", "sre"]) writeFileSync(join(acme.root, `knowledge/services/ledger/plan-${acl}.md`), ledger.replace(/^id: .*$/m, `id: plan-${acl}`).replace(/^acl: .*$/m, `acl: ${acl}`));
+      const users = Object.fromEntries(subsets(TEAMS).map((teams) => [teams.join("-") || "none", { login: teams.join("-") || "none", teams, push: true }]));
+      const path = file("own-link");
+      const head = readFileSync(join(acme.root, path), "utf8").replace(/\n---\n[^]*$/, "\n---\n");
+      for (let seed = first; seed <= last; seed++) {
+        const r = rng(seed);
+        const pick = <T,>(of: readonly T[]): T => of[Math.floor(r() * of.length)]!;
+        const part = () => (r() < 0.2 ? pick(LABELS) : r() < 0.2 ? pick(PATHS) : `[${pick(LABELS)}](${pick(TARGETS)})`);
+        const line = () => `See ${Array.from({ length: pick([1, 1, 2, 2, 3]) }, part).join(" and ")}.`;
+        const before = `# Own words\n\n${line()}\n\n${line()}\n\n${LAST}\n`;
+        // Half the time the branch has another version by the save, which this tab wasn't shown.
+        const now = r() < 0.5 ? before : r() < 0.5 ? before.replace(LAST, `${line()}\n\n${LAST}`) : `# Own words\n\n${line()}\n\n${LAST}\n`;
+        const added = line();
+        const after = now.replace(LAST, added);
+        writeFileSync(join(acme.root, path), head + before);
+        const opened = pick(subsets(TEAMS).filter((t) => t.length > 1));
+        // Now and then they've left a team by the save: what this tab was shown, it was shown.
+        const editor = r() < 0.7 ? opened : opened.filter((t) => t !== pick(opened));
+        const login = opened.join("-");
+        const accounts = { ...users };
+        gh = new FakeGitHub("acme/knowledge", "acme", accounts, acme.root);
+        const s = service(login);
+        await open(s, "own-link");
+        accounts[login] = { login, teams: editor, push: true };
+        if (now !== before) gh.push("main", path, head + now);
+        const said = await s.proposeEdit(edit("own-link", added)).then(() => "saved", (e: Error) => e.message);
+        const repo = loadRepo(acme.root);
+        // The checks below ask the same few texts of the same readers over and over: each is redacted once.
+        const asked = new Map<string, string[]>();
+        const labels = (text: string, teams: string[]) => {
+          const key = JSON.stringify([text, teams]);
+          if (!asked.has(key)) asked.set(key, LABELS.filter((l) => redactLinks(text, path, repo, as(teams)).includes(l)));
+          return asked.get(key)!;
+        };
+        // What either version shows the editor and keeps from `teams`: what the save could tell them.
+        const kept = (teams: string[]) => [[before, opened] as const, [now, editor] as const].flatMap(([text, seen]) => labels(text, seen).filter((l) => !labels(text, teams).includes(l)));
+        // Where nothing it was shown is kept from anyone, the session is held to nothing, as before.
+        const holds = redactLinks(before, path, repo, as(opened)) !== redactLinks(before, path, repo, as([]));
+        const leaks = subsets(TEAMS).flatMap((teams) => labels(after, teams).filter((l) => kept(teams).includes(l) && !labels(now, teams).includes(l)));
+        const what = JSON.stringify({ seed, opened, editor, before, now, added, leaks });
+        if (!holds) {
+          expect(said, what).toBe("saved");
+          outcomes.set(seed, "free");
+        } else if (leaks.length) {
+          expect(said, what).toContain("hides from them");
+          outcomes.set(seed, "refused");
+        } else if (redactLinks(added, path, repo, as(editor)) === added && !PATHS.some((p) => (before + now).includes(p))) {
+          expect(said, what).toBe("saved");
+          outcomes.set(seed, "saved");
+        } else outcomes.set(seed, "either"); // a line the editor isn't shown whole counts as shown to all, and every word beside a path as hidden with it
+      }
+    });
+
+    it("over all of them, both refused and saved more than ten times", () => {
+      const count = { refused: 0, saved: 0, either: 0 };
+      for (const o of outcomes.values()) if (o !== "free") count[o]++;
+      expect([outcomes.size, count.refused > 10, count.saved > 10], JSON.stringify(count)).toEqual([SEEDS, true, true]);
+    });
   });
 });
 
@@ -565,6 +583,30 @@ describe("in a folder with no GitHub, where a change waits on the page", () => {
     expect(f.read(DEPLOY)).toContain("Then stop.");
     // And no other page: the version waiting named security's.
     expect(await failure(again.proposeEdit({ id: "rb-rollback-deploy", append: "x", reason: "r" }))).toMatchObject({ message: expect.stringContaining("this session read pages restricted to @acme/security") });
+  });
+
+  it("a restricted page it supersedes marks the tab with no change waiting too: the page's details name it", async () => {
+    const f = folder("More.");
+    writeFileSync(f.abs(DEPLOY), f.read(DEPLOY).replace(/^supersedes: .*$/m, "supersedes: [rb-rotate-db-creds]"));
+    const s = f.tab();
+    const page = await open(s, id);
+    expect(page).toMatchObject({ supersedes: ["rb-rotate-db-creds"] });
+    expect(page).not.toHaveProperty("verified"); // the premise: nothing waits
+    expect(page).not.toHaveProperty("blocked_by");
+    expect(await failure(s.proposeEdit({ id: "rb-rollback-deploy", append: "x", reason: "r" }))).toMatchObject({ code: "forbidden", message: expect.stringContaining("this session read pages restricted to @acme/security") });
+    expect(await failure(s.proposeEdit({ id, append: "It replaces rb-rotate-db-creds.", reason: "r" }))).toMatchObject({ message: expect.stringContaining("people not on @acme/security words that `rb-deploy-prod` hides from them") });
+    await s.proposeEdit({ id, append: "Two.", reason: "r" });
+  });
+
+  it("a restricted page only its verified version supersedes marks the tab: the change that waits shows it", async () => {
+    const f = folder("More.");
+    writeFileSync(f.abs(DEPLOY), f.read(DEPLOY).replace(/^supersedes: .*$/m, "supersedes: [rb-rotate-db-creds]"));
+    await f.tab().proposeEdit({ id, append: "One.", reason: "r" });
+    writeFileSync(f.abs(DEPLOY), f.read(DEPLOY).replace(/^supersedes: .*$/m, "supersedes: []"));
+    const s = f.tab();
+    const page = await open(s, id);
+    expect(page).toMatchObject({ supersedes: [], verified: { change: { before: { fields: { supersedes: ["rb-rotate-db-creds"] } } } } });
+    expect(await failure(s.proposeEdit({ id: "rb-rollback-deploy", append: "x", reason: "r" }))).toMatchObject({ code: "forbidden", message: expect.stringContaining("this session read pages restricted to @acme/security") });
   });
 
   it("with a restricted page it supersedes too, whose id isn't written elsewhere", async () => {

@@ -147,6 +147,17 @@ export function privacyProtected(path: string, home = homedir()): boolean {
   return ["Documents", "Desktop", "Downloads", "Library/Mobile Documents"].some((d) => path === resolve(home, d) || path.startsWith(resolve(home, d) + sep));
 }
 
+const realOr = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+};
+
+/** Whether macOS keeps background services out of a folder, by its own path or where a link to it leads. Nothing in it is read. */
+export const keptFromServices = (path: string, home = homedir()): boolean => privacyProtected(path, home) || privacyProtected(realOr(path), realOr(home));
+
 /** Adds a knowledge repo: its `.knowledge/config.yaml` must load. Returns it as registered. */
 export function addRepo(dir: string, opts: { name?: string; env?: NodeJS.ProcessEnv } = {}): RegisteredRepo {
   const env = opts.env ?? process.env;

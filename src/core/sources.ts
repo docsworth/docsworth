@@ -1,7 +1,9 @@
 import type { Config } from "./config.js";
 import { pageStatus } from "./gate.js";
-import { GitHubClient, GitHubError, type GitTreeEntry, type RepoInfo } from "./github.js";
+import { BlobTooLargeError, GitHubClient, GitHubError, type GitTreeEntry, type RepoInfo } from "./github.js";
 import { checkTokenAccount, IdentityError, type ResolvedToken, resolveTokenFrom } from "./identity.js";
+import { lineDiff } from "./line-diff.js";
+import { printable } from "./printable.js";
 import type { Page, Repo } from "./repo.js";
 import type { Source } from "./schema.js";
 import { tokenApi, urlForError } from "./url.js";
@@ -18,6 +20,8 @@ import { tokenApi, urlForError } from "./url.js";
 /** HTTP requests one run may make, retries included, before the rest are unchecked; a page names at most 20 sources. */
 export const SOURCE_BUDGET = 1000;
 const CONCURRENCY = 8;
+/** The most of a file that's read to show its change, at the pin and now. */
+const TEXT_MAX = 256 * 1024;
 
 export interface SourceOptions {
   /** The knowledge repo (`github.repo`): refused as a source, by slug and by id. */
@@ -31,6 +35,10 @@ export interface SourceOptions {
    * than the person, and a cache another person warmed would otherwise answer for them.
    */
   canRead?: (repo: string) => Promise<true | string>;
+  /** Told each source's outcome as it's known, for a caller that won't wait for them all. */
+  each?: (outcome: SourceOutcome) => void;
+  /** Also read each modified file's two texts (`SourceReport.text`), for a person to see what changed. */
+  texts?: boolean;
 }
 
 /** How long a repository and its head are kept in a SourceCache; commits and trees never change. */
@@ -70,8 +78,13 @@ export type SourceOutcome =
   | { state: "changed"; change: "modified" | "removed" | "not a file"; head: string; compare_url: string; file_url: string | null }
   | { state: "unchecked"; reason: string };
 
+/** A modified file's text at its pin and now, line endings made the same; or why it isn't shown. */
+export type SourceText = { before: string; after: string } | { why: string };
+
 export interface SourceReport extends Source {
   outcome: SourceOutcome;
+  /** Only where it was asked for (`SourceOptions.texts`), of a file that was modified. */
+  text?: SourceText;
   /**
    * Its repository resolved as another one than the knowledge repo, by id, with the knowledge
    * repo given: only then may a view answering to an ACL show its repository and path.
@@ -128,6 +141,10 @@ export const SOURCE_REASONS = {
   unconfirmed: "a source whose repository couldn't be confirmed as another repository",
   gone: "the file is gone from the default branch: remove or replace this source",
   headNotFile: "it isn't a regular file on the default branch: remove or replace this source",
+  noText: "GitHub didn't give the file's text",
+  big: "the file is over 256 KB",
+  binary: "the file isn't UTF-8 text",
+  endings: "only its line endings changed",
 } as const;
 
 /** A read that couldn't be made, and why: the source is unchecked, never changed or unchanged. */
@@ -187,21 +204,23 @@ class Reader {
       this.memo.set(key, known);
       return known as Promise<T>;
     }
-    const p = (async () => {
-      if (this.active >= CONCURRENCY) await new Promise<void>((go) => this.waiting.push(go));
-      this.active++;
-      try {
-        return await read();
-      } catch (err) {
-        throw unchecked(err, notFound);
-      } finally {
-        this.active--;
-        this.waiting.shift()?.();
-      }
-    })();
+    const p = this.limited(read, notFound);
     this.memo.set(key, p);
     this.cache?.put(key, p);
     return p;
+  }
+
+  private async limited<T>(read: () => Promise<T>, notFound: string): Promise<T> {
+    if (this.active >= CONCURRENCY) await new Promise<void>((go) => this.waiting.push(go));
+    this.active++;
+    try {
+      return await read();
+    } catch (err) {
+      throw unchecked(err, notFound);
+    } finally {
+      this.active--;
+      this.waiting.shift()?.();
+    }
   }
 
   /** Team mode: refuses a repository the person can't read, asked once a run and never cached. */
@@ -251,14 +270,38 @@ class Reader {
   }
 
   /**
+   * The two texts of a source this run found modified: the trees that say so are in the memo, with
+   * its blobs' ids. Neither text is kept, here or in the cache: a file is big, and seldom asked for twice.
+   */
+  async text(s: Source, head: string): Promise<SourceText> {
+    try {
+      const [before, after] = await Promise.all(
+        [s.commit, head].map(async (commit) => {
+          const { sha } = (await this.entryAt(s.repo, commit, s.path))!;
+          return this.limited(() => this.gh.getBlob(s.repo, sha, TEXT_MAX), SOURCE_REASONS.noText);
+        }),
+      );
+      // A NUL is how git tells a binary file. U+FFFD stands for each byte that isn't UTF-8, so two different texts could
+      // read as one here; a file that holds the character itself is refused too, which is rare, and says less than is so.
+      if (/[\0\uFFFD]/.test(`${before}${after}`)) return { why: SOURCE_REASONS.binary };
+      const [a, b] = [before!, after!].map((t) => t.replace(/\r\n/g, "\n")) as [string, string];
+      return a === b ? { why: SOURCE_REASONS.endings } : { before: a, after: b };
+    } catch (err) {
+      if (err instanceof BlobTooLargeError) return { why: SOURCE_REASONS.big };
+      return { why: unchecked(err, SOURCE_REASONS.noText).reason };
+    }
+  }
+
+  /**
    * The source's repo, once it's confirmed as another repository than the knowledge repo:
    * both ids resolved and differ (a rename keeps the id). Throws Unchecked otherwise.
    */
   async other(source: Source, knowledgeRepo: string | undefined): Promise<RepoInfo> {
     if (knowledgeRepo && source.repo.toLowerCase() === knowledgeRepo.toLowerCase()) throw new Unchecked(SOURCE_REASONS.knowledge);
     await this.readable(source.repo);
+    const own = knowledgeRepo ? early(this.repo(knowledgeRepo)) : null;
     const info = await this.repo(source.repo);
-    if (knowledgeRepo && (await this.repo(knowledgeRepo)).id === info.id) throw new Unchecked(SOURCE_REASONS.knowledge);
+    if ((await own)?.id === info.id) throw new Unchecked(SOURCE_REASONS.knowledge);
     return info;
   }
 }
@@ -279,10 +322,20 @@ async function checkOne(reader: Reader, s: Source, knowledgeRepo: string | undef
   return { outcome, confirmed };
 }
 
+/**
+ * A read asked for before it's needed, so that two waits are one: an agent's `read` waits for them. It's awaited where
+ * it was needed, so what's said is what one read after the other says; until then, a failure isn't an unhandled one.
+ */
+function early<T>(read: Promise<T>): Promise<T> {
+  read.catch(() => {});
+  return read;
+}
+
 /** The pinned file against its repo's head, once the repo is confirmed; a failed read throws. */
 async function compare(reader: Reader, s: Source, info: RepoInfo): Promise<SourceOutcome> {
+  const pin = early(reader.entryAt(s.repo, s.commit, s.path));
   const head = await reader.head(s.repo, info.default_branch);
-  const pinned = await reader.entryAt(s.repo, s.commit, s.path);
+  const pinned = await pin;
   if (!pinned) return { state: "unchecked", reason: SOURCE_REASONS.absent };
   if (!REGULAR(pinned)) return { state: "unchecked", reason: SOURCE_REASONS.notFile };
   const now = await reader.entryAt(s.repo, head, s.path);
@@ -295,6 +348,12 @@ async function compare(reader: Reader, s: Source, info: RepoInfo): Promise<Sourc
   return { state: "changed", change: "modified", ...links, file_url: fileUrl(info, head, s.path) };
 }
 
+/** `Promise.all`, but a fault in one is thrown only once the others are done, so `each` has told of them all. */
+async function everyOne<T>(all: Promise<T>[]): Promise<T[]> {
+  await Promise.allSettled(all);
+  return Promise.all(all);
+}
+
 /**
  * Each page that names sources, or whose `sources` is malformed, with an outcome per source.
  * Callers pass the pages to report on (already filtered: not deprecated, the team asked for).
@@ -302,16 +361,30 @@ async function compare(reader: Reader, s: Source, info: RepoInfo): Promise<Sourc
 export async function checkSources(pages: Page[], gh: GitHubClient, opts: SourceOptions = {}): Promise<PageSourceReport[]> {
   const reader = new Reader(gh, opts.budget ?? SOURCE_BUDGET, opts.cache, opts.canRead);
   const named = pages.filter((p) => p.sources?.length || p.sourcesProblem);
-  return Promise.all(
+  const reports: PageSourceReport[] = await Promise.all(
     named.map(async (p) => ({
       id: p.id,
       title: p.title,
       path: p.path,
       owner_team: p.owner_team,
       problem: p.sourcesProblem ?? null,
-      sources: await Promise.all((p.sources ?? []).map(async (s) => ({ ...s, ...(await checkOne(reader, s, opts.knowledgeRepo)) }))),
+      sources: await everyOne(
+        (p.sources ?? []).map(async (s) => {
+          const said = await checkOne(reader, s, opts.knowledgeRepo);
+          opts.each?.(said.outcome);
+          return { ...s, ...said };
+        }),
+      ),
     })),
   );
+  if (opts.texts)
+    // Once every source has its outcome, so a file's text never takes a request from saying what changed.
+    await Promise.all(
+      reports.flatMap((r) => r.sources).map(async (s) => {
+        if (s.outcome.state === "changed" && s.outcome.change === "modified") s.text = await reader.text(s, s.outcome.head);
+      }),
+    );
+  return reports;
 }
 
 /**
@@ -428,11 +501,44 @@ export async function sourcesClient(config: Config, env: NodeJS.ProcessEnv = pro
   }
 }
 
+/**
+ * The sources of `pages`, read with this process's own token, as `stale`, `drafts` and pro's
+ * digest read them; and, for stderr, escaped, what wasn't checked and why. With no token every
+ * page goes without a report, which says nothing was read of it, never that nothing changed.
+ */
+export async function readSources(repo: Repo, pages: Page[], { what = "page", texts = false, env = process.env }: { what?: "page" | "draft"; texts?: boolean; env?: NodeJS.ProcessEnv } = {}): Promise<{ reports: PageSourceReport[]; notes: string[] }> {
+  const named = pages.filter((p) => p.sources?.length || p.sourcesProblem);
+  if (!named.length) return { reports: [], notes: [] };
+  const client = await sourcesClient(repo.config, env, repo.root);
+  const reports = "gh" in client ? await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo, texts }) : [];
+  const notes = "why" in client ? [`docsworth: ${named.length} ${named.length === 1 ? `${what} names` : `${what}s name`} sources; not checked: ${client.why}`] : uncheckedLines(reports);
+  return { reports, notes: notes.map(printable) };
+}
+
 export interface ChangedSource extends Source {
   change: "modified" | "removed" | "not a file";
   head: string;
   compare_url: string;
   file_url: string | null;
+  /** `stale --diff`: the lines that changed (`sourceDiff`). */
+  diff?: string[];
+}
+
+/** The most lines of one file's change that are given, and the most of one line. */
+const DIFF_LINES = 200;
+const DIFF_WIDTH = 500;
+const MARK = { add: "+ ", del: "- ", same: "  ", fold: "\u22ef " } as const;
+
+/**
+ * A modified file's changed lines, each marked, or in their place why they aren't given. They're
+ * another repository's text, as it is: whoever prints them escapes them.
+ */
+export function sourceDiff(text: SourceText): string[] {
+  if ("why" in text) return [`(${text.why})`];
+  const lines = lineDiff(text.before, text.after);
+  if (!lines) return ["(too much of it changed to show line by line)"];
+  const shown = lines.slice(0, DIFF_LINES).map((l) => `${MARK[l.kind]}${l.text.length > DIFF_WIDTH ? `${l.text.slice(0, DIFF_WIDTH)}\u2026` : l.text}`);
+  return lines.length > DIFF_LINES ? [...shown, `(and ${lines.length - DIFF_LINES} more lines)`] : shown;
 }
 
 /** A page with a changed source, as `stale --json` lists it after the SLA entries. */
@@ -450,7 +556,7 @@ export interface StaleSourceEntry {
 
 /** A page's sources that changed since their pins, as `stale` lists them. */
 export const changedOf = (r: PageSourceReport): ChangedSource[] =>
-  r.sources.flatMap((s) => (s.outcome.state === "changed" ? [{ repo: s.repo, path: s.path, commit: s.commit, change: s.outcome.change, head: s.outcome.head, compare_url: s.outcome.compare_url, file_url: s.outcome.file_url }] : []));
+  r.sources.flatMap((s) => (s.outcome.state === "changed" ? [{ repo: s.repo, path: s.path, commit: s.commit, change: s.outcome.change, head: s.outcome.head, compare_url: s.outcome.compare_url, file_url: s.outcome.file_url, ...(s.text ? { diff: sourceDiff(s.text) } : {}) }] : []));
 
 const said = (c: ChangedSource) => `${c.repo}/${c.path} ${c.change === "modified" ? "changed" : c.change} since ${c.commit.slice(0, 7)}`;
 
@@ -463,13 +569,15 @@ export function staleSourceEntries(reports: PageSourceReport[], repo: Repo, now:
   });
 }
 
-/** One stdout line per changed source, as `stale` prints its SLA lines. */
+/** One stdout line per changed source, as `stale` prints its SLA lines; under it, what changed, where that was read. */
 export function changedSourceLines(reports: PageSourceReport[]): string[] {
-  return reports.flatMap((r) => changedOf(r).map((c) => `${"source".padEnd(10)} ${r.id.padEnd(30)} @${r.owner_team.padEnd(10)} ${said(c)}: ${c.compare_url}`));
+  return reports.flatMap((r) =>
+    changedOf(r).flatMap((c) => [`${"source".padEnd(10)} ${r.id.padEnd(30)} @${r.owner_team.padEnd(10)} ${said(c)}: ${c.compare_url}`, ...(c.diff ?? []).map((l) => `    ${l.replace(/\t/g, "    ")}`)]),
+  );
 }
 
 /** What wasn't checked, for stderr: each reason with its count, then each malformed field by page. */
-export function uncheckedLines(reports: PageSourceReport[]): string[] {
+function uncheckedLines(reports: PageSourceReport[]): string[] {
   const reasons = new Map<string, number>();
   for (const r of reports) for (const s of r.sources) if (s.outcome.state === "unchecked") reasons.set(s.outcome.reason, (reasons.get(s.outcome.reason) ?? 0) + 1);
   const problems = reports.filter((r) => r.problem).map((r) => `\`sources\` isn't valid (${r.path}): ${r.problem}`);

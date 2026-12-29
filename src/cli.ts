@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Command, InvalidArgumentError } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AdoptError, adoptRepo, repoPaths } from "./core/adopt.js";
 import { actorOf, createAuditLog, type AuditLog, stateDir } from "./core/audit-log.js";
@@ -40,11 +40,12 @@ import { pageLinkAt, readRegistry } from "./core/service/registry.js";
 import { PeopleStore } from "./core/team/people.js";
 import { type TeamRepoParts, teamRepo, teamServer } from "./core/team/serve.js";
 import { CommentLimit } from "./core/team/writes.js";
+import { takeOver } from "./core/service/take-over.js";
 import { appAround, findOnPath, serviceEnv, SOCKET_ON_STDIN } from "./core/service/unit.js";
 import { memoryDirFor, offerNotes, readMemoryNotes } from "./core/memory-notes.js";
 import { KnowledgeService } from "./core/service.js";
 import { sessionContextAt } from "./core/session-context.js";
-import { changedSourceLines, checkSources, type PageSourceReport, pinLine, pinResolver, sourcesClient, staleSourceEntries, uncheckedLines } from "./core/sources.js";
+import { changedSourceLines, pinLine, pinResolver, readSources, sourcesClient, staleSourceEntries } from "./core/sources.js";
 import { listChanged, listDrafts, listStale, withSourceStates } from "./core/stale.js";
 import { logToStderr, printable, printableJson } from "./core/printable.js";
 import { type PinPlan, sourcesOf, VerifyError, verifyPages } from "./core/verify-pages.js";
@@ -459,22 +460,18 @@ program
   .argument("[dir]", "knowledge repo root", ".")
   .option("--owner-team <team>", "only this team's pages")
   .option("--no-sources", "don't ask GitHub whether the files pages name in `sources` changed")
+  .addOption(new Option("--diff", "under each changed source, the lines that changed (with --json, as its `diff`)").conflicts("sources"))
   .option("--json", "machine-readable output")
   .addHelpText("after", "\nSources are read as GitHub has them now, whatever --as-of says. Reading them needs a token (GITHUB_TOKEN, GH_TOKEN or `gh auth login`).")
-  .action(async (dir: string, opts: { ownerTeam?: string; json?: boolean; sources: boolean }) => {
+  .action(async (dir: string, opts: { ownerTeam?: string; json?: boolean; sources: boolean; diff?: boolean }) => {
     const repo = repoAt(dir);
     const stale = listStale(repo.pages, repo, now(), opts.ownerTeam);
     const edited = listChanged(repo.pages, repo, now(), opts.ownerTeam);
     // The pages stale reports on, as listStale picks them: not deprecated, and the team's if one is named.
-    const named = repo.pages.filter((p) => p.status !== "deprecated" && (!opts.ownerTeam || p.owner_team === opts.ownerTeam) && (p.sources?.length || p.sourcesProblem));
-    let reports: PageSourceReport[] = [];
-    if (opts.sources && named.length) {
-      const client = await sourcesClient(repo.config, process.env, repo.root);
-      if ("why" in client) console.error(`docsworth: ${named.length} ${named.length === 1 ? "page names" : "pages name"} sources; not checked: ${client.why}`);
-      else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
-    }
+    const live = repo.pages.filter((p) => p.status !== "deprecated" && (!opts.ownerTeam || p.owner_team === opts.ownerTeam));
+    const { reports, notes } = opts.sources ? await readSources(repo, live, { texts: opts.diff }) : { reports: [], notes: [] };
     const changed = staleSourceEntries(reports, repo, now());
-    if (opts.json) console.log(JSON.stringify([...stale, ...edited, ...changed], null, 2));
+    if (opts.json) console.log(printableJson([...stale, ...edited, ...changed]));
     else {
       // A draft isn't verified yet: past its review date, it's old, not wrong. Listed apart.
       const drafts = stale.filter((s) => s.status === "draft" && s.reason === "overdue");
@@ -493,7 +490,7 @@ program
       for (const line of changedSourceLines(reports)) console.log(printable(line));
       if (reports.length) console.log(`${changed.length} ${changed.length === 1 ? "page" : "pages"} with a changed source`);
     }
-    for (const line of uncheckedLines(reports)) console.error(printable(line));
+    for (const line of notes) console.error(line);
     const untold = [...changedSinceVerified(repo, now()).untold].filter((p) => !opts.ownerTeam || p.owner_team === opts.ownerTeam).length;
     if (untold)
       console.error(
@@ -527,14 +524,8 @@ program
     const drafts = listDrafts(repo.pages, repo, now(), opts.ownerTeam);
     // The drafts' sources, read as `stale` reads them; not read, the queue is as it was.
     const byPath = new Map(repo.pages.map((p) => [p.path, p]));
-    const named = drafts.map((d) => byPath.get(d.path)!).filter((p) => p.sources?.length || p.sourcesProblem);
-    let reports: PageSourceReport[] | null = null;
-    if (opts.sources && named.length) {
-      const client = await sourcesClient(repo.config, process.env, repo.root);
-      if ("why" in client) console.error(`docsworth: ${named.length} ${named.length === 1 ? "draft names" : "drafts name"} sources; not checked: ${client.why}`);
-      else reports = await checkSources(named, client.gh, { knowledgeRepo: repo.config.github.repo });
-    }
-    const queue = reports ? withSourceStates(drafts, reports) : drafts;
+    const { reports, notes } = opts.sources ? await readSources(repo, drafts.map((d) => byPath.get(d.path)!), { what: "draft" }) : { reports: [], notes: [] };
+    const queue = reports.length ? withSourceStates(drafts, reports) : drafts;
     if (opts.json) console.log(printableJson(queue));
     else {
       const resync = (d: (typeof queue)[number]) => ("source" in d && d.source === "changed" ? "re-sync" : "");
@@ -554,10 +545,10 @@ program
             : `${changed.length} drafts' sources changed since they were copied: re-sync each from its source, then verify it.`,
         );
         // The reports are the drafts' only: each change, as `stale` prints it.
-        for (const line of changedSourceLines(reports ?? [])) console.log(printable(line));
+        for (const line of changedSourceLines(reports)) console.log(printable(line));
       }
     }
-    for (const line of uncheckedLines(reports ?? [])) console.error(printable(line));
+    for (const line of notes) console.error(line);
   });
 
 program
@@ -575,12 +566,14 @@ program
 
 program
   .command("digest")
-  .description("weekly owner digest per team: due, overdue, most read by agents; prints unless --send")
+  .description("weekly owner digest per team: overdue, due, changed since verified, source changed, most read by agents; prints unless --send")
   .argument("[dir]", "knowledge repo root", ".")
   .option("--team <team>", "only this team")
   .option("--send", "post to Slack (webhook from digest.slack_webhook_env / team_webhooks)")
+  .option("--no-sources", "don't ask GitHub whether the files pages name in `sources` changed: the digest says they weren't checked")
   .option("--json", "machine-readable output")
-  .action(async (dir: string, opts: { team?: string; send?: boolean; json?: boolean }) => (await proCommands("digest")).digest(ctx, dir, opts));
+  .addHelpText("after", "\nReading sources needs a token, as for `stale`; without one the digest says they weren't checked.")
+  .action(async (dir: string, opts: { team?: string; send?: boolean; json?: boolean; sources: boolean }) => (await proCommands("digest")).digest(ctx, dir, opts));
 
 program
   .command("compile")
@@ -859,6 +852,7 @@ async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommand
       sessions,
       who,
       audit,
+      noCollector: config.audit_http != null && !proCommands.length,
       ...(parts ? { team: parts.team } : {}),
       async stop() {
         await sessions.close();
@@ -972,6 +966,13 @@ serviceCmd
   .requiredOption("--json", "answer in JSON (the only form there is)")
   .option("--code", "with a single-use code that connects the web app")
   .action(async (opts: { code?: boolean }) => answered(await answers.prove(serviceDeps(), opts)));
+
+serviceCmd
+  .command("take-over")
+  .description("for the Mac app: put this docsworth's service in place of an older one's, or the old one back if a repo it served no longer works")
+  .action(async () => {
+    process.exitCode = await takeOver(serviceDeps());
+  });
 
 serviceCmd
   .command("check")

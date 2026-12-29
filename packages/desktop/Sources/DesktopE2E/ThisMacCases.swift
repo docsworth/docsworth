@@ -516,6 +516,26 @@ private final class Counted: @unchecked Sendable {
 
 /// R1, R4: a service another docsworth installed, stopped: the app starts it and adds a folder to it, and its
 /// unit is the same to the byte. R7: it doesn't remove one that isn't its own.
+/// R20: the first start of a new version restarts the app's own service, which still runs the last one's code, and
+/// no start after it does. Another docsworth's is left alone.
+@MainActor func newVersion(_ t: Harness) async throws {
+  let ours = try await t.fixture("unit") as? String ?? "" // what it names
+  let restarts = ours.contains(t.environment["E2E_CLI"]!)
+  await t.shell.start()
+  try await t.connected(try need(t.shell.windows.first))
+  let first = try await t.fixture("pid") as? Int
+  t.launch { $0.version = "0.0.2" }
+  await t.shell.start()
+  try await t.connected(try need(t.shell.windows.first), .seconds(60))
+  let second = try await t.fixture("pid") as? Int
+  try t.expect((first != second) == restarts, "the service was process \(first ?? 0), then \(second ?? 0)")
+  t.launch { $0.version = "0.0.2" }
+  await t.shell.start()
+  try await t.connected(try need(t.shell.windows.first))
+  try t.equal(try await t.fixture("pid") as? Int, second)
+  try t.equal(t.cli.count("restart"), restarts ? 1 : 0)
+}
+
 @MainActor func unitUntouched(_ t: Harness) async throws {
   let before = try need(try await t.fixture("unit") as? String)
   try t.expect(!before.contains(t.environment["E2E_CLI"]!), "the unit is the app's own")
@@ -621,4 +641,113 @@ private final class Counted: @unchecked Sendable {
   try await t.until("it asks for an invite") { (window.notice ?? nil)?.actions == [.join] }
   window.act(.join)
   try t.expect(t.shell.welcomeWindow?.isVisible == true, "there's nowhere to paste it")
+}
+
+/// R4: the service is an older docsworth's. Its bar can be put off, and one click puts the app's own in its place.
+@MainActor func olderService(_ t: Harness) async throws {
+  let own = t.environment["E2E_CLI"]!
+  let before = try need(try await t.fixture("unit") as? String)
+  try t.expect(!before.contains(own), "the unit is the app's own")
+  func opened() async throws -> WebWindow {
+    await t.shell.start()
+    let window = try need(t.shell.windows.first)
+    try await t.connected(window)
+    return window
+  }
+  var window = try await opened()
+  try await t.until("the bar") { window.bar?.actions == [.update, .notNow] }
+  try t.expect(window.bar!.title.contains("0.8.0"), "it says \(window.bar!)")
+  try t.barsFill(window, 1)
+  // It stays as the page moves, and doesn't once it's put off, at the next start either.
+  try await t.loadsAgain(window) { window.reloadPage(nil) }
+  try t.equal(window.bar?.actions, [.update, .notNow])
+  window.act(.notNow)
+  try t.expect(window.bar == nil, "it's still there")
+  t.launch()
+  window = try await opened()
+  try await t.until("it has looked") { t.shell.thisMac.older != nil }
+  try t.expect(window.bar == nil, "it came back")
+  // Another version of the app asks again.
+  t.launch { $0.version = "0.0.2" }
+  window = try await opened()
+  try await t.until("the bar again") { window.bar?.actions == [.update, .notNow] }
+
+  // Another window has unsaved edits, which it couldn't save once its service is gone: it asks first.
+  let edited = t.shell.open(.thisMac, "/r/acme/p/rb-deploy-prod/edit")
+  try await t.connected(edited)
+  try await t.until("its editor") { try await t.editorIsThere(edited) }
+  try await t.type(edited, "Typed before the update. ")
+  window.act(.update)
+  edited.act(.update)
+  try await t.press("Stay", on: edited)
+  await t.pause(.seconds(1))
+  try t.expect(edited.window?.attachedSheet == nil, "it asked twice")
+  try t.equal(t.cli.count("take-over"), 0)
+  try t.equal(window.bar?.actions, [.update, .notNow])
+  try t.expect(await t.editorText(edited).contains("Typed before the update."), "what was typed is gone")
+
+  let codes = t.cli.codes
+  let loads = (window.load, edited.load)
+  window.act(.update)
+  try await t.press("Leave", on: edited)
+  try await t.until("it says it's updating") { window.bar == .updating(asks: []) && edited.bar == .updating(asks: []) }
+  window.act(.update)
+  try await t.until("the pages are loaded again", .seconds(90)) { window.load != nil && window.load != loads.0 && edited.load != nil && edited.load != loads.1 }
+  try await t.connected(window, .seconds(60))
+  try await t.connected(edited, .seconds(60))
+  try await t.until("no bar") { window.bar == nil && edited.bar == nil }
+  try t.equal(edited.path, "/r/acme/p/rb-deploy-prod/edit")
+  let after = try need(try await t.fixture("unit") as? String)
+  try t.expect(after.contains(own), "the unit isn't the app's own: \(after)")
+  try t.equal(t.cli.count("take-over"), 1)
+  try t.equal(t.cli.codes, codes)
+  try await t.shows(window, "Payments")
+}
+
+/// R4: a page from before the app says nothing of its state, so the app can't sign it in. The bar is there all the same.
+@MainActor func olderSilent(_ t: Harness) async throws {
+  await t.shell.start()
+  let window = try need(t.shell.windows.first)
+  try await t.until("the bar") { window.bar?.actions == [.update, .notNow] }
+  try await t.shows(window, "Connect")
+  try t.expect(window.state == nil && t.cli.codes == 0, "it said \(String(describing: window.state))")
+  window.act(.update)
+  try await t.connected(window, .seconds(90))
+  try await t.until("no bar") { window.bar == nil }
+  try t.equal(t.cli.codes, 1)
+  try await t.shows(window, "Payments")
+}
+
+/// R4: the app's own can't serve a folder that the older one did, so that one comes back as it was.
+@MainActor func olderPutBack(_ t: Harness) async throws {
+  let before = try need(try await t.fixture("unit") as? String)
+  await t.shell.start()
+  let window = try need(t.shell.windows.first)
+  try await t.connected(window)
+  try await t.until("the bar") { window.bar?.actions == [.update, .notNow] }
+  window.act(.update)
+  try await t.until("it says why", .seconds(90)) { window.bar?.title.contains("couldn\u{2019}t be updated") == true }
+  let says = window.bar!.text
+  try t.expect(says.hasPrefix("the new service can't serve acme: ") && says.hasSuffix(". Docsworth 0.8.0 is back, as it was.") && !says.contains("\n"), "it says \(says)")
+  try t.equal(window.bar?.actions, [.update, .notNow])
+  try t.equal(try await t.fixture("unit") as? String, before)
+  try await t.loadsAgain(window) { window.reloadPage(nil) }
+  try await t.shows(window, "Payments")
+
+  // Quitting waits for it to end: the older one couldn't be put back by an app that's gone. Then it asks as ever.
+  let edited = t.shell.open(.thisMac, "/r/acme/p/rb-deploy-prod/edit")
+  try await t.connected(edited)
+  try await t.until("its editor") { try await t.editorIsThere(edited) }
+  try await t.type(edited, "Typed before the update. ")
+  window.act(.update)
+  try await t.press("Leave", on: edited)
+  try await t.until("it's updating") { t.shell.thisMac.isUpdating }
+  try t.equal(t.shell.applicationShouldTerminate(NSApp), .terminateLater)
+  while t.shell.thisMac.isUpdating {
+    try t.expect(edited.window?.attachedSheet == nil, "it asked about quitting meanwhile")
+    await t.pause(.milliseconds(20))
+  }
+  try await t.press("Stay", on: edited)
+  try t.equal(try await t.fixture("unit") as? String, before)
+  try t.expect(await t.editorText(edited).contains("Typed before the update."), "what was typed is gone")
 }

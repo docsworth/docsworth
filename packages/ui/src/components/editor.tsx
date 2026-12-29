@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { EditorOptions, MountedEditor, PageLinkOptions } from "../codemirror.js";
 import type { FormatOp } from "../format.js";
 import { SHORTCUTS, type ShortcutName, shortcutLabel } from "../shortcuts.js";
@@ -30,7 +30,7 @@ const TOOLS: readonly { op: FormatOp; text: string; name: string }[] = [
 /** What the Attach button offers to pick: the five types the server takes (it checks the bytes). */
 const ATTACH_ACCEPT = "image/png,image/jpeg,image/gif,image/webp,application/pdf,.png,.jpg,.jpeg,.gif,.webp,.pdf";
 
-function Toolbar(props: { onFormat: (op: FormatOp) => void; onInsert: () => void; onPageLink?: () => void; onFiles?: (files: File[]) => void; disabled: boolean }) {
+function Toolbar(props: { onFormat: (op: FormatOp) => void; onInsert: () => void; onFind: () => void; onPageLink?: () => void; onFiles?: (files: File[]) => void; disabled: boolean }) {
   const picker = useRef<HTMLInputElement>(null);
   return (
     <div class="dw-toolbar" role="toolbar" aria-label="Formatting">
@@ -100,6 +100,17 @@ function Toolbar(props: { onFormat: (op: FormatOp) => void; onInsert: () => void
           />
         </>
       )}
+      <button
+        type="button"
+        class="dw-tool dw-tool-find"
+        aria-label="Find and replace"
+        title={`Find and replace (${shortcutLabel("find")})`}
+        disabled={props.disabled}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={props.onFind}
+      >
+        Find
+      </button>
     </div>
   );
 }
@@ -108,11 +119,13 @@ function Toolbar(props: { onFormat: (op: FormatOp) => void; onInsert: () => void
  * `value` is the starting text, read once; after that the editor holds the text and reports each
  * change. A parent that feeds the reports back as `value` can be a keystroke behind, so `value`
  * never replaces the text: `replace` does (a template filled in, a draft restored), once for each
- * new `seq`, as one change that undoes.
+ * new `seq`, as one change that undoes. One that says its `basis` is made from another of the parent's
+ * texts, and undoing it tells `onBasis` the one before.
  */
 export function MarkdownEditor(props: {
   value: string;
-  replace?: { text: string; seq: number };
+  replace?: { text: string; seq: number; basis?: number };
+  onBasis?: (basis: number) => void;
   /** Text put at the cursor (an attachment's link), once for each new `seq`. */
   insert?: { text: string; seq: number };
   /** Files picked with Attach, pasted or dropped: read at mount for paste and drop. */
@@ -122,6 +135,8 @@ export function MarkdownEditor(props: {
   readOnly?: boolean;
   /** `[[` suggests pages to link to: read at mount. */
   pageLinks?: PageLinkOptions;
+  /** Lines with this in them can't be saved changed: read at mount. */
+  held?: string;
   /** A 1-based line to open at (edit this section): read at mount. */
   initialLine?: number;
   /** Told the CodeMirror editor once it's mounted (null when it goes): for scroll sync. */
@@ -138,6 +153,9 @@ export function MarkdownEditor(props: {
   pageLinks.current = props.pageLinks;
   const onChange = useRef(props.onChange);
   onChange.current = props.onChange;
+  const basis = useRef(0);
+  const onBasis = useRef(props.onBasis);
+  onBasis.current = props.onBasis;
   const [state, setState] = useState<"loading" | "ready" | "failed">("loading");
   const mounted = useRef<MountedEditor | null>(null);
   const changed = (next: string) => {
@@ -154,6 +172,12 @@ export function MarkdownEditor(props: {
           doc: text.current,
           onChange: changed,
           label: props.label,
+          basis: basis.current,
+          ...(props.held ? { held: props.held } : {}),
+          onBasis: (n) => {
+            basis.current = n;
+            onBasis.current?.(n);
+          },
           ...(links ? { pageLinks: links } : {}),
           ...(props.initialLine !== undefined ? { initialLine: props.initialLine } : {}),
           ...(props.onFiles ? { onFiles: (files: File[]) => onFiles.current?.(files) } : {}),
@@ -171,17 +195,20 @@ export function MarkdownEditor(props: {
     };
   }, []);
   useEffect(() => mounted.current?.setReadOnly(Boolean(props.readOnly)), [props.readOnly, state]);
-  // Each new replacement, once.
+  // Each new replacement, once: with the render that brings it, so the text and what's around it are never of two pages.
   const [, redraw] = useState(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const r = props.replace;
     if (!r || r.seq === replaced.current) return;
     replaced.current = r.seq;
     text.current = r.text;
     // The same text again (a type changed over the person's own body) leaves the cursor be.
     if (mounted.current) {
-      if (mounted.current.view.state.doc.toString() !== r.text) mounted.current.setDoc(r.text);
-    } else redraw((n) => n + 1); // the textarea shows text.current
+      if (r.basis !== undefined || mounted.current.view.state.doc.toString() !== r.text) mounted.current.setDoc(r.text, r.basis);
+    } else {
+      basis.current = r.basis ?? basis.current;
+      redraw((n) => n + 1); // the textarea shows text.current
+    }
   }, [props.replace?.seq]);
   // Each new insertion, once: at the cursor, or at the end of the plain text box.
   useEffect(() => {
@@ -229,6 +256,7 @@ export function MarkdownEditor(props: {
           disabled={Boolean(props.readOnly)}
           onFormat={(op) => mounted.current?.format(op)}
           onInsert={() => mounted.current?.startInsert()}
+          onFind={() => mounted.current?.startFind()}
           onPageLink={props.pageLinks ? () => mounted.current?.startPageLink() : undefined}
           onFiles={props.onFiles}
         />

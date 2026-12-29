@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { newPagePlace, startPageHref } from "../folders.js";
 import { hashFor } from "../headings.js";
 import { pageRoute } from "../markdown.js";
 import { headingIdFor, usableMarks } from "../search.js";
@@ -88,7 +89,8 @@ export function resultHref(r: Pick<UiSearchResult, "id" | "heading">): string {
   return pageRoute(r.id) + ((id !== null && hashFor(id)) || "");
 }
 
-type Shown = { gen: number; results: UiSearchResult[]; excluded: UiSearchResponse["excluded"]; total: number; next?: number; staleDenied: boolean };
+/** `asked`: what was searched for, for what's offered where nothing matched: more may have been typed since. */
+type Shown = { gen: number; asked: SearchParams; results: UiSearchResult[]; excluded: UiSearchResponse["excluded"]; total: number; next?: number; staleDenied: boolean; leftOut: NonNullable<UiSearchResponse["left_out"]> };
 
 /**
  * The search page. `params` are read once, when it mounts (the app remounts it for Back, Forward
@@ -103,6 +105,8 @@ export function SearchPage(props: {
   search: (args: Record<string, unknown>) => Promise<UiSearchResponse>;
   navigate: Navigate;
   replace: (href: string) => void;
+  /** Whether this person can start a page here (draft_page): offered where nothing matched. */
+  mayStart?: boolean;
   pageSize?: number;
   debounceMs?: number;
 }) {
@@ -146,7 +150,7 @@ export function SearchPage(props: {
       props.search(argsFor(0)).then(
         (r) => {
           if (mine !== gen.current) return;
-          setShown({ gen: mine, results: r.results, excluded: r.excluded, total: r.total, next: r.next_offset, staleDenied: Boolean(r.stale_denied) });
+          setShown({ gen: mine, asked: p, leftOut: r.left_out ?? {}, results: r.results, excluded: r.excluded, total: r.total, next: r.next_offset, staleDenied: Boolean(r.stale_denied) });
           setLoading(false);
         },
         (e: unknown) => {
@@ -211,7 +215,7 @@ export function SearchPage(props: {
           without these.
         </p>
       ) : shown ? (
-        <Results shown={shown} navigate={props.navigate} loading={loading} onMore={more} />
+        <Results shown={shown} navigate={props.navigate} loading={loading} onMore={more} onSearch={(to) => setP((was) => ({ ...was, ...to }))} mayStart={props.mayStart === true} />
       ) : (
         <p class="dw-muted">Searching…</p>
       )}
@@ -219,13 +223,48 @@ export function SearchPage(props: {
   );
 }
 
-function Results({ shown, navigate, loading, onMore }: { shown: Shown; navigate: Navigate; loading: boolean; onMore: () => void }) {
+const NO_FILTERS = { type: "", team: "", label: "", folder: "", changed: "" } as const;
+
+/** Where nothing matched: what was left out of the search, where there's any to find, each a press away; and a page of that name to start. */
+function Instead({ shown: { asked, leftOut }, onSearch, mayStart, navigate }: { shown: Shown; onSearch: (to: Partial<SearchParams>) => void; mayStart: boolean; navigate: Navigate }) {
+  const { stale = 0, filters = 0, both = 0 } = leftOut;
+  const start = mayStart ? startPageHref(asked.q, asked) : null;
+  const matches = (n: number) => (n === 1 ? "1 page matches" : `${n} pages match`);
+  const offers: [string, string, Partial<SearchParams>][] = [
+    ...(stale ? [[`${stale === 1 ? "1 draft or page past review matches" : `${stale} drafts or pages past review match`}.`, stale === 1 ? "Include it" : "Include them", { stale: true }] as [string, string, Partial<SearchParams>]] : []),
+    ...(filters ? [[`${matches(filters)} without the filters.`, "Clear the filters", NO_FILTERS] as [string, string, Partial<SearchParams>]] : []),
+    ...(both ? [[`${matches(both)} without the filters, drafts and pages past review included.`, "Look through them all", { ...NO_FILTERS, stale: true }] as [string, string, Partial<SearchParams>]] : []),
+  ];
+  if (!offers.length && !start) return null;
+  return (
+    <ul class="dw-instead">
+      {offers.map(([says, does, to]) => (
+        <li key={does}>
+          {says}{" "}
+          <button type="button" class="secondary" onClick={() => onSearch(to)}>
+            {does}
+          </button>
+        </li>
+      ))}
+      {start && (
+        <li>
+          <Link href={start} navigate={navigate}>
+            Start a page called “{newPagePlace(start.split("?")[1]!).title}”
+          </Link>
+        </li>
+      )}
+    </ul>
+  );
+}
+
+function Results({ shown, navigate, loading, onMore, onSearch, mayStart }: { shown: Shown; navigate: Navigate; loading: boolean; onMore: () => void; onSearch: (to: Partial<SearchParams>) => void; mayStart: boolean }) {
   const { results, excluded, total } = shown;
   return (
     <div aria-busy={loading}>
       <p class="dw-muted" aria-live="polite">
         {total === 0 ? "No page matched." : total === 1 ? "1 page matched." : results.length < total ? `${results.length} of ${total} pages.` : `${total} pages matched.`}
       </p>
+      {total === 0 && <Instead shown={shown} onSearch={onSearch} mayStart={mayStart} navigate={navigate} />}
       {results.length > 0 && (
         <ul class="dw-results">
           {results.map((r) => (

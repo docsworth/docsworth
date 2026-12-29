@@ -385,6 +385,77 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
   });
 });
 
+describe("draft_page `supersedes`: the pages the new one replaces", () => {
+  const REPLACES = { ...DRAFT, title: "Deploy with Argo" };
+  /** The message of the last commit on `branch`. */
+  const said = (branch: string) => gh.commits.get(gh.heads.get(branch)!)!.message;
+
+  it("writes them in the new page, and the PR and its commit say which, and who owns each", async () => {
+    const r = await service("alice").draftPage({ ...REPLACES, supersedes: ["rb-deploy-legacy", "rb-payments-webhook-backlog", "rb-deploy-legacy"] });
+    const text = gh.file(r.path, r.branch)!;
+    expect(text).toContain("review_every: 90d\nsupersedes:\n  - rb-deploy-legacy\n  - rb-payments-webhook-backlog\n---\n");
+    expect(isPage(parsePage(r.path, text)) && parsePage(r.path, text)).toMatchObject({ status: "draft", supersedes: ["rb-deploy-legacy", "rb-payments-webhook-backlog"] });
+    expect(gh.pulls[0]?.body).toContain(
+      "\n\n**Replaces:** `rb-deploy-legacy` (`knowledge/runbooks/deploy-legacy.md`, owned by `@acme/platform`), `rb-payments-webhook-backlog` (`knowledge/runbooks/payments-webhook-backlog.md`, owned by `@acme/payments`). Once this page is canonical, agents given one of these are told to read this page first. One that's still canonical can be cited too until its owners set `status: deprecated` on it.\n\n**Reason given:**",
+    );
+    expect(said(r.branch!)).toBe("docs(rb-deploy-with-argo): draft\n\nFrom the INC-412 thread.\n\nReplaces: rb-deploy-legacy, rb-payments-webhook-backlog");
+    // The pages it replaces are left as they are.
+    expect(gh.file("knowledge/runbooks/deploy-legacy.md", r.branch)).toBe(gh.file("knowledge/runbooks/deploy-legacy.md"));
+  });
+
+  it("says nothing of it without any: the page, the PR and the commit are what they were", async () => {
+    const [a, b] = [await service("alice").draftPage(REPLACES), await service("alice").draftPage({ ...REPLACES, supersedes: [] })];
+    for (const [i, r] of [a, b].entries()) {
+      expect(gh.file(r.path, r.branch)).not.toContain("supersedes");
+      expect(gh.pulls[i]?.body).not.toContain("Replaces");
+      expect(said(r.branch!)).toMatch(/: draft\n\nFrom the INC-412 thread\.$/);
+    }
+  });
+
+  it("says it in the commit of a page added to an open PR, whose text is the first page's", async () => {
+    const first = await service("alice").draftPage(DRAFT);
+    const second = await service("alice").draftPage({ ...REPLACES, supersedes: ["rb-deploy-legacy"], pr_number: first.pr_number });
+    expect(second).toMatchObject({ updated: true, pr_number: first.pr_number });
+    expect(gh.file(second.path, first.branch)).toContain("supersedes:\n  - rb-deploy-legacy\n");
+    expect(said(first.branch!)).toContain("\n\nReplaces: rb-deploy-legacy");
+  });
+
+  it("refuses an id the caller can't see as it does one that never was, before GitHub is asked for a file", async () => {
+    const [hidden, unknown] = [await rejection(service("alice").draftPage({ ...REPLACES, supersedes: ["rb-deploy-legacy", "pol-secrets"] })), await rejection(service("alice").draftPage({ ...REPLACES, supersedes: ["rb-deploy-legacy", "never-was"] }))];
+    expect(hidden).toMatchObject({ code: "not_found", message: "no page with id `pol-secrets`" });
+    expect(unknown).toMatchObject({ code: "not_found", message: "no page with id `never-was`" });
+    expect(gh.pulls).toHaveLength(0);
+    expect(gh.requests.filter((q) => q.path.includes("/contents/") || q.path.includes("/git/"))).toHaveLength(0);
+  });
+
+  it("refuses a page the new one's readers can't see, though the caller can and hasn't read it", async () => {
+    const e = await rejection(service("sam").draftPage({ ...REPLACES, supersedes: ["pol-secrets"] }));
+    expect(e).toMatchObject({ code: "forbidden", message: "`pol-secrets` is only for @acme/security: a page for other readers (this one would be `internal`) can't name it in `supersedes`" });
+    expect(gh.pulls).toHaveLength(0);
+    // A team's page may replace its own, and everyone's.
+    const r = await service("sam").draftPage({ ...REPLACES, acl: "security", supersedes: ["pol-secrets", "rb-deploy-legacy"] });
+    expect(gh.file(r.path, r.branch)).toContain("supersedes:\n  - pol-secrets\n  - rb-deploy-legacy\n");
+  });
+
+  it("marks the session with a team's page it took, or refused by name: each says that it's there", async () => {
+    const elsewhere = (s: KnowledgeService) => rejection(s.draftPage(DRAFT));
+    const TAINTED = { code: "forbidden", message: "this session read pages restricted to @acme/security; draft_page can only create pages with the same audience (this one would be `internal`)" };
+    const [took, refused, other] = [service("sam"), service("sam"), service("sam")];
+    await took.draftPage({ ...REPLACES, acl: "security", supersedes: ["pol-secrets"] });
+    expect(await elsewhere(took)).toMatchObject(TAINTED);
+    await rejection(refused.draftPage({ ...REPLACES, supersedes: ["pol-secrets"] }));
+    expect(await elsewhere(refused)).toMatchObject(TAINTED);
+    // The control: everyone's page marks nothing.
+    await other.draftPage({ ...REPLACES, acl: "security", supersedes: ["rb-deploy-legacy"] });
+    expect(await elsewhere(other)).toBeUndefined();
+  });
+
+  it("takes at most 20", async () => {
+    const e = await rejection(service("alice").draftPage({ ...REPLACES, supersedes: Array(21).fill("rb-deploy-legacy") }));
+    expect(e).toMatchObject({ code: "invalid", message: "`supersedes` takes at most 20 page ids" });
+  });
+});
+
 describe("ui_capabilities and the write tools", () => {
   it("lists the write tools the policy allows, and says writes are off when it allows none", async () => {
     expect(await service("alice").uiCapabilities()).toMatchObject({ mode: "github", writes: true, write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_move_folder", "ui_restore", "verify"] });
@@ -464,11 +535,12 @@ describe("draft_page in the audit log", () => {
     await createMcpServer(s).connect(auditTransport(sv, audit, () => identity.get(), { includeQueries: false, log: () => {}, known: () => s.knownValues(), snapshot: () => s.snapshot() }));
     const client = new Client({ name: "agent", version: "1" });
     await client.connect(c);
-    const r = await client.callTool({ name: "draft_page", arguments: { ...DRAFT, acl: "internal", draft: true } });
+    const r = await client.callTool({ name: "draft_page", arguments: { ...DRAFT, acl: "internal", draft: true, supersedes: ["rb-deploy-legacy", "rb-payments-webhook-backlog"] } });
     const id = (r.structuredContent as { id: string }).id;
     const intent = sink.events.find((e) => e.kind === "tool_intent");
-    expect(intent).toMatchObject({ tool: "draft_page", args: { type: "runbook", owner_team: "platform", acl: "internal", draft: true } });
+    expect(intent).toMatchObject({ tool: "draft_page", args: { type: "runbook", owner_team: "platform", acl: "internal", draft: true, supersedes: 2 } });
     expect(JSON.stringify(intent)).not.toContain(DRAFT.title);
+    expect(JSON.stringify(intent)).not.toContain("rb-payments-webhook-backlog");
     const done = sink.events.find((e) => e.kind === "tool_call");
     expect(done).toMatchObject({ tool: "draft_page", outcome: "ok", returned: [id], pr_url: expect.stringMatching(/\/pull\/1$/) });
     await client.close();

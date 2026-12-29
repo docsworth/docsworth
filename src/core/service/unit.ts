@@ -41,7 +41,7 @@ export const SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 export const HOMEBREW_PATH = ["/opt/homebrew/bin", "/usr/local/bin"];
 
 /** Kept from the installing shell when set, so the service and the CLI agree on where things are. */
-const CARRIED = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "DOCSWORTH_GITHUB_API_URL"] as const;
+export const CARRIED = ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "DOCSWORTH_GITHUB_API_URL"] as const;
 
 /**
  * Never used by the service, wherever they come from: a token would act for every repo, and the
@@ -210,6 +210,16 @@ function quotedValues(line: string): string[] {
 export function heldPort(text: string): number | null {
   const port = /<key>SockServiceName<\/key>\s*<string>(\d+)<\/string>/.exec(text)?.[1];
   return port === undefined ? null : Number(port);
+}
+
+/** The environment a unit this module wrote gives the service. */
+export function recordedEnv(text: string, kind: "launchd" | "systemd"): Record<string, string> {
+  if (kind === "launchd") {
+    const vars = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1] ?? "";
+    return Object.fromEntries([...vars.matchAll(/<key>([\s\S]*?)<\/key>\s*<string>([\s\S]*?)<\/string>/g)].map((m) => [unxml(m[1]!), unxml(m[2]!)]));
+  }
+  const vars = [...text.matchAll(/^Environment=(.*)$/gm)].flatMap((m) => quotedValues(m[1]!).map((q) => unquoted(q, false)));
+  return Object.fromEntries(vars.map((v) => [v.slice(0, v.indexOf("=")), v.slice(v.indexOf("=") + 1)]));
 }
 
 /** The command and PATH a unit this module wrote records, or null if it can't be read. */

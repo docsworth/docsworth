@@ -133,7 +133,7 @@ describe("MarkdownEditor", () => {
     const focus = vi.spyOn(v, "focus").mockImplementation(() => {});
     const bar = root.querySelector('[role="toolbar"]')!;
     const names = [...bar.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
-    expect(names).toEqual(["Bold", "Italic", "Heading", "Bulleted list", "Checklist", "Code", "Link", "Table", "Note box (admonition)", "Insert"]);
+    expect(names).toEqual(["Bold", "Italic", "Heading", "Bulleted list", "Checklist", "Code", "Link", "Table", "Note box (admonition)", "Insert", "Find and replace"]);
     v.dispatch({ selection: { anchor: 2, head: 6 } });
     bar.querySelector<HTMLButtonElement>('[aria-label="Bold"]')!.click();
     expect(v.state.doc.toString()).toBe("a **word** here\n");

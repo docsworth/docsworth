@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { isInitializeRequest, isJSONRPCRequest, type RequestId } from "@modelcontextprotocol/sdk/types.js";
 import type { Identity } from "../acl.js";
 import { type AuditLog, actorOf, personActor } from "../audit-log.js";
 import { auditTransport } from "../mcp/audit-transport.js";
@@ -11,6 +12,7 @@ import { type IdentitySource, KnowledgeService, RepoLoader } from "../service.js
 import { settled, snapshotIfKept } from "../store.js";
 import type { Person } from "../team/people.js";
 import type { TeamWrites } from "../team/writes.js";
+import { WRITE_TOOLS } from "../tool-registry.js";
 
 // One MCP session per browser tab or extension: its own Streamable HTTP transport, wrapped
 // by the audit transport, serving its own McpServer over its own KnowledgeService. The
@@ -57,6 +59,8 @@ interface Session {
   lastUsed: number;
   /** Requests in flight: a session busy answering is never idle. */
   active: number;
+  /** Its writes under way, each from the call to its answer. */
+  writing: Set<RequestId>;
   /** In team mode, the id of the personal token that opened it: no other token finds it. */
   owner?: string;
   /** In team mode, its person, whose cap it counts against. */
@@ -79,6 +83,21 @@ export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 export const SESSION_IDLE_MS = 24 * 60 * 60_000;
 /** One quiet for this long gives way sooner, where the repo is full: a closed tab never says so. */
 export const SESSION_YIELD_MS = 30 * 60_000;
+/** How long a server that's stopping waits for writes under way. macOS ends a service 5 s after it asks it to stop. */
+const WRITES_FINISH_MS = 3000;
+
+/** Keeps `writing` to the writes a session was sent and hasn't answered. After `connect`, which sets what's wrapped here. */
+function noteWrites(transport: Transport, writing: Set<RequestId>): void {
+  const [receive, send] = [transport.onmessage, transport.send.bind(transport)];
+  transport.onmessage = (message, extra) => {
+    if (isJSONRPCRequest(message) && message.method === "tools/call" && WRITE_TOOLS.has(String(message.params?.name))) writing.add(message.id);
+    receive?.(message, extra);
+  };
+  transport.send = async (message, options) => {
+    if (!("method" in message) && message.id !== undefined) writing.delete(message.id);
+    await send(message, options);
+  };
+}
 
 function json(res: ServerResponse, status: number, body: object): void {
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -284,8 +303,9 @@ export class SessionTable {
       service.close();
     };
     const server = createMcpServer(service, { who, whoami: () => identity.get(), surface: "http", proCommands: o.proCommands });
-    const session: Session = { http, server, service, lastUsed: Date.now(), active: 1, ...(person ? { owner: person.tokenId, userId: person.userId } : {}) };
+    const session: Session = { http, server, service, lastUsed: Date.now(), active: 1, writing: new Set(), ...(person ? { owner: person.tokenId, userId: person.userId } : {}) };
     await server.connect(transport);
+    noteWrites(http, session.writing); // not on the wrapper: a call is audited, which takes a while, before that has it
     return session;
   }
 
@@ -315,6 +335,10 @@ export class SessionTable {
   async close(): Promise<void> {
     clearInterval(this.sweeper);
     this.loader.close();
+    // A write under way finishes first: one still being checked would be dropped, and a change on GitHub, which
+    // is several requests, left half made. A few seconds at most, since one may wait on something that never comes.
+    const until = Date.now() + WRITES_FINISH_MS;
+    while (Date.now() < until && [...this.sessions.values()].some((s) => s.writing.size)) await new Promise((done) => setTimeout(done, 20));
     await Promise.all([...this.sessions.values()].map((s) => s.server.close()));
     // A snapshot still running (a reload's, or a read whose client left) finishes first: its git
     // would go on writing the folder's history after this process exits.

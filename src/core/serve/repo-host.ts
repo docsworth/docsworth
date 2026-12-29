@@ -40,6 +40,8 @@ export interface Started {
   sessions: SessionTable;
   who: Identity;
   audit: AuditLog | null;
+  /** Its config names an audit collector, and there's no Docsworth pro here to send to it. */
+  noCollector?: boolean;
   team?: TeamRepo;
 }
 
@@ -54,6 +56,8 @@ export interface RepoInfo {
   reason?: string;
   /** Team mode, for the admin only: teams the server's account can't list, whose pages no one sees. */
   warnings?: string[];
+  /** "off": its config names an audit collector, which nothing is sent to without Docsworth pro. */
+  collector?: "off";
 }
 
 export interface RepoHost {
@@ -70,7 +74,7 @@ export interface RepoHost {
 
 const infoOf = (name: string, s: Started): RepoInfo => {
   const warnings = s.team?.warnings() ?? [];
-  return { name, state: "ready", mode: s.who.mode, login: s.who.login, ...(warnings.length ? { warnings } : {}) };
+  return { name, state: "ready", mode: s.who.mode, login: s.who.login, ...(warnings.length ? { warnings } : {}), ...(s.noCollector ? { collector: "off" as const } : {}) };
 };
 
 /**

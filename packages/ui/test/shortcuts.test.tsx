@@ -74,6 +74,20 @@ describe("each shortcut listed", () => {
     italic: async () => expect(await formatted("italic")).toBe("*one* two"),
     code: async () => expect(await formatted("code")).toBe("`one` two"),
     link: async () => expect(await formatted("link")).toBe("[one](url) two"),
+    // What the bar does then: find.test.tsx.
+    find: async () => {
+      const view = await editor();
+      view.dispatch({ selection: { anchor: 4, head: 7 } });
+      expect(runScopeHandlers(view, keys("find"), "editor")).toBe(true);
+      expect(view.dom.querySelector<HTMLInputElement>(".cm-find input")!.value).toBe("two");
+    },
+    findNext: async () => {
+      const view = await editor();
+      view.dispatch({ changes: { from: 7, insert: " two" }, selection: { anchor: 4, head: 7 } });
+      runScopeHandlers(view, keys("find"), "editor");
+      expect(runScopeHandlers(view, keys("findNext"), "editor")).toBe(true);
+      expect([view.state.selection.main.from, view.state.selection.main.to]).toEqual([8, 11]);
+    },
     // What it does with a change that's ready, and with one that isn't: edit.test.tsx.
     save: async () => {
       const page: Parameters<typeof EditPage>[0]["page"] = { id: "a", title: "A", path: "knowledge/a.md", type: "guide", status: "draft", owner_team: "docs", last_verified: "2026-10-15", due: null, sla_state: "unverified", citable: false, review_every: "90d", acl: "internal", supersedes: [], applies_to: [], flags: [], content: "One.\n", links: {} };

@@ -327,6 +327,25 @@ of the default branch. A reader takes the newer of the page's `last_verified` an
 - **Readers before 0.8** don't read records: to them, a page verified by one is as overdue as
   its file says.
 
+## Replaced pages
+
+`supersedes` lists the pages a page replaces. The replaced page needn't say anything: Docsworth reads the list
+from its side too. A new page can say what it replaces as it's written (`draft_page`'s `supersedes`, and **Replaces**
+under the web app's Capture). A page's details in the web app name the pages it replaces.
+
+- **What agents are told.** `read` gives a replaced page `superseded_by`, the ids of the pages that replace it, and
+  so does `search`, on a result and on a page in `excluded`. `note` says to read those first. A page that nothing
+  replaces has no such field, nor does a page in the web app.
+- **Which pages count.** A `canonical` page that lists the id, past its review date or not. A draft hasn't replaced
+  anything yet. A deprecated one doesn't count, but leads on: where B replaced A, and C replaced B, a retired B
+  leaves A `superseded_by: [C]`. In a folder without GitHub, a page with a change waiting counts as its verified
+  version says.
+- **It isn't a gate.** A replaced page that is still `canonical` can still be cited. Set `status: deprecated` on it,
+  and agents are given where to go instead of its text.
+- **`lint` warns** of a canonical page that another replaces (`superseded-canonical`), at the replaced page.
+- **Only what the reader can see.** A replacement they can't see isn't named, counted or hinted at, nor is one that's
+  reached only through such a page.
+
 ## Changed since it was verified
 
 On GitHub, a change merged to a canonical page leaves its verified date as it was. The page stays citable, and
@@ -501,6 +520,26 @@ A source it can't read is reported on stderr as not checked, with why, never as 
 
 Deprecated pages are left out, as from the rest of `stale`. Sources are read as GitHub has
 them now, whatever `--as-of` says.
+
+**What changed in a file.** The link opens GitHub's comparison of the whole repository. For the one file:
+- `docsworth stale --diff` prints its changed lines under it, at most 200 a file, and with `--json` gives them as the source's
+  `diff`. They're the file's own text: escape them before printing them anywhere else.
+- In the web app, "Show what changed" beside a changed source opens them above the page.
+- A file over 256 KB, one that isn't UTF-8 text, or one where only the line endings changed isn't shown, and why is said. One
+  GitHub wouldn't give is still reported as changed.
+
+**Agents.** On GitHub and a team server, `read` of a citable page checks its sources with the reader's own access:
+- `source_changed: true` where one has changed, `source_unchecked: true` where none is known to have and one couldn't be
+  checked, and neither where all are as they were. `note` says what it means, and that the page may still be cited.
+- It doesn't say which file, and `citable`, `flags` and `due` don't change. `search` and `list` say nothing of sources.
+- It waits 5 seconds at most for GitHub, then says `source_unchecked`. A repository's newest commit is kept for five minutes.
+- A folder with no `github.repo` reads nothing on GitHub, so there a page that names sources is `source_unchecked`.
+
+**The weekly digest** (pro) lists the same pages for each owning team, and says how many sources
+weren't checked. It names a source, with the link to its change, only when it's printed or posted to the team's own
+channel. In a shared channel the page is listed with how many of its sources changed. A page that the channel's reader can't see
+is only counted: in a shared channel, one with an `acl` other than `internal`, and in the team's own, one whose `acl` is another
+team's. A title that names such a page, by its path or its id, reads `[restricted page]`.
 
 **`docsworth drafts`** reads a draft's sources as `stale` does, and marks a draft whose source
 changed since it was copied `re-sync`, with the change: copy it again before verifying it.
@@ -780,6 +819,11 @@ the page to one already open (`pr_number`, below).
   - **Its fields:** `last_verified` today, `review_every: 90d`, the caller's one-line title and
     optional description, and `acl` `internal` or a team the caller is on.
   - **Its source:** a `source_url` becomes a first line, `> Captured from <url> on <date>.`
+  - **What it replaces:** `supersedes`, at most 20 page ids ([Replaced pages](#replaced-pages)). Each must be a page the
+    caller can see, and one the new page's readers can: `internal`, or for the new page's own audience. An id the
+    caller can't see is refused as one that never was. The PR's text names them and
+    who owns each, and the commit's message their ids (for a page added with `pr_number`, the commit alone). Those pages
+    aren't changed, and nothing is said of them to agents until the new page is canonical.
 - **Verified in its own PR (`verified: true`).** A member of the owning team who has read the
   page as written opens it `status: canonical`, so merging its PR makes it citable.
   - **Who may:** the team is checked live, as `verify` checks it, under `verify`'s policy too.

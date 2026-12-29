@@ -34,7 +34,7 @@ import Observation
 
   static let keptOut = "macOS keeps background services out of Documents, Desktop, Downloads and iCloud Drive, so Docsworth\u{2019}s couldn\u{2019}t read this folder. Move it somewhere else, such as your home folder, then choose it again."
   static let noGit = "Docsworth needs git, which comes with Apple\u{2019}s command line developer tools. Install them, then check again."
-  static let moveFirst = "Move Docsworth to your Applications folder first, then open it from there. The service it installs would stop working if the app went away."
+  nonisolated static let moveFirst = "Move Docsworth to your Applications folder first, then open it from there. The service it installs would stop working if the app went away."
 
   public func choose(_ path: String) async {
     folder = path

@@ -91,7 +91,7 @@ function usualEol(lines: Line[]): string {
  * A line diff of `a` and `b` (jsdiff's Myers diff) after their common head and tail. Past
  * `maxEdits` changed lines, the middle is one deletion and one insertion: one hunk, still exact.
  */
-function diff(a: string[], b: string[], maxEdits = 1000): Op[] {
+export function diff(a: string[], b: string[], maxEdits = 1000): Op[] {
   let head = 0;
   while (head < a.length && head < b.length && a[head] === b[head]) head++;
   let tail = 0;
@@ -342,11 +342,25 @@ const RETRY_CONTEXT = [1, 2, 4];
 export const matchedTwice = (err: unknown) => (err as { code?: unknown })?.code === "invalid" && /matches more than once/.test(String((err as { message?: unknown })?.message));
 
 /**
+ * Whether `err` is a change refused because the page isn't as this person has it: an `old` isn't there, or is
+ * more than once; nothing would change; the page's owner, audience or place is another, so a file attached
+ * here isn't linked from where it would go; it changed as it was written. The server's own words for each (writes.ts, service.ts and landing.ts, in src/core).
+ */
+export function movedOn(err: unknown): boolean {
+  const { code, message } = (err ?? {}) as { code?: unknown; message?: unknown };
+  const said = String(message);
+  if (code === "invalid") return matchedTwice(err) || /`old` text not found in the current page|^attachment `[^`]+` isn't linked from the page/.test(said) || said === "the change is empty";
+  return code === "unavailable" && /the server's checkout|changed on disk while this was written|^PR #\d+ changed while this was written/.test(said);
+}
+
+/** A text with an editor's line endings. */
+export const lf = (s: string) => s.replace(/\r\n?/g, "\n");
+
+/**
  * Whether `edited` changes the page's text as the edits see it: an editor's "\n" for a CRLF
  * page's "\r\n" isn't a change, and on a page with no text yet, only text is.
  */
 export function bodyChanged(loaded: string, edited: string): boolean {
-  const lf = (s: string) => s.split(/\r\n|\r|\n/).join("\n");
   return loaded.trim() === "" ? edited.trim() !== "" : lf(loaded) !== lf(edited);
 }
 

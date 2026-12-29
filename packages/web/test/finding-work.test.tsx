@@ -204,7 +204,8 @@ describe("the person's open changes on the overview", () => {
     const waiting = section(el, "dw-your-changes")!;
     expect(rows(waiting, "li").sort()).toEqual([expect.stringMatching(/^<b onmouseover=alert\(1\)>Bold<\/b> · devex · a draft/), expect.stringMatching(/^Respond to a chargeback dispute · payments · a draft/)]);
     expect(waiting.querySelector("li b")).toBeNull();
-    expect(asked("ui_my_changes")).toEqual([{}]);
+    // One reading of GitHub, for these and what waits for the person's review (reviewing.test.tsx).
+    expect(asked("ui_my_changes")).toEqual([{ reviews: true }]);
   });
 
   it("on GitHub, are the pull requests, by page, kind, number and date", async () => {
@@ -236,7 +237,7 @@ describe("the person's open changes on the overview", () => {
     await until(() => expect(asked("ui_overview").some((a) => a.recent_all)).toBe(true));
     await until(() => expect(section(el, "dw-your-changes")?.textContent).toContain("#12"));
     await new Promise((r) => setTimeout(r, 200));
-    expect(asked("ui_my_changes")).toEqual([{}]);
+    expect(asked("ui_my_changes")).toEqual([{ reviews: true }]);
     expect(asked("ui_tasks")).toEqual([{ limit: 10 }]);
   });
 
@@ -248,7 +249,7 @@ describe("the person's open changes on the overview", () => {
     await until(() => expect(section(el, "dw-your-changes")!.textContent).toContain("The first 1 of 2."));
     button(section(el, "dw-your-changes")!, "Show all 2").click();
     await until(() => expect(rows(section(el, "dw-your-changes"), "li")).toHaveLength(2));
-    expect(asked("ui_my_changes")).toEqual([{}, { all: true }, { all: true, limit: 1000 }]);
+    expect(asked("ui_my_changes")).toEqual([{ reviews: true }, { reviews: true, all: true }, { reviews: true, all: true, limit: 1000 }]);
   });
 
   it.each([

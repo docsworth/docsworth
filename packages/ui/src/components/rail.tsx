@@ -117,6 +117,18 @@ function Details({ page, repo, navigate }: { page: UiReadResponse; repo: string 
             </dd>
           </>
         )}
+        {page.supersedes.length > 0 && (
+          <>
+            <dt>Replaces</dt>
+            <dd>
+              {[...new Set(page.supersedes)].map((id) => (
+                <Link key={id} href={pageHref(id)} navigate={navigate}>
+                  <code>{id}</code>
+                </Link>
+              ))}
+            </dd>
+          </>
+        )}
         {page.acl !== "internal" && (
           <>
             <dt>Audience</dt>
@@ -139,7 +151,7 @@ function Details({ page, repo, navigate }: { page: UiReadResponse; repo: string 
 
 const SOURCE_STATE: Record<SourceState["state"], string> = { unchanged: "unchanged", changed: "changed since its pin", unchecked: "not checked" };
 
-function Sources({ client, page }: { client: DocsworthClient; page: UiReadResponse }) {
+function Sources({ client, page, onOpen, open }: { client: DocsworthClient; page: UiReadResponse; onOpen: (source: number) => void; open: number | null }) {
   const call = useCall(() => client.call<PageSources>("ui_sources", { id: page.id }), `sources:${page.id}`);
   const r = call.data;
   return (
@@ -168,13 +180,23 @@ function Sources({ client, page }: { client: DocsworthClient; page: UiReadRespon
                 <span class="dw-muted">A source</span>
               )}{" "}
               <span class={`dw-badge ${s.state === "unchanged" ? "ok" : s.state === "changed" ? "warn" : ""}`}>{SOURCE_STATE[s.state]}</span>
-              {s.state === "changed" && /^https:\/\//.test(s.compare_url) && (
-                <>
-                  {" "}
-                  <a href={s.compare_url} target="_blank" rel="noopener noreferrer">
-                    the change
-                  </a>
-                </>
+              {s.state === "changed" && s.change !== "modified" && <div class="dw-muted">{s.change === "removed" ? "It's gone from the default branch." : "It isn't a regular file there now."}</div>}
+              {s.state === "changed" && (
+                <div>
+                  {s.change === "modified" && (
+                    <>
+                      <button type="button" class="dw-linklike" aria-pressed={open === i} aria-label={`Show what changed in ${s.path}`} onClick={() => onOpen(i)}>
+                        Show what changed
+                      </button>
+                      <span class="dw-muted"> · </span>
+                    </>
+                  )}
+                  {/^https:\/\//.test(s.compare_url) && (
+                    <a href={s.compare_url} target="_blank" rel="noopener noreferrer" title="Every file that changed in that repository since">
+                      compare on GitHub
+                    </a>
+                  )}
+                </div>
               )}
               {s.state === "unchecked" && <div class="dw-muted">{s.reason}</div>}
             </li>
@@ -484,6 +506,9 @@ export function PageRail(props: {
   navigate: Navigate;
   onOpenChange: (entry: HistoryEntry) => void;
   open: string | null;
+  /** A changed source, by its place in the list, to show what changed in it. */
+  onOpenSource: (source: number) => void;
+  openSource: number | null;
   /** The page's attachments, as its text's are loaded. */
   loadAttachment: LoadAttachment;
   /** Given the pages this one links to that a link may preview. */
@@ -495,7 +520,7 @@ export function PageRail(props: {
     <aside class="dw-rail" aria-label="About this page">
       <Contents headings={props.headings} active={props.active} navigate={navigate} />
       <Details page={page} repo={caps?.repo ?? null} navigate={navigate} />
-      {((page.source_count ?? 0) > 0 || page.sources_problem) && <Sources client={client} page={page} />}
+      {((page.source_count ?? 0) > 0 || page.sources_problem) && <Sources client={client} page={page} onOpen={props.onOpenSource} open={props.openSource} />}
       <Gone client={client} id={page.id} />
       <LinksTo client={client} id={page.id} navigate={navigate} load={props.loadAttachment} onLinked={props.onLinked} />
       <LinkedFrom client={client} id={page.id} navigate={navigate} />

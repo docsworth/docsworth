@@ -14,6 +14,8 @@ import WebKit
     public var defaults: UserDefaults
     public var panels: Panels
     public var isLasting: Bool?
+    /// nil in an app that has no updates (Updates).
+    public var updates: Updates?
     /// Runs the CLI.
     public var runner: any CommandRunning = ProcessRunner()
     /// For tests of a team server whose certificate no Mac trusts. The app itself never sets it.
@@ -25,10 +27,12 @@ import WebKit
 
     /// The app as it's built: Node and the CLI inside it.
     public static func bundled(_ bundle: Bundle = .main) -> Setup {
-      Setup(
+      var setup = Setup(
         node: bundle.bundleURL.appending(path: "Contents/Helpers/node").path(percentEncoded: false),
         cli: bundle.bundleURL.appending(path: "Contents/Resources/cli/dist/cli.js").path(percentEncoded: false),
         version: bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0", bundle: bundle.bundleURL, environment: ProcessInfo.processInfo.environment)
+      setup.updates = Updates(bundle)
+      return setup
     }
   }
 
@@ -43,6 +47,8 @@ import WebKit
   let appCLI: String
   let isLasting: Bool
   let trusts: ((SecTrust) -> Bool)?
+  let updates: Updates?
+  private let defaults: UserDefaults
   private let tools: Tools
   private var stores: [UUID: WKWebsiteDataStore] = [:]
   private var deleting: Task<Void, Never>?
@@ -55,11 +61,14 @@ import WebKit
     appCLI = setup.cli
     isLasting = setup.isLasting ?? Place.isLasting(setup.bundle)
     trusts = setup.trusts
+    updates = setup.updates
+    defaults = setup.defaults
     tools = .live(path: setup.environment["PATH"])
     connections = Connections(defaults: setup.defaults)
     thisMac = ThisMac(bridge: ServiceBridge(node: setup.node, cli: setup.cli, tools: tools, environment: setup.environment, runner: setup.runner), connections: connections)
     super.init()
     thisMac.changed = { [weak self] in self?.windows.forEach { $0.serviceChanged() } }
+    thisMac.ageKnown = { [weak self] in self?.windows.forEach { $0.ageKnown() } }
     thisMac.isWaitedFor = { [weak self] in self?.windows.contains { $0.connection?.isThisMac == true && ($0.hasPage || $0.interrupted) } == true }
   }
 
@@ -69,16 +78,31 @@ import WebKit
     if bringOtherCopyForward() { return NSApp.terminate(nil) }
     NSApp.mainMenu = Menus.bar(self)
     deleteStores()
+    updates?.start()
     Task { await start() }
     NSApp.activate()
   }
 
   /// Opens the last connection; the first time, the service on this Mac if there is one, else the question.
   public func start() async {
+    await renewService()
     if let last = connections.last { return _ = open(last.target) }
     guard let status = try? await thisMac.bridge.status() else { return welcome() }
     // One team server on this Mac connects people by invite too, and says so itself.
     if status.installed || status.proven == "ok" { open(.thisMac) } else { welcome() }
+  }
+
+  /// The first start of another version: the app's own service still runs the last one's code, whose files are
+  /// gone (R20). When that can't be done, it's tried again at the next start.
+  private func renewService() async {
+    let key = "version"
+    if let before = defaults.object(forKey: key) as? String, before != version {
+      guard let status = try? await thisMac.bridge.status(), status.running != nil else { return }
+      if status.owner(appCLI: appCLI) == .app, status.running == true {
+        do throws(ServiceProblem) { try await thisMac.change { bridge throws(ServiceProblem) in try await bridge.restart() } } catch { return }
+      }
+    }
+    defaults.set(version, forKey: key)
   }
 
   /// Two copies would keep the same data: the second leaves it to the first.
@@ -95,20 +119,27 @@ import WebKit
   }
 
   public func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
-    if !windows.contains(where: \.hasPage) { return .terminateNow }
-    Task { app.reply(toApplicationShouldTerminate: await mayCloseAll { self.windows }) }
+    if !windows.contains(where: \.hasPage), !thisMac.isUpdating { return .terminateNow }
+    Task {
+      // Nothing would be left to hear that the new service doesn't work.
+      while thisMac.isUpdating { try? await Task.sleep(for: .milliseconds(50)) }
+      app.reply(toApplicationShouldTerminate: await mayCloseAll { self.windows })
+    }
     return .terminateLater
   }
 
   /// Whether windows may close together. After each question it looks at them all again: while a person
   /// answered for one, another could be typed in, or opened.
-  private func mayCloseAll(_ windows: () -> [WebWindow]) async -> Bool {
+  private func mayCloseAll(_ windows: () -> [WebWindow]) async -> Bool { await leaving(windows) != nil }
+
+  /// Those of the windows with unsaved edits, each let go by the person; nil once they stay on one.
+  private func leaving(_ windows: () -> [WebWindow]) async -> [WebWindow]? {
     var agreed: [WebWindow] = []
     while let next = await firstUnsaved(windows().filter { window in !agreed.contains { $0 === window } }) {
-      guard await next.mayLosePage() else { return false }
+      guard await next.mayLosePage() else { return nil }
       agreed.append(next)
     }
-    return true
+    return agreed
   }
 
   private func firstUnsaved(_ windows: [WebWindow]) async -> WebWindow? {
@@ -142,6 +173,35 @@ import WebKit
       guard await old.mayLosePage() else { return }
       open(.thisMac, old.path)
       old.closeNow()
+    }
+  }
+
+  // MARK: An older docsworth's service
+
+  private var askedToUpdate = false
+  private static let putOffKey = "olderServicePutOff"
+  private func named(_ older: OlderService) -> String { "\(older.version) under \(version)" }
+
+  /// Whether the person said "Not Now" to this service's version under this app's.
+  func isPutOff(_ older: OlderService) -> Bool { defaults.string(forKey: Self.putOffKey) == named(older) }
+
+  func putOffUpdate() {
+    guard let older = thisMac.older else { return }
+    defaults.set(named(older), forKey: Self.putOffKey)
+    windows.forEach { $0.ageKnown() }
+  }
+
+  /// Puts the app's own service in its place (R4), then loads this Mac's pages again: they're the older one's.
+  /// Asked about unsaved edits first: a page's session ends with its service, and it can't save after that.
+  func updateService() {
+    guard !askedToUpdate else { return }
+    askedToUpdate = true
+    Task {
+      defer { askedToUpdate = false }
+      guard let leaving = await leaving({ self.windows.filter { $0.connection?.isThisMac == true } }), await thisMac.update() else { return }
+      for window in windows where window.connection?.isThisMac == true {
+        if leaving.contains(where: { $0 === window }) { window.startOver() } else { await window.loadThisMac(window.path) }
+      }
     }
   }
 

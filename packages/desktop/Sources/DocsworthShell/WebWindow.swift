@@ -162,7 +162,7 @@ import WebKit
     let allowed = shell.thisMac.watch.allowed
     if allowed == connection.origin {
       rules.remove(rule)
-      if !removing { show(bar: nil) }
+      if !removing { show(bar: restingBar) }
     } else {
       rules.add(rule)
     }
@@ -181,12 +181,24 @@ import WebKit
     guard hasPage || interrupted else { return }
     if let allowed { return show(bar: .moved(to: allowed)) }
     let problem = shell.thisMac.problem
-    if hasPage, problem == nil || bar == nil { show(bar: Advice.cutOff(nil, nil, appCLI: shell.appCLI)) }
+    if hasPage, problem == nil || bar == nil { show(bar: shell.thisMac.isUpdating ? .updating(asks: shell.thisMac.older?.asks ?? []) : Advice.cutOff(nil, nil, appCLI: shell.appCLI)) }
     guard let problem else { return }
     Task {
       let status = try? await shell.thisMac.bridge.status()
       if shell.thisMac.watch.allowed == nil, shell.thisMac.problem == problem, hasPage || interrupted { say(Advice.cutOff(problem, status, appCLI: shell.appCLI)) }
     }
+  }
+
+  /// What's above a page of this Mac's when nothing is wrong: that its service is an older one, until the person puts that off.
+  private var restingBar: Advice? {
+    guard connection?.isThisMac == true, let older = shell.thisMac.older, !shell.isPutOff(older) else { return nil }
+    return .older(older, app: shell.version, failed: shell.thisMac.notUpdated, isLasting: shell.isLasting)
+  }
+
+  /// Whether the service is an older one is known now, or put off: never over what another bar says.
+  func ageKnown() {
+    guard hasPage, !removing, let connection, connection.isThisMac, shell.thisMac.watch.allowed == connection.origin else { return }
+    if bar == nil || bar?.actions.contains(.notNow) == true { show(bar: restingBar) }
   }
 
   /// A page that couldn't be loaded says why: in its place, or above the one that stays.
@@ -222,6 +234,8 @@ import WebKit
     case .join: shell.welcome(join: true)
     case .removeAnyway: shell.finishRemoving(self, anyway: true)
     case .cancelRemoval: removing = false
+    case .update: shell.updateService()
+    case .notNow: shell.putOffUpdate()
     }
   }
 
@@ -382,7 +396,7 @@ import WebKit
     state = nil
     wanted = page.url?.shownPath ?? wanted
     show(notice: nil)
-    if removing { showRemoval() } else { show(bar: nil) }
+    if removing { showRemoval() } else { show(bar: restingBar) }
     // This can be heard after its server ended: then the page was stopped as it began.
     interrupted = connection?.isThisMac == true && shell.thisMac.watch.allowed != connection?.origin
     if interrupted { serviceChanged() }

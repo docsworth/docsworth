@@ -11,7 +11,7 @@ import { lintRepo } from "../src/core/lint.js";
 import { isPage, loadRepo, parsePage, type Page } from "../src/core/repo.js";
 import { parseSources, type Source } from "../src/core/schema.js";
 import { KnowledgeService } from "../src/core/service.js";
-import { checkSources, codeSpan, HEAD_TTL_MS, type Pin, pinLine, pinResolver, resolvePins, SourceCache } from "../src/core/sources.js";
+import { checkSources, codeSpan, HEAD_TTL_MS, type Pin, pinLine, pinResolver, readSources, resolvePins, SourceCache } from "../src/core/sources.js";
 import { parseRecord, RECORDS_BRANCH, recordPath, serializeRecord } from "../src/core/verifications.js";
 import { gitBlobSha, recordVerification } from "../src/core/writes.js";
 import { rewriteFrontmatter, sourcesOf, verifyPages } from "../src/core/verify-pages.js";
@@ -191,6 +191,17 @@ describe("checkSources: one outcome per source, none read as another", () => {
     expect(r[0]!.sources[0]!.outcome).toEqual({ state: "unchecked", reason: "the request budget for this run (2) is spent" });
   });
 
+  it("walks the head's trees only for a pin that's there: files missing at theirs leave the budget to the others", async () => {
+    const { fake, gh, pageWith } = world();
+    const names = Array.from({ length: 19 }, (_, i) => `d${i}/deep/er/new.md`);
+    const old = fake.commit("acme/payments", { "a.md": "A" });
+    fake.commit("acme/payments", { "a.md": "A2", ...Object.fromEntries(names.map((n, i) => [n, String(i)])) });
+    const r = await checkSources([pageWith("p", [...names, "a.md"].map((f) => src("acme/payments", f, old)))], gh, { budget: 8 });
+    expect(r[0]!.sources.map((s) => (s.outcome.state === "unchecked" ? s.outcome.reason : s.outcome.state))).toEqual([...names.map(() => "the file isn't at the pinned commit"), "changed"]);
+    // The repository, its head, and a commit and its top tree at each end.
+    expect(fake.requests).toHaveLength(6);
+  });
+
   it("shares calls: one repo and head lookup per repo, and each commit and tree once", async () => {
     const { fake, gh, pageWith } = world();
     const old = fake.commit("acme/payments", { "docs/a.md": "A", "docs/b.md": "B" });
@@ -214,6 +225,120 @@ describe("checkSources: one outcome per source, none read as another", () => {
     const bad = parsePage("knowledge/bad.md", page({ id: "bad", sources: "acme/payments" })) as Page;
     const r = await checkSources([bad, pageWith("none", [])], gh);
     expect(r).toEqual([{ id: "bad", title: "A page", path: "knowledge/bad.md", owner_team: "platform", problem: "`sources` must be a list of entries, each with `repo`, `path` and `commit`", sources: [] }]);
+  });
+});
+
+describe("checkSources with texts: a changed file's two texts, or why they can't be shown", () => {
+  const texts = (r: Awaited<ReturnType<typeof checkSources>>) => Object.fromEntries(r.flatMap((p) => p.sources.map((s) => [s.path, s.text])));
+  const BIG = 256 * 1024;
+
+  it("gives both texts of a modified file, and none of one that's unchanged, gone or no longer a file", async () => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "a.md": "A", "b.md": "one\ntwo\n", "c.md": "C", "d.md": "D" });
+    fake.commit("acme/payments", { "a.md": "A", "b.md": "one\n2\n", "d.md": { symlink: "a.md" } });
+    const p = pageWith("p", ["a.md", "b.md", "c.md", "d.md"].map((f) => src("acme/payments", f, old)));
+    expect(texts(await checkSources([p], gh, { texts: true }))).toEqual({ "a.md": undefined, "b.md": { before: "one\ntwo\n", after: "one\n2\n" }, "c.md": undefined, "d.md": undefined });
+    // Asked for by blob id, never by the file's name.
+    expect(fake.requests.filter((r) => r.includes("/git/blobs/"))).toHaveLength(2);
+    expect(fake.requests.every((r) => !r.includes(".md"))).toBe(true);
+  });
+
+  it("reads no file's text unless it's asked to: the same requests as before, and no text in the report", async () => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "b.md": "B" });
+    fake.commit("acme/payments", { "b.md": "B2" });
+    const [r] = await checkSources([pageWith("p", [src("acme/payments", "b.md", old)])], gh);
+    expect(r!.sources[0]).not.toHaveProperty("text");
+    expect(fake.requests.some((q) => q.includes("/git/blobs/"))).toBe(false);
+  });
+
+  it.each([
+    ["too big before", `${"x".repeat(BIG)}y`, "small", "the file is over 256 KB"],
+    ["too big after", "small", `${"x".repeat(BIG)}y`, "the file is over 256 KB"],
+    ["binary", "PNG\0before", "PNG\0after", "the file isn't UTF-8 text"],
+    ["binary on one side", "text", "PNG\0after", "the file isn't UTF-8 text"],
+    // Each byte reads as the same U+FFFD, so the two texts would look alike: an edit, called line endings.
+    ["another encoding", { bytes: Buffer.from("caf\u00e9\n", "latin1") }, { bytes: Buffer.from("caf\u00e8\n", "latin1") }, "the file isn't UTF-8 text"],
+    ["another encoding since", "cafe\n", { bytes: Buffer.from("caf\u00e8\n", "latin1") }, "the file isn't UTF-8 text"],
+    ["line endings alone", "one\r\ntwo\r\n", "one\ntwo\n", "only its line endings changed"],
+  ])("says why it can't show a file: %s", async (_what, before, after, why) => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "b.md": before });
+    fake.commit("acme/payments", { "b.md": after });
+    const [r] = await checkSources([pageWith("p", [src("acme/payments", "b.md", old)])], gh, { texts: true });
+    expect(r!.sources[0]).toMatchObject({ outcome: { state: "changed" }, text: { why } });
+  });
+
+  it("shows a file of exactly 256 KB, and line endings that changed with the text as the text alone", async () => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "big.md": "x".repeat(BIG), "crlf.md": "one\r\ntwo\r\n" });
+    fake.commit("acme/payments", { "big.md": "y".repeat(BIG), "crlf.md": "one\n2\n" });
+    const r = texts(await checkSources([pageWith("p", [src("acme/payments", "big.md", old), src("acme/payments", "crlf.md", old)])], gh, { texts: true }));
+    expect(r["big.md"]).toEqual({ before: "x".repeat(BIG), after: "y".repeat(BIG) });
+    expect(r["crlf.md"]).toEqual({ before: "one\ntwo\n", after: "one\n2\n" });
+  });
+
+  it("still says a file changed when GitHub won't give its text", async () => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "b.md": "B" });
+    fake.commit("acme/payments", { "b.md": "B2" });
+    const page = pageWith("p", [src("acme/payments", "b.md", old)]);
+    for (const [status, why] of [[500, "GitHub didn't answer (a rate limit, a server error or the network)"], [404, "GitHub didn't give the file's text"], [403, "GitHub didn't give the file's text"]] as const) {
+      fake.fail = (_m, path) => (path.includes("/git/blobs/") ? { status, json: { message: "no" } } : null);
+      const [r] = await checkSources([page], gh, { texts: true });
+      expect(r!.sources[0], String(status)).toMatchObject({ outcome: { state: "changed" }, text: { why } });
+    }
+  });
+
+  it("says what changed first: texts get only the requests that leaves", async () => {
+    const { fake, gh, pageWith } = world();
+    const files = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`d${i}/f.md`, `${i}`]));
+    const old = fake.commit("acme/payments", files);
+    fake.commit("acme/payments", Object.fromEntries(Object.keys(files).map((f) => [f, "new"])));
+    const page = pageWith("p", Object.keys(files).map((f) => src("acme/payments", f, old)));
+    await checkSources([page], gh);
+    const needed = fake.requests.length;
+    const [r] = await checkSources([page], gh, { texts: true, budget: needed + 2 });
+    expect(r!.sources.map((s) => s.outcome.state)).toEqual(Array(6).fill("changed"));
+    const said = r!.sources.map((s) => (s.text && "why" in s.text ? s.text.why : "shown"));
+    expect(said.filter((w) => w !== "shown").every((w) => w === `the request budget for this run (${needed + 2}) is spent`)).toBe(true);
+    expect(said).not.toEqual(Array(6).fill("shown"));
+  });
+
+  it("keeps no file's text for the next run, only what it kept before", async () => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "b.md": "B" });
+    fake.commit("acme/payments", { "b.md": "B2" });
+    const page = pageWith("p", [src("acme/payments", "b.md", old)]);
+    const cache = new SourceCache();
+    await checkSources([page], gh, { texts: true, cache });
+    const n = fake.requests.length;
+    await checkSources([page], gh, { texts: true, cache });
+    expect(fake.requests.slice(n).map((q) => q.replace(/[0-9a-f]{40}/, "<id>"))).toEqual(["GET /repos/acme/payments/git/blobs/<id>", "GET /repos/acme/payments/git/blobs/<id>"]);
+  });
+
+  it("reads nothing of a repository the person can't read", async () => {
+    const { fake, gh, pageWith } = world();
+    const old = fake.commit("acme/payments", { "b.md": "B" });
+    fake.commit("acme/payments", { "b.md": "B2" });
+    const [r] = await checkSources([pageWith("p", [src("acme/payments", "b.md", old)])], gh, { texts: true, canRead: async () => "you can't read it" });
+    expect(r!.sources[0]).toMatchObject({ outcome: { state: "unchecked", reason: "you can't read it" } });
+    expect(r!.sources[0]).not.toHaveProperty("text");
+    expect(fake.requests).toEqual([]);
+  });
+});
+
+describe("readSources: what stale, drafts and the digest say wasn't checked", () => {
+  it("escapes what a page's own field puts in a line for a terminal", async () => {
+    const repo = makeRepo({ "knowledge/bad.md": page({ id: "bad", sources: [{ ...src("acme/infra", "a.md"), "\u001b[2J": "x" }] }) });
+    try {
+      // The token is never sent: a malformed field names nothing to read.
+      const { reports, notes } = await readSources(repo, repo.pages, { env: { GITHUB_TOKEN: "tok" } });
+      expect(reports.map((r) => r.id)).toEqual(["bad"]);
+      expect(notes).toEqual(["docsworth: 1 source not checked:", "docsworth:   1 `sources` isn't valid (knowledge/bad.md): `sources[0]` has an unknown key `\\x1b[2J`"]);
+    } finally {
+      repo.cleanup();
+    }
   });
 });
 
@@ -705,6 +830,79 @@ describe("docsworth stale and verify, through the real CLI", () => {
       await gh.close();
       repo.cleanup();
     }
+  });
+
+  it("--diff prints a changed file's lines under it, escaped and at most 200 of them, and gives them in --json as they are", async () => {
+    const gh = new FakeGitHub("acme/knowledge", "acme", { tok: { login: "alice", teams: ["platform"], push: true } });
+    const fake = new FakeSourceRepos();
+    fake.add("acme/infra", { id: 11 });
+    gh.sources = fake;
+    const many = (word: string, n: number) => Array.from({ length: n }, (_, i) => `${word} ${i}\n`).join("");
+    const old = fake.commit("acme/infra", { "a.md": "# Scale\n\none\ntwo\nthree\nfour\nfive\n\tuse blue\n", "long.md": many("old", 150), "whole.md": many("old", 900), "wide.md": "x", "bin": "a\0", "gone.md": "1" });
+    fake.commit("acme/infra", { "a.md": "# Scale\n\none\ntwo\nthree\nfour\nfive\n\tuse \u001b[2Jgreen \u202e\n", "long.md": many("new", 150), "whole.md": many("new", 900), "wide.md": "y".repeat(2000), "bin": "b\0" });
+    const repo = makeRepo({ "knowledge/p.md": page({ id: "p", sources: ["a.md", "long.md", "whole.md", "wide.md", "bin", "gone.md"].map((f) => src("acme/infra", f, old)) }) });
+    const api = await gh.listen();
+    try {
+      const env = { GITHUB_TOKEN: "tok", DOCSWORTH_GITHUB_API_URL: api };
+      const [r, plain, j] = await Promise.all([run([repo.root, "--diff"], env), run([repo.root], env), run([repo.root, "--diff", "--json"], env)]);
+      expect(r.status).toBe(0);
+      const all = r.stdout.split("\n");
+      const under = (file: string) => {
+        const at = all.findIndex((l) => l.includes(`acme/infra/${file} `));
+        const rest = all.slice(at + 1);
+        return rest.slice(0, rest.findIndex((l) => !l.startsWith("    ")));
+      };
+      expect(under("a.md")).toEqual(["    \u22ef 4 unchanged lines", "      three", "      four", "      five", "    -     use blue", "    +     use \\x1b[2Jgreen \\u202e"]);
+      expect(under("long.md")).toHaveLength(201);
+      expect(under("long.md").slice(-2)).toEqual(["    + new 49", "    (and 100 more lines)"]);
+      expect(under("whole.md")).toEqual(["    (too much of it changed to show line by line)"]);
+      expect(under("wide.md")).toEqual(["    - x", `    + ${"y".repeat(500)}\u2026`]);
+      expect(under("bin")).toEqual(["    (the file isn't UTF-8 text)"]);
+      expect(under("gone.md")).toEqual([]);
+      // Without it, the lines it had, and no file's text read.
+      expect(plain.stdout.split("\n")).toEqual(all.filter((l) => !l.startsWith("    ")));
+      const sources = (JSON.parse(j.stdout) as { reason: string; sources?: { path: string; diff?: string[] }[] }[]).find((e) => e.reason === "source_changed")!.sources!;
+      expect(sources.find((s) => s.path === "a.md")!.diff!.slice(-2)).toEqual(["- \tuse blue", "+ \tuse \u001b[2Jgreen \u202e"]);
+      expect(sources.find((s) => s.path === "gone.md")).not.toHaveProperty("diff");
+      expect(j.stdout).not.toMatch(/[\u001b\u202e]/); // printed as escapes, for whoever's terminal it is
+    } finally {
+      await gh.close();
+      repo.cleanup();
+    }
+  });
+
+  it("--diff shows a source's lines in a folder with no github.repo, and never the knowledge repo's own under an old name", async () => {
+    const gh = new FakeGitHub("acme/knowledge", "acme", { tok: { login: "alice", teams: ["platform"], push: true } });
+    const fake = new FakeSourceRepos();
+    fake.add("acme/infra", { id: 11 });
+    fake.add("acme/old-name", { id: FAKE_REPO_ID });
+    gh.sources = fake;
+    const old = fake.commit("acme/infra", { "a.md": "one" });
+    fake.commit("acme/infra", { "a.md": "two" });
+    const pin = fake.commit("acme/old-name", { "s.md": "SECRET one" });
+    fake.commit("acme/old-name", { "s.md": "SECRET two" });
+    const files = { "knowledge/p.md": page({ id: "p", sources: [src("acme/infra", "a.md", old), src("acme/old-name", "s.md", pin)] }) };
+    const folder = makeRepo({ "knowledge/p.md": page({ id: "p", sources: [src("acme/infra", "a.md", old)] }) });
+    const onGitHub = makeRepo(files, { config: "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n  repo: acme/knowledge\n" });
+    const api = await gh.listen();
+    try {
+      const env = { GITHUB_TOKEN: "tok", DOCSWORTH_GITHUB_API_URL: api };
+      const [local, r] = await Promise.all([folder.root, onGitHub.root].map((root) => run([root, "--diff"], env)));
+      expect(local!.stdout).toContain("\n    - one\n    + two\n");
+      expect(r!.stdout).toContain("\n    - one\n    + two\n");
+      expect(r!.stdout).not.toContain("SECRET");
+      expect(r!.stderr).toContain("1 this is the knowledge repository itself");
+    } finally {
+      await gh.close();
+      folder.cleanup();
+      onGitHub.cleanup();
+    }
+  });
+
+  it("--diff and --no-sources can't both be asked for", async () => {
+    const r = await run(["examples/acme", "--diff", "--no-sources"], {});
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("option '--diff' cannot be used with option '--no-sources'");
   });
 
   it("verify pins each source to its repo's head, leaves what it can't, and without a token verifies and moves no pin", async () => {

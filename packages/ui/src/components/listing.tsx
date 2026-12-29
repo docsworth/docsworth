@@ -1,3 +1,4 @@
+import type { ComponentChildren } from "preact";
 import { folderHref } from "../folders.js";
 import type { PagesIndex, PageType } from "../types.js";
 import { CitableBadge, Link, type Navigate, SlaBadge } from "./basics.js";
@@ -44,7 +45,8 @@ export function pagesHref(f: Partial<PagesFilter>): string {
   return s ? `/pages?${s}` : "/pages";
 }
 
-export function PagesTable({ index, filter, offered, navigate, onShowAll, limited }: { index: PagesIndex; filter: PagesFilter; offered: Filters; navigate: Navigate; onShowAll: () => void; limited: boolean }) {
+/** `above`: what the host puts between the filters and the pages. */
+export function PagesTable({ index, filter, offered, navigate, onShowAll, limited, above }: { index: PagesIndex; filter: PagesFilter; offered: Filters; navigate: Navigate; onShowAll: () => void; limited: boolean; above?: ComponentChildren }) {
   const set = (change: Partial<PagesFilter>) => navigate(pagesHref({ ...filter, ...change }));
   return (
     <>
@@ -115,6 +117,7 @@ export function PagesTable({ index, filter, offered, navigate, onShowAll, limite
           </Link>
         </p>
       )}
+      {above}
       {index.pages.length === 0 ? (
         <p class="dw-muted">No page you can see matches.</p>
       ) : (

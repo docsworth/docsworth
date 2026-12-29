@@ -33,6 +33,7 @@ beforeEach(() => {
     {
       alice: { login: "alice", teams: ["platform"], push: true },
       sam: { login: "sam", teams: ["security"], push: true },
+      ben: { login: "ben", teams: [], push: true },
       noprs: { login: "noprs", teams: ["platform"], push: true, noPulls: true },
     },
     acme.root,
@@ -313,6 +314,195 @@ describe("ui_my_changes where GitHub can't say", () => {
   });
 });
 
+describe("ui_my_changes: what waits for the caller's review", () => {
+  // Alice is on platform, which owns the runbooks. Ben, on no team, and Sam, on security, open what she reviews.
+  type Row = { number: number; page: { id?: string; title: string }; more: number; by: string | null };
+  type Reviews = { checked: true; changes: Row[]; total: number; others: number };
+  async function reviews(s: KnowledgeService | string, args: { reviews_all?: boolean; reviews_limit?: number } = {}): Promise<Reviews> {
+    const r = await (typeof s === "string" ? service(s) : s).uiMyChanges({ reviews: true, ...args });
+    if (!r.checked || "folder" in r || !r.reviews?.checked) throw new Error(`not asked: ${JSON.stringify(r)}`);
+    return r.reviews;
+  }
+  const NONE = { checked: true, changes: [], total: 0, others: 0 };
+  const platform = (over: Record<string, unknown> = {}) => page({ id: "new", title: "Brand new", owner_team: "platform", ...over });
+
+  it("is the open pull requests others made on pages the caller's teams own, each said by that much and who opened it", async () => {
+    const edit = pull("ben", [modified(DEPLOY)]);
+    pull("sam", [modified("knowledge/onboarding/on-call.md")]); // devex's
+    const fresh = pull("sam", [added(NEW, platform())], { draft: true });
+    const hers = pull("alice", [modified(DEPLOY)]);
+    const r = await service("alice").uiMyChanges({ reviews: true });
+    expect(r).toEqual({
+      checked: true,
+      changes: [{ number: hers, url: expect.stringMatching(/^https:/), kind: "propose", opened: expect.stringMatching(/^2026-/), draft: false, page: { id: "rb-deploy-prod", title: "Deploy to production" }, more: 0 }],
+      total: 1,
+      others: 0,
+      truncated: false,
+      reviews: {
+        checked: true,
+        changes: [
+          { number: fresh, url: expect.stringMatching(/^https:/), kind: "propose", opened: expect.stringMatching(/^2026-/), draft: true, page: { title: "Brand new" }, more: 0, by: "sam" },
+          { number: edit, url: expect.stringMatching(/^https:/), kind: "propose", opened: expect.stringMatching(/^2026-/), draft: false, page: { id: "rb-deploy-prod", title: "Deploy to production" }, more: 0, by: "ben" },
+        ],
+        total: 2,
+        others: 0,
+      },
+    });
+    expect(JSON.stringify(r)).not.toMatch(/docsworth\/|deploy-production\.md/);
+  });
+
+  it("isn't the caller's own, however GitHub writes their name, nor one a deleted account's name could make theirs", async () => {
+    pull("ALICE", [modified(DEPLOY)]);
+    const gone = gh.rawPull({ head: branch(), files: [modified(DEPLOY)], user: null });
+    expect((await reviews("alice")).changes.map((c) => [c.number, c.by])).toEqual([[gone, null]]);
+  });
+
+  it("goes by a pull request's shape and its files, never its branch, and names the page the team owns first", async () => {
+    gh.rawPull({ head: branch(), files: [modified(DEPLOY)], user: "ben", headRepoId: 999 });
+    pull("ben", [modified(DEPLOY)], { head: "ben/fix-the-deploy-page" });
+    pull("ben", [modified("knowledge/onboarding/on-call.md")], { head: branch("propose", "rb-deploy-prod") });
+    const both = pull("ben", [modified("knowledge/onboarding/on-call.md"), modified(DEPLOY)]);
+    expect((await reviews("alice")).changes.map((c) => [c.number, c.page.id, c.more])).toEqual([[both, "rb-deploy-prod", 1]]);
+  });
+
+  it("says nothing for someone on no team, and reads no one else's files for them, nor for anyone who didn't ask", async () => {
+    pull("sam", [modified(DEPLOY)]);
+    const files = () => gh.requests.filter((r) => /\/pulls\/\d+\/files$/.test(r.path)).length;
+    expect(await service("ben").uiMyChanges({ reviews: true })).toEqual(NOTHING);
+    expect(await service("alice").uiMyChanges()).toEqual(NOTHING);
+    expect(files()).toBe(0);
+    expect((await reviews("alice")).total).toBe(1);
+    expect(files()).toBe(1);
+  });
+
+  it("neither lists nor counts one about pages the caller can't see, and says nothing of them beside one they can", async () => {
+    pull("ben", [modified(ROTATE)]);
+    pull("ben", [added(NEW, platform({ acl: "security" }))]);
+    expect(await reviews("alice", { reviews_all: true })).toEqual(NONE);
+    const mixed = pull("ben", [modified(ROTATE), modified(DEPLOY)]);
+    expect(await reviews("alice", { reviews_all: true })).toMatchObject({ changes: [{ number: mixed, page: { id: "rb-deploy-prod" }, more: 0 }], total: 1, others: 0 });
+  });
+
+  // A page of security's which someone's pull request moves, opens to everyone and gives to platform.
+  const opened = () => onDisk(ROTATE).replace(/^acl: security$/m, "acl: internal").replace(/^owner_team: .*$/m, "owner_team: platform");
+  const another = () => opened().replace(/^id: .*$/m, "id: another");
+  it.each([
+    ["a rename", () => [{ filename: NEW, previous_filename: ROTATE, status: "renamed", content: opened() }]],
+    ["a deletion and an addition", () => [{ filename: ROTATE, status: "removed", content: onDisk(ROTATE) }, added(NEW, opened())]],
+    ["a deletion and an addition, its id changed", () => [{ filename: ROTATE, status: "removed", content: onDisk(ROTATE) }, added(NEW, another())]],
+    ["an addition alone, by its id", () => [added(NEW, opened())]],
+    ["the original left as a stub, and a copy with another id", () => [modified(ROTATE), added(NEW, another())]],
+    ["an addition where it is", () => [added(ROTATE, platform())]],
+  ] as [string, () => RawPullFile[]][])("gives no title of a hidden page someone's pull request opens up: %s", async (_what, files) => {
+    expect(opened()).toMatch(/^acl: internal$[^]*^owner_team: platform$|^owner_team: platform$[^]*^acl: internal$/m);
+    pull("sam", files());
+    expect(await reviews("alice", { reviews_all: true })).toEqual(NONE);
+    // Nor once the original has left the default branch.
+    if (files().some((f) => f.filename === ROTATE || ("previous_filename" in f && f.previous_filename === ROTATE)) && !files().some((f) => f.status === "added" && f.filename === ROTATE)) {
+      rmSync(join(acme.root, ROTATE));
+      expect(await reviews("alice", { reviews_all: true })).toEqual(NONE);
+    }
+  });
+
+  it("shows a new page's title as its reader may see it, each path's own where two add one text", async () => {
+    const title = "After [rotation](../security/rotate-db-credentials.md)";
+    const here = pull("ben", [added(NEW, platform({ id: "one", title }))]);
+    // The same bytes a folder down, where the link leads to no page: nothing there says whose it is.
+    const text = platform({ id: "two", title: "See [this](b.md)" });
+    write("knowledge/runbooks/deep/b.md", page({ id: "deep-b", title: "B", acl: "security", owner_team: "security" }));
+    write("knowledge/runbooks/b.md", page({ id: "top-b", title: "B" }));
+    const deep = pull("ben", [added("knowledge/runbooks/deep/a.md", text)]);
+    const top = pull("ben", [added("knowledge/runbooks/a.md", text)]);
+    const titles = (r: Reviews) => Object.fromEntries(r.changes.map((c) => [c.number, c.page.title]));
+    const want = { [here]: "After [restricted page]", [deep]: "See [restricted page]", [top]: "See [this](b.md)" };
+    const s = service("alice");
+    expect(titles(await reviews(s))).toEqual(want);
+    // The same from what was kept of them the first time, which holds no page's text.
+    const blobs = () => gh.requests.filter((r) => r.path.includes("/git/blobs/")).length;
+    const read = blobs();
+    expect(titles(await reviews(s))).toEqual(want);
+    expect(blobs()).toBe(read);
+  });
+
+  it("reads no text of what another's folder move adds, and lists it by the pages the default branch has", async () => {
+    const moved = pull("ben", [{ filename: "knowledge/ops/deploy.md", previous_filename: DEPLOY, status: "renamed", content: onDisk(DEPLOY) }, added(NEW, platform())], { head: branch("move") });
+    expect((await reviews("alice")).changes.map((c) => [c.number, c.page.id, c.more])).toEqual([[moved, "rb-deploy-prod", 0]]);
+    expect(gh.requests.filter((r) => r.path.includes("/git/blobs/"))).toEqual([]);
+  });
+
+  it("keeps no page with more frontmatter than one has, which outlives the pull request that wrote it", async () => {
+    pull("ben", [added(NEW, platform({ description: "x".repeat(9000) }))]);
+    const s = service("alice");
+    for (const reads of [1, 2]) {
+      expect((await reviews(s)).changes.map((c) => c.page.title)).toEqual(["Brand new"]);
+      expect(gh.requests.filter((r) => r.path.includes("/git/blobs/"))).toHaveLength(reads);
+    }
+  });
+
+  it("lists only those about everyone's pages, counting the rest, and taints with what `reviews_all` shows, apart from the caller's own", async () => {
+    write("knowledge/security/open.md", page({ id: "sec-open", title: "Open", owner_team: "security" }));
+    write("knowledge/security/titled.md", page({ id: "sec-titled", title: "After [rotation](rotate-db-credentials.md)", owner_team: "security" }));
+    const plain = pull("ben", [modified("knowledge/security/open.md")]);
+    const theirs = pull("ben", [modified(ROTATE)]);
+    const beside = pull("ben", [modified("knowledge/security/open.md"), modified(ROTATE)]);
+    const titled = pull("ben", [modified("knowledge/security/titled.md")]);
+    pull("sam", [modified(ROTATE)]);
+    const s = service("sam");
+    const own = await reviews(s);
+    expect([own.changes.map((c) => c.number), own.total, own.others]).toEqual([[plain], 1, 3]);
+    expect(taintOf(s)).toEqual([]);
+    const all = await s.uiMyChanges({ reviews: true, reviews_all: true });
+    expect(all).toMatchObject({ changes: [], others: 1, reviews: { total: 4, others: 0 } });
+    expect((all as unknown as { reviews: Reviews }).reviews.changes.map((c) => c.number)).toEqual([titled, beside, theirs, plain]);
+    expect(taintOf(s)).toEqual(["security"]);
+    // Each alone: one a title names, a team's page only counted beside the page named, and a team's own.
+    for (const n of [titled, beside, theirs]) {
+      for (const p of gh.pulls) p.state = p.number === n ? "open" : "closed";
+      const one = service("sam");
+      expect((await reviews(one, { reviews_all: true })).changes.map((c) => c.number)).toEqual([n]);
+      expect(taintOf(one), `#${n}`).toEqual(["security"]);
+    }
+  });
+
+  it("reads who may see what, and the policy, after GitHub's last answer", async () => {
+    pull("ben", [modified(DEPLOY)]);
+    const changing = (path: string, to: (text: string) => string) => {
+      const s: KnowledgeService = service("alice", async (url, init) => {
+        const r = await gh.fetch(url, init);
+        if (/\/files/.test(String(url))) {
+          write(path, to(onDisk(path)));
+          (s as unknown as { loader: { invalidate(): void } }).loader.invalidate();
+        }
+        return r;
+      });
+      return s;
+    };
+    expect(await reviews(changing(DEPLOY, (t) => t.replace(/^acl: .*\n/m, "").replace(/^type:/m, "acl: security\ntype:")), { reviews_all: true })).toEqual(NONE);
+    forgetPrFiles();
+    expect(await rejection(changing(".knowledge/config.yaml", (t) => `${t}\npolicy:\n  tools:\n    read:\n      teams: [security]\n`).uiMyChanges({ reviews: true }))).toMatchObject({ code: "forbidden" });
+  });
+
+  it.each([
+    ["a new page's text, which the token may not read", /\/git\/blobs\//, 403, "your token can't read contents in acme/knowledge: grant it Contents: read"],
+    ["their files", /\/pulls\/2\/files/, 502, "GitHub didn't answer while listing open pull requests; try again"],
+  ] as [string, RegExp, number, string][])("takes nothing from the caller's own where GitHub doesn't give %s", async (_what, path, status, why) => {
+    const hers = pull("alice", [modified(DEPLOY)]);
+    pull("ben", [added(NEW, platform())]);
+    const s = service("alice", async (url, init) => (path.test(String(url)) ? new Response("{}", { status }) : gh.fetch(url, init)));
+    expect(await s.uiMyChanges({ reviews: true })).toMatchObject({ checked: true, changes: [{ number: hers }], total: 1, truncated: false, reviews: { checked: false, why } });
+  });
+
+  it("answers as it would with the hidden page never written", async () => {
+    pull("sam", [modified(ROTATE)]);
+    pull("sam", [modified(ROTATE), added(NEW, platform())]);
+    pull("sam", [modified(DEPLOY)]);
+    const there = await reviews("alice", { reviews_all: true });
+    expect(there.total).toBe(1);
+    rmSync(join(acme.root, ROTATE));
+    expect(await reviews("alice", { reviews_all: true })).toEqual(there);
+  });
+});
+
 describe("ui_my_changes in a folder", () => {
   function folder(teams: string[], files: Record<string, string> = {}) {
     const copy = copyAcme();
@@ -345,5 +535,7 @@ describe("ui_my_changes in a folder", () => {
     expect(taintOf(s)).toEqual([]);
     expect(await s.uiMyChanges({ all: true })).toMatchObject({ drafts: [{ id: "a" }, { id: "s" }], total: 2, others: 0 });
     expect(taintOf(s)).toEqual(["security"]);
+    // A folder has no pull request to review: the drafts waiting on their own teams are the overview's.
+    expect(await s.uiMyChanges({ reviews: true, reviews_all: true })).toEqual(await s.uiMyChanges());
   });
 });

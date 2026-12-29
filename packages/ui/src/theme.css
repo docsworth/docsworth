@@ -130,6 +130,9 @@
 .dw-result { border: 1px solid var(--dw-line); border-radius: var(--dw-radius); padding: 12px 14px; background: var(--dw-surface); }
 .dw-result h3 { font-size: 16px; margin: 0 0 4px; }
 .dw-result p { margin: 6px 0 0; color: var(--dw-muted); font-size: 14px; }
+.dw-instead { margin: 0 0 18px; padding: 0; list-style: none; }
+.dw-instead li { margin: 8px 0; }
+.dw .dw-instead button { padding: 4px 12px; font-size: 13px; }
 .dw-excluded { border-left: 3px solid var(--dw-warn); padding: 8px 12px; margin: 6px 0; background: var(--dw-surface); }
 
 /* Page */
@@ -223,6 +226,16 @@
 .dw-form { display: grid; gap: 14px; max-width: 760px; }
 .dw-form label, .dw-form .dw-field { display: grid; gap: 6px; font-size: 14px; font-weight: 550; }
 .dw-form .dw-field .dw-edit { font-weight: 400; margin: 0; }
+/* What a page replaces: the pages picked, and what's offered under the field, in the form's own flow. */
+.dw-form .dw-replaces .dw-hint { margin: 0; font-weight: 400; }
+.dw-picked, .dw-pick-list { list-style: none; margin: 0; font-weight: 400; }
+.dw-picked { display: grid; gap: 6px; padding: 0; }
+.dw-picked li { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.dw-picked li > span { min-width: 0; overflow-wrap: anywhere; }
+.dw-picked button { flex: none; }
+.dw-pick-list { padding: 4px; border: 1px solid var(--dw-line); border-radius: 6px; background: var(--dw-surface); }
+.dw-pick-list li { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0 12px; padding: 5px 10px; border-radius: 4px; cursor: pointer; overflow-wrap: anywhere; }
+.dw-pick-list li[aria-selected="true"] { background: var(--dw-track); }
 .dw-form .dw-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
 .dw-preview { font: var(--dw-mono); white-space: pre-wrap; background: var(--dw-code); border-radius: var(--dw-radius); padding: 12px 14px; max-height: 260px; overflow: auto; }
 
@@ -511,7 +524,8 @@
 .dw-recent, .dw-drafts { padding-left: 20px; }
 .dw-recent li, .dw-drafts li { margin: 3px 0; }
 /* A draft's Verify, under the notice that agents won't cite it. */
-.dw-status-action { margin: -4px 0 12px; font-size: 14px; }
+.dw-status-action { margin: 10px 0 12px; font-size: 14px; }
+.dw-note + .dw-status-action { margin-top: -4px; }
 
 @media (max-width: 1199px) {
   .dw-page-layout { grid-template-columns: minmax(0, 1fr); }
@@ -567,10 +581,14 @@
 }
 
 /* ── A page's facts and history: the byline, the rail's links and versions, an old version, two compared ── */
+/* What names who made a change: a name may be long, with nowhere to break a line. */
+.dw-byline, .dw-history, .dw-old, .dw-change header { overflow-wrap: anywhere; }
 /* One line's room from the start, so the page doesn't move when its history arrives. */
 .dw-byline { display: flex; flex-wrap: wrap; gap: 0 6px; min-height: 1.5em; margin: 6px 0 0; font-size: 13px; color: var(--dw-muted); }
 .dw-byline-people { flex-basis: 100%; }
 .dw-history .dw-read { display: inline-block; font-size: 12px; }
+/* On a phone these are in columns: only the name takes more lines, not the date or the commit beside it. */
+.dw-history button > * { flex: none; }
 .dw-old { border-left-color: var(--dw-accent); }
 .dw-old p { margin: 0 0 6px; }
 .dw-old-nav { display: flex; flex-wrap: wrap; gap: 4px 16px; }
@@ -578,7 +596,8 @@
 .dw-then { margin: 0 0 12px; font-size: 13px; color: var(--dw-muted); }
 .dw-version .dw-prose { max-width: 72ch; }
 .dw-compare-pick { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0 0 16px; }
-.dw-compare-pick label { font-size: 13px; color: var(--dw-muted); }
+/* A menu is as wide as its longest line, which has such a name: here it's no wider than the window. */
+.dw-compare-pick label { min-width: 0; font-size: 13px; color: var(--dw-muted); }
 .dw .dw-compare-pick select { width: auto; max-width: 100%; padding: 6px 8px; }
 
 /* What a page can hold beyond CommonMark and tables: GitHub's tasks, strikes and collapsible
@@ -586,7 +605,7 @@
    admonitions' boxes, above. */
 /* A task's checkbox stands where its bullet would (as wide as a list's indent allows). */
 .dw .dw-prose input.dw-task { width: 14px; height: 14px; margin: 0 6px 0 -20px; padding: 0; vertical-align: -2px; accent-color: var(--dw-accent); }
-.dw-prose li:has(> .dw-task, > p:first-child > .dw-task) { list-style: none; }
+.dw-prose li:has(> .dw-task, > p > .dw-task) { list-style: none; }
 .dw-prose del { color: var(--dw-muted); }
 .dw-prose .dw-fold { border: 1px solid var(--dw-line); border-radius: var(--dw-radius); padding: 0 14px; margin: 12px 0; }
 .dw-prose .dw-fold > summary { margin: 0 -14px; padding: 8px 14px; border-radius: var(--dw-radius); font-weight: 600; cursor: pointer; overflow-wrap: anywhere; }
@@ -631,6 +650,8 @@
 .dw-task-pages ul li { position: relative; margin: 3px 0; padding-left: 24px; font-size: 14px; }
 /* An empty box, as a page draws an open task: a picture of one, since it can't be ticked here. */
 .dw-task-pages ul li:not(.dw-task-more)::before { content: ""; position: absolute; left: 2px; top: 0.3em; width: 11px; height: 11px; border: 1.5px solid var(--dw-muted); border-radius: 3px; }
+.dw-dead-links .dw-task-pages ul li { padding-left: 12px; border-left: 2px solid var(--dw-line); }
+.dw-dead-links .dw-task-pages ul li::before { content: none !important; }
 .dw .dw-task-text { color: var(--dw-fg); text-decoration: none; }
 .dw .dw-task-text:hover, .dw .dw-task-text:focus-visible { color: var(--dw-accent); text-decoration: underline; }
 .dw-task-text + .dw-muted { font-size: 12px; margin-left: 4px; }
@@ -783,10 +804,77 @@ html:has(dialog.dw-dialog[open]) { overflow: hidden; }
 .dw-shortcuts td + td { padding-left: 24px; text-align: right; white-space: nowrap; }
 .dw-shortcuts kbd { font: var(--dw-mono); font-size: 12px; border: 1px solid var(--dw-line); border-radius: 4px; padding: 1px 6px; background: var(--dw-code); }
 
+/* ---- The page changed while someone was editing it: both sides of each place, and what changed there ---- */
+.dw-dialog.dw-clashes { width: min(900px, calc(100vw - 32px)); }
+.dw-clashes form > p { margin: 0 0 14px; font-size: 14px; }
+.dw-clash { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 10px; min-width: 0; margin: 0 0 14px; padding: 10px 12px 12px; border: 1px solid var(--dw-line); border-radius: 6px; }
+.dw-clash > legend { padding: 0 6px; font-size: 13px; font-weight: 600; }
+.dw-clash > :is(label, div) { display: grid; align-content: start; gap: 6px; min-width: 0; font-size: 14px; }
+.dw-clash > :is(label, div) > span:first-child { display: flex; align-items: center; gap: 8px; font-weight: 550; }
+.dw .dw-clash input { width: auto; margin: 0; }
+.dw-clash :is(pre, p) { margin: 0; overflow-wrap: anywhere; }
+.dw-clash pre { max-height: 40vh; padding: 8px 10px; overflow: auto; font: var(--dw-mono); white-space: pre-wrap; background: var(--dw-code); border: 1px solid transparent; border-radius: 6px; }
+.dw-clash label:has(:checked) pre { border-color: var(--dw-accent); }
+.dw-clash > .dw-clash-both { grid-column: 1 / -1; }
+.dw-clashes .dw-actions { margin-bottom: 0; }
+.dw-clashes .dw-change { margin: 0; padding: 0; border: 0; }
+
 @media print {
   .dw-prose .dw-sort, .dw-peek { display: none; }
   .dw-prose th:has(> .dw-sort) { padding-right: 10px; }
 }
+
+/* A long table: a field over it, how many rows it leaves out (table-filter.ts), and a header that stays in view. */
+.dw-unseen { position: absolute; width: 1px; height: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.dw-prose .dw-table-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin: 12px 0 6px; font-size: 13px; color: var(--dw-muted); }
+.dw .dw-prose .dw-table-filter input { width: 220px; max-width: 100%; padding: 5px 10px; font-size: 14px; }
+.dw-prose .dw-table-filter[data-said]::after { content: attr(data-said); }
+.dw-prose .dw-table-filter + .dw-table-scroll { margin-top: 0; }
+.dw-prose .dw-long thead th { position: sticky; z-index: 2; top: var(--dw-header-h, 0px); }
+/* A cell's own border stays behind as it sticks, so its line is drawn here. */
+.dw-prose .dw-long thead th::after { content: ""; position: absolute; inset: auto 0 -1px; height: 1px; background: var(--dw-line); }
+.dw-prose .dw-long:not(.dw-wide) { overflow: visible; }
+/* Wider than its column, it scrolls both ways in a box of its own, which is what its header sticks in. */
+.dw-prose .dw-long.dw-wide { max-height: 75vh; overflow: auto; scroll-padding-top: 48px; }
+.dw-prose .dw-long.dw-wide thead th { top: 0; }
+@media screen { .dw-prose tr[data-dw-out] { display: none; } }
+@media print {
+  .dw-prose .dw-table-filter { display: none; }
+  .dw-prose .dw-long.dw-wide { max-height: none; overflow: visible; }
+  .dw-prose .dw-long thead th { position: static; }
+  .dw-prose .dw-long thead th::after { content: none; }
+}
+
+/* ---- Working through a page: a box before each step, which holds no text (steps.ts) and is drawn here. A step's own number stays. ---- */
+.dw-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 12px 0; font-size: 14px; }
+.dw .dw-steps button { padding: 4px 12px; font-size: 13px; }
+.dw-prose li[data-dw-step] { position: relative; padding-left: 28px; }
+.dw-prose li[data-dw-step] > .dw-task, .dw-prose li[data-dw-step] > p > .dw-task { display: none; }
+.dw .dw-prose .dw-step { position: absolute; left: 0; top: 0; display: grid; place-items: center; width: 24px; height: 1.65em; padding: 0; background: none; border: 0; border-radius: 5px; }
+.dw-prose .dw-step::before { content: ""; box-sizing: border-box; width: 18px; height: 18px; border: 2px solid var(--dw-muted); border-radius: 4px; color: var(--dw-bg); font: 700 13px/14px system-ui, sans-serif; text-align: center; }
+.dw-prose .dw-step:hover::before { border-color: var(--dw-accent); }
+.dw-prose .dw-step[aria-checked="true"]::before { content: "\2713"; background: var(--dw-accent); border-color: var(--dw-accent); }
+.dw-prose li[data-dw-step="done"] { color: var(--dw-muted); }
+.dw-prose li[data-dw-step=""] { color: var(--dw-fg); }
+@media print {
+  .dw-steps, .dw-prose .dw-step { display: none !important; }
+  .dw-prose li[data-dw-step] { min-height: 0 !important; padding: 0 !important; color: inherit; }
+  .dw-prose li[data-dw-step] > .dw-task, .dw-prose li[data-dw-step] > p > .dw-task { display: revert; }
+}
+
+/* ---- Going through a list of pages: the bar at the foot of each, over the page as it scrolls, and what's said on moving on. ---- */
+.dw-pile { position: sticky; z-index: 20; bottom: 0; display: flex; align-items: center; gap: 8px; margin: 28px 0 0; padding: 8px 0 max(8px, var(--dw-home-bar, 0px)); border-top: 1px solid var(--dw-line); background: var(--dw-bg); font-size: 14px; }
+.dw-pile-at { margin-right: auto; color: var(--dw-muted); }
+.dw .dw-pile button { padding: 5px 14px; font-size: 14px; white-space: nowrap; }
+.dw .dw-pile .dw-pile-stop { padding: 0 9px; border-color: transparent; font: 20px/1.4 system-ui, sans-serif; }
+.dw-pile-stop::before { content: "\D7"; }
+/* The rail ends over it, where it stands beside the page: under one, it's as long as it is. */
+@media (min-width: 1200px) { .dw-main:has(> .dw-pile) .dw-rail { max-height: calc(100vh - var(--dw-header-h, 60px) - 76px); } }
+.dw-body > .dw-main:has(> .dw-pile) { padding-bottom: 0; }
+.dw-go-through { margin: 8px 0; }
+.dw .dw-go-through button { padding: 4px 12px; font-size: 13px; }
+.dw-pile-said > p { margin: 0 0 -6px; }
+@media print { .dw-pile, .dw-pile-said, .dw-go-through { display: none !important; } }
 
 /* ---- A touch screen: what a finger can press, nothing hidden until a mouse is over it, no field that
    makes iPhone zoom the page. All of it is in this block and the next, which touch.ts asks for too. ---- */
@@ -805,12 +893,13 @@ html:has(dialog.dw-dialog[open]) { overflow: hidden; }
   .dw .dw-linklike { display: inline-flex; align-items: center; }
   .dw .dw-linklike.dw-comment-quote { display: block; }
   .dw label:has(> :is([type="checkbox"], [type="radio"])) { min-width: 44px; min-height: 44px; }
+  .dw .dw-clash label { align-content: center; min-height: 44px; }
   .dw .dw-nav a, .dw .dw-for-you-link { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; }
   .dw .dw-brand { display: inline-flex; align-items: center; min-height: 44px; }
   .dw-app .dw-who > a { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
   .dw :is(.dw-more-panel, .dw-more-group) > a { padding-block: 11px; }
   .dw summary { min-height: 44px; padding-block: 11px; }
-  .dw .dw-qo li, .dw .dw-mention-list li { min-height: 44px; align-items: center; }
+  .dw .dw-qo li, .dw .dw-mention-list li, .dw .dw-pick-list li { min-height: 44px; align-items: center; }
   .dw .dw-mention-list li { display: flex; }
 
   /* The tree. */
@@ -829,6 +918,14 @@ html:has(dialog.dw-dialog[open]) { overflow: hidden; }
   .dw-prose pre:has(> .dw-copy) { padding-top: 46px; }
   .dw-prose th:has(> .dw-sort) { height: 46px; padding-right: 48px; }
   .dw .dw-prose .dw-sort { top: 0; right: 0; bottom: 0; width: 44px; height: auto; }
+  /* A bar over the last column would take the presses meant for its button. */
+  .dw-prose .dw-long.dw-wide { scrollbar-width: none; }
+  /* A step's box is as high as a finger needs, and so is each step, or one box would cover the next. */
+  .dw-prose li[data-dw-step] { box-sizing: border-box; min-height: 44px; padding: 9px 0 0 48px; }
+  .dw .dw-prose .dw-step { width: 44px; height: 44px; }
+  /* An item written with a blank line after it holds a paragraph, whose own space would part it from its box. */
+  .dw-prose li[data-dw-step] > .dw-step + p { margin-top: 0; }
+  .dw-prose .dw-step::before { width: 22px; height: 22px; font: 700 15px/18px system-ui, sans-serif; }
   /* A wide diagram is drawn low. */
   .dw-prose .dw-diagram > img { min-height: 22px; object-fit: contain; }
 
@@ -853,6 +950,10 @@ html:has(dialog.dw-dialog[open]) { overflow: hidden; }
   /* Pressed, it brings the box to where a keyboard leaves room, the words over it where there's height for them. */
   .dw-comments textarea { scroll-margin-top: calc(var(--dw-header-h, 60px) + 104px); }
   @media (max-height: 500px) { .dw-comments textarea { scroll-margin-top: calc(var(--dw-header-h, 60px) + 8px); } }
+
+  /* Going through a list: Comment is over its bar, which lets go of the foot while something's written, for the keyboard. */
+  .dw-app:has(.dw-pile) .dw-comment-float { bottom: calc(max(12px, var(--dw-home-bar, 0px)) + max(var(--dw-search-bar, 0px), 62px)); }
+  .dw-main:has(textarea:focus) > .dw-pile { position: static; }
 }
 
 /* ---- A small touch screen: a phone, either way up. ---- */
@@ -877,6 +978,9 @@ html:has(dialog.dw-dialog[open]) { overflow: hidden; }
   .dw .dw-menu-links :is(.dw-theme, .dw-reload) { margin: 8px 0 0 4px; padding: 0 12px !important; font-size: 14px !important; }
 
   .dw-body > .dw-main, .dw-app > .dw-main { padding: 16px 16px 48px; }
+  .dw-pile { gap: 6px; margin-inline: -16px; padding-inline: 16px 8px; }
+  .dw .dw-pile button { padding-inline: 9px; }
+  .dw-pile-word { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .dw-tiles { grid-template-columns: repeat(auto-fit, minmax(min(160px, 40%), 1fr)); }
   .dw-contents { margin: 10px 0 0; border: 1px solid var(--dw-line); border-radius: var(--dw-radius); }
   .dw-contents > summary { padding: 11px 14px; font-weight: 600; cursor: pointer; }

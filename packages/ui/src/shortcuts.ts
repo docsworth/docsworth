@@ -19,6 +19,8 @@ export const SHORTCUTS = {
   italic: { key: "i", mod: true, does: "Italic" },
   code: { key: "e", mod: true, does: "Code" },
   link: { key: "k", mod: true, does: "Link" },
+  find: { key: "f", mod: true, does: "Find and replace" },
+  findNext: { key: "g", mod: true, does: "Go to the next place found" },
   save: { key: "s", mod: true, does: "Save, or see what's still needed" },
 } as const satisfies Record<string, Shortcut>;
 export type ShortcutName = keyof typeof SHORTCUTS;
@@ -27,7 +29,7 @@ export type ShortcutName = keyof typeof SHORTCUTS;
 export const SHORTCUT_GROUPS: readonly { where: string; names: readonly ShortcutName[] }[] = [
   { where: "Anywhere", names: ["open", "help"] },
   { where: "On a page", names: ["words", "send"] },
-  { where: "In the editor", names: ["bold", "italic", "code", "link"] },
+  { where: "In the editor", names: ["bold", "italic", "code", "link", "find", "findNext"] },
   { where: "Editing or writing a page", names: ["save"] },
 ];
 

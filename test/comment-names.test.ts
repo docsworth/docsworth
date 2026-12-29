@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, it } from "vitest";
 import type { Identity } from "../src/core/acl.js";
-import { commentContext, pagesNamed, textFor } from "../src/core/comment-names.js";
+import { commentContext, pagesNamed } from "../src/core/comment-names.js";
+import { textFor } from "../src/core/page-text.js";
 import type { Page, Repo } from "../src/core/repo.js";
 import { fuzzRepo, routeRepo } from "./acl-fuzz-fixture.js";
 import { body, leaks, rng, routeBody, siteModel } from "./acl-oracle.js";

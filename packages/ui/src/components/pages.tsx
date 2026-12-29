@@ -4,6 +4,7 @@ import { downloadAttachment, drawAttachments, type LoadAttachment } from "../att
 import { appPath, stripBase } from "../base.js";
 import { hashTarget, type Target, titleLine } from "../headings.js";
 import { renderMarkdown } from "../markdown.js";
+import { addFilters, filterRows, watchWidths } from "../table-filter.js";
 import { addSorting, printInPageOrder, sortBy } from "../table-sort.js";
 import { type AnyPage, isMirror, type SearchResponse, type UiReadResponse } from "../types.js";
 import { Link, type Navigate, PageMeta } from "./basics.js";
@@ -156,7 +157,7 @@ export function headingsIn(root: HTMLElement): PageHeading[] {
 
 /**
  * The page view's tools, added to the rendered page: a copy button on each code block, a sort button in
- * each table's headers, and an "Edit section" link beside each h2 and h3 to `sectionEdit(heading id)`.
+ * each table's headers, a field to filter a long table's rows, and an "Edit section" link beside each h2 and h3 to `sectionEdit(heading id)`.
  * All are labelled by `aria-label` and drawn by CSS, so the page's text stays as it is.
  */
 function addTools(root: HTMLElement, sectionEdit: ((id: string) => string | null) | undefined): void {
@@ -169,6 +170,7 @@ function addTools(root: HTMLElement, sectionEdit: ((id: string) => string | null
     pre.prepend(copy);
   }
   addSorting(root);
+  addFilters(root);
   if (!sectionEdit) return;
   for (const h of root.querySelectorAll<HTMLElement>("h2[id], h3[id]")) {
     if (!h.id.startsWith("dw-h-") || h.querySelector(":scope > .dw-section-edit")) continue;
@@ -214,7 +216,7 @@ export function Prose(props: {
   hashLinks?: boolean;
   target?: Target | null;
   onTargetSettled?: (key: number) => void;
-  /** The page view's: copy and sort buttons, images opened full size, and "Edit section" links where this gives an href. */
+  /** The page view's: copy and sort buttons, long tables' filters, images opened full size, and "Edit section" links where this gives an href. */
   codeTools?: boolean;
   sectionEdit?: (id: string) => string | null;
   /** Called with the rendered page, once its HTML is in place (the rail reads its headings). */
@@ -263,6 +265,9 @@ export function Prose(props: {
     props.onTargetSettled?.(target.key);
   }, [target?.key]);
   useEffect(() => (props.codeTools ? printInPageOrder(box.current!) : undefined), [props.codeTools]);
+  useLayoutEffect(() => (props.codeTools ? watchWidths(box.current!) : undefined), [html]);
+  // How many rows a filter leaves out, for a screen reader: said from outside the page's own text.
+  const [rows, setRows] = useState("");
   // In-app links are rendered as plain anchors; route them without a reload.
   const onClick = (e: TargetedMouseEvent<HTMLDivElement>) => {
     const copy = (e.target as Element | null)?.closest?.(".dw-copy");
@@ -296,7 +301,21 @@ export function Prose(props: {
   };
   return (
     <>
-      <div class="dw-prose" ref={box} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />
+      <div
+        class="dw-prose"
+        ref={box}
+        onClick={onClick}
+        onInput={(e) => {
+          const field = (e.target as Element | null)?.closest?.<HTMLInputElement>(".dw-table-filter > input");
+          if (field) setRows(filterRows(field));
+        }}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+      {props.codeTools && (
+        <p class="dw-unseen" role="status">
+          {rows}
+        </p>
+      )}
       {props.codeTools && <FullSize root={box} />}
     </>
   );

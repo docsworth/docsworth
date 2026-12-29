@@ -1,7 +1,8 @@
 import AppKit
 
 /// The menu bar. No item takes a key the web app uses (R14): ⌘E isn't "Use Selection for Find", and
-/// ⌥⌘M isn't "Minimize All".
+/// ⌥⌘M isn't "Minimize All". Find's ⌘F and ⌘G are the web app's too, in its editor: WebKit offers a key to the page
+/// before the menu, and the page keeps these only there.
 @MainActor enum Menus {
   static func bar(_ shell: Shell) -> NSMenu {
     let bar = NSMenu()
@@ -19,6 +20,10 @@ import AppKit
     for each in [
       menu("Docsworth", [
         item("About Docsworth", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
+      ] + (shell.updates.map { [
+        item("Check for Updates\u{2026}", #selector(Updates.check), to: $0),
+        item("Check for Updates Daily", #selector(Updates.checkDaily), to: $0),
+      ] } ?? []) + [
         .separator(),
         item("Remove Docsworth\u{2019}s Service\u{2026}", #selector(Shell.removeService), to: shell),
         .separator(),
@@ -43,7 +48,7 @@ import AppKit
         item("Redo", Selector(("redo:")), "z", [.command, .shift]),
         .separator(),
         item("Cut", #selector(NSText.cut), "x"),
-        item("Copy", #selector(NSText.copy), "c"),
+        item("Copy", #selector(NSText.copy(_:)), "c"),
         item("Paste", #selector(NSText.paste), "v"),
         item("Paste and Match Style", #selector(NSTextView.pasteAsPlainText), "v", [.command, .option, .shift]),
         item("Select All", #selector(NSText.selectAll), "a"),

@@ -2,8 +2,9 @@ import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { EFFORT, findWords, type Place, placesOf, touches, type Words, WORDS_MAX, wordsAt } from "../../../../src/core/comment-words.js";
 import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
-import { type DrawnText, drawnText, isApart, placeOf, rangesOf, UNSAID } from "../page-words.js";
+import { type DrawnText, drawnText, isApart, placeOf, rangesOf, skipsRows, UNSAID } from "../page-words.js";
 import { pressed, shortcutLabel } from "../shortcuts.js";
+import { showRow } from "../table-filter.js";
 import { TOUCH, useMedia } from "../touch.js";
 import type { CommentThread } from "../types.js";
 
@@ -77,12 +78,14 @@ export function useHighlights(text: DrawnText | null, open: readonly (Place | un
 }
 
 let shown: ReturnType<typeof setTimeout> | undefined;
-/** Scrolls to `place`, opening the sections it's folded in, and marks it for a moment. A keyboard goes on from there. */
+/** Scrolls to `place`, opening the sections it's folded in and showing a table's rows left out, and marks it for a moment. A keyboard goes on from there. */
 export function goTo(text: DrawnText, place: Place) {
   const range = rangesOf(text, place)[0];
   const at = range && (range.startContainer.nodeType === 1 ? (range.startContainer as HTMLElement) : range.startContainer.parentElement);
   if (!range || !at) return;
   for (let fold = at.closest("details"); fold; fold = fold.parentElement!.closest("details")) fold.open = true;
+  // Any of the rows it's on, not only its first.
+  for (const part of text.parts) if (part.start < place.end && part.end > place.start) showRow(part.node);
   const block = at.closest<HTMLElement>("p, li, td, th, h1, h2, h3, h4, h5, h6, pre, summary") ?? at;
   // Across, in a wide table or a long line of code; then down, to the words, however long their block is.
   at.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -130,7 +133,14 @@ function selected(page: { root: HTMLElement }): { words: Words | null; problem: 
   const range = selection.getRangeAt(0);
   if (!range.intersectsNode(page.root)) return null;
   const text = drawnText(page.root);
-  if (isApart(text, range)) return { words: null, problem: "The page has those rows apart: this table is sorted. Put it back in the page's order, or choose words in one row.", range };
+  if (isApart(text, range))
+    return {
+      words: null,
+      problem: skipsRows(text, range)
+        ? "The page has other rows between those: this table is filtered. Clear its filter, or choose words in one row."
+        : "The page has those rows apart: this table is sorted. Put it back in the page's order, or choose words in one row.",
+      range,
+    };
   const place = placeOf(text, range);
   return place && { words: wordsAt(text.page.text, place.start, place.end), problem: problemWith(text, place), range };
 }

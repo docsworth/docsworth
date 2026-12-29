@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { apart, together } from "../src/apart.js";
 import { DRAFT_PREFIX, DraftKeeper, fingerprint, forgetDrafts, keepAlive, tabDrafts } from "../src/drafts.js";
 
 // Drafts kept for this tab (src/drafts.ts): written after a pause, removed for good when the PR
@@ -177,5 +178,31 @@ describe("fingerprint", () => {
     expect(fingerprint("ab")).not.toBe(fingerprint("ba"));
     // Short whatever the text: a length and 53 bits, never the text.
     expect(fingerprint("secret ".repeat(100_000))).toMatch(/^700000:[0-9a-f]{1,14}$/);
+  });
+});
+
+describe("one text kept as its difference from another", () => {
+  it("comes back whole, whatever changed and where", () => {
+    for (const [text, from] of [["abc", "abc"], ["", "abc"], ["abc", ""], ["aaa", "aa"], ["aXc", "abc"], ["one\ntwo\n", "one\n2\nthree\n"], ["abab", "ab"]] as const) {
+      const kept = apart(text, from);
+      expect(together(kept, from), `${text} from ${from}`).toBe(text);
+      expect(kept.head + kept.tail).toBeLessThanOrEqual(Math.min(text.length, from.length));
+    }
+    expect(apart(`${"x".repeat(1000)}1${"y".repeat(1000)}`, `${"x".repeat(1000)}22${"y".repeat(1000)}`).text).toBe("1");
+  });
+
+  it("goes first where the storage has no room, so what was typed is kept", () => {
+    const kept = new Map<string, string>();
+    const small = { getItem: (k: string) => kept.get(k) ?? null, removeItem: (k: string) => void kept.delete(k), setItem: (k: string, v: string) => { if (v.length > 200) throw new Error("full"); kept.set(k, v); } };
+    const keeper = new DraftKeeper<{ text: string; was?: string }>(small, "k", 0, undefined, ({ was: _, ...less }) => less);
+    keeper.save({ text: "typed", was: "short" });
+    keeper.flush();
+    expect(keeper.read()).toMatchObject({ text: "typed", was: "short" });
+    keeper.save({ text: "typed more", was: "x".repeat(300) });
+    keeper.flush();
+    expect([keeper.read()?.text, "was" in keeper.read()!]).toEqual(["typed more", false]);
+    keeper.save({ text: "y".repeat(300) });
+    keeper.flush(); // no room even so: the last one stays
+    expect(keeper.read()?.text).toBe("typed more");
   });
 });

@@ -57,6 +57,10 @@ export interface ServiceDeps {
   systemGit: () => boolean;
   cwd: string;
   out: (line: string) => void;
+  /** Which volume a path is on, which macOS tells without asking the person anything (stat's `dev`); null when it isn't there. */
+  volume?: (path: string) => number | null;
+  /** Waits between two looks at the service (setTimeout). */
+  pause?: (ms: number) => Promise<void>;
 }
 
 const tilde = (p: string, home = homedir()) => (p === home || p.startsWith(home + sep) ? `~${p.slice(home.length)}` : p);
@@ -180,27 +184,36 @@ function addAll(d: ServiceDeps, dirs: readonly string[]): void {
 /** Where this command looks for gh: its PATH, and from inside the app where Homebrew installs, as its service will. */
 export const ownPath = (d: ServiceDeps): string => [d.env.PATH, ...(d.self.app ? HOMEBREW_PATH : [])].filter(Boolean).join(":");
 
-export async function install(d: ServiceDeps, dirs: readonly string[], opts: { port?: number; rotateToken?: boolean; open?: boolean } = {}): Promise<number> {
+export function builtOnly(d: ServiceDeps): void {
   if (!d.self.built)
     throw new ServiceError("install the service from a built docsworth (`npm run build`, then `node dist/cli.js service install`): from source, it would run this checkout's TypeScript");
+}
+
+export async function install(d: ServiceDeps, dirs: readonly string[], opts: { port?: number; rotateToken?: boolean; open?: boolean } = {}): Promise<number> {
+  builtOnly(d);
   addAll(d, dirs);
   if (opts.port !== undefined) setPort(opts.port, d.env);
   const reg = readRegistry(d.env);
   if (!reg.repos.length) throw new ServiceError("no repos are registered: `docsworth service install <dir>...`");
+  d.token(opts.rotateToken);
+  writeUnit(d, reg);
+  const code = await startAndReport(d, "install", reg);
+  if (code === 0 && reg.team) d.out(BY_INVITE);
+  else if (code === 0 && opts.open) await openIn(d, reg, null);
+  return code;
+}
+
+/** Writes the unit for this node and CLI, with what the person should hear about it, and starts it. */
+export function writeUnit(d: ServiceDeps, reg: Registry): void {
   const { app } = d.self;
   const gh = findOnPath("gh", ownPath(d));
   const { vars, warnings } = unitEnv(d.env, { node: d.self.node, gh, ...(app ? { app: { systemGit: d.systemGit() } } : {}) });
   if (!gh && needsGitHub(reg))
     warnings.push(`gh isn't ${app ? "installed" : "on PATH"}, and a registered repo reads its ACL from GitHub: install gh and sign in (\`gh auth login\`)${app ? "" : ", then install again"}`);
   for (const w of warnings) d.out(`warning: ${w}`);
-  d.token(opts.rotateToken);
   const m = d.manager();
   m.install(m.render({ node: d.self.node, cli: d.self.cli, env: vars, port: reg.port, app }));
   d.out(`installed the login service (${m.kind}: ${printable(tilde(m.unitPath))}); it starts at login`);
-  const code = await startAndReport(d, "install", reg);
-  if (code === 0 && reg.team) d.out(BY_INVITE);
-  else if (code === 0 && opts.open) await openIn(d, reg, null);
-  return code;
 }
 
 /** After a change to the registry: restart an installed service, or say how to start one. */
