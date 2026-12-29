@@ -14,7 +14,9 @@ import { acmeOnGitHub, copyAcme, fixedIdentity, NOW } from "./helpers.js";
 // change what agents see, and says so. (`search` has its own: agent-search-unchanged.test.ts.) The tools'
 // were last changed in their words alone: which tool to use, every top-level argument described, no PR promised in a
 // folder, a pending page rewritten from its `draft_content`, and a folder's `verify` said to write nothing and
-// when it's refused. These answers didn't move. What `read`,
+// when it's refused; and since then by one argument, `draft_page`'s `supersedes`. These answers didn't move then. They
+// moved once since, in `read` of the example's retired page alone, which now says what replaced it (`superseded_by`
+// and its note: superseded.test.ts). What `read`,
 // `search` and `list` add for a page changed since it was verified is in changed-since-answers.test.ts.
 
 const cleanups: (() => void)[] = [];
@@ -54,8 +56,8 @@ async function reads(client: Client): Promise<unknown[]> {
 describe("what agents are given", () => {
   it("the tools, their descriptions and their arguments are as they were", async () => {
     expect({ github: sha(await (await agent(true, LOCAL_IDENTITY)).listTools()), local: sha(await (await agent(false, LOCAL_IDENTITY)).listTools()) }).toEqual({
-      github: "77794301672ed680afeb36d776c55e7765dd260564d5782279d2d05b3527208c",
-      local: "56ea567cdbd42770e15e294f7d7baaed9d397751f5ba0e15757bcb686178e4f5",
+      github: "d21841bf8e9287a91ccb0489ffd08bd06ffb0490e6a7a1b0d84f4c71f109cbaf",
+      local: "a6c641f9f37d4aaa5f15441d555609453721c9514c42a3a86c989431537b2dfd",
     });
   });
 
@@ -65,8 +67,8 @@ describe("what agents are given", () => {
     expect(answers.none.length).toBeGreaterThan(40);
     expect(answers.security.length).toBeGreaterThan(answers.none.length);
     expect({ none: sha(answers.none), security: sha(answers.security) }).toEqual({
-      none: "3ecedbd45d4e3894b33e6d035cc582450acf4e6c8460de37265fccaa35ce8cb3",
-      security: "c7c143b9db52b7882cadb99e5a0d533684b7424f38c8500df5ba404a327e7f21",
+      none: "8fca3dfabb95c74b53451e1f19889baaedd94b531cdf371c4237ec5039a904b0",
+      security: "17c7e2574341182c8c25cca65761804b2aaa05874b54a73a4f69e8c83d64bbc3",
     });
   });
 });

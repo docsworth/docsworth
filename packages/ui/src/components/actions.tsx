@@ -4,6 +4,7 @@ import { saveBlob } from "../attachments.js";
 import { canCopy, onlyHere, pageLink, pageMarkdown } from "../page-copy.js";
 import type { UiReadResponse } from "../types.js";
 import { Link, type Navigate } from "./basics.js";
+import { type Steps, stepsLabel } from "./steps.js";
 
 // A page's actions in the web app, beside its title: Edit, which people use, shown; the rarer
 // ones (Verify, taking the page elsewhere, Retire) behind More, so the page reads first.
@@ -14,7 +15,7 @@ import { Link, type Navigate } from "./basics.js";
 // its first control, the arrows and Home and End move between its controls, and Escape closes
 // it and gives focus back to More. A click outside it, or Tab out of it, closes it too. Closed,
 // the panel is hidden rather than taken away, so what Verify was showing is there when it opens
-// again.
+// again. A control marked `data-dw-closes` takes the person to the page, so it closes the panel too.
 
 const FOCUSABLE = "a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex='-1'])";
 
@@ -86,7 +87,7 @@ export function MoreMenu({ label, children }: { label: string; children: Compone
       >
         More
       </button>
-      <div id={id} ref={panel} class="dw-more-panel" role="group" aria-label={label} tabIndex={-1} hidden={!open}>
+      <div id={id} ref={panel} class="dw-more-panel" role="group" aria-label={label} tabIndex={-1} hidden={!open} onClick={(e) => (e.target as Element).closest("[data-dw-closes]") && setOpen(false)}>
         {children}
       </div>
     </div>
@@ -109,7 +110,7 @@ export function printPage(id: string): void {
  * In More: the page's link, its Markdown (as this reader is shown it: nothing is asked for again),
  * its printed form, and the way to a move or a copy of it. What a click did is said under them.
  */
-export function PageMenu({ page, navigate }: { page: UiReadResponse; navigate: Navigate }) {
+export function PageMenu({ page, navigate, steps }: { page: UiReadResponse; navigate: Navigate; /** Working through its steps, where that isn't offered above the text. */ steps?: Steps | null }) {
   const [said, setSaid] = useState<ComponentChildren>(null);
   const link = pageLink(page.id, location.origin);
   const audience = page.acl === "internal" ? "" : ` Docsworth shows this page only to the ${page.acl} team.`;
@@ -124,6 +125,11 @@ export function PageMenu({ page, navigate }: { page: UiReadResponse; navigate: N
   const path = `/p/${encodeURIComponent(page.id)}`;
   return (
     <div class="dw-more-group" role="group" aria-label="Copy, print, move">
+      {steps && (
+        <button type="button" data-dw-closes onClick={steps.start}>
+          {stepsLabel(steps)}
+        </button>
+      )}
       <button
         type="button"
         onClick={() =>

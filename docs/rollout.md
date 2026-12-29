@@ -91,7 +91,9 @@ another API without the variable stops the server.
   so there lint warns that it couldn't check them. To check them in CI too, set
   `GITHUB_TOKEN` on the lint step from a secret holding a member's token with `read:org`.
 - **Weekly digest (Docsworth pro):** schedule `docsworth digest --send`, with `SLACK_WEBHOOK_URL` and optional
-  per-team webhooks, from CI or cron.
+  per-team webhooks, from CI or cron. In CI, check out with `fetch-depth: 0`, or it can't list the pages that changed
+  since they were verified. To list the pages whose `sources` changed, give it a `GITHUB_TOKEN` that can read those
+  repositories: a workflow's own token reads only its own, and the digest then says how many weren't checked.
 
 ## 5. Check it landed
 

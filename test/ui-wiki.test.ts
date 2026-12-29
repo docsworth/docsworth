@@ -256,6 +256,7 @@ describe("every id tool: a hidden id reads like one that isn't there", () => {
     ["ui_related", (s) => s.uiRelated({ id: "pol-secrets" })],
     ["ui_gone", (s) => s.uiGone({ id: "pol-secrets" })],
     ["ui_sources", (s) => s.uiSources({ id: "pol-secrets" })],
+    ["ui_source_change", (s) => s.uiSourceChange({ id: "pol-secrets", source: 0 })],
     ["ui_graph around", (s) => s.uiGraph({ around: "pol-secrets" })],
   ];
   it.each(tools)("%s", async (_name, call) => {
@@ -298,9 +299,9 @@ describe("titles: a listing taints with the teams a title it shows names", () =>
     expect(await rejection(s.draftPage(DRAFT))).toMatchObject(REFUSED);
   });
 
-  it("stale and the overview's stale list, where the titled page is stale", async () => {
+  it("stale and the overview's stale list once asked for, where the titled page is stale", async () => {
     write(acme.root, { "knowledge/onboarding/titled.md": readFileSync(join(acme.root, "knowledge/onboarding/titled.md"), "utf8").replace("last_verified: 2026-10-20", "last_verified: 2025-01-01") });
-    for (const call of [(s: KnowledgeService) => s.stale({ owner_team: "devex" }), (s: KnowledgeService) => s.uiOverview({})]) {
+    for (const call of [(s: KnowledgeService) => s.stale({ owner_team: "devex" }), (s: KnowledgeService) => s.uiOverview({ stale_all: true })]) {
       const s = as("sam");
       await call(s);
       expect(taintOf(s)).toContain("security");
@@ -564,7 +565,67 @@ describe("ui_sources", () => {
     expect(await as("sam").uiSources({ id: "rb-titled" })).toEqual({ checked: true, sources: [], problem: true });
   });
 
-  it("answers from one look: a page hidden while GitHub is read is not found", async () => {
+  it("ui_source_change gives one changed file's two texts, by its place in that list, under the name that list gave it", async () => {
+    const { fake, old } = withSources();
+    const listed = (await as("sam").uiSources({ id: "rb-titled" })).sources!;
+    const n = fake.requests.length;
+    expect(await as("sam").uiSourceChange({ id: "rb-titled", source: 1 })).toEqual({ ...listed[1], before: "B", after: "B2" });
+    expect(fake.requests.slice(n).filter((q) => q.includes("/git/blobs/"))).toHaveLength(2);
+    // Unchanged by the time it's asked: said, with no text.
+    expect(await as("sam").uiSourceChange({ id: "rb-titled", source: 0 })).toEqual({ repo: "acme/payments", path: "docs/a.md", commit: old.slice(0, 7), state: "unchanged" });
+  });
+
+  it("ui_source_change says why where a file can't be shown", async () => {
+    const { fake } = withSources();
+    fake.commit("acme/payments", { "docs/a.md": "A", "docs/b.md": "B\0" });
+    const r = await as("sam").uiSourceChange({ id: "rb-titled", source: 1 });
+    expect(r).toMatchObject({ path: "docs/b.md", state: "changed", why: "the file isn't UTF-8 text" });
+    expect(r).not.toHaveProperty("before");
+  });
+
+  it("ui_source_change names no source ui_sources won't, reads nothing of it, and refuses a place the page has none at alike", async () => {
+    const { fake } = withSources();
+    const r = await as("sam").uiSourceChange({ id: "rb-titled", source: 2 });
+    expect(r).toEqual({ state: "unchecked", reason: "this is the knowledge repository itself" });
+    expect(fake.requests.some((q) => /\/repos\/acme\/(old-name|knowledge)\/git\//.test(q))).toBe(false);
+    const none = { code: "invalid", message: "the page names no such source now: load it again" };
+    expect(await rejection(as("sam").uiSourceChange({ id: "rb-titled", source: 3 }))).toMatchObject(none);
+    expect(await rejection(as("sam").uiSourceChange({ id: "rb-deploy-prod", source: 0 }))).toMatchObject(none);
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex", sources: "acme/payments" }) });
+    expect(await rejection(as("sam").uiSourceChange({ id: "rb-titled", source: 0 }))).toMatchObject(none);
+  });
+
+  it("ui_source_change needs what ui_sources needs, and marks the tab with the page as it does", async () => {
+    const { fake } = withSources();
+    expect(await rejection(local().uiSourceChange({ id: "rb-titled", source: 1 }))).toMatchObject({ code: "unavailable", message: "reading sources needs GitHub mode, github.repo in .knowledge/config.yaml, and a token" });
+    expect(fake.requests).toEqual([]);
+    const file = join(acme.root, "knowledge/onboarding/titled.md");
+    write(acme.root, { "knowledge/onboarding/titled.md": readFileSync(file, "utf8").replace("owner_team: devex", "owner_team: devex\nacl: security") });
+    const sam = as("sam");
+    await sam.uiSourceChange({ id: "rb-titled", source: 1 });
+    expect(taintOf(sam)).toEqual(["security"]);
+    // Refused, it marks the tab too: the refusal says how many sources the page has.
+    const again = as("sam");
+    await rejection(again.uiSourceChange({ id: "rb-titled", source: 9 }));
+    expect(taintOf(again)).toEqual(["security"]);
+  });
+
+  it.each([
+    ["ui_sources", (s: KnowledgeService) => s.uiSources({ id: "rb-titled" })],
+    ["ui_source_change", (s: KnowledgeService) => s.uiSourceChange({ id: "rb-titled", source: 1 })],
+  ])("%s, where policy refuses reading, asks GitHub nothing of the sources", async (_name, ask) => {
+    const { fake } = withSources();
+    const cfg = join(acme.root, ".knowledge/config.yaml");
+    writeFileSync(cfg, `${readFileSync(cfg, "utf8")}\npolicy:\n  tools:\n    read: { teams: [] }\n`);
+    expect(await rejection(ask(as("sam")))).toMatchObject({ code: "forbidden" });
+    // Who's asking is read of the knowledge repo; of the sources' repository, nothing.
+    expect(fake.requests.filter((q) => q.includes("/acme/payments"))).toEqual([]);
+  });
+
+  it.each([
+    ["ui_sources", (s: KnowledgeService) => s.uiSources({ id: "rb-titled" })],
+    ["ui_source_change", (s: KnowledgeService) => s.uiSourceChange({ id: "rb-titled", source: 1 })],
+  ])("%s answers from one look: a page hidden while GitHub is read is not found", async (_name, ask) => {
     withSources();
     let open!: () => void;
     let started!: () => void;
@@ -580,7 +641,7 @@ describe("ui_sources", () => {
       return gh.fetch(url, init);
     };
     const s = as("alice", acme.root, slow);
-    const call = rejection(s.uiSources({ id: "rb-titled" }));
+    const call = rejection(ask(s));
     // Held at GitHub, after the first look at the page: the change lands between the looks.
     await began;
     write(acme.root, { "knowledge/onboarding/titled.md": readFileSync(join(acme.root, "knowledge/onboarding/titled.md"), "utf8").replace("owner_team: devex", "owner_team: devex\nacl: security") });

@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/cli",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "description": "Git-native knowledge layer for coding agents: team-owned pages, review SLAs, a citation gate, and an MCP server agents read for free.",
   "mcpName": "io.github.docsworth/docsworth",
   "type": "module",
@@ -70,6 +70,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "commander": "^15.0.0",
     "commonmark": "^0.31.2",
+    "diff": "^9.0.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },

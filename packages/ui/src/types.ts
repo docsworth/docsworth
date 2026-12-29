@@ -62,6 +62,11 @@ export interface UiSearchResponse {
   next_offset?: number;
   /** The policy keeps gated pages out of search (`include_stale: denied`). */
   stale_denied?: boolean;
+  /**
+   * Where nothing matched, how many pages would: with drafts and pages past review let in, without the filters, or, where
+   * neither gives any, with both. Each only if there are some. Absent from a server before 0.10.
+   */
+  left_out?: { stale?: number; filters?: number; both?: number };
 }
 
 export interface ReadResponse extends PageSummary {
@@ -89,6 +94,8 @@ export interface UiReadResponse extends ReadResponse {
   version?: string;
   /** Local mode: a change waits on the page, and agents are answered from its verified version till it's verified or discarded. */
   verified?: WaitingChange;
+  /** The caller could verify it: on its team, with writes on, and it isn't retired (`ui_page`). The server asks GitHub again as they do. */
+  can_verify?: true;
   /** The teams whose pages this session has seen, for which the server would refuse a change to this page (`ui_page`); absent for none. */
   blocked_by?: string[];
 }
@@ -174,6 +181,9 @@ export interface Overview {
   /** How many there are when the lists were limited (list_limit). */
   due_soon_total?: number;
   stale_total?: number;
+  /** The pages due soon that `due_soon` leaves out, and those past their review date or unowned that `stale` does: ones for, or naming, a team's pages (absent before 0.10, which listed them). */
+  due_soon_others?: number;
+  stale_others?: number;
   /** The pages that changed since they were verified that `stale` leaves out: ones for, or naming, a team's pages (absent before 0.9). */
   changed_others?: number;
   /** Files under the knowledge root that aren't valid pages: a count only, never their names. */
@@ -311,25 +321,45 @@ export interface OpenTaskList {
   unread: number;
 }
 
+/** The pages the person's teams own whose text, as they're shown it, reads `[restricted page]` (`ui_dead_links`), the last changed first. */
+export interface DeadLinkList {
+  pages: (PageSummary & {
+    changed?: string;
+    /** How many the page has; `places` holds the first few. */
+    links: number;
+    /** Each by the words around it, and the heading it's under, by place in `headings`. */
+    places: { text: string; heading?: number }[];
+    headings: string[];
+  })[];
+  total: number;
+  others: number;
+  unread: number;
+}
+
+/** An open pull request, by the page it's about. */
+export interface OpenChange {
+  number: number;
+  url: string | null;
+  kind: "propose" | "verify" | "draft" | "move";
+  opened: string;
+  draft: boolean;
+  /** The page it's about: no id while only the PR has it. */
+  page: { id?: string; title: string };
+  /** How many more pages it changes. */
+  more: number;
+}
+
 /** The caller's changes that aren't in yet (`ui_my_changes`): their open PRs, or in a folder the drafts waiting on other teams. */
 export type MyChanges =
   | {
       checked: true;
-      changes: {
-        number: number;
-        url: string | null;
-        kind: "propose" | "verify" | "draft" | "move";
-        opened: string;
-        draft: boolean;
-        /** The page it's about: no id while only the PR has it. */
-        page: { id?: string; title: string };
-        /** How many more pages it changes. */
-        more: number;
-      }[];
+      changes: OpenChange[];
       total: number;
       others: number;
       /** GitHub had more open PRs than were looked at. */
       truncated: boolean;
+      /** Asked for with `reviews`, for someone on a team: others' open PRs on pages their teams own, each with who opened it (null for an account that's gone). */
+      reviews?: { checked: true; changes: (OpenChange & { by: string | null })[]; total: number; others: number } | { checked: false; why: string };
     }
   | { checked: true; folder: true; drafts: (PageSummary & { changed?: string; waiting: "change" | "new" })[]; total: number; others: number }
   | { checked: false; why: string };
@@ -484,6 +514,9 @@ export type SourceState =
   | { repo: string; path: string; commit: string; state: "unchanged" }
   | { repo: string; path: string; commit: string; state: "changed"; change: "modified" | "removed" | "not a file"; compare_url: string; file_url: string | null }
   | { repo?: string; path?: string; commit?: string; state: "unchecked"; reason: string };
+
+/** One of them, by its place in the list: where the file was modified, its text at the pin and now, or why it isn't shown. */
+export type SourceChange = SourceState & { before?: string; after?: string; why?: string };
 
 export type PageSources = { checked: true; problem: boolean; sources: SourceState[] } | { checked: false; count: number; problem: boolean; why: string };
 

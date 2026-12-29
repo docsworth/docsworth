@@ -8,8 +8,9 @@ import { type GitHubClient, GitHubError } from "./github.js";
 import { EXTERNAL, linkFault, linkPath, pageLinks, shownPath, siteRoute } from "./links.js";
 import { pageTemplates } from "./page-templates.js";
 import { printable } from "./printable.js";
-import type { Repo } from "./repo.js";
+import { type Repo, served } from "./repo.js";
 import { sessionPages } from "./session-context.js";
+import { replacedBy } from "./superseded.js";
 import { tokenApi, urlForError } from "./url.js";
 import { COPIES_DIR } from "./verified-copies.js";
 
@@ -157,6 +158,13 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
 
     for (const id of page.supersedes ?? [])
       if (!seen.has(id)) warn(page.path, "supersedes-unknown", `supersedes \`${id}\`, which is not a page in this repo`);
+    const by = served(repo, page).status === "canonical" ? replacedBy(repo, page).pages : [];
+    if (by.length)
+      warn(
+        page.path,
+        "superseded-canonical",
+        `replaced by ${by.map((p) => `\`${p.id}\``).join(", ")} but still canonical, so agents can cite both: set \`status: deprecated\`, or take \`${page.id}\` out of the \`supersedes\` that lists it`,
+      );
     for (const f of page.unknownFields) if (!extraFields.has(f)) warn(page.path, "unknown-field", `unknown frontmatter field \`${f}\``);
     // A malformed `sources` (or one naming this repo) fails lint, though the page is served.
     if (page.sourcesProblem) err(page.path, "sources", page.sourcesProblem);

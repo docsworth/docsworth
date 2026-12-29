@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { setAppBase } from "../src/base.js";
-import { foldersOf, newPageHref, newPagePlace } from "../src/folders.js";
+import { foldersOf, newPageHref, newPagePlace, startPageHref } from "../src/folders.js";
 import { matchTitles } from "../src/fuzzy.js";
 import { forgetPersonal, opened, parsePersonal, type Personal, personalKey, shown, star, watch } from "../src/personal.js";
 
@@ -113,6 +113,11 @@ describe("New page here", () => {
   it("reads back what it wrote, and drops a place no folder could be", () => {
     expect(newPagePlace("?dir=runbooks%2Fdb&type=runbook")).toEqual({ dir: "runbooks/db", type: "runbook" });
     expect(newPagePlace("")).toEqual({ dir: "", type: "" });
+    // What a search found none of, as its title, on one line and cut.
+    expect(newPagePlace(`?${new URLSearchParams({ title: ` the "old"\n\tguide ${"x".repeat(300)}` })}`).title).toBe(`the old guide ${"x".repeat(186)}`);
+    expect(startPageHref("x", { folder: "decisions", type: "adr" })).toBe("/capture?title=x");
+    expect(startPageHref("x", { folder: "services", type: "" })).toBe("/capture?type=service&title=x");
+    expect(startPageHref(' "" ', { folder: "", type: "" })).toBeNull();
     for (const dir of ["..", "../x", "a/../b", "./a", "/etc", "a//b", "a/", "a\\b", "x".repeat(201)]) expect(newPagePlace(`?${new URLSearchParams({ dir })}`).dir, dir).toBe("");
     for (const type of ["adr", "Runbook", "constructor", "<b>"]) expect(newPagePlace(`?${new URLSearchParams({ type })}`).type, type).toBe("");
   });

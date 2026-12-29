@@ -242,6 +242,48 @@ describe("ui_search: what it returns", () => {
     expect(title.results[0]).not.toHaveProperty("heading");
   });
 
+  it("with nothing to show, says how many pages would match with drafts let in, without the filters, or both", async () => {
+    const repo = makeRepo({
+      ...INDEX,
+      "knowledge/a.md": page({ id: "a", title: "A" }, "The quokka procedure.\n"),
+      "knowledge/b.md": page({ id: "b", title: "B", type: "policy", status: "draft" }, "The quokka procedure, and the numbat one.\n"),
+      "knowledge/c.md": page({ id: "c", title: "C", acl: "security" }, "The quokka procedure, the numbat one and the bilby one.\n"),
+      "knowledge/ops/d.md": page({ id: "d", title: "D" }, "Nothing of it.\n"),
+    });
+    cleanups.push(repo.cleanup);
+    const s = service(repo.root);
+    const left = async (args: Parameters<KnowledgeService["uiSearch"]>[0], who = s) => {
+      const r = await who.uiSearch(args);
+      expect(r.total).toBe(0);
+      return r.left_out;
+    };
+    expect(await left({ query: "numbat" })).toEqual({ stale: 1 });
+    expect(await left({ query: "quokka", folder: "ops" })).toEqual({ filters: 1 });
+    expect(await left({ query: "quokka", folder: "ops", include_stale: true })).toEqual({ filters: 2 });
+    expect(await left({ query: "quokka", type: "policy" })).toEqual({ stale: 1, filters: 1 });
+    expect(await left({ query: "numbat", folder: "ops" })).toEqual({ both: 1 });
+    // Not both, where one of the two is enough.
+    expect(await left({ query: "numbat", type: "policy" })).toEqual({ stale: 1 });
+    // A page they can't see isn't counted; one who can is told of it, and marked with nothing: a count names no page.
+    for (const args of [{ query: "bilby" }, { query: "bilby", folder: "ops" }, { query: "wombat" }]) expect(await left(args)).toEqual({});
+    const sam = service(repo.root, { ...LOCAL_IDENTITY, teams: new Set(["security"]) });
+    expect(await left({ query: "bilby", folder: "ops" }, sam)).toEqual({ filters: 1 });
+    expect([...(sam as unknown as { tainted: Set<string> }).tainted]).toEqual([]);
+    // Only where nothing matched, and on the first page alone.
+    expect(await s.uiSearch({ query: "quokka" })).not.toHaveProperty("left_out");
+    expect(await s.uiSearch({ query: "quokka", folder: "ops", offset: 5 })).not.toHaveProperty("left_out");
+  });
+
+  it("doesn't count drafts where the policy keeps them out of search", async () => {
+    const repo = makeRepo({ ...INDEX, "knowledge/b.md": page({ id: "b", title: "B", status: "draft" }, "The numbat procedure.\n") }, { config: "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\npolicy:\n  include_stale: denied\n" });
+    cleanups.push(repo.cleanup);
+    for (const folder of [undefined, "ops"]) {
+      const r = await service(repo.root).uiSearch({ query: "numbat", folder });
+      expect(r).toMatchObject({ total: 0, stale_denied: true });
+      expect(r.left_out).toEqual({});
+    }
+  });
+
   it("keeps the app's searches out of the agents' usage log", async () => {
     const acme = copyAcme();
     cleanups.push(acme.cleanup);

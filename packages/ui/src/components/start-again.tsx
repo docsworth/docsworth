@@ -1,5 +1,5 @@
 import { createContext } from "preact";
-import { useContext } from "preact/hooks";
+import { useContext, useState } from "preact/hooks";
 import { DocsworthError } from "../client.js";
 import { ErrorNotice } from "./basics.js";
 
@@ -15,11 +15,31 @@ function teamsRead(error: unknown): string[] | null {
   return named ? named.split(", ").map((t) => t.replace(/^@[^/]*\//, "")) : null;
 }
 
+/** Copies what someone has typed, where it can't be saved from here: it's page text, and theirs to take. */
+export function CopyText({ text }: { text: string }) {
+  const [said, setSaid] = useState("");
+  const copy = () => {
+    const asked = navigator.clipboard?.writeText(text) ?? Promise.reject(new Error("no clipboard"));
+    void asked.then(
+      () => setSaid("Copied."),
+      () => setSaid("The browser didn't let it be copied: select all of the text, and copy it."),
+    );
+  };
+  return (
+    <>
+      <button type="button" class="secondary dw-small" onClick={copy}>
+        Copy your text
+      </button>{" "}
+      <span role="status">{said}</span>
+    </>
+  );
+}
+
 /**
  * This tab can't save here, for having shown pages of `teams`. What's typed doesn't come along: it may
  * be copied from those pages, and a draft is restored only in the session it was typed in.
  */
-export function CannotSave({ teams, refused }: { teams: readonly string[]; refused?: boolean }) {
+export function CannotSave({ teams, refused, typed }: { teams: readonly string[]; refused?: boolean; /** What's typed, to copy first. */ typed?: string }) {
   const again = useContext(StartAgain);
   const one = teams.length === 1;
   return (
@@ -30,13 +50,14 @@ export function CannotSave({ teams, refused }: { teams: readonly string[]; refus
         <button type="button" onClick={again}>
           Start again
         </button>
-      )}
+      )}{" "}
+      {typed !== undefined && <CopyText text={typed} />}
     </div>
   );
 }
 
 /** A refused write's error: for what this tab has read, the way on. Only where a clean session could make the same write. */
-export function WriteError({ error }: { error: unknown }) {
+export function WriteError({ error, typed }: { error: unknown; typed?: string }) {
   const teams = teamsRead(error);
-  return teams ? <CannotSave teams={teams} refused /> : <ErrorNotice error={error} />;
+  return teams ? <CannotSave teams={teams} refused typed={typed} /> : <ErrorNotice error={error} />;
 }

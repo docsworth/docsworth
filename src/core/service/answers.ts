@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { CONFIG_PATH, loadConfig } from "../config.js";
@@ -7,7 +7,8 @@ import { initWouldAdd } from "../init.js";
 import { ServiceAnswer } from "./client.js";
 import { BY_INVITE, look, ownPath, type ServiceDeps } from "./commands.js";
 import { serviceStateDir } from "./paths.js";
-import { privacyProtected, readRegistry, registeredAt } from "./registry.js";
+import { keptFromServices, readRegistry, registeredAt } from "./registry.js";
+import { type OlderService, olderService } from "./take-over.js";
 import { findOnPath, recordedCommand, serviceEnv } from "./unit.js";
 
 // What the Mac app asks the CLI, as JSON: how the service is, whether the server on its port is
@@ -56,15 +57,18 @@ const PROOFS = 4;
  * `docsworth service prove --json [--code]`: the origin and process of the server on the service's
  * port, once it has proved it holds the token. The process is read before the proof and after it
  * (and after a code is issued), so the pid is the one that proved itself: the app blocks its
- * pages when that process ends.
+ * pages when that process ends. `older`: only when an older docsworth than this one installed the service.
  */
-export async function prove(d: ServiceDeps, opts: { code?: boolean } = {}): Promise<Answered<{ origin: string; pid: number; code?: string } | Refused>> {
+export async function prove(d: ServiceDeps, opts: { code?: boolean } = {}): Promise<Answered<{ origin: string; pid: number; code?: string; older?: OlderService } | Refused>> {
   const reg = readRegistry(d.env);
   // A team server connects people at its own address, by invite: here it answers no page and issues no code.
   if (reg.team) return refused("team_mode", BY_INVITE);
   const m = d.manager();
   // With no token yet, nothing can prove it holds one: an answer is another program's.
   const token = existsSync(serviceStateDir(d.env)) ? d.token() : randomBytes(32).toString("base64url");
+  const text = m.unitText();
+  const older = olderService(d, { m, reg, unit: text ? recordedCommand(text, m.kind) : null });
+  const answer = (pid: number) => ({ origin: `http://127.0.0.1:${reg.port}`, pid, ...(older ? { older } : {}) });
   let before = m.state().pid;
   for (let i = 0; i < PROOFS; i++) {
     const client = d.client(reg.port, token);
@@ -74,10 +78,10 @@ export async function prove(d: ServiceDeps, opts: { code?: boolean } = {}): Prom
     const pid = m.state().pid;
     if (pid === null) return refused("not_a_service", `a Docsworth server started by hand has port ${reg.port}, not the login service`);
     if (pid === before) {
-      if (!opts.code) return { answer: { origin: `http://127.0.0.1:${reg.port}`, pid }, code: 0 };
+      if (!opts.code) return { answer: answer(pid), code: 0 };
       try {
         const code = await client.issueCode();
-        if (m.state().pid === pid) return { answer: { origin: `http://127.0.0.1:${reg.port}`, pid, code }, code: 0 };
+        if (m.state().pid === pid) return { answer: { ...answer(pid), code }, code: 0 };
       } catch (err) {
         // The service's own refusal, in its words. Anything else is a process that ended meanwhile.
         if (err instanceof ServiceAnswer) return refused(err.code, err.message);
@@ -106,11 +110,10 @@ export interface FolderAnswer {
 /** `docsworth service check <dir> --json`: what a folder is, before anything is registered or written. */
 export function check(d: ServiceDeps, dir: string): Answered<FolderAnswer | Refused> {
   const path = resolve(d.cwd, dir);
-  const real = realOr(path);
   const found: FolderAnswer = { path, registered: null, protected: false, config: null, github: null };
   // First, and with nothing in it read: reading it could have macOS ask the person for access.
   const home = d.env.HOME || homedir();
-  if (d.platform === "darwin" && (privacyProtected(path, home) || privacyProtected(real, realOr(home)))) return { answer: { ...found, protected: true }, code: 1 };
+  if (d.platform === "darwin" && keptFromServices(path, home)) return { answer: { ...found, protected: true }, code: 1 };
   if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) return refused("not_a_folder", `${path} isn't a folder`);
   found.registered = registeredAt(path, d.env)?.name ?? null;
   if (!existsSync(join(path, CONFIG_PATH))) {
@@ -148,11 +151,3 @@ function ghFor(d: ServiceDeps, root: string): Omit<NonNullable<FolderAnswer["git
   const why = d.signedOut(root, { ...serviceEnv(d.env), PATH: path });
   return why === null ? { gh: "ok" } : { gh: "signed_out", message: why };
 }
-
-const realOr = (path: string): string => {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-};

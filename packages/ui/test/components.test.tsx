@@ -381,7 +381,7 @@ describe("PageRail: Details", () => {
   const details = (el: HTMLElement) => el.querySelector<HTMLElement>('.dw-rail [aria-label="Details"]')!;
 
   it("names the file, the review cadence and the next review date", () => {
-    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} loadAttachment={async () => null} />);
+    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} onOpenSource={() => {}} openSource={null} loadAttachment={async () => null} />);
     expect(details(root).textContent).toContain("Fileknowledge/runbooks/deploy-production.md");
     expect(details(root).textContent).toContain("every 90d, due 2027-01-13");
     expect(details(root).querySelector("a[target]")).toBeNull();
@@ -389,7 +389,7 @@ describe("PageRail: Details", () => {
 
   it("links the file on GitHub when there's a repository, each part of its path encoded", () => {
     const caps: Capabilities = { mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", writes: true, write_tools: [], teams: [], pro: [] };
-    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} loadAttachment={async () => null} />);
+    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} onOpenSource={() => {}} openSource={null} loadAttachment={async () => null} />);
     const a = details(root).querySelector<HTMLAnchorElement>("a[target]")!;
     expect(a.textContent).toBe("on GitHub");
     expect(a.getAttribute("href")).toBe("https://github.com/acme/knowledge/blob/HEAD/knowledge/run%20books/a%23b%3F.md");

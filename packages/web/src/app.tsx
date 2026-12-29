@@ -11,6 +11,7 @@ import {
   commentIn,
   copyOf,
   type CurrentPage,
+  DeadLinks,
   DiscardAction,
   type DiscardResult,
   type DocsworthClient,
@@ -21,6 +22,7 @@ import {
   type Filters,
   FoldedContents,
   FolderView,
+  GoThrough,
   ForYouLink,
   ForYouList,
   type ForYouNow,
@@ -60,8 +62,12 @@ import {
   PageView,
   type PersonalPlace,
   PickUp,
+  PileBar,
+  type PileNow,
+  PileSaid,
   PopularLabels,
   PrDone,
+  type SourceChange,
   type UiPrPage,
   type UiReadResponse,
   listVisiblePages,
@@ -76,9 +82,11 @@ import {
   Sidebar,
   StaleTable,
   StartAgain,
+  stripBase,
   TeamBars,
   ThemeToggle,
   Tiles,
+  ToReview,
   type UiSearchResponse,
   useCall,
   useForYou,
@@ -87,16 +95,20 @@ import {
   useOpenWork,
   useMedia,
   usePersonal,
+  usePile,
+  useSteps,
   VerifyAction,
   type VerifyResult,
   type WaitingChange,
   WatchedChanges,
   wordsIn,
+  writeBlocked,
+  WorkThrough,
   type WriteResult,
   YourChanges,
 } from "@docsworth/ui";
 import type { ComponentChildren } from "preact";
-import type { LinkTarget, PagePr, PagePrs } from "@docsworth/ui/edit";
+import type { EditedPage, LinkCheckAnswer, LinkTarget, PagePr, PagePrs } from "@docsworth/ui/edit";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { keepAlive, tabDrafts } from "@docsworth/ui/drafts";
 import { highlightIn } from "@docsworth/ui/highlight";
@@ -694,20 +706,23 @@ function OpenComments(props: { o: Overview; ask: () => Promise<Overview>; more: 
   );
 }
 
-function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client: DocsworthClient; caps?: Capabilities; mine: Mine | null; forYou: ForYouNow; navigate: Navigate; scroll: Scroll }) {
+function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { client: DocsworthClient; caps?: Capabilities; mine: Mine | null; forYou: ForYouNow; pile: PileNow; navigate: Navigate; scroll: Scroll }) {
   // The server names only the pages it returns, so only those count as read; "Show all"
   // asks again for every one.
   const [all, setAll] = useState(false);
-  // Recently changed lists internal pages unless asked: they taint nothing, so this list doesn't
-  // stop the tab from editing (the due-soon and stale lists can, as before).
+  // Each list holds internal pages unless asked: they taint nothing, so opening the overview never
+  // stops this tab from saving. A list's "Show them" asks for the rest of that one alone.
   const [recentAll, setRecentAll] = useState(false);
-  // The drafts the person's teams own, internal ones unless asked, for the same reason.
   const [draftsAll, setDraftsAll] = useState(false);
+  const [dueAll, setDueAll] = useState(false);
+  const [staleAll, setStaleAll] = useState(false);
   const [commentsAll, setCommentsAll] = useState(false);
   const [changedAll, setChangedAll] = useState(false);
   const ask = () =>
     client.call<Overview>("ui_overview", {
       ...(all ? {} : { list_limit: OVERVIEW_LIST_LIMIT }),
+      ...(dueAll ? { due_all: true } : {}),
+      ...(staleAll ? { stale_all: true } : {}),
       ...(recentAll ? { recent_all: true } : {}),
       ...(draftsAll ? { drafts_all: true } : {}),
       ...(commentsAll ? { comments_all: true } : {}),
@@ -715,7 +730,7 @@ function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client
     });
   const call = useCall(
     ask,
-    `overview:${all}:${recentAll}:${draftsAll}:${commentsAll}:${changedAll}`,
+    `overview:${all}:${dueAll}:${staleAll}:${recentAll}:${draftsAll}:${commentsAll}:${changedAll}`,
   );
   const work = useOpenWork(client, call.data !== undefined);
   const forYouList = useForYouList(client, forYou);
@@ -763,6 +778,7 @@ function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client
             <>
               <h2>Drafts waiting on your teams</h2>
               <p class="dw-muted">Agents don't cite a draft until someone on its team verifies it.</p>
+              <GoThrough ids={(o.drafts ?? []).map((p) => p.id)} start={pile.start} />
               {(o.drafts ?? []).length > 0 && (
                 <ul class="dw-drafts">
                   {o.drafts!.map((p) => (
@@ -787,6 +803,7 @@ function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client
               {!draftsAll && (o.drafts_others ?? 0) > 0 && <Others n={o.drafts_others!} one="Another draft waits on your teams" many="more drafts wait on your teams" onShow={() => setDraftsAll(true)} />}
             </>
           )}
+          <ToReview list={work.changes} navigate={navigate} />
           <YourChanges list={work.changes} navigate={navigate} />
           <ForYouList list={forYouList} said={o.open_comments_short === true} mine={mine} navigate={navigate} target={scroll.target} onTargetSettled={scroll.settled} />
           <OpenComments o={o} ask={ask} more={more} onAll={commentsAll ? undefined : () => setCommentsAll(true)} navigate={navigate} />
@@ -811,6 +828,7 @@ function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client
           )}
           {!recentAll && (o.recent_others ?? 0) > 0 && <Others n={o.recent_others!} one="Another page changed recently too" many="more pages changed recently" onShow={() => setRecentAll(true)} />}
           <OpenTasks list={work.tasks} navigate={navigate} />
+          <DeadLinks list={work.links} navigate={navigate} through={(ids) => <GoThrough ids={ids} start={pile.start} />} />
           <PopularLabels client={client} navigate={navigate} />
           <h2>By team</h2>
           <TeamBars teams={o.teams} navigate={navigate} />
@@ -821,8 +839,9 @@ function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client
             draws the most-linked pages and the links among them.
           </p>
           <h2>Due soon</h2>
+          <GoThrough ids={o.due_soon.map((p) => p.id)} start={pile.start} />
           {o.due_soon.length === 0 ? (
-            <p class="dw-muted">Nothing is due in the next two weeks.</p>
+            <p class="dw-muted">{(o.due_soon_others ?? 0) > 0 ? "No internal page is due in the next two weeks." : "Nothing is due in the next two weeks."}</p>
           ) : (
             <ul>
               {o.due_soon.map((p) => (
@@ -838,9 +857,12 @@ function OverviewView({ client, caps, mine, forYou, navigate, scroll }: { client
             </ul>
           )}
           {more(o.due_soon.length, o.due_soon_total)}
+          {!dueAll && <Others n={o.due_soon_others ?? 0} one="Another page is due for review soon" many="more pages are due for review soon" onShow={() => setDueAll(true)} />}
           <h2>Stale, unowned or changed</h2>
-          <StaleTable entries={o.stale} navigate={navigate} />
+          <GoThrough ids={o.stale.map((p) => p.id)} start={pile.start} />
+          <StaleTable entries={o.stale} others={(o.stale_others ?? 0) + (o.changed_others ?? 0) > 0} navigate={navigate} />
           {more(o.stale.length, o.stale_total)}
+          {!staleAll && <Others n={o.stale_others ?? 0} one="Another page is past its review date, or has no owner" many="more pages are past their review date, or have no owner" onShow={() => setStaleAll(true)} />}
           {!changedAll && (o.changed_others ?? 0) > 0 && <Others n={o.changed_others!} one="Another page changed since it was verified" many="more pages changed since they were verified" onShow={() => setChangedAll(true)} />}
           {caps && !caps.pro_commands?.length && (
             <div class="dw-note">
@@ -972,6 +994,21 @@ function ChangePanel({ client, id, entry, onClose }: { client: DocsworthClient; 
   );
 }
 
+/** A changed source's lines, by its place in the list the rail shows. */
+function SourcePanel({ client, id, source, onClose }: { client: DocsworthClient; id: string; source: number; onClose: () => void }) {
+  const box = useRef<HTMLDivElement>(null);
+  const mod = useDiffModule();
+  const call = useCall(() => client.call<SourceChange>("ui_source_change", { id, source }), `source:${id}:${source}`);
+  // As a history's change: brought into view from the rail.
+  useLayoutEffect(() => box.current?.scrollIntoView?.({ block: "start" }), [Boolean(mod), Boolean(call.data)]);
+  if (mod === "failed") return <CouldntLoad what="The change" />;
+  return (
+    <div ref={box} class="dw-change-box">
+      <Loaded call={call}>{(change) => (mod ? <mod.SourceChangeView change={change} onClose={onClose} /> : <p class="dw-muted">Loading…</p>)}</Loaded>
+    </div>
+  );
+}
+
 /** Local mode: the change waiting on a page, its verified version against the file, as a history's change shows. */
 function WaitingPanel({ waiting, onClose }: { waiting: WaitingChange; onClose: () => void }) {
   const mod = useDiffModule();
@@ -1020,8 +1057,8 @@ function useActiveHeading(headings: PageHeading[]): string | null {
 /** What a page route settled on: its repo page, or null (a mirrored page, or none). */
 type Settled = { id: string; page: CurrentPage | null };
 
-function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: Mine | null; id: string; navigate: Navigate; scroll: Scroll; onSettled: (s: Settled) => void }) {
-  const { client, caps, id, navigate, scroll } = props;
+function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: Mine | null; pile: PileNow; id: string; navigate: Navigate; scroll: Scroll; onSettled: (s: Settled) => void }) {
+  const { client, caps, id, pile, navigate, scroll } = props;
   const loaded = useCall(() => client.call<UiPage>("ui_page", { id }), id);
   // After a verify that changed the page in place: the page as it is now, asked again without the
   // loading screen, so More keeps the verify's result open. `n` remounts the rail, whose sections
@@ -1054,9 +1091,13 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
   if (scroll.target && aimed !== null) toComment.current = { comment: aimed, key: scroll.target.key };
   // The page as it's drawn, for the comments on its words: a new object each time.
   const [drawn, setDrawn] = useState<{ root: HTMLElement } | null>(null);
+  const steps = useSteps(drawn, call.data && !isMirror(call.data) ? call.data : null, props.mine);
   // The pages its links may preview: the rail's list, which it asks for anyway. (Never another page's: a route is keyed by its id.)
   const [linked, setLinked] = useState<LinkedPage[] | null>(null);
-  const [change, setChange] = useState<HistoryEntry | null>(null);
+  // One at a time: a change from the page's history, or what changed in one of its sources.
+  const [beside, setBeside] = useState<{ change: HistoryEntry } | { source: number } | null>(null);
+  const change = beside && "change" in beside ? beside.change : null;
+  const source = beside && "source" in beside ? beside.source : null;
   // Local mode: the change waiting on the page, shown under its notice when asked for.
   const [waitingShown, setWaitingShown] = useState(false);
   // The change a Discard was asked for: its result stays in More once the page shows none waiting.
@@ -1071,10 +1112,46 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
   }, [loaded.data, loaded.error]);
   const knowledgeRoot = caps?.knowledge_root;
   // Where Verify goes, from the page as this route first loaded it: on a draft, under the notice
-  // that agents won't cite it, not behind More (round 6's owner didn't find it there). It stays
-  // there for the route, so a verify that makes the page canonical, and asks for it again, keeps
-  // its result where it was.
-  const draftAtLoad = Boolean(loaded.data && !isMirror(loaded.data) && loaded.data.status === "draft");
+  // that agents won't cite it, not behind More (round 6's owner didn't find it there); and for whoever
+  // can verify it, on a page past its review date or changed since, and on each page of the list they're
+  // going through. It stays there for the route, so a verify that makes the page canonical, and asks for it
+  // again, or a list stopped, keeps its result where it was.
+  const sight = useRef<boolean | null>(null);
+  const asks = (page: UiReadResponse) => page.status === "draft" || (page.can_verify === true && (page.sla_state === "overdue" || page.sla_state === "unverified" || page.changed_since_verified === true || pile.place(id) !== null));
+  if (loaded.data) sight.current ??= !isMirror(loaded.data) && asks(loaded.data);
+  const verifyInSight = sight.current === true;
+  // Whether this page is still on screen when its verify answers, and whether that moved on to the next of the list.
+  const here = useRef(true);
+  useLayoutEffect(
+    () => () => {
+      here.current = false;
+    },
+    [],
+  );
+  // The bar's Verify leads to the one above the text, and asks what a press there does: it never verifies by itself.
+  const mayVerify = verifyInSight && loaded.data !== undefined && !isMirror(loaded.data) && loaded.data.can_verify === true;
+  useEffect(() => {
+    if (!mayVerify) return;
+    pile.offer(() => {
+      const box = document.querySelector<HTMLElement>(".dw-status-action");
+      box?.scrollIntoView({ block: "center" });
+      box?.querySelector<HTMLButtonElement>(".dw-verify")?.click();
+      requestAnimationFrame(() => box?.querySelector<HTMLElement>(".dw-confirm button")?.focus({ preventScroll: true }));
+    });
+    return () => pile.offer(null);
+  }, [mayVerify]);
+  const movedOn = useRef(false);
+  const verify = async (page: UiReadResponse) => {
+    const going = pile.place(id) !== null;
+    const release = pile.hold(id);
+    try {
+      const result = await client.call<VerifyResult>("verify", { id: page.id, ...(page.version ? { version: page.version } : {}) });
+      movedOn.current = going && here.current && pile.verified({ id: page.id, title: page.title, result });
+      return result;
+    } finally {
+      release();
+    }
+  };
   // The page's images and attachments, each asked once for this answer (ui_attachment).
   const loadAttachment = useMemo(() => attachmentLoader(client, id), [client, id, call.data]);
   // The version shown: verify refuses another, so a change saved or merged since isn't vouched for unseen.
@@ -1082,8 +1159,8 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
     <VerifyAction
       caps={caps ?? null}
       page={page}
-      onVerify={() => client.call<VerifyResult>("verify", { id: page.id, ...(page.version ? { version: page.version } : {}) })}
-      onVerified={reload}
+      onVerify={() => verify(page)}
+      onVerified={() => (movedOn.current ? Promise.resolve(true) : reload())}
     />
   );
   return (
@@ -1091,7 +1168,8 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
       {(page) => (
         <div class="dw-page-layout">
           <div class="dw-reading">
-            {change && !isMirror(page) && <ChangePanel key={change.sha} client={client} id={page.id} entry={change} onClose={() => setChange(null)} />}
+            {change && !isMirror(page) && <ChangePanel key={change.sha} client={client} id={page.id} entry={change} onClose={() => setBeside(null)} />}
+            {source !== null && !isMirror(page) && <SourcePanel key={source} client={client} id={page.id} source={source} onClose={() => setBeside(null)} />}
         <PageView
           page={page}
           pageIds={pageIds}
@@ -1122,20 +1200,20 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
           changeShown={waitingShown}
           onToggleChange={() => setWaitingShown((v) => !v)}
           statusAction={
-            draftAtLoad && !isMirror(page) ? (
+            verifyInSight && !isMirror(page) ? (
               <>
                 {page.status === "draft" && <>Someone on {page.owner_team} makes it citable by verifying it. </>}
                 {verifyAction(page)}
               </>
             ) : undefined
           }
-          // Edit beside the title; Verify, the page's menu and Retire, rarer, behind More (a draft's
-          // Verify is under its notice). A mirrored page is a copy of the old wiki: it has none, as it can't be
+          // Edit beside the title; Verify, the page's menu and Retire, rarer, behind More (where Verify
+          // is asked for, it's under the notice). A mirrored page is a copy of the old wiki: it has none, as it can't be
           // edited here.
           tools={
             isMirror(page) ? undefined : (
               <PageActions editHref={`${pageHref(page.id)}/edit`} navigate={navigate} marks={props.mine && <PageMarks mine={props.mine} page={page} />}>
-                {!draftAtLoad && verifyAction(page)}
+                {!verifyInSight && verifyAction(page)}
                 {/* Local mode, a change waiting: Discard takes back both versions shown, so neither changes unseen. */}
                 {(page.verified ?? discarded) && page.version && (
                   <DiscardAction
@@ -1151,7 +1229,7 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
                     onDiscarded={reload}
                   />
                 )}
-                <PageMenu page={page} navigate={navigate} />
+                <PageMenu page={page} navigate={navigate} steps={page.type === "runbook" || steps?.on || steps?.done ? null : steps} />
                 {/* Last, and set apart: it opens the edit screen with the status set, where the person still gives a reason and opens the PR. */}
                 {page.status !== "deprecated" && (
                   <>
@@ -1170,6 +1248,7 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
             <PrDone result={opened} what="Proposed" team={page.owner_team ?? undefined} waiting={!isMirror(page) && Boolean(page.verified?.citable)} />
           )}
           {waitingShown && !isMirror(page) && page.verified && <WaitingPanel waiting={page.verified} onClose={() => setWaitingShown(false)} />}
+          {!isMirror(page) && <WorkThrough steps={steps} offered={page.type === "runbook"} />}
         </PageView>
             <LinkPreview drawn={drawn} pages={linked} />
             {!isMirror(page) && <PageComments client={client} caps={caps ?? null} id={page.id} navigate={navigate} onOpen={setOpenComments} page={page} drawn={drawn} to={toComment.current} onSeen={props.mine ? (marks) => props.mine!.change(shown(marks)) : undefined} />}
@@ -1188,7 +1267,9 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
               loadAttachment={loadAttachment}
               onLinked={setLinked}
               open={change?.sha ?? null}
-              onOpenChange={setChange}
+              onOpenChange={(entry) => setBeside({ change: entry })}
+              openSource={source}
+              onOpenSource={(at) => setBeside({ source: at })}
             />
           )}
         </div>
@@ -1278,7 +1359,16 @@ function EditRoute({ client, caps, id, retire, move, navigate }: { client: Docsw
   // The page's files as the version being edited has them: the caller's PR's from its head, each
   // version asked and kept apart.
   const editingPr = mine && prPage.data ? mine.number : undefined;
-  const attachment = useMemo(() => attachmentLoader(client, id, editingPr), [client, id, editingPr]);
+  const [looks, setLooks] = useState(0);
+  const attachment = useMemo(() => attachmentLoader(client, id, editingPr), [client, id, editingPr, looks]);
+  // What's being edited, as it is now, for a save that no longer fits it: someone changed it meanwhile.
+  const now = async (): Promise<EditedPage> => {
+    const page = await client.call<UiPage>("ui_page", { id });
+    if (isMirror(page)) throw new DocsworthError("not_found", "a mirrored page can't be edited");
+    const version = editingPr === undefined ? null : await client.call<UiPrPage>("ui_pr_page", { id, pr_number: editingPr });
+    setLooks((n) => n + 1);
+    return version ? withPrVersion(page, version) : page;
+  };
   // With unsaved changes, leaving the screen asks first: in the app, and for a reload or close.
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -1330,7 +1420,7 @@ function EditRoute({ client, caps, id, retire, move, navigate }: { client: Docsw
         ) : !mod ? (
           <p class="dw-muted">Loading the editor…</p>
         ) : deciding || (mine && (prPage.loading || (prPage.error instanceof DocsworthError && prPage.error.code === "not_found"))) ? (
-          <p class="dw-muted">Checking for your open pull request on this page…</p>
+          <p class="dw-muted">{caps && caps.mode !== "local" ? "Checking for your open pull request on this page…" : "Loading the page…"}</p>
         ) : mine && !prPage.data ? (
           <div class="dw-note" role="alert">
             Your open PR #{mine.number} changes this page, but its version couldn't be loaded:{" "}
@@ -1343,6 +1433,7 @@ function EditRoute({ client, caps, id, retire, move, navigate }: { client: Docsw
           <mod.EditPage
             key={mine ? `pr-${mine.number}` : "default"}
             page={mine && prPage.data ? withPrVersion(page, prPage.data) : page}
+            now={now}
             pr={mine && prPage.data ? prPage.data.pr : null}
             onNewPr={() => {
               if (!dirty || confirm(`Leave your changes to PR #${mine?.number}'s version, and edit the page as it is on the default branch?`)) setFresh(true);
@@ -1354,6 +1445,7 @@ function EditRoute({ client, caps, id, retire, move, navigate }: { client: Docsw
             preset={retire ? { status: "deprecated" } : undefined}
             onSubmit={(proposal, reason) => client.call<WriteResult>("propose_edit", { id: page.id, ...proposal, reason })}
             linkTargets={() => client.call<LinkTargets>("ui_link_targets", { id: page.id })}
+            checkLinks={(paths, acl) => client.call<LinkCheckAnswer>("ui_link_check", { paths, with_acl: acl })}
             pendingPrs={() => prsAsk}
             section={section}
             move={move}
@@ -1506,7 +1598,7 @@ function Filtered({ client, children }: { client: DocsworthClient; children: (of
   return <>{children(useFilters(client))}</>;
 }
 
-function PagesView({ client, route, offered, navigate }: { client: DocsworthClient; route: Extract<Route, { name: "pages" }>; offered: Filters; navigate: Navigate }) {
+function PagesView({ client, route, offered, pile, navigate }: { client: DocsworthClient; route: Extract<Route, { name: "pages" }>; offered: Filters; pile: PileNow; navigate: Navigate }) {
   const [all, setAll] = useState(false);
   const filter: PagesFilter = {
     type: (TYPES.includes(route.type) ? route.type : "") as PageType | "",
@@ -1516,6 +1608,8 @@ function PagesView({ client, route, offered, navigate }: { client: DocsworthClie
     sort: (SORTS.includes(route.sort) ? route.sort : "title") as PagesFilter["sort"],
     path: route.path,
   };
+  // Unfiltered it's the whole wiki, which nobody goes through page by page.
+  const filtered = Boolean(filter.type || filter.team || filter.label || filter.status || filter.path);
   const args = {
     ...(filter.type ? { type: filter.type } : {}),
     ...(filter.team ? { owner_team: filter.team } : {}),
@@ -1530,7 +1624,7 @@ function PagesView({ client, route, offered, navigate }: { client: DocsworthClie
     <>
       <h1>All pages</h1>
       <p class="dw-sub">Every page you can see. This list counts as reading the pages it shows, so drafting from this tab follows their audiences.</p>
-      <Loaded call={call}>{(index) => <PagesTable index={index} filter={filter} offered={offered} navigate={navigate} onShowAll={() => setAll(true)} limited={!all} />}</Loaded>
+      <Loaded call={call}>{(index) => <PagesTable index={index} filter={filter} offered={offered} navigate={navigate} onShowAll={() => setAll(true)} limited={!all} above={filtered && <GoThrough ids={index.pages.map((p) => p.id)} start={pile.start} />} />}</Loaded>
     </>
   );
 }
@@ -1562,14 +1656,14 @@ function CopyView({ client, caps, from, navigate }: { client: DocsworthClient; c
 }
 
 /**
- * `place`: where a "New page here" starts it, shown in the form's own fields for the person to change.
+ * `place`: where a "New page here" starts it, or what a search found no page called, shown in the form's own fields for the person to change.
  * Read once: Capture opened again from this screen keeps the form, and what's being written in it.
  * `source`: the page this starts as a copy of. The text's links stay written from its folder while
  * the person edits, so the preview, the `[[` links and its images all read as they do there, and
  * are written for the new page's own folder as it's sent.
  */
 function CaptureView({ client, caps, place, source, navigate }: { client: DocsworthClient; caps?: Capabilities; place?: NewPagePlace; source?: RepoPage; navigate: Navigate }) {
-  const [initial] = useState(() => (source ? copyOf(source, caps?.knowledge_root ?? "") : { ...(place?.dir ? { dir: place.dir } : {}), ...(place?.type ? { type: place.type } : {}) }));
+  const [initial] = useState(() => (source ? copyOf(source, caps?.knowledge_root ?? "") : { ...(place?.dir ? { dir: place.dir } : {}), ...(place?.type ? { type: place.type } : {}), ...(place?.title ? { title: place.title } : {}) }));
   // The body is a textarea until the editor's chunk arrives (and stays one if it can't), as in
   // the edit screen: what's typed carries over.
   const [mod, setMod] = useState<EditModule | null>(null);
@@ -1595,6 +1689,7 @@ function CaptureView({ client, caps, place, source, navigate }: { client: Docswo
   }, []);
   const at = useRef<{ mod: EditModule | null; root: string | null; input: DraftInput | null }>({ mod: null, root: null, input: null });
   at.current.mod = mod;
+  const root = caps?.knowledge_root?.replace(/\/+$/, "");
   const landing = (root: string, input: DraftInput) => (at.current.mod ? at.current.mod.newPagePath(root, input.type, input.dir) : "");
   const [pageLinks] = useState(() => ({
     load: () =>
@@ -1633,6 +1728,7 @@ function CaptureView({ client, caps, place, source, navigate }: { client: Docswo
         teams={[...new Set([...(caps?.teams ?? []), ...(source ? [source.owner_team] : [])])]}
         initial={initial}
         templates={templates}
+        replaceable={pageLinks.load}
         onSubmit={async ({ links_from, ...input }: DraftInput) => {
           const { type, dir, body } = input;
           const placed = links_from ? await client.call<{ body: string }>("ui_copy_links", { path: links_from, type, ...(dir ? { dir } : {}), body }) : {};
@@ -1653,6 +1749,15 @@ function CaptureView({ client, caps, place, source, navigate }: { client: Docswo
                   <div class="dw-edit">
                     <section aria-label="Markdown">
                       <mod.MarkdownEditor value={body} replace={{ text: body, seq: replaced }} onChange={setBody} label="Body of the new page" pageLinks={pageLinks} />
+                      {/* Asked as for everyone's page, whatever audience the form has now: it can change, and what the tab is told can't be taken back. */}
+                      {root !== undefined && (
+                        <mod.LinkCheck
+                          text={body}
+                          from={input.links_from ?? landing(root, input)}
+                          root={root}
+                          check={(paths) => client.call<LinkCheckAnswer>("ui_link_check", { paths })}
+                        />
+                      )}
                       <p class="dw-hint">
                         {linksOff ? `Pages can't be suggested here: ${linksOff}` : "Type [[ to link to a page. Only internal pages are offered: this page's audience can still change."}
                       </p>
@@ -1885,6 +1990,8 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
     setSidebar(false);
     return () => setSidebar(false);
   }, [entry, small]);
+  // The list being gone through a page at a time, and where: by the address, since Back and a reload keep the place too.
+  const pile = usePile(`${stripBase(location.pathname)}${location.search}`, navigate);
   // Folders moved in place: each draws the tree anew, or it would still offer the old one.
   const [moves, setMoves] = useState(0);
   if (refused) return <NoToken reason="refused" team={team} onToken={onToken} onPaired={onPaired} onInvite={onInvite} />;
@@ -1922,7 +2029,7 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
   let view: ComponentChildren;
   switch (route.name) {
     case "overview":
-      view = <OverviewView client={client} caps={c} mine={mine} forYou={forYou} navigate={navigate} scroll={scroll} />;
+      view = <OverviewView client={client} caps={c} mine={mine} forYou={forYou} pile={pile} navigate={navigate} scroll={scroll} />;
       break;
     case "search":
       // People's search (ui_search), remounted for each new history entry, not as it rewrites its own.
@@ -1937,13 +2044,14 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
               search={(args) => client.call<UiSearchResponse>("ui_search", args)}
               navigate={navigate}
               replace={(href) => navigate(href, { replace: true })}
+              mayStart={c !== undefined && !writeBlocked(c, "draft_page")}
             />
           )}
         </Filtered>
       );
       break;
     case "page":
-      view = <PageRoute key={route.id} client={client} caps={c} mine={mine} id={route.id} navigate={navigate} scroll={scroll} onSettled={setSettled} />;
+      view = <PageRoute key={route.id} client={client} caps={c} mine={mine} pile={pile} id={route.id} navigate={navigate} scroll={scroll} onSettled={setSettled} />;
       break;
     case "version":
     case "compare":
@@ -1953,7 +2061,7 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
       view = <NeighboursView key={route.id} client={client} id={route.id} navigate={navigate} />;
       break;
     case "pages":
-      view = <Filtered client={client}>{(offered) => <PagesView key={JSON.stringify(route)} client={client} route={route} offered={offered} navigate={navigate} />}</Filtered>;
+      view = <Filtered client={client}>{(offered) => <PagesView key={JSON.stringify(route)} client={client} route={route} offered={offered} pile={pile} navigate={navigate} />}</Filtered>;
       break;
     case "folder":
       view = <FolderView key={route.path} tools={route.path !== "." && <MoveFolder client={client} caps={c ?? null} path={route.path} navigate={navigate} onMoved={() => setMoves((n) => n + 1)} />} client={client} path={route.path} knowledgeRoot={c?.knowledge_root ?? null} navigate={navigate} attachments={(id) => attachmentLoader(client, id)} target={scroll.target} onTargetSettled={scroll.settled} />;
@@ -2011,7 +2119,9 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
         )}
         <main class={`dw-main${route.name === "page" ? " dw-main-page" : ""}`}>
           {caps.error ? <ErrorNotice error={caps.error} /> : null}
+          <PileSaid pile={pile} navigate={navigate} />
           {view}
+          {route.name === "page" && <PileBar pile={pile} id={route.id} />}
         </main>
       </div>
     </div>

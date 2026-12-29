@@ -17,6 +17,7 @@
 // adopted, never written back, so a tab acting on a late storage event can't put back a token
 // another tab removed. A fragment is taken out of the address bar as soon as it is read.
 
+import { forgetPiles } from "@docsworth/ui";
 import { forgetDrafts } from "@docsworth/ui/drafts";
 import { type BrowserToken, DOCSWORTH_EXTENSION_ID, EXTENSION_ASK, isPersonalToken, parseInvite, parsePairing, PERSONAL_TOKEN_RE, SERVE_TOKEN_RE, serverOrigin } from "@docsworth/ui/link";
 
@@ -68,10 +69,11 @@ function forgetSessions(storage: Storage): void {
   }
 }
 
-/** Forgets this tab's sessions and drafts: a Disconnect, or a new token. */
+/** Forgets this tab's sessions and drafts, and the pages it was going through: a Disconnect, or a new token. */
 export function forgetTab(tab: Storage): void {
   forgetSessions(tab);
   forgetDrafts(tab);
+  forgetPiles(tab);
 }
 
 /**

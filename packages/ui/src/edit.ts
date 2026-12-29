@@ -8,6 +8,7 @@ export {
   editsFor,
   type EditsResult,
   matchedTwice,
+  movedOn,
   NOTHING_CHANGED,
   PLACEHOLDER_CHANGED,
   PLACEHOLDER_CONTEXT,
@@ -19,9 +20,10 @@ export {
   TOO_SHORT,
   UNANCHORED,
 } from "./edits.js";
-export { ALREADY_HINT, CONFLICT_HINT, EditPage, FIELDS_HINT, type PagePr, type PagePrs, TWICE_HINT } from "./components/edit.js";
+export { BEHIND, type EditedPage, EditPage, FIELDS_HINT, GONE, NO_ANSWER, NOT_CHOSEN, type PagePr, type PagePrs, UNPLACED } from "./components/edit.js";
 export { type Details, DetailsForm, detailProblems, detailsOf, fieldChanges } from "./components/details.js";
 export { type LoadEditor, MarkdownEditor } from "./components/editor.js";
+export { LinkCheck, type LinkCheckAnswer } from "./components/link-check.js";
 export { Preview } from "./components/preview.js";
 export { applyFormat, type FormatOp } from "./format.js";
 export { type LinkTarget, linkMarkdown, newPagePath, relativeLink } from "./page-links.js";

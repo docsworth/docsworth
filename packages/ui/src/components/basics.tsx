@@ -135,8 +135,9 @@ export function TeamBars({ teams, navigate }: { teams: (Tally & { team: string }
   );
 }
 
-export function StaleTable({ entries, navigate }: { entries: StaleEntry[]; navigate: Navigate }) {
-  if (entries.length === 0) return <p class="dw-muted">Nothing is past its review date, or changed since it was verified.</p>;
+/** `others`: it leaves some out, which the host says beside it. */
+export function StaleTable({ entries, others, navigate }: { entries: StaleEntry[]; others?: boolean; navigate: Navigate }) {
+  if (entries.length === 0) return <p class="dw-muted">{others ? "No internal page" : "Nothing"} is past its review date, or changed since it was verified.</p>;
   return (
     <div class="dw-scroll">
       <table class="dw-table">

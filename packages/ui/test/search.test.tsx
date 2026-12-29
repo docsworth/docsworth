@@ -321,6 +321,37 @@ describe("the search page", () => {
     expect(document.activeElement).toBe(box);
   });
 
+  it("where nothing matched, offers what the search left out, each a press away", async () => {
+    const search = vi.fn(async (args: Record<string, unknown>) => (args.include_stale || !args.type ? answer(["found"]) : { ...answer([]), total: 0, left_out: { stale: 3, filters: 12 } }));
+    const open = () => mount(<SearchPage params={{ ...EMPTY, q: "x", type: "guide", folder: "ops", team: "sre", label: "db", changed: "week" }} teams={[]} offered={NONE} search={search as never} navigate={vi.fn()} replace={vi.fn()} debounceMs={5} />);
+    for (const [name, args] of [
+      ["Include them", { query: "x", type: "guide", owner_team: "sre", applies_to: "db", folder: "ops", changed_within: "week", include_stale: true, limit: 25, offset: 0 }],
+      ["Clear the filters", { query: "x", limit: 25, offset: 0 }],
+    ] as const) {
+      const el = open();
+      await vi.waitFor(() => expect([...el.querySelectorAll(".dw-instead li")].map((li) => li.textContent)).toEqual(["3 drafts or pages past review match. Include them", "12 pages match without the filters. Clear the filters"]));
+      [...el.querySelectorAll("button")].find((b) => b.textContent === name)!.click();
+      await vi.waitFor(() => expect(el.textContent).toContain("Page found"));
+      expect(search).toHaveBeenLastCalledWith(args);
+      expect(el.querySelector(".dw-instead")).toBeNull();
+    }
+    const el = mount(<SearchPage params={{ ...EMPTY, q: "x", type: "guide" }} teams={[]} offered={NONE} search={vi.fn(async (a: Record<string, unknown>) => (a.include_stale ? answer(["found"]) : { ...answer([]), total: 0, left_out: { both: 2 } })) as never} navigate={vi.fn()} replace={vi.fn()} debounceMs={5} />);
+    await vi.waitFor(() => expect(el.querySelector(".dw-instead")?.textContent).toBe("2 pages match without the filters, drafts and pages past review included. Look through them all"));
+  });
+
+  it("offers a page of that name to whoever can start one, in the folder and of the type searched", async () => {
+    const none = vi.fn(async () => ({ ...answer([]), total: 0 }));
+    const navigate = vi.fn();
+    const open = (params: Partial<SearchParams>, mayStart = true) => mount(<SearchPage params={{ ...EMPTY, ...params }} teams={[]} offered={NONE} search={none as never} navigate={navigate} replace={vi.fn()} mayStart={mayStart} debounceMs={5} />);
+    const el = open({ q: ' "rotate the  keys" <b>', folder: "runbooks/db", type: "" });
+    await vi.waitFor(() => expect(el.querySelector(".dw-instead a")?.textContent).toBe("Start a page called \u201crotate the keys <b>\u201d"));
+    el.querySelector<HTMLElement>(".dw-instead a")!.click();
+    expect(navigate).toHaveBeenCalledWith("/capture?dir=runbooks%2Fdb&type=runbook&title=rotate+the+keys+%3Cb%3E");
+    const other = open({ q: "x" }, false);
+    await vi.waitFor(() => expect(other.textContent).toContain("No page matched."));
+    expect(other.querySelector(".dw-instead")).toBeNull();
+  });
+
   it("asks for more from the next offset, appends without repeats, and drops a More a newer query overtook", async () => {
     const calls: { args: Record<string, unknown>; d: ReturnType<typeof deferred> }[] = [];
     const search = vi.fn((args: Record<string, unknown>) => {

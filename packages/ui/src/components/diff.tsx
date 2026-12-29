@@ -1,6 +1,6 @@
-import { diffLines } from "diff";
 import type { ComponentChildren } from "preact";
-import type { HistoryChange, HistoryFields, HistorySide } from "../types.js";
+import { diffBody } from "../../../../src/core/line-diff.js";
+import type { HistoryChange, HistoryFields, HistorySide, SourceChange } from "../types.js";
 
 // One history entry's change, or the change waiting on a page in local mode, for the web app's page
 // view: its own chunk, loaded the first time someone opens one. The sides come redacted from the
@@ -22,46 +22,6 @@ const FIELD_LABEL: Record<keyof HistoryFields, string> = {
   supersedes: "supersedes",
   sources: "sources",
 };
-
-/** Lines of unchanged text kept on each side of a change; longer runs fold to a marker. */
-const CONTEXT = 3;
-/**
- * The most lines changed that are compared line by line. Past it, the old text shows removed and
- * the new added: an unbounded diff of two different 1 MB versions held the tab for seconds.
- */
-const MAX_EDIT = 1000;
-
-type Line = { kind: "add" | "del" | "same" | "fold"; text: string };
-
-/** The two bodies line by line, unchanged runs folded to CONTEXT lines either side of a change. */
-export function diffBody(before: string, after: string): Line[] {
-  const parts = diffLines(before, after, { maxEditLength: MAX_EDIT }) ?? [
-    { value: before, removed: true, added: false, count: 0 },
-    { value: after, added: true, removed: false, count: 0 },
-  ];
-  const lines: Line[] = parts.filter((part) => part.value !== "").flatMap((part) =>
-    part.value
-      .replace(/\n$/, "")
-      .split("\n")
-      .map((text): Line => ({ kind: part.added ? "add" : part.removed ? "del" : "same", text })),
-  );
-  const out: Line[] = [];
-  for (let i = 0; i < lines.length; ) {
-    if (lines[i]!.kind !== "same") {
-      out.push(lines[i++]!);
-      continue;
-    }
-    let j = i;
-    while (j < lines.length && lines[j]!.kind === "same") j++;
-    const keepHead = i === 0 ? 0 : CONTEXT;
-    const keepTail = j === lines.length ? 0 : CONTEXT;
-    if (j - i > keepHead + keepTail + 1) {
-      out.push(...lines.slice(i, i + keepHead), { kind: "fold", text: `${j - i - keepHead - keepTail} unchanged lines` }, ...lines.slice(j - keepTail, j));
-    } else out.push(...lines.slice(i, j));
-    i = j;
-  }
-  return out;
-}
 
 const fieldText = (v: unknown) => (Array.isArray(v) ? v.join(", ") || "none" : v === null || v === "" ? "none" : String(v));
 
@@ -104,7 +64,6 @@ export function ChangeView({
   // A pin replaced one for one leaves the count as it was: said, without naming the sources.
   const pinsMoved = Boolean(sourcesChanged) && shown(before) && shown(after) && !fields.includes("sources");
   const titleChanged = shown(before) && shown(after) && before.title !== after.title;
-  const lines = diffBody(shown(before) ? before.body : "", shown(after) ? after.body : "");
   return (
     <section class="dw-change" aria-label="Change">
       <header>
@@ -153,14 +112,61 @@ export function ChangeView({
           )}
         </dl>
       )}
-      {(shown(before) || shown(after)) && (
-        <pre class="dw-diff">
-          {lines.map((l, i) => (
-            <span key={i} class={l.kind === "same" ? undefined : `dw-${l.kind}`}>
-              {l.kind === "fold" ? `\u22EF ${l.text}\n` : `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "} ${l.text}\n`}
-            </span>
-          ))}
-        </pre>
+      {(shown(before) || shown(after)) && <Lines before={shown(before) ? before.body : ""} after={shown(after) ? after.body : ""} />}
+    </section>
+  );
+}
+
+/** Two texts line by line, as text: never HTML. */
+function Lines({ before, after }: { before: string; after: string }) {
+  return (
+    <pre class="dw-diff">
+      {diffBody(before, after).map((l, i) => (
+        <span key={i} class={l.kind === "same" ? undefined : `dw-${l.kind}`}>
+          {l.kind === "fold" ? `\u22EF ${l.text}\n` : `${l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "} ${l.text}\n`}
+        </span>
+      ))}
+    </pre>
+  );
+}
+
+/**
+ * What changed in a file the page describes, since the commit the page was last checked against. It
+ * names the file the server answered for: the page's sources may have changed since the list was drawn.
+ */
+export function SourceChangeView({ change, onClose }: { change: SourceChange; onClose: () => void }) {
+  const { path, repo, commit } = change;
+  return (
+    <section class="dw-change" aria-label="What changed in the source">
+      <header>
+        <h2>{path ? <code>{path}</code> : "A source"}</h2>
+        {repo && commit && (
+          <span class="dw-muted">
+            in {repo}, {change.state === "changed" ? "changed since" : "as at"} <code>{commit}</code>
+          </span>
+        )}
+        <button type="button" class="secondary dw-small" onClick={onClose}>
+          Close
+        </button>
+      </header>
+      {change.state === "unchecked" ? (
+        <p class="dw-muted">Not checked: {change.reason}.</p>
+      ) : change.state === "unchanged" ? (
+        <p class="dw-muted">The file is as it was: nothing has changed.</p>
+      ) : change.before !== undefined && change.after !== undefined ? (
+        <Lines before={change.before} after={change.after} />
+      ) : (
+        <p class="dw-muted">
+          {change.why ? `Its lines aren't shown: ${change.why}.` : "The file is gone from the default branch, or isn't a regular file there now."}
+          {/^https:\/\//.test(change.compare_url) && (
+            <>
+              {" "}
+              <a href={change.compare_url} target="_blank" rel="noopener noreferrer">
+                The change on GitHub
+              </a>
+            </>
+          )}
+        </p>
       )}
     </section>
   );

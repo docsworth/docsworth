@@ -250,10 +250,10 @@ reads `[restricted page]` too: a route can't be told from a hidden page's.
 | `docsworth adopt [dir] [--team t] [--dates-from repo…]` | Existing pages get the frontmatter they lack, as drafts, and route links become `.md` links; lists what it can't settle. `--dates-from` dates pages copied from other repos by their content's history there, and names each one's file there in `sources` (`--no-sources` doesn't). Working tree only; `--dry-run`. |
 | `docsworth verify <paths…>` | The draft or canonical pages under the paths become canonical, verified today, and each of their `sources` is pinned to its repository's current commit, saying whether the file changed since its old pin, with a link to the change. Working tree only; `--dry-run`. |
 | `docsworth drafts [dir]` | The verify queue: draft pages, newest content first, with each one's owner and SLA state. A draft whose `sources` changed since it was copied is marked `re-sync`, with a link to the change. `--no-sources` skips GitHub. |
-| `docsworth stale [dir]` | Pages past their review SLA or without a team owner, then drafts past their review date (listed apart: a draft isn't verified yet), then pages whose `sources` (files in other repositories) changed since they were verified, each with a link to the change. `--no-sources` skips GitHub. |
+| `docsworth stale [dir]` | Pages past their review SLA or without a team owner, then drafts past their review date (listed apart: a draft isn't verified yet), then pages whose `sources` (files in other repositories) changed since they were verified, each with a link to the change. `--diff` shows the lines that changed in each file; `--no-sources` skips GitHub. |
 | `docsworth freshness [dir] [--older-than 365d]` | No init needed: in any git repository's docs folder, how many pages no commit has changed in over a year, by folder, and how many are past a review date in their frontmatter (Docsworth's, or the tech-docs gem's `last_reviewed_on`). A page moved without edits keeps its date. Then the pages that name a file in the repository (a link, or a path in an inline code span) that's gone now, and existed since the line naming it was written, with the commit that removed it; plans and specs apart. Read-only; `--json`. |
 | `docsworth coverage [dir] [--html f]` | Percentage team-owned and percentage verified within SLA, by team; optional static dashboard (`--html`, pro). |
-| `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: due, overdue, most read by agents. Prints unless `--send`. |
+| `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: overdue, due, changed since verified, pages whose `sources` changed (with a link to the change, in the team's own channel), most read by agents. Prints unless `--send`; `--no-sources` skips GitHub. |
 | `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
 | `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). On macOS, started in a terminal, serve opens the web app in your browser already connected (`--no-open` skips it); a tab without the token asks you to paste the printed link. The extension connects with a click: from the web app's connection in the same browser, or, on macOS, through a dialog serve shows. |
 | `docsworth service install [dirs…]` | The login service: one server for every registered repo, started at login (launchd on macOS, a systemd user unit on Linux), each repo at `127.0.0.1:4747/r/<name>/`. `service add <dir>` and `remove <name>` change the repos, `status` says how each is (exit 1 when something needs attention), `restart` starts it again, `uninstall` removes it. |
@@ -361,22 +361,29 @@ above, already connected. With no service yet, it asks for a folder, shows the f
 and installs the service with the Node and CLI it carries. It joins a team's server by an invite
 link too, and needs nothing else on the Mac for that.
 
-There's no download yet. Build it from this repository, with Xcode installed:
+Download the newest `Docsworth-<version>.dmg` from the [releases](https://github.com/docsworth/docsworth/releases),
+open it, and drag Docsworth to Applications. It's signed by RA Labs and checked by Apple. At its second start it asks
+whether it may look for a new version once a day; **Docsworth > Check for Updates…** looks now.
+
+Or build it from this repository, with Xcode installed:
 
 ```bash
 npm ci && npm run build:desktop
 cp -R packages/desktop/build/Docsworth.app /Applications/
 ```
 
-To update it, quit the app and move the old one to the Trash before you copy the new one. Then log out
-and in again, so that a service the app installed runs the new version too.
+One you built doesn't update itself. Quit it and move it to the Trash before you copy the new one, or the download,
+in its place. Then log out and in again, so that a service the app installed runs the new version too.
 
-- If an older docsworth installed your service, run `docsworth service install` once with 0.9, so
-  that macOS holds its port. Until then the app may show **Connect**, as a browser does. The app
-  uses a service you installed from npm as it is, and changes how it's installed only when its files
-  are gone.
+- If an older docsworth installed your service, the app says so above the page, and **Update It** puts its own
+  in place: the same folders, and you stay signed in. If a folder no longer works then, the old service comes back
+  by itself, and the app says why. For a folder on another drive, macOS asks first whether the service may read it. The service then needs the app, and stops if you delete it. To keep the service
+  from npm, update that instead: `npm install -g @docsworth/cli`, then `docsworth service install`. Until one of
+  them, the app may show **Connect**, as a browser does. It uses any other service you installed from npm as it
+  is, and changes how it's installed only when its files are gone.
 - **Connections** in the menu bar switches between this Mac and each team, and removes a team:
-  through its own **Disconnect**, so the server revokes the app's sign-in, and then its data here.
+  through its own **Disconnect**, so the server revokes the app's sign-in, and then its data here. The app forgets
+  a team's sign-in after 30 days without a click on its pages, and you join again with a new invite.
 - **Docsworth > Remove Docsworth's Service…** removes the login service if the app installed it.
   Your folders and the list of them stay.
 - **Before you delete the app,** remove each team and then its service, both as above. Left alone, a
@@ -532,13 +539,13 @@ See [AGENTS.md](AGENTS.md), and [docs/releasing.md](docs/releasing.md) for relea
 
 ## Status
 
-v0.9. What's in it, and what hasn't been verified against the real thing yet, is in the
+v0.10. What's in it, and what hasn't been verified against the real thing yet, is in the
 release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-notes/v0.3.1.md),
 [0.3.2](docs/release-notes/v0.3.2.md), [0.3.3](docs/release-notes/v0.3.3.md),
 [0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
 [0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md),
-[0.8.0](docs/release-notes/v0.8.0.md), [0.9.0](docs/release-notes/v0.9.0.md) and
-[0.9.1](docs/release-notes/v0.9.1.md).
+[0.8.0](docs/release-notes/v0.8.0.md), [0.9.0](docs/release-notes/v0.9.0.md),
+[0.9.1](docs/release-notes/v0.9.1.md) and [0.10.0](docs/release-notes/v0.10.0.md).
 
 ## License
 

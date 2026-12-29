@@ -119,7 +119,7 @@ export const button = (label: string, ...shows: string[]): Press => ({ press: `[
 
 /** Every screen of a repository, `from` and `to` being two versions of the probe page. */
 export const screens = (from: string, to: string): Screen[] => [
-  ["overview", "/", [".dw-tiles"]],
+  ["overview", "/", [".dw-tiles", ".dw-dead-links .dw-task-text"]],
   ["all pages", "/pages", [".dw-index tbody tr"]],
   ["page", "/p/gd-phone", ["#dw-comments textarea", ".dw-diagram > img", ".dw-copy", ".dw-sort"]],
   ["page: Contents", "/p/gd-phone", [".dw-toc a"], { press: `document.querySelector(".dw-contents").open = true`, shows: [".dw-contents[open] .dw-toc a"] }],
@@ -129,19 +129,48 @@ export const screens = (from: string, to: string): Screen[] => [
   ["page: menu", "/p/gd-phone", [".dw-menu"], click(".dw-menu", "#dw-sidebar:not([hidden]) .dw-tree a")],
   ["page: Find", "/p/gd-phone", [".dw-qo-open"], click(".dw-qo-open", ".dw-qo li")],
   ["runbook", "/p/rb-deploy-prod", ["#dw-comments textarea"]],
+  ["runbook: working through it", "/p/rb-deploy-prod", [".dw-steps button", "#dw-comments textarea"], button("Work through the steps", ".dw-step", ".dw-steps [role=status]")],
+  [
+    "page: long tables",
+    "/p/gd-tables",
+    [".dw-table-filter > input", "#dw-comments textarea"],
+    { press: `(() => { const field = document.querySelector(".dw-table-filter > input"); field.value = "eu"; field.dispatchEvent(new Event("input", { bubbles: true })); })()`, shows: [".dw-table-filter[data-said]"] },
+  ],
+  ["page: a change", "/p/gd-phone", [".dw-history button", "#dw-comments textarea"], click(".dw-history button", ".dw-change .dw-diff")],
   ["version", `/p/gd-phone/version/${from}`, [".dw-old-nav"]],
-  ["compare", `/p/gd-phone/compare/${from}/${to}`, [".dw-diff"]],
+  ["compare", `/p/gd-phone/compare/${from}/${to}`, [".dw-diff", ".dw-compare-pick option:nth-child(2)"]],
   ["page graph", "/p/gd-phone/graph", [".dw-graph circle"]],
   ["graph", "/graph", [".dw-graph circle"]],
   ["folder", "/folder?path=runbooks", [".dw-folder-pages li"]],
   ["folder: moving it", "/folder?path=runbooks", [".dw-folder-tools button"], button("Move folder", ".dw-move-folder input")],
   ["team", "/t/platform", [".dw-main h1 + *"]],
   ["search", "/search?q=deploy", [".dw-result"]],
+  ["search: nothing found", "/search?q=canary&type=adr&folder=guides", [".dw-instead button", ".dw-instead a"]],
   ["capture", "/capture", [".dw-form input", ".dw-editor-host:not([hidden])"]],
+  [
+    "capture: Replaces",
+    "/capture",
+    ["#dw-replaces", ".dw-editor-host:not([hidden])"],
+    {
+      press: `(async () => {
+        const field = document.querySelector("#dw-replaces");
+        const type = (text) => { field.value = text; field.dispatchEvent(new Event("input", { bubbles: true })); };
+        type("deploy");
+        while (!document.querySelector(".dw-pick-list li")) await new Promise((r) => setTimeout(r, 50));
+        document.querySelector(".dw-pick-list li").click();
+        type("rb-");
+      })()`,
+      shows: [".dw-picked button", ".dw-pick-list li"],
+    },
+  ],
   ["editor", "/p/gd-phone/edit", [".dw-editor-host:not([hidden])"]],
+  ["editor: a link that leads nowhere", "/p/gd-tables/edit", [".dw-editor-host:not([hidden])", ".dw-link-check p"]],
   ["editor: menu", "/p/gd-phone/edit", [".dw-menu"], click(".dw-menu", "#dw-sidebar:not([hidden]) .dw-nav a")],
+  ["editor: Find", "/p/gd-phone/edit", [".dw-tool-find"], click(".dw-tool-find", ".dw-editor-host:not([hidden])")],
   ["editor: Details", "/p/gd-phone/edit", [".dw-title-field button"], click(".dw-title-field button", ".dw-more-fields:not([hidden]) input")],
   ["settings", "/settings", [".dw-shortcuts"]],
+  // Last: the tab keeps the list, so its pages have the bar from here on.
+  ["page: going through a list", "/pages?type=guide", [".dw-go-through button"], button("Go through these", ".dw-pile button", "#dw-comments textarea")],
 ];
 
 /** Measures each of `list` at every size, `tabs` sharing the list out; `seen` is told of each. */
@@ -216,8 +245,36 @@ const LONG = page(
   `# A long page\n${Array.from({ length: 80 }, (_, n) => `\n## Section ${n + 1}\n\n${"Words enough to wrap over several lines on a narrow screen. ".repeat(1 + (n % 5))}\n`).join("")}`,
 );
 
+/** Two tables longer than any phone, one of them wider too, though not than a page in a large window in any font, and a link to no page. */
+const TABLES = page(
+  { id: "gd-tables", title: "Long tables", type: "guide", status: "canonical", owner_team: "platform", last_verified: "2026-10-20", review_every: "90d" },
+  `# Long tables
+
+Instead of [the old list](./old-list-of-every-host-there-is-in-production.md).
+
+- [x] Tables written
+
+- [ ] Tables read
+
+| Host | Port |
+| --- | --- |
+${Array.from({ length: 40 }, (_, n) => `| host-${n + 1} | ${8000 + n} |`).join("\n")}
+
+After the first.
+
+| Service | Owner | Region | Last incident |
+|---|---|---|---|
+${Array.from({ length: 40 }, (_, n) => `| payments-service-${n + 1} | payments | ${n % 2 ? "eu-west-1" : "us-east-1"} | 2026-10-04 |`).join("\n")}
+
+${"Words after it, so the page goes on past the tables. ".repeat(80)}
+`,
+);
+
 /** On the page's owning team, so every screen has all its controls. */
 const PERSON: Identity = { mode: "local", login: "Robin", teams: new Set(["platform"]), repoAccess: true, canWrite: true };
+
+/** Who changed the probe page: a name wider than any phone held upright, with nowhere to break a line. */
+const AUTHOR = "averylongsinglewordusernamewithnowheretobreakaline";
 
 /** The example repository with the probe page in it, twice changed, served with the app in `webRoot`. */
 export async function servePhone(webRoot: string) {
@@ -227,18 +284,23 @@ export async function servePhone(webRoot: string) {
   // At one time, so each run's commits have the same names.
   const env = { ...process.env, GIT_AUTHOR_DATE: "2026-10-20T12:00:00Z", GIT_COMMITTER_DATE: "2026-10-20T12:00:00Z" };
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], { cwd: acme.root, env, encoding: "utf8" }).trim();
+  // `--author`, since git's own variables, where they're set, go before `user.name`.
+  const commit = (message: string) => git("commit", "-qam", message, "--author", `${AUTHOR} <test@example.com>`);
   git("init", "-q");
   writeFileSync(join(at, "phone.md"), PROBE);
   writeFileSync(join(at, "long.md"), LONG);
+  writeFileSync(join(at, "tables.md"), TABLES);
   git("add", "-A");
-  git("commit", "-qm", "one");
+  commit("one");
   const from = git("rev-parse", "HEAD");
   writeFileSync(join(at, "phone.md"), `${PROBE}\n## Added later\n\nA new paragraph, long enough to wrap on a phone, so the change has something to show beside the old one.\n`);
-  git("commit", "-qam", "two");
+  commit("two");
   const to = git("rev-parse", "HEAD");
   const token = randomBytes(32).toString("base64url");
   const serve = await startServer({ root: acme.root, identity: fixedIdentity(PERSON), who: PERSON, audit: null, includeQueries: false, now: () => NOW, port: 0, token, extensions: new Set(), webRoot, log: () => {} });
   return {
+    /** The probe page's file, for someone else to change. */
+    probe: join(at, "phone.md"),
     origin: `http://127.0.0.1:${serve.port}`,
     token,
     from,

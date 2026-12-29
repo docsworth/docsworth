@@ -29,6 +29,8 @@ export interface NewPageInput {
   dir?: string;
   acl?: string;
   description?: string;
+  /** Ids of the pages it replaces: none when absent or empty. */
+  supersedes?: readonly string[];
   reviewEvery?: string;
   body: string;
   now: Date;
@@ -76,6 +78,7 @@ export function buildNewPage(repo: Repo, input: NewPageInput): NewPage {
     owner_team: input.ownerTeam,
     last_verified: formatDate(utcToday(input.now)),
     review_every: input.reviewEvery ?? "90d",
+    ...(input.supersedes?.length ? { supersedes: input.supersedes } : {}),
     ...(input.acl && input.acl !== ACL_INTERNAL ? { acl: input.acl } : {}),
     ...(input.description !== undefined ? { description: input.description } : {}),
   };

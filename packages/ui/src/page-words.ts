@@ -1,11 +1,13 @@
 import { type Place, type Searched, searched } from "../../../src/core/comment-words.js";
+import { isLeftOut } from "./table-filter.js";
 import { inPageOrder, sortedRow } from "./table-sort.js";
 
 // The text of a page as it's drawn, for the words a comment is on: a selection to where it is in that
 // text, and a place in it back to a range of the page. The server reads the same text from the page's
 // markdown (`plainText`, src/core/search.ts), so what's chosen here is found there. What the app itself
 // adds to a page is left out, and an image reads as the server labels it. A table its reader has sorted
-// is read in the page's order: the same text, whose words then stand elsewhere in the document.
+// is read in the page's order: the same text, whose words then stand elsewhere in the document. One they've
+// filtered is read whole: the rows left out are in the text, and in no selection.
 
 /** A part of the text: from one text node, or an image's label. */
 interface Part {
@@ -50,11 +52,11 @@ export function drawnText(root: Element): DrawnText {
   return { page: searched(text), parts };
 }
 
-/** What `range` holds of each part, in the text's order. */
+/** What `range` holds of each part that's on screen, in the text's order. */
 function held(drawn: DrawnText, range: Range): Place[] {
   const places: Place[] = [];
   for (const { node, ...part } of drawn.parts) {
-    if (!range.intersectsNode(node)) continue;
+    if (!range.intersectsNode(node) || isLeftOut(node)) continue;
     const text = node.nodeType === 3;
     const start = part.start + (text && node === range.startContainer ? range.startOffset : 0);
     const end = text && node === range.endContainer ? part.start + range.endOffset : part.end;
@@ -63,10 +65,13 @@ function held(drawn: DrawnText, range: Range): Place[] {
   return places;
 }
 
-/** Whether what `range` holds is more than one run of the text: rows only a sorted table puts together. */
+/** Whether what `range` holds is more than one run of the text: rows only a sorted table, or a filtered one, puts together. */
 export function isApart(drawn: DrawnText, range: Range): boolean {
   return held(drawn, range).some((p, i, all) => i > 0 && drawn.page.text.slice(all[i - 1]!.end, p.start).trim() !== "");
 }
+
+/** Whether `range` runs over rows a filter leaves out, which its reader doesn't see chosen. */
+export const skipsRows = (drawn: DrawnText, range: Range) => drawn.parts.some(({ node }) => isLeftOut(node) && range.intersectsNode(node));
 
 /** Where `range` is in the text, less the spaces at its ends; null where it holds none of it, or no one run. */
 export function placeOf(drawn: DrawnText, range: Range): Place | null {

@@ -50,6 +50,12 @@ public struct ServiceBridge: Sendable {
     try await change(["service", "install", "--no-open"] + (port.map { ["--port", "\($0)"] } ?? []) + (folder.map { [$0] } ?? []))
   }
 
+  /// Puts the app's own service in place of an older docsworth's (R4), or that one back when a folder it served no longer works.
+  public func takeOver() async throws(ServiceProblem) { try await change(["service", "take-over"], timeout: Self.takeOverLasts) }
+
+  /// Longer than all its waits together: stopped halfway, it could put nothing back.
+  static let takeOverLasts: Duration = .seconds(360)
+
   /// Sets a folder up as a knowledge base kept in it alone (`init --local`).
   public func setUp(folder: String) async throws(ServiceProblem) { try await change(["init", folder, "--local"]) }
 
@@ -76,8 +82,8 @@ public struct ServiceBridge: Sendable {
     return answer
   }
 
-  private func change(_ arguments: [String]) async throws(ServiceProblem) {
-    let result = try await run(arguments, timeout: .seconds(120))
+  private func change(_ arguments: [String], timeout: Duration = .seconds(120)) async throws(ServiceProblem) {
+    let result = try await run(arguments, timeout: timeout)
     if result.status != 0 { throw said(result) }
   }
 
@@ -131,12 +137,26 @@ public struct Proof: Decodable, Equatable, Sendable {
   public var pid: Int32
   /// Connects one page, once, within a minute.
   public var code: String?
+  /// When an older docsworth than the app's installed the service.
+  public var older: OlderService?
 
-  public init(origin: Origin, pid: Int32, code: String? = nil) {
+  public init(origin: Origin, pid: Int32, code: String? = nil, older: OlderService? = nil) {
     self.origin = origin
     self.pid = pid
     self.code = code
+    self.older = older
   }
+}
+
+/// A service that an older docsworth than the app's installed (R4).
+public struct OlderService: Decodable, Equatable, Sendable {
+  public var version: String
+  /// Why the app can't replace it without losing something.
+  public var blocked: String?
+  /// The folders on another drive: macOS may ask whether the new service may read each.
+  public var asks: [String]
+
+  public init(version: String, blocked: String? = nil, asks: [String] = []) { (self.version, self.blocked, self.asks) = (version, blocked, asks) }
 }
 
 public struct ServiceStatus: Decodable, Equatable, Sendable {
@@ -169,7 +189,7 @@ public struct ServiceStatus: Decodable, Equatable, Sendable {
   public var unit: Unit?
 
   /// Whose service it is, which decides what the app may do to it: it installs one over none, its
-  /// own, or one whose files are gone. Any other stays exactly as it was installed.
+  /// own, or one whose files are gone. Any other stays as it was installed, but an older one the person says to replace (`OlderService`).
   public enum Owner: Equatable, Sendable { case nobody, app, other, gone }
 
   public func owner(appCLI: String) -> Owner {

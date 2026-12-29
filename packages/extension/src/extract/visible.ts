@@ -8,8 +8,9 @@
 // scroll that far (a page with an open modal doesn't scroll at all, so that can't be told
 // from content below the fold). The person reviews the draft before anything is written.
 
-/** Whether an element (with everything in it) and a text node are shown to the person. */
-export type Shown = { element(el: Element): boolean; text(t: Text): boolean };
+import { renderedParent, type Shown } from "@docsworth/ui/html";
+
+export { renderedParent, type Shown };
 
 const ZERO_CLIP = /^rect\(\s*0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?[\s,]+0(?:px)?\s*\)$/;
 const HALF_INSET = /^inset\(\s*50%/;
@@ -20,15 +21,6 @@ function folded(n: Node): boolean {
   const d = n.parentElement;
   if (d?.localName !== "details" || d.hasAttribute("open")) return false;
   return n !== d.querySelector(":scope > summary");
-}
-
-/** The node's parent as rendered: the slot it's shown through, its element, or its shadow root's host. */
-export function renderedParent(n: Node): Element | null {
-  const p = n.parentElement;
-  // A shadow host's child is shown through the slot that takes it. (Asked of the slots, not
-  // of the child's assignedSlot, which a test's DOM doesn't have; the answer is the same.)
-  const slot = p?.shadowRoot ? [...p.shadowRoot.querySelectorAll("slot")].find((s) => s.assignedNodes().includes(n as ChildNode)) : undefined;
-  return slot ?? p ?? ((n.parentNode as Partial<ShadowRoot> | null)?.host ?? null);
 }
 
 /**

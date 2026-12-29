@@ -14,6 +14,14 @@ import WebKit
   /// Whether anything on screen waits for the service to come back.
   var isWaitedFor: @MainActor () -> Bool = { false }
 
+  /// The service, when an older docsworth than the app's installed it (R4), as it last proved itself.
+  public private(set) var older: OlderService?
+  /// Why the app's own couldn't take its place, when that was last tried.
+  public private(set) var notUpdated: String?
+  public private(set) var isUpdating = false
+  /// `older` changed.
+  var ageKnown: @MainActor () -> Void = {}
+
   private var recoveries = 0
   private let pause: (Duration) async -> Void
 
@@ -37,6 +45,10 @@ import WebKit
         let proof = try await bridge.prove(code: code)
         if watch.proved(proof, attempt) {
           problem = nil
+          if older != proof.older {
+            older = proof.older
+            ageKnown()
+          }
           return proof
         }
       } catch {
@@ -50,6 +62,19 @@ import WebKit
       }
     }
     throw ServiceProblem(.unreachable, "The service keeps stopping. Its log says why.")
+  }
+
+  /// Puts the app's own service in the older one's place. Whether it did: otherwise that one is back, and `notUpdated` says why.
+  func update() async -> Bool {
+    guard !isUpdating else { return false }
+    isUpdating = true
+    notUpdated = nil
+    defer { isUpdating = false }
+    do throws(ServiceProblem) {
+      try await change { bridge throws(ServiceProblem) in try await bridge.takeOver() }
+      older = nil
+    } catch { notUpdated = error.message }
+    return notUpdated == nil
   }
 
   /// Changes the service, with every page cut off from before it starts.

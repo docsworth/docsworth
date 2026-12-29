@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+// @ts-expect-error -- a script, with no types of its own
+import { shipped } from "../scripts/shipped.mjs";
 import { ROOT, Service } from "./fixtures.js";
 import { BESIDE, DEV, OPENED as APP } from "./test-copy.js";
 
@@ -27,6 +29,25 @@ describe.skipIf(DEV)("Docsworth.app", () => {
     const wanted = [...new Set(listed.split("\n").filter((l) => l.includes("node_modules/")).map((l) => l.slice(l.indexOf("node_modules/"))))];
     expect(Object.keys(found).sort()).toEqual(wanted.sort());
     for (const [at, version] of Object.entries(found)) expect([at, version]).toEqual([at, lock[at]!.version]);
+  });
+
+  it("says what others wrote of it, with each part's license, and holds the Sparkle that's pinned", () => {
+    const lock = json(join(ROOT, "package-lock.json")).packages as Record<string, { version: string }>;
+    const node = json(join(ROOT, "packages/desktop/scripts/node-pin.json"));
+    const sparkle = json(join(ROOT, "packages/desktop/Package.resolved")).pins[0].state.version as string;
+    const parts = [`Node.js ${node.version}`, `Sparkle ${sparkle}`, ...(shipped(json(join(ROOT, "package-lock.json"))) as string[]).map((at) => `${at.slice(at.lastIndexOf("node_modules/") + 13)} ${lock[at]!.version}`)];
+    const notices = readFileSync(join(APP, "Contents/Resources/THIRD-PARTY-NOTICES.txt"), "utf8");
+    expect(parts.filter((p) => !notices.includes(`\n${p} (`))).toEqual([]);
+    const listed = (json(join(APP, "Contents/Resources/sbom.cdx.json")).components as { name: string; version: string }[]).map((c) => `${c.name} ${c.version}`);
+    expect([...new Set(parts)].filter((p) => !listed.includes(p))).toEqual([]);
+    const info = join(APP, "Contents/Frameworks/Sparkle.framework/Versions/B/Resources/Info.plist");
+    expect(execFileSync("plutil", ["-extract", "CFBundleShortVersionString", "raw", info], { encoding: "utf8" }).trim()).toBe(sparkle);
+  });
+
+  // A download has one (release.mjs). Without it the app asks nothing about updates, and is never replaced by ours.
+  it("has no address to look for updates at, built from source", () => {
+    const plist = JSON.parse(execFileSync("plutil", ["-convert", "json", "-o", "-", join(APP, "Contents/Info.plist")], { encoding: "utf8" })) as Record<string, unknown>;
+    expect([plist.SUFeedURL, plist.SUPublicEDKey]).toEqual([undefined, undefined]);
   });
 
   it("holds the Node that's pinned, allowed to compile what it runs and nothing more", () => {

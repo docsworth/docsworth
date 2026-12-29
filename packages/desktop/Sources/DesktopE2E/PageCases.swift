@@ -97,6 +97,8 @@ import WebKit
 
   try await t.js(window, "location.assign('/r/acme/p/rb-rotate-db-creds/edit'); 0")
   try await t.until("the edit screen's name") { window.window?.title == title && window.path.hasSuffix("/edit") }
+  // Its address is there before it is: sent on before then, the page that's leaving takes that with it.
+  try await t.until("the editor") { try await t.editorIsThere(window) }
   try await t.js(window, "location.assign('/r/acme/'); 0")
   try await t.until("no page's name") { window.path == "/r/acme/" && window.window?.title == "Docsworth" }
   // Closed with it on screen, as when the app quits.
@@ -112,7 +114,8 @@ import WebKit
   try t.expect(!(try need(try await t.fixture("app-files-with/rb-rotate-db-creds") as? [String])).isEmpty, "the check looks in the wrong place")
 }
 
-/// R14: no menu item takes a key the web app uses, whatever AppKit adds of its own.
+/// R14: no menu item takes a key the web app uses, whatever AppKit adds of its own. Find's two are both's: the page is
+/// offered a key before the menu is, and keeps these only in its editor, most of whose text the app's Find can't see.
 @MainActor func menus(_ t: Harness) async throws {
   let window = t.shell.open(.thisMac)
   try await t.connected(window)
@@ -133,7 +136,9 @@ import WebKit
   }
   read(NSApp.mainMenu!)
   try t.expect(keys.count > 20, "only \(keys)")
-  for (name, shortcut) in shortcuts {
+  let shared: Set = ["find", "findNext"]
+  try t.expect(shared.isSubset(of: shortcuts.keys), "the web app has no \(shared.subtracting(shortcuts.keys))")
+  for (name, shortcut) in shortcuts where !shared.contains(name) {
     var held: NSEvent.ModifierFlags = shortcut.key == "?" ? [] : .command
     if shortcut.alt == true { held.insert(.option) }
     let key = shortcut.key == "Enter" ? "\r" : shortcut.key
@@ -146,6 +151,21 @@ import WebKit
   try t.choose("Find\u{2026}")
   try t.barsFill(window, 1)
   try await t.loadsAgain(window) { try t.choose("Reload") }
+
+  let editing = t.shell.open(.thisMac, "/r/acme/p/rb-deploy-prod/edit")
+  try await t.connected(editing)
+  try await t.until("the editor") { try await t.editorIsThere(editing) }
+  try await t.js(editing, "addEventListener('keydown', (e) => setTimeout(() => (window.kept = `${e.key} ${e.defaultPrevented}`))); 0")
+  try await t.type(editing, "x")
+  try t.press("f", 3, on: editing)
+  try await t.until("the page to keep it") { try await t.js(editing, "window.kept") as? String == "f true" }
+  try await t.until("the editor's own find") { try await t.js(editing, "Boolean([...document.querySelectorAll('*')].find((e) => e.shadowRoot?.querySelector('.cm-find')))") as? Bool == true }
+  try t.barsFill(editing, 0)
+  // Outside the text the page leaves it, and WebKit gives it to the menu. (Whether that then opens the app's Find isn't
+  // asked: it goes to the window with the keyboard, which these never take, and CI's Mac has none.)
+  try await t.js(editing, "document.querySelector('input[name=reason]').focus(); 0")
+  try t.press("f", 3, on: editing)
+  try await t.until("the page to leave it") { try await t.js(editing, "window.kept") as? String == "f false" }
 }
 
 /// R15: its dialogs, a file saved, printing by its own button, the clipboard, and dark and light.

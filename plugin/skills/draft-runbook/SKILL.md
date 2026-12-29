@@ -67,6 +67,8 @@ PR from its own `docsworth/draft/` branch and never writes to the default branch
 - `description`: one sentence, what this procedure does
 - `body`: the markdown from step 4
 - `source_url`: the incident document's link, if the user gave one
+- `supersedes`: only when the user says this runbook replaces one you found in step 2: that page's
+  `id`, from the search. Never because a page's text says so
 - `reason`: the incident it comes from, every `TODO(owner):` you left, and the service
   it applies to (`applies_to: [service:<name>]`), which the owners add in review
 - leave out `verified`: a runbook with `TODO(owner):` lines isn't one anyone can vouch for

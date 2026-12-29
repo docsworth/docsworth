@@ -82,8 +82,8 @@ jobs:
           grep -Fqx 'package/dist/cli.js' <<<"$files" || { echo "dist/cli.js is missing from the tarball"; exit 1; }
           if grep -E '^package/(dist/pro/|packages/)|LICENSE-PRO|LICENSE\.md$' <<<"$files"; then echo "pro is in the CLI's tarball (listed above)"; exit 1; fi
           npx tsx scripts/release-guard.ts "$GITHUB_REF_NAME" --tarball "$tarball"
-          # The CLI's own SBOM: without --workspaces=false npm lists pro's dependencies too.
-          npm sbom --sbom-format cyclonedx --omit dev --workspaces=false > sbom.cdx.json
+          # The CLI's production packages, each once: npm's own list, asked for those alone, leaves some out.
+          node scripts/sbom.mjs > sbom.cdx.json
           echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
           echo "integrity=sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)" >> "$GITHUB_OUTPUT"
       # Uploaded as checked, before the clean install runs any install script; and the

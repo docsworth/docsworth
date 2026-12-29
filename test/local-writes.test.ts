@@ -171,6 +171,21 @@ describe("local mode: draft_page writes a new page", () => {
     expect(await s.read({ id: r.id })).toMatchObject({ status: "draft" });
   });
 
+  it("one that replaces a page: agents given the old page are told once the new one is verified, not before", async () => {
+    const { root, service } = local();
+    const r = await service().draftPage({ type: "runbook", title: "Deploy with Argo", owner_team: "platform", body: "# Deploy with Argo\n\n## Steps\n\n1. Promote the canary.\n", reason: "r", supersedes: ["rb-hotfix"] });
+    expect(readFileSync(join(root, r.path), "utf8")).toContain("supersedes:\n  - rb-hotfix\n");
+    const told = () => service().read({ id: "rb-hotfix" });
+    expect(await told()).toMatchObject({ citable: true });
+    expect(await told()).not.toHaveProperty("superseded_by");
+    expect(lintRepo(loadRepo(root), NOW).diagnostics.filter((d) => d.rule === "superseded-canonical")).toEqual([]);
+    const web = service("http");
+    await web.verify({ id: r.id, version: ((await web.uiPage({ id: r.id })) as { version: string }).version });
+    expect(await told()).toMatchObject({ citable: true, superseded_by: [r.id] });
+    // And its owners are asked to settle it.
+    expect(lintRepo(loadRepo(root), NOW).diagnostics.filter((d) => d.rule === "superseded-canonical").map((d) => d.path)).toEqual([HOTFIX]);
+  });
+
   const QUEUE = { type: "runbook", title: "Drain a queue", owner_team: "platform", body: "# Drain\n\n## Steps\n\n1. Pause.\n", reason: "r" } as const;
   const duplicates = (root: string) => lintRepo(loadRepo(root), NOW).diagnostics.filter((d) => d.rule === "duplicate-id");
 

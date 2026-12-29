@@ -184,14 +184,22 @@ final class NotedCLI: CommandRunning, @unchecked Sendable {
     try await connected(window, line: line)
   }
 
+  /// ⌘ and a letter, by its place on the keyboard, pressed with the page in front: the window is asked first, as macOS does.
+  func press(_ letter: String, _ place: UInt16, on window: WebWindow, line: UInt = #line) throws {
+    guard let front = window.window, front.makeFirstResponder(window.webView),
+      let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: front.windowNumber, context: nil, characters: letter, charactersIgnoringModifiers: letter, isARepeat: false, keyCode: place)
+    else { throw Failure("no key to press", line) }
+    if !front.performKeyEquivalent(with: event) { NSApp.mainMenu?.performKeyEquivalent(with: event) }
+  }
+
   /// The button of the sheet on this window, pressed.
-  func press(_ title: String, on window: WebWindow, line: UInt = #line) async throws {
-    try await until("a sheet with \"\(title)\"", line: line) { button(title, in: window.window?.attachedSheet?.contentView) != nil }
+  func press(_ title: String, on window: WebWindow, _ limit: Duration = .seconds(20), line: UInt = #line) async throws {
+    try await until("a sheet with \"\(title)\"", limit, line: line) { button(title, in: window.window?.attachedSheet?.contentView) != nil }
     button(title, in: window.window?.attachedSheet?.contentView)?.performClick(nil)
     try await until("the sheet is gone", line: line) { window.window?.attachedSheet == nil }
   }
 
-  private func button(_ title: String, in view: NSView?) -> NSButton? {
+  func button(_ title: String, in view: NSView?) -> NSButton? {
     guard let view else { return nil }
     if let button = view as? NSButton, button.title == title { return button }
     for each in view.subviews { if let found = button(title, in: each) { return found } }

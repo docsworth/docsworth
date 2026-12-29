@@ -70,15 +70,16 @@ describe("ui_overview with list_limit", () => {
     const rejection = (p: Promise<unknown>) => p.then(() => undefined, (e: unknown) => e as ToolError);
 
     it("is only the pages returned: one left out by the limit doesn't count as read", async () => {
-      const full = await sam().uiOverview();
+      // Asked for: by itself the overview leaves a team's page out, and counts it (overview-taint.test.ts).
+      const full = await sam().uiOverview({ stale_all: true });
       const at = full.stale.findIndex((s) => s.id === "pol-secrets");
       expect(at).toBe(full.stale.length - 1);
       expect(at).toBeGreaterThan(0);
       const limited = sam();
-      expect((await limited.uiOverview({ list_limit: at })).stale.map((s) => s.id)).not.toContain("pol-secrets");
+      expect((await limited.uiOverview({ stale_all: true, list_limit: at })).stale.map((s) => s.id)).not.toContain("pol-secrets");
       expect(await rejection(limited.draftPage(DRAFT))).toBeUndefined();
       const whole = sam();
-      await whole.uiOverview({ list_limit: at + 1 });
+      await whole.uiOverview({ stale_all: true, list_limit: at + 1 });
       expect(await rejection(whole.draftPage(DRAFT))).toMatchObject({
         code: "forbidden",
         message: "this session read pages restricted to @acme/security; draft_page can only create pages with the same audience (this one would be `internal`)",

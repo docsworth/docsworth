@@ -1,5 +1,5 @@
 import { type ChildProcess, execFile, execFileSync, spawn } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -97,13 +97,13 @@ function openCase(name: string, env: Record<string, string>, signal: AbortSignal
  * `opened`: macOS opens it, for a case that times the app. A CI runner gives what it starts itself a low
  * priority, where the app waits for its turn while its page runs on.
  */
-export async function runCase(name: string, env: Record<string, string>, commands: Record<string, Command>, { node = NODE, signal, opened = false }: { node?: string; signal: AbortSignal; opened?: boolean }): Promise<Ran> {
+export async function runCase(name: string, env: Record<string, string>, commands: Record<string, Command>, { node = NODE, signal, opened = false, program = E2E }: { node?: string; signal: AbortSignal; opened?: boolean; program?: string }): Promise<Ran> {
   const { port, server } = await control(commands);
   try {
     return await new Promise<Ran>((done) => {
       const all = { ...env, E2E_NODE: node, E2E_CLI: CLI, E2E_CONTROL: String(port) };
       // There's no app to open in DEV, only the program.
-      const { child, files } = opened && !DEV ? openCase(name, all, signal) : { child: spawn(E2E, [name], { env: all, stdio: ["ignore", "pipe", "pipe"], signal }), files: [] };
+      const { child, files } = opened && !DEV ? openCase(name, all, signal) : { child: spawn(program, [name], { env: all, stdio: ["ignore", "pipe", "pipe"], signal }), files: [] };
       let out = "";
       child.on("error", (err) => (out += err.message));
       for (const s of [child.stdout!, child.stderr!]) s.on("data", (d: Buffer) => (out += d));
@@ -128,13 +128,44 @@ export class Service {
   /** The CLI its commands are, which its unit then names. */
   private program = CLI;
 
-  /** Another docsworth than the app's: this checkout's, copied, as an npm install is. */
-  useAnother(): void {
+  /** Another docsworth than the app's: this checkout's, copied, as an npm install is; `version`: an older one, by what it says. */
+  useAnother(version?: string): void {
     const other = join(this.home, "other");
     cpSync(join(ROOT, "dist"), join(other, "dist"), { recursive: true });
-    cpSync(join(ROOT, "package.json"), join(other, "package.json"));
-    symlinkSync(join(ROOT, "node_modules"), join(other, "node_modules"));
+    const its = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
+    writeFileSync(join(other, "package.json"), JSON.stringify({ ...its, version: version ?? its.version }));
+    // The bundle's own where there is one: a link to a checkout on another drive has macOS ask the person.
+    symlinkSync(resolve(dirname(CLI), "../node_modules"), join(other, "node_modules"));
     this.program = join(other, "dist/cli.js");
+  }
+
+  /** Gives the folder a config that only this service's own docsworth loads, as a folder that macOS lets only its Node read would be. */
+  onlyItsOwnLoads(): void {
+    if (this.program === CLI) throw new Error("this service's docsworth is the one under test");
+    const edit = (file: string, from: RegExp, to: string) => {
+      const text = readFileSync(file, "utf8");
+      if (!from.test(text)) throw new Error(`${file} has no ${from}`);
+      writeFileSync(file, text.replace(from, to));
+    };
+    edit(join(dirname(this.program), "core/config.js"), /format: z\.literal\(1\)/, "format: z.any()");
+    edit(join(this.folder, ".knowledge/config.yaml"), /^format: 1$/m, "format: 99");
+  }
+
+  /** Its web app doesn't say whether it's connected, as none did before the app came (0.9.0). */
+  saysNothingOfItsState(): void {
+    if (this.program === CLI) throw new Error("this service's web app is the one under test");
+    const web = join(dirname(this.program), "web");
+    const assets = readdirSync(join(web, "assets")).filter((f) => /\.(js|css)$/.test(f));
+    // A browser keeps each for good by its name, which is its content's: another build's have others.
+    const names = new RegExp(assets.map((f) => f.replaceAll(".", "\\.")).join("|"), "g");
+    let said = 0;
+    for (const file of ["index.html", ...assets.map((f) => join("assets", f))]) {
+      const text = readFileSync(join(web, file), "utf8");
+      if (text.includes("dwState")) said++;
+      writeFileSync(join(web, file), text.replaceAll("dwState", "dwOther").replace(names, (f) => `older-${f}`));
+    }
+    for (const f of assets) renameSync(join(web, "assets", f), join(web, "assets", `older-${f}`));
+    if (!said) throw new Error("no script of the web app's says its state");
   }
 
   /** Its own copy's, never this checkout's. */
@@ -210,6 +241,7 @@ export class Service {
       },
       bootout: () => void execFileSync("launchctl", ["bootout", this.target]),
       unit: () => this.unitText(),
+      pid: () => this.pid(),
       cli: (args) => this.cli(...args.split(" ")),
       audit: () => this.audit(),
       "app-files-with": (text) => this.appFilesWith(text),

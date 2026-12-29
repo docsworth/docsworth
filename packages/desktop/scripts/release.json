@@ -1,0 +1,11 @@
+{
+  "repo": "docsworth/docsworth",
+  "package": "@docsworth/cli",
+  "bundle": "io.github.docsworth.mac",
+  "identity": "Developer ID Application: RA LABS LLC (5CTKK429FU)",
+  "team": "5CTKK429FU",
+  "notaryProfile": "docsworth-notary",
+  "updateAccount": "docsworth",
+  "updateKey": "1frBTG7f6QPxqDhQ3Ps/EH76DSAHkclUy5SkBA+EGrM=",
+  "feedTag": "desktop-feed"
+}

@@ -43,11 +43,21 @@ export function comparer(cells: readonly string[]): (a: string, b: string) => nu
   return (a, b) => numbers.get(a)! - numbers.get(b)!;
 }
 
-const shown = (cell: Element | undefined) => (cell?.textContent ?? "").replace(/\s+/g, " ").trim();
+/** What a cell shows, on one line: a line break in it is a space. */
+export function cellText(cell: Element | undefined): string {
+  if (!cell) return "";
+  let text = cell.textContent ?? "";
+  if (cell.querySelector("br")) {
+    text = "";
+    const read = (el: Element) => el.childNodes.forEach((n) => (n.nodeType === 1 ? ((n as Element).localName === "br" ? (text += " ") : read(n as Element)) : (text += n.textContent ?? "")));
+    read(cell);
+  }
+  return text.replace(/\s+/g, " ").trim();
+}
 
 /** `rows` by their cell in `column`; blank ones last either way, equal ones as they were. */
 function inOrder(rows: readonly Element[], column: number, order: Sorted["order"]): Element[] {
-  const keyed = rows.map((row) => ({ row, cell: shown(row.children[column]) }));
+  const keyed = rows.map((row) => ({ row, cell: cellText(row.children[column]) }));
   const compare = comparer(keyed.map((k) => k.cell));
   const way = order === "ascending" ? 1 : -1;
   return keyed.sort((a, b) => Number(BLANK.test(a.cell)) - Number(BLANK.test(b.cell)) || (BLANK.test(a.cell) ? 0 : way * compare(a.cell, b.cell))).map((k) => k.row);
@@ -71,7 +81,7 @@ export function addSorting(root: ParentNode): void {
       const button = table.ownerDocument.createElement("button");
       button.type = "button";
       button.className = "dw-sort";
-      button.setAttribute("aria-label", `Sort by ${shown(th) || `column ${i + 1}`}`);
+      button.setAttribute("aria-label", `Sort by ${cellText(th) || `column ${i + 1}`}`);
       th.append(button);
     }
   }

@@ -385,6 +385,59 @@ describe("a page", () => {
     expect(rail(root, "Pending changes")!.textContent).toContain("Only the newest open pull requests were checked.");
   });
 
+  it("shows what changed in a source above the page, as text, one change at a time", async () => {
+    const asked: unknown[] = [];
+    const source = { repo: "acme/payments", path: "docs/rollback.md", commit: "3de4f7e", state: "changed", compare_url: "https://github.com/acme/payments/compare/a..b", file_url: null } as const;
+    let answer: Record<string, unknown> = { ...source, change: "modified", before: "# Roll back\n\nRun the blue one.\n", after: "# Roll back\n\nRun <b onmouseover=alert(1)>green</b>.\n" };
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    const { client } = clientWith({
+      ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam" }),
+      ui_page: async (args) => ({ ...(await real.call<Record<string, unknown>>("ui_page", args)), source_count: 3 }),
+      ui_page_prs: () => ({ id: "rb-rollback-deploy", checked: true, prs: [], truncated: false }),
+      ui_sources: () => ({ checked: true, problem: false, sources: [{ ...source, path: "docs/same.md", state: "unchanged" }, { ...source, change: "modified" }, { ...source, path: "docs/gone.md", change: "removed" }, { ...source, path: "docs/two.md", change: "modified" }] }),
+      ui_source_change: (args) => (asked.push(args), answer),
+    });
+    const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+    const buttons = () => [...(rail(root, "Sources")?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+    // Only a file that was modified has lines to show; one that's gone says so.
+    await vi.waitFor(() => expect(buttons().map((b) => b.getAttribute("aria-label"))).toEqual(["Show what changed in docs/rollback.md", "Show what changed in docs/two.md"]));
+    expect(rail(root, "Sources")!.textContent).toContain("It's gone from the default branch.");
+    // Two things to press, told apart: run together, they read as one link.
+    expect(rail(root, "Sources")!.textContent).toContain("Show what changed · compare on GitHub");
+    expect(asked).toEqual([]);
+    buttons()[0]!.click();
+    const panel = () => root.querySelector<HTMLElement>(".dw-reading .dw-change");
+    await vi.waitFor(() => expect(panel()?.querySelector(".dw-diff")).toBeTruthy());
+    expect(asked).toEqual([{ id: "rb-rollback-deploy", source: 1 }]);
+    expect(panel()!.querySelector("header")!.textContent).toBe("docs/rollback.mdin acme/payments, changed since 3de4f7eClose");
+    expect([...panel()!.querySelectorAll(".dw-diff span")].map((s) => s.textContent)).toEqual(["  # Roll back\n", "  \n", "- Run the blue one.\n", "+ Run <b onmouseover=alert(1)>green</b>.\n"]);
+    expect(panel()!.querySelector("b")).toBeNull();
+    expect(buttons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+
+    // A change from the page's history takes its place, and the other way about.
+    await vi.waitFor(() => expect(rail(root, "History")?.querySelector(".dw-history button")).toBeTruthy());
+    rail(root, "History")!.querySelector<HTMLButtonElement>(".dw-history button")!.click();
+    await vi.waitFor(() => expect(root.querySelectorAll(".dw-reading .dw-change")).toHaveLength(1));
+    await vi.waitFor(() => expect(panel()!.getAttribute("aria-label")).toBe("Change"));
+    expect(buttons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "false"]);
+
+    // What can't be shown says why, with GitHub's link; a file by now unchanged, or not checked, says that.
+    for (const [next, says, link] of [
+      [{ ...source, change: "modified", why: "the file isn't text" }, "Its lines aren't shown: the file isn't text. The change on GitHub", true],
+      [{ ...source, change: "removed" }, "The file is gone from the default branch, or isn't a regular file there now. The change on GitHub", true],
+      [{ ...source, change: "modified", why: "the file isn't text", compare_url: "javascript:alert(1)" }, "Its lines aren't shown: the file isn't text.", false],
+      [{ ...source, state: "unchanged" }, "The file is as it was: nothing has changed.", false],
+      [{ state: "unchecked", reason: "GitHub didn't answer" }, "Not checked: GitHub didn't answer.", false],
+    ] as const) {
+      answer = next;
+      buttons()[1]!.click();
+      await vi.waitFor(() => expect(panel()?.querySelector("p")?.textContent).toBe(says));
+      expect(panel()!.querySelector("a") !== null, says).toBe(link);
+      panel()!.querySelector("button")!.click();
+      await vi.waitFor(() => expect(panel()).toBeNull());
+    }
+  });
+
   it("says why pending changes weren't checked, as the editor's tool answers", async () => {
     const { client } = clientWith({
       ui_capabilities: async () => ({ ...(await new DocsworthClient({ url: origin, token: TOKEN }).call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam" }),

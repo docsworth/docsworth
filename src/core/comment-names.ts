@@ -1,9 +1,10 @@
 import { posix } from "node:path";
-import { canSee, type Identity, redactLinks, RESTRICTED } from "./acl.js";
+import { type Identity, redactLinks } from "./acl.js";
 import type { CommentContext, NamedPage } from "./comments.js";
 import { mentionsIn } from "./mentions.js";
 import { pageRoute } from "./links.js";
-import { type MirrorPage, redactHiddenLinks } from "./mirror-view.js";
+import type { MirrorPage } from "./mirror-view.js";
+import { textFor } from "./page-text.js";
 import { decodeText, percentDecoded } from "./references.js";
 import type { Page, Repo } from "./repo.js";
 import { ACL_INTERNAL } from "./schema.js";
@@ -24,15 +25,6 @@ const SEES_INTERNAL: Identity = { ...SEES_NONE, repoAccess: true };
 const HIDDEN = "(hidden)";
 /** The most pages the shortlist's indexes may hold between them: about 0.5 s of CPU. A text that needs more isn't a comment anyone wrote. */
 const WORK_MAX = 20_000;
-
-/**
- * `text` on the repo page at `from`, as `who` may see it: links to pages, or mirrored pages, they
- * can't see redacted. Pages' own text goes through this too, so the two can't differ.
- */
-export function textFor(repo: Repo, mirror: readonly MirrorPage[], from: string, who: Identity, text: string): string {
-  const shown = redactLinks(text, from, repo, who);
-  return mirror.length ? redactHiddenLinks(shown, mirror.filter((m) => !canSee(m, who)), RESTRICTED) : shown;
-}
 
 /** Someone on every team a page is for, per load: what's redacted for them names no page at all. */
 const EVERYONE = new WeakMap<Repo, Identity>();

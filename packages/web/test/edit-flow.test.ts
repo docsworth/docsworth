@@ -1,4 +1,4 @@
-import { applyFormat, detailsOf, EditRefused, fieldChanges, type FormatOp, linkMarkdown, newPagePath, PLACEHOLDER_CHANGED, proposeChange, proposePage, relativeLink } from "@docsworth/ui/edit";
+import { applyFormat, detailsOf, EditRefused, fieldChanges, type FormatOp, linkMarkdown, movedOn, newPagePath, PLACEHOLDER_CHANGED, proposeChange, proposePage, relativeLink } from "@docsworth/ui/edit";
 import { copyOf, type DraftInput } from "@docsworth/ui";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -314,6 +314,33 @@ async function repoPage(svc: KnowledgeService, id: string) {
   if ("source" in page) throw new Error(`${id} is mirrored`);
   return page;
 }
+
+describe("a change the page has moved on from", () => {
+  const refusal = (run: Promise<unknown>) => run.then(() => expect.fail("it went through"), (err: unknown) => err);
+
+  it("is known by the server's own words for it, and by no other refusal", async () => {
+    const id = "rb-deploy-prod";
+    const page = await alice().uiPage({ id });
+    const main = gh.file(DEPLOY)!;
+    const edit = (old: string, now: string) => alice().proposeEdit({ id, edits: [{ old, new: now }], reason: "r" });
+    // Not there, there twice, there already.
+    expect(movedOn(await refusal(edit("nowhere in it", "x")))).toBe(true);
+    expect(movedOn(await refusal(edit("the", "x")))).toBe(true);
+    expect(movedOn(await refusal(alice().proposeEdit({ id, frontmatter: { title: page.title }, reason: "r" })))).toBe(true);
+    // Another audience there than the checkout says, for an edit and for a move.
+    gh.push("main", DEPLOY, main.replace("owner_team: platform\n", "owner_team: platform\nacl: platform\n"));
+    expect(movedOn(await refusal(edit("Production deploys go", "Deploys go")))).toBe(true);
+    expect(movedOn(await refusal(alice().proposeEdit({ id, move_to: "runbooks/ship.md", reason: "r" })))).toBe(true);
+    gh.push("main", DEPLOY, main);
+    // A file attached for where the page was.
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64").toString("base64");
+    const attach = (link: string) => alice().proposeEdit({ id, edits: [{ old: "Production deploys go", new: `${link} Production deploys go` }], attachments: [{ name: "a.png", data: png }], reason: "r" });
+    expect(movedOn(await refusal(attach("![a](old-name.assets/a.png)")))).toBe(true);
+    // What the person can put right themselves isn't it, nor is a page that isn't there.
+    expect(movedOn(await refusal(alice().proposeEdit({ id, move_to: "runbooks/rollback-deploy.md", reason: "r" })))).toBe(false);
+    expect(movedOn(await refusal(alice().proposeEdit({ id: "rb-nowhere", append: "x", reason: "r" })))).toBe(false);
+  });
+});
 
 describe("the web editor's details through the real write path", () => {
   it("sends a text change and a field change as one propose_edit, and the PR holds both", async () => {

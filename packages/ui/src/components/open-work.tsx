@@ -3,45 +3,48 @@ import { useEffect, useState } from "preact/hooks";
 import { type DocsworthClient, DocsworthError } from "../client.js";
 import { explicitId, hashFor } from "../headings.js";
 import { pageRoute } from "../markdown.js";
+import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
 import { headingIdFor } from "../search.js";
-import type { MyChanges, OpenTaskList } from "../types.js";
+import type { DeadLinkList, MyChanges, OpenChange, OpenTaskList } from "../types.js";
 import { Link, type Navigate } from "./basics.js";
 import { type Kept, useKept } from "./call.js";
 import { Others } from "./personal.js";
 
-// The overview's work to finish: the person's changes that aren't in yet (`ui_my_changes`), and the
-// open tasks on the pages they can see (`ui_tasks`). Both are asked for once the overview has come,
-// since one asks GitHub and the other reads page text, and each only for what taints nothing until
-// the person asks for more. Titles and tasks are text nodes, never HTML.
+// The overview's work to finish: the person's changes that aren't in yet and what waits for their review
+// (`ui_my_changes`, which reads GitHub once for both), the open tasks on the pages they can see
+// (`ui_tasks`), and the links on their teams' pages that lead to no page they can see (`ui_dead_links`). All are
+// asked for once the overview has come, since one asks GitHub and the others read page text, and each only for
+// what taints nothing until the person asks for more. Titles, tasks and words are text nodes, never HTML.
 
-/** Pages with open tasks to ask for first: with their tasks, a screenful. */
+/** Pages with open tasks, or such links, to ask for first: with their tasks, a screenful. */
 const TASK_PAGES = 10;
 /** The most either list gives. */
 const ALL = 1000;
 
 export interface OpenWork {
   changes: Kept<MyChanges>;
-  tasks: KeptTasks;
+  tasks: Looked<OpenTaskList>;
+  links: Looked<DeadLinkList>;
 }
-/** The open tasks, and the button that looks through the pages left. */
-interface KeptTasks extends Kept<OpenTaskList> {
+/** A list read out of the pages' text, and the button that looks through the pages left. */
+interface Looked<T> extends Kept<T> {
   looking: boolean;
   further: () => void;
 }
 
-/** Both lists, asked for once `ready`. Called above anything the overview draws again, so asking it for more of its own asks neither again. */
+/** The lists, asked for once `ready`. Called above anything the overview draws again, so asking it for more of its own asks none again. */
 export function useOpenWork(client: DocsworthClient, ready: boolean): OpenWork {
-  return { changes: useKept(client, "ui_my_changes", {}, ready), tasks: useTasks(client, ready) };
+  return { changes: useKept(client, "ui_my_changes", { reviews: true }, ready), tasks: useLooked(client, "ui_tasks", ready), links: useLooked(client, "ui_dead_links", ready) };
 }
 
 /**
- * The open tasks. "Look further" asks until every page is looked through, each call as much as the
+ * What `tool` finds in the pages' text. "Look further" asks until every page is looked through, each call as much as the
  * server reads at once: `left` is how many were left at the last one, so it stops where a call got no
  * further (the server's pages changed, and it began again). Kept here, above what's drawn again, so
  * that doesn't stop it.
  */
-function useTasks(client: DocsworthClient, ready: boolean): KeptTasks {
-  const kept = useKept<OpenTaskList>(client, "ui_tasks", { limit: TASK_PAGES }, ready);
+function useLooked<T extends { unread: number }>(client: DocsworthClient, tool: string, ready: boolean): Looked<T> {
+  const kept = useKept<T>(client, tool, { limit: TASK_PAGES }, ready);
   const { data, error, busy, args, ask } = kept;
   const unread = data?.unread ?? 0;
   const [left, setLeft] = useState<number | null>(null);
@@ -76,6 +79,70 @@ function First({ shown, total, busy, onAll }: { shown: number; total: number; bu
 }
 
 const KIND = { propose: "change", verify: "verification", draft: "new page", move: "folder move" } as const;
+
+/** An open pull request by its page, its kind, number and date, and who opened it where that's `by`. */
+function ChangeRow({ change: c, by, navigate }: { change: OpenChange; by?: string | null; navigate: Navigate }) {
+  return (
+    <li>
+      {c.page.id === undefined ? (
+        c.page.title
+      ) : (
+        <Link href={pageRoute(c.page.id)} navigate={navigate}>
+          {c.page.title}
+        </Link>
+      )}{" "}
+      <span class="dw-muted">
+        {c.more > 0 && `and ${c.more} more ${c.more === 1 ? "page" : "pages"} `}· {KIND[c.kind]} ·{" "}
+        {c.url && /^https:\/\//.test(c.url) ? (
+          <a href={c.url} target="_blank" rel="noopener noreferrer">
+            #{c.number}
+          </a>
+        ) : (
+          `#${c.number}`
+        )}{" "}
+        · opened <span class="dw-num">{c.opened.slice(0, 10)}</span>
+        {by && ` by ${by}`}
+        {c.draft && " · draft"}
+      </span>
+    </li>
+  );
+}
+
+/**
+ * The open pull requests others made on pages the person's teams own. Nothing at all when there are none,
+ * and in a folder, where the drafts waiting on their teams are this. Where GitHub couldn't be asked at all,
+ * YourChanges says so for both.
+ */
+export function ToReview({ list, navigate }: { list: Kept<MyChanges>; navigate: Navigate }) {
+  const { data, busy, args, ask } = list;
+  if (!data?.checked || "folder" in data || !data.reviews) return null;
+  const { reviews, truncated } = data;
+  if (reviews.checked && !reviews.changes.length && !reviews.others && !truncated) return null;
+  return (
+    <section class="dw-to-review" aria-labelledby="dw-to-review">
+      <h2 id="dw-to-review">Waiting for your review</h2>
+      {!reviews.checked ? (
+        <p class="dw-muted">Not checked: {reviews.why}.</p>
+      ) : (
+        <>
+          {reviews.changes.length > 0 && (
+            <>
+              <p class="dw-muted">Open pull requests on pages your teams own. You approve one on GitHub.</p>
+              <ul class="dw-drafts">
+                {reviews.changes.map((c) => (
+                  <ChangeRow key={c.number} change={c} by={c.by} navigate={navigate} />
+                ))}
+              </ul>
+            </>
+          )}
+          <First shown={reviews.changes.length} total={reviews.total} busy={busy} onAll={() => ask({ ...args, reviews_limit: ALL })} />
+          <Others n={reviews.others} one="Another waits, about a page not shown here" many="more wait, about pages not shown here" onShow={() => ask({ ...args, reviews_all: true })} />
+          {truncated && <p class="dw-muted">{reviews.changes.length || reviews.others ? "Only" : "None for your teams is among"} the newest 100 open pull requests{reviews.changes.length || reviews.others ? " were checked" : ", the ones checked"}.</p>}
+        </>
+      )}
+    </section>
+  );
+}
 
 /** The person's open pull requests, each by its page; in a folder, the drafts another team's person verifies. Nothing at all when there are none. */
 export function YourChanges({ list, navigate }: { list: Kept<MyChanges>; navigate: Navigate }) {
@@ -130,27 +197,7 @@ export function YourChanges({ list, navigate }: { list: Kept<MyChanges>; navigat
       {changes.length > 0 && (
         <ul class="dw-drafts">
           {changes.map((c) => (
-            <li key={c.number}>
-              {c.page.id === undefined ? (
-                c.page.title
-              ) : (
-                <Link href={pageRoute(c.page.id)} navigate={navigate}>
-                  {c.page.title}
-                </Link>
-              )}{" "}
-              <span class="dw-muted">
-                {c.more > 0 && `and ${c.more} more ${c.more === 1 ? "page" : "pages"} `}· {KIND[c.kind]} ·{" "}
-                {c.url && /^https:\/\//.test(c.url) ? (
-                  <a href={c.url} target="_blank" rel="noopener noreferrer">
-                    #{c.number}
-                  </a>
-                ) : (
-                  `#${c.number}`
-                )}{" "}
-                · opened <span class="dw-num">{c.opened.slice(0, 10)}</span>
-                {c.draft && " · draft"}
-              </span>
-            </li>
+            <ChangeRow key={c.number} change={c} navigate={navigate} />
           ))}
         </ul>
       )}
@@ -161,17 +208,81 @@ export function YourChanges({ list, navigate }: { list: Kept<MyChanges>; navigat
   );
 }
 
-/** Where a task goes: its page, at the heading it's under when it has one the app can name. */
-function taskHref(page: OpenTaskList["pages"][number], heading: number | undefined): string {
+/** Where a task or a link goes: its page, at the heading it's under when it has one the app can name. */
+function taskHref(page: { id: string; headings: string[] }, heading: number | undefined): string {
   const id = heading === undefined ? null : headingIdFor(page.headings.slice(0, heading + 1));
   return pageRoute(page.id) + ((id !== null && hashFor(id)) || "");
 }
 /** A heading's words, without an id written after them (`## Setup {#setup}`). */
 const headingWords = (text: string) => text.slice(0, explicitId(text)?.index ?? text.length);
 
+/** How many pages of `list` aren't looked through yet, and the button that goes on. */
+function LookFurther({ list: { data, busy, looking, further } }: { list: Looked<{ unread: number }> }) {
+  if (!data?.unread) return null;
+  return (
+    <p class="dw-muted" role="status">
+      {data.unread === 1 ? "1 page hasn't" : `${data.unread} pages haven't`} been looked through yet.{" "}
+      <button type="button" class="secondary" disabled={busy} onClick={further}>
+        {looking ? "Looking…" : "Look further"}
+      </button>
+    </p>
+  );
+}
+
+/**
+ * The person's teams' pages whose text reads `[restricted page]` where a link was, each with the words around the first
+ * few. It can't say which are for another team and which lead nowhere, only that this person can't tell. `through`: goes
+ * through the pages listed, by their ids. Nothing at all when there are none.
+ */
+export function DeadLinks({ list, navigate, through }: { list: Looked<DeadLinkList>; navigate: Navigate; through?: (ids: string[]) => ComponentChildren }) {
+  const { data, error, busy, args, ask } = list;
+  if (missing(error) || (!data && !error) || (data && !data.total && !data.others && !data.unread && !error)) return null;
+  return (
+    <section class="dw-dead-links" aria-labelledby="dw-dead-links">
+      <h2 id="dw-dead-links">Links that lead to no page you can see</h2>
+      {data && (
+        <>
+          {data.pages.length > 0 && (
+            <p class="dw-muted">
+              On pages your teams own. Each reads {RESTRICTED_PLACEHOLDER}: it goes to a page for another team, or to none. <code>docsworth lint</code> names those that go to none.
+            </p>
+          )}
+          {through?.(data.pages.map((p) => p.id))}
+          <ul class="dw-task-pages">
+            {data.pages.map((p) => (
+              <li key={p.id}>
+                <Link href={pageRoute(p.id)} navigate={navigate}>
+                  {p.title}
+                </Link>{" "}
+                <span class="dw-muted">
+                  · {p.owner_team} · {p.links === 1 ? "1 link" : `${p.links} links`}
+                </span>
+                <ul>
+                  {p.places.map((t, i) => (
+                    <li key={i}>
+                      <Link href={taskHref(p, t.heading)} navigate={navigate} class="dw-task-text">
+                        {t.text}
+                      </Link>
+                    </li>
+                  ))}
+                  {p.links > p.places.length && <li class="dw-task-more dw-muted">{p.links - p.places.length} more on the page</li>}
+                </ul>
+              </li>
+            ))}
+          </ul>
+          <First shown={data.pages.length} total={data.total} busy={busy} onAll={() => ask({ ...args, limit: ALL })} />
+          <Others n={data.others} one="Another of your teams' pages has such a link" many="more of your teams' pages have such links" onShow={() => ask({ ...args, all: true })} />
+          <LookFurther list={list} />
+        </>
+      )}
+      {Boolean(error) && <p class="dw-muted">Couldn't look for links: {why(error)}</p>}
+    </section>
+  );
+}
+
 /** The pages with open tasks, each with its first few. Nothing at all when there are none. */
-export function OpenTasks({ list, navigate }: { list: KeptTasks; navigate: Navigate }) {
-  const { data, error, busy, args, ask, looking, further } = list;
+export function OpenTasks({ list, navigate }: { list: Looked<OpenTaskList>; navigate: Navigate }) {
+  const { data, error, busy, args, ask } = list;
   const unread = data?.unread ?? 0;
   if (missing(error) || (!data && !error) || (data && !data.total && !data.others && !unread && !error)) return null;
   return (
@@ -210,14 +321,7 @@ export function OpenTasks({ list, navigate }: { list: KeptTasks; navigate: Navig
           </ul>
           <First shown={data.pages.length} total={data.total} busy={busy} onAll={() => ask({ ...args, limit: ALL })} />
           <Others n={data.others} one="Another page has open tasks" many="more pages have open tasks" onShow={() => ask({ ...args, all: true })} />
-          {unread > 0 && (
-            <p class="dw-muted" role="status">
-              {unread === 1 ? "1 page hasn't" : `${unread} pages haven't`} been looked through yet.{" "}
-              <button type="button" class="secondary" disabled={busy} onClick={further}>
-                {looking ? "Looking…" : "Look further"}
-              </button>
-            </p>
-          )}
+          <LookFurther list={list} />
         </>
       )}
       {Boolean(error) && <p class="dw-muted">Couldn't look for open tasks: {why(error)}</p>}

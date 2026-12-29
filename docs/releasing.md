@@ -112,6 +112,65 @@ trap on an interrupt only through the `exit 130`), which removes the registry cr
 reads back at
 `https://registry.modelcontextprotocol.io/v0.1/servers/io.github.docsworth%2Fdocsworth/versions/latest`.
 
+## The Mac app
+
+A release's Mac app is made by hand, on a Mac with Apple silicon that has the keys, once npm serves the version.
+It doesn't hold up the npm release: until it's out, installed apps stay on the version they have.
+
+From a clean checkout of the public repository at the tag:
+
+```bash
+node packages/desktop/scripts/release.mjs <version>
+```
+
+It refuses unless the checkout is the public tag with nothing changed, npm serves the very tarball the GitHub
+release holds, and the version is above the one installed apps are offered. Then it builds the app from that
+tarball, signs it, has Apple check it and its disk image (minutes each), checks both as macOS will when someone
+opens them, and signs the feed. It publishes nothing. It ends with the three commands that do, the feed last,
+since the feed is what offers the version to people.
+
+- **Try it first,** on a Mac without Docsworth or in a new user account: download the disk image, open it, drag
+  the app to Applications, and join a team or pick a folder.
+- **After the feed is up,** an app of the version before should offer the new one (**Docsworth > Check for
+  Updates…**).
+- **To take a version back,** put the feed that's on the release before it over the one on `desktop-feed`. Those
+  who have the bad one keep it until a higher version is out.
+- `--trial` does all of it from any checkout, for looking at. `--rehearse` needs no key, and only the Mac that
+  ran it opens the result.
+
+### Its keys, once
+
+All three stay in that Mac's keychain, which asks before a program first uses one.
+
+1. **The certificate:** a *Developer ID Application* certificate of RA Labs', made by its Account Holder
+   (Xcode > Settings > Accounts > Manage Certificates).
+2. **The notary service's key:** an App Store Connect API key (Users and Access > Integrations), saved with
+
+   ```bash
+   xcrun notarytool store-credentials docsworth-notary
+   ```
+
+   which asks for the key file, its id and the issuer's.
+3. **The key that signs updates.** Every download trusts it for good, so make it once:
+
+   ```bash
+   packages/desktop/.build/artifacts/sparkle/Sparkle/bin/generate_keys --account docsworth
+   ```
+
+   The public key it shows is `updateKey` in `packages/desktop/scripts/release.json`. Keep a copy of the private
+   one off the Mac (`generate_keys --account docsworth -x <file>` writes it out), and delete that file here.
+
+Then check that losing that last key would strand nobody: an app with one update key takes another from an image
+that has only the certificate and Apple's word. It makes both keys itself, and takes some minutes, most of them
+Apple's:
+
+```bash
+DOCSWORTH_SIGN_AS="Developer ID Application: RA LABS LLC (5CTKK429FU)" DOCSWORTH_NOTARY_PROFILE=docsworth-notary npx vitest run --root packages/desktop -t "takes a new update key"
+```
+
+**The Node inside** is pinned in `packages/desktop/scripts/node-pin.json`. `node-pin.yml` fails on a Monday when
+it misses a security fix, and only an app release brings the fix to people.
+
 ## Repository setup, once
 
 A tag runs the workflow file of the commit it points at, so a check in that file can't

@@ -7,8 +7,8 @@ import { IdentityError } from "../identity.js";
 import type { Identity } from "../acl.js";
 import { COMMENT_ACTIONS } from "../comments.js";
 import { toolRefusal } from "../policy.js";
-import { PAGE_TYPES, STATUSES } from "../schema.js";
-import { CHANGED_WITHIN, type ChangedWithin, MAX_TITLE_IDS, WRITE_TOOLS } from "../tool-registry.js";
+import { MAX_SOURCES, PAGE_TYPES, STATUSES } from "../schema.js";
+import { CHANGED_WITHIN, type ChangedWithin, MAX_LINK_PATHS, MAX_SUPERSEDES, MAX_TITLE_IDS, WRITE_TOOLS } from "../tool-registry.js";
 import { type KnowledgeService, ToolError } from "../service.js";
 import { PACKAGE_VERSION } from "../version.js";
 import { INSTRUCTIONS, LOCAL_INSTRUCTIONS, LOCAL_WRITE_TOOLS, polishPrompt, readDescription, searchDescription } from "./text.js";
@@ -246,6 +246,11 @@ export function createMcpServer(
         dir: z.string().optional().describe("Directory under the knowledge root, e.g. `runbooks` or `services/payments`"),
         description: z.string().optional().describe("One line, used in search"),
         body: z.string().min(1).describe("The page's markdown, after the frontmatter"),
+        supersedes: z
+          .array(z.string())
+          .max(MAX_SUPERSEDES)
+          .optional()
+          .describe("Ids of the pages this one replaces, when the user says it does: once this page is canonical, agents given one of those are told to read this one first. Each must be a page you can see that this page's readers can too: `internal`, or this page's own `acl`. Those pages aren't changed"),
         source_url: z.string().optional().describe("Where the content came from (an http or https URL)"),
         reason: z.string().min(1).describe("Why this page is needed; goes in the PR description. A folder with no GitHub repository doesn't keep it"),
         draft: z.boolean().optional().describe("Open as a draft PR (the default). Not with `pr_number`. Changes nothing in a folder with no GitHub repository"),
@@ -288,6 +293,8 @@ export function createMcpServer(
         description: "For the Docsworth web app: counts of the caller's visible pages, by team, with what is due soon, what is stale, what changed recently, the drafts the caller's teams own, and the pages with open comments.",
         inputSchema: {
           list_limit: z.number().int().min(1).max(1000).optional().describe("At most this many of each list: the most pressing first"),
+          due_all: z.boolean().optional().describe("Pages due for review soon of every audience, not only internal ones"),
+          stale_all: z.boolean().optional().describe("In `stale`, the pages past their review date or unowned of every audience, not only internal ones"),
           recent_all: z.boolean().optional().describe("Recently changed pages of every audience, not only internal ones"),
           changed_all: z.boolean().optional().describe("In `stale`, the pages that changed since they were verified of every audience, not only internal ones"),
           drafts_all: z.boolean().optional().describe("The drafts the caller's teams own of every audience, not only internal ones"),
@@ -367,12 +374,40 @@ export function createMcpServer(
       },
       (args) => after(run(() => service.uiTasks(args))),
     ));
+    registered.set("ui_dead_links", server.registerTool(
+      "ui_dead_links",
+      {
+        title: "Links that lead to no page you can see",
+        description: "For the Docsworth web app: the pages the caller's teams own whose text, as the caller is shown it, reads `[restricted page]` in place of a link, the last changed first, each with the words around the first few and how many there are. A page the caller can't see and one that isn't there read the same. Without `all`, internal pages that name no team's page only, with how many pages that leaves out. `unread` counts the pages not looked through yet: ask again to go on.",
+        inputSchema: listArgs,
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiDeadLinks(args))),
+    ));
+    registered.set("ui_link_check", server.registerTool(
+      "ui_link_check",
+      {
+        title: "Check links",
+        description: "For the Docsworth web app's editor: which of `paths` are no page the caller can see (`none`), whether or not one is there, and how many are pages of another audience than everyone's or `with_acl` (`others`).",
+        inputSchema: {
+          paths: z.array(z.string().max(2000)).max(MAX_LINK_PATHS).describe("Repo paths the links being written lead to"),
+          with_acl: z.string().optional().describe("The audience of the page they're on"),
+        },
+        annotations: view,
+      },
+      (args) => after(run(() => service.uiLinkCheck(args))),
+    ));
     registered.set("ui_my_changes", server.registerTool(
       "ui_my_changes",
       {
         title: "Your open changes",
-        description: "For the Docsworth web app: the open Docsworth pull requests the caller opened, by page, kind, number, link and date; in a folder, the drafts waiting on other teams. Without `all`, those about internal pages only, with how many that leaves out.",
-        inputSchema: listArgs,
+        description: "For the Docsworth web app: the open Docsworth pull requests the caller opened, by page, kind, number, link and date; in a folder, the drafts waiting on other teams. Without `all`, those about internal pages only, with how many that leaves out. With `reviews`, also the pull requests others opened on pages the caller's teams own.",
+        inputSchema: {
+          ...listArgs,
+          reviews: z.boolean().optional().describe("Also those waiting for the caller's review, as `reviews`"),
+          reviews_all: z.boolean().optional().describe("`all`, for `reviews`"),
+          reviews_limit: z.number().int().min(1).max(1000).optional().describe("`limit`, for `reviews`"),
+        },
         annotations: view,
       },
       (args) => after(run(() => service.uiMyChanges(args))),
@@ -557,6 +592,16 @@ export function createMcpServer(
         annotations: { readOnlyHint: true, openWorldHint: true },
       },
       (args) => after(run(() => service.uiSources(args))),
+    ));
+    registered.set("ui_source_change", server.registerTool(
+      "ui_source_change",
+      {
+        title: "What changed in a source",
+        description: "For the Docsworth web app: one file of a page's `sources` as it was at its pin and as it is now, read with the caller's own GitHub token, or why it can't be shown.",
+        inputSchema: { id: idArg, source: z.number().int().min(0).max(MAX_SOURCES - 1).describe("Its place in the list `ui_sources` gave, from 0") },
+        annotations: { readOnlyHint: true, openWorldHint: true },
+      },
+      (args) => after(run(() => service.uiSourceChange(args))),
     ));
     registered.set("ui_search", server.registerTool(
       "ui_search",

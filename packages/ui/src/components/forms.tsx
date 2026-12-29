@@ -8,6 +8,7 @@ import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
 import type { Capabilities, DiscardResult, DraftResult, PageTemplate, PageType, RecordResult, VerifiedSources, VerifyResult, WaitingChange, WriteResult } from "../types.js";
 import { ErrorNotice } from "./basics.js";
 import { shortcutAria, shortcutLabel } from "../shortcuts.js";
+import { type Replaceable, Replaces } from "./replaces.js";
 import { SaveLine } from "./save-line.js";
 import { WriteError } from "./start-again.js";
 
@@ -18,6 +19,8 @@ export interface DraftInput {
   acl?: string;
   dir?: string;
   description?: string;
+  /** The ids of the pages it replaces. */
+  supersedes?: string[];
   body: string;
   source_url?: string;
   reason: string;
@@ -30,10 +33,12 @@ export interface DraftInput {
 }
 
 const FIELDS = ["title", "owner_team", "acl", "dir", "description", "body", "source_url", "reason", "links_from"] as const;
-/** A kept draft over a fresh form: its text fields, and its type if it's one Capture offers. */
+type TextField = (typeof FIELDS)[number];
+/** A kept draft over a fresh form: its text fields, the pages it replaces, and its type if it's one Capture offers. */
 function restored(fresh: DraftInput, kept: Partial<Record<keyof DraftInput, unknown>>): DraftInput {
   const out: DraftInput = { ...fresh };
   for (const k of FIELDS) if (typeof kept[k] === "string") out[k] = kept[k] as string;
+  if (Array.isArray(kept.supersedes)) out.supersedes = kept.supersedes.filter((id) => typeof id === "string");
   if (typeof kept.type === "string" && Object.hasOwn(PAGE_TEMPLATES, kept.type)) out.type = kept.type as DraftInput["type"];
   return out;
 }
@@ -109,6 +114,7 @@ function asSent(v: DraftInput): DraftInput {
   const input: DraftInput = { ...v, title: v.title.trim(), reason: v.reason.trim() };
   for (const k of ["dir", "description", "source_url"] as const) if (!input[k]?.trim()) delete input[k];
   if (input.acl === "internal") delete input.acl;
+  if (!input.supersedes?.length) delete input.supersedes;
   return input;
 }
 
@@ -128,6 +134,8 @@ export function CaptureForm(props: {
    * restored draft, Cancel), for an editor that reads its text once.
    */
   bodyEditor?: (body: string, setBody: (body: string) => void, input: DraftInput, replaced: number) => ComponentChildren;
+  /** The pages to offer for "Replaces", which only a form given this has (the web app's: internal pages, as `[[` offers there). */
+  replaceable?: () => Promise<readonly Replaceable[]>;
   /** The repository's own templates (`ui_templates`), once they're known. */
   templates?: readonly PageTemplate[];
   /** Where an unsent page is kept so a reload doesn't lose it (the web app's: this tab's session storage). */
@@ -188,10 +196,11 @@ export function CaptureForm(props: {
   // Only the person's own writing declines an offer, never the form filling itself in (its
   // owner, once the capabilities arrive).
   const wrote = useRef(false);
-  const changed = (...fields: (keyof DraftInput)[]) => fields.some((k) => (v[k] ?? "").trim() !== (opened[k] ?? "").trim());
+  const changed = (...fields: (TextField | "type")[]) => fields.some((k) => (v[k] ?? "").trim() !== (opened[k] ?? "").trim());
   const start = startOf(v, own);
   const written =
     changed("title", "description", "source_url", "reason", "acl") ||
+    Boolean(v.supersedes?.length) ||
     ownDir(v) ||
     // Opened with a page's text, any change is the person's; opened blank, not its template (with
     // the directory that names), the type that picks one, or the owner it fills in.
@@ -242,11 +251,13 @@ export function CaptureForm(props: {
     if (!v.owner_team && teams[0]) setV((cur) => (cur.owner_team ? cur : { ...cur, owner_team: teams[0]! })); // one picked before this ran stays
   }, [teams.join(",")]);
   // From the form as it is now, not as this render saw it: two inputs before a render keep both.
-  const set = (k: keyof DraftInput) => (e: TargetedEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
+  const set = (k: TextField) => (e: TargetedEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) => {
     const value = e.currentTarget.value;
     if (session !== null) wrote.current = true; // writing declines only an offer that's on screen
     setV((cur) => ({ ...cur, [k]: value }));
   };
+  // Typed in "Replaces" and not picked: it wouldn't be sent, so it's asked about.
+  const [replacing, setReplacing] = useState("");
   // As Edit never sends it: it stands for a link the person can't see, and a new page would hold it as text.
   const withheld = (["title", "description", "body"] as const).filter((k) => v[k]?.includes(RESTRICTED_PLACEHOLDER));
   // Why it can't be saved, if it can't: what the button, Cmd-S and the line beside them all go by.
@@ -260,6 +271,7 @@ export function CaptureForm(props: {
           ...(v.title.trim() ? [] : ["A title is needed."]),
           ...(v.owner_team ? [] : ["An owning team is needed."]),
           ...(v.body.trim() ? [] : ["The page has no text yet."]),
+          ...(replacing.trim() ? ["Pick the page it replaces from the list, or clear that field."] : []),
           ...(v.reason.trim() ? [] : [askWhy]),
         ];
   const ready = !missing.length;
@@ -299,6 +311,7 @@ export function CaptureForm(props: {
     latest.current = null;
     keeper?.clear();
     setOffer(null);
+    setReplacing("");
     replace(fresh());
     props.onCancel?.();
   };
@@ -313,6 +326,7 @@ export function CaptureForm(props: {
     "status: draft",
     `owner_team: ${v.owner_team || "…"}`,
     "review_every: 90d",
+    ...(v.supersedes?.length ? [`supersedes: [${v.supersedes.join(", ")}]`] : []),
     ...(v.acl && v.acl !== "internal" ? [`acl: ${v.acl}`] : []),
     ...(v.description ? [`description: ${v.description}`] : []),
     "---",
@@ -449,6 +463,18 @@ export function CaptureForm(props: {
           <input value={v.dir ?? ""} onInput={set("dir")} placeholder="runbooks" />
         </Field>
       </div>
+      {props.replaceable && (
+        <Replaces
+          ids={v.supersedes ?? []}
+          onChange={(supersedes) => {
+            if (session !== null) wrote.current = true;
+            setV((cur) => ({ ...cur, supersedes }));
+          }}
+          typed={replacing}
+          onTyped={setReplacing}
+          loadPages={props.replaceable}
+        />
+      )}
       <Field label="Why it's needed" hint={local ? undefined : "goes in the PR"}>
         <input ref={whyField} value={v.reason} onInput={set("reason")} required />
       </Field>
@@ -601,6 +627,18 @@ function RecordDone({ result, shown }: { result: RecordResult; shown: boolean })
   );
 }
 
+/** What a verify did. `shown`: the page on screen, if it's this one, shows it already. */
+export function VerifyDone({ title, result, shown }: { title: string; result: VerifyResult; shown: boolean }) {
+  if ("recorded" in result) return <RecordDone result={result} shown={shown} />;
+  if (!result.applied) return <PrDone result={result} what="Verification opened" />;
+  return (
+    <div class="dw-note" role="status">
+      Verified: “{title}” is canonical, reviewed today.{shown ? "" : " Reload the page to see it."}
+      {"sources" in result && result.sources ? <SourceNotes sources={result.sources as VerifiedSources} /> : null}
+    </div>
+  );
+}
+
 /**
  * For the page's owners: confirm it's still true as it stands (verify). A canonical page's
  * verification is a record, with no PR; a draft's is a PR that sets its review date, for its team
@@ -623,20 +661,9 @@ export function VerifyAction(props: {
   const [done, setDone] = useState<VerifyResult | null>(null);
   // The page as it is now couldn't be shown (onVerified said so, or failed).
   const [unshown, setUnshown] = useState(false);
-  const shown = Boolean(props.onVerified) && !unshown;
   const blocked = writeBlocked(props.caps, "verify");
   const records = props.page.status === undefined || props.page.status === "canonical";
-  if (done)
-    return "recorded" in done ? (
-      <RecordDone result={done} shown={shown} />
-    ) : done.applied ? (
-      <div class="dw-note" role="status">
-        Verified: “{props.page.title}” is canonical, reviewed today.{shown ? "" : " Reload the page to see it."}
-        {"sources" in done && done.sources ? <SourceNotes sources={done.sources as VerifiedSources} /> : null}
-      </div>
-    ) : (
-      <PrDone result={done} what="Verification opened" />
-    );
+  if (done) return <VerifyDone title={props.page.title} result={done} shown={Boolean(props.onVerified) && !unshown} />;
   const verify = async () => {
     setBusy(true);
     setError(null);
@@ -653,7 +680,7 @@ export function VerifyAction(props: {
   };
   return (
     <>
-      <button type="button" class="secondary" disabled={Boolean(blocked) || busy || asking} onClick={() => setAsking(true)}>
+      <button type="button" class="secondary dw-verify" disabled={Boolean(blocked) || busy || asking} onClick={() => setAsking(true)}>
         Verify (still true)
       </button>
       {blocked && <span class="dw-muted">Verifying is off here: {blocked}.</span>}

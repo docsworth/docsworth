@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { diffBody } from "../src/components/diff.js";
+import { diffBody, lineDiff } from "../src/core/line-diff.js";
 
 // A history entry's change, line by line: unchanged runs folded, and a change too large to
 // compare line by line shown whole, so the browser's thread is never held by the diff.
@@ -26,6 +26,11 @@ describe("diffBody", () => {
     expect(out.filter((l) => l.kind === "same" || l.kind === "fold")).toEqual([]);
     expect(out.filter((l) => l.text === "shared").map((l) => l.kind)).toEqual(["del", "add"]);
     expect(out).toHaveLength(3002);
+  });
+
+  it("lineDiff says so instead, for who would rather not show two whole texts", () => {
+    expect(lineDiff(lines("old", 1500), lines("new", 1500))).toBeNull();
+    expect(lineDiff("one\ntwo", "one\n2")).toEqual(diffBody("one\ntwo", "one\n2"));
   });
 
   it("stays quick on two different versions of a large page", () => {

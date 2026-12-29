@@ -30,6 +30,12 @@
  *    rule for a GitHub login, is here: pro's access review uses both.
  * 11: listChanged, whose StaleEntry has the reason "changed": the digest lists the pages that
  *    changed since they were verified.
+ * 12: readSources, its PageSourceReport, and printable for the paths it gives: the digest lists the
+ *    pages whose source changed, and ProCommands.digest takes `sources`, false for `--no-sources`.
+ * 13: channelViews and its ChannelView: which pages a Slack channel may be told of, and a page's text
+ *    as it may be shown there.
+ * 14: readSources takes its options by name, `texts` among them, with which a changed source's report
+ *    carries the file's text at its pin and now.
  */
 import type { AuditActor, AuditLog, AuditSink } from "./audit-log.js";
 import type { Config } from "./config.js";
@@ -38,10 +44,11 @@ import type { MirrorPage } from "./mirror-view.js";
 import type { Repo } from "./repo.js";
 import type { PageType } from "./schema.js";
 
-export const HOST_API = 11;
+export const HOST_API = 14;
 
 export { canSee, type Identity, visiblePages } from "./acl.js";
 export { type AuditActor, type AuditEvent, type AuditLog, type AuditSink, actorOf, resolveAuditDir, writeAll } from "./audit-log.js";
+export { type ChannelView, channelViews } from "./channel-view.js";
 export { matchRule, resolveTeamOwner } from "./codeowners.js";
 export { type Config, CONFIG_PATH, ConfigError } from "./config.js";
 export { computeCoverage, type Coverage, type CoverageRow } from "./coverage.js";
@@ -53,6 +60,7 @@ export { type FetchLike, type GitHubClient, GitHubError } from "./github.js";
 export { GITHUB_LOGIN, IdentityProvider, LOCAL_IDENTITY, resolveToken } from "./identity.js";
 export { INSTRUCTIONS, readDescription, searchDescription } from "./mcp/text.js";
 export { buildNewPage, NEW_PAGE_PREFIX, slugify } from "./new-page.js";
+export { printable } from "./printable.js";
 export {
   canonicalDir,
   loadMirror,
@@ -70,6 +78,7 @@ export { isPage, type Page, parsePage, type Repo, resolveLink } from "./repo.js"
 export { ACL_INTERNAL, type PageType } from "./schema.js";
 export { SearchIndex, snippet, tokenize } from "./search.js";
 export { KnowledgeService, ToolError } from "./service.js";
+export { type PageSourceReport, readSources } from "./sources.js";
 export { listChanged, listStale, type StaleEntry } from "./stale.js";
 export { insecureUrl, urlForError } from "./url.js";
 export { openPagePr, type PrResult } from "./writes.js";
@@ -112,7 +121,7 @@ export interface CommandContext {
 export interface ProCommands {
   /** `coverage --html`: the dashboard for coverage the CLI computed. */
   coverageHtml(ctx: CommandContext, coverage: Coverage, repo: Repo, file: string): Promise<void>;
-  digest(ctx: CommandContext, dir: string, opts: { team?: string; send?: boolean; json?: boolean }): Promise<void>;
+  digest(ctx: CommandContext, dir: string, opts: { team?: string; send?: boolean; json?: boolean; sources: boolean }): Promise<void>;
   compile(ctx: CommandContext, dir: string, opts: { out?: string; check?: boolean; markStale?: boolean; dryRun?: boolean; includeRestricted?: boolean }): Promise<void>;
   mirror(ctx: CommandContext, dir: string, opts: { source?: string }): Promise<void>;
   mirrorPurge(ctx: CommandContext, dir: string, opts: { source?: string }): Promise<void>;

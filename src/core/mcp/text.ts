@@ -52,6 +52,10 @@ export const LOCAL_WRITE_TOOLS = {
 export const NOT_CITABLE_NOTE =
   "Pages in `excluded` matched but are not citable (draft, deprecated, past their review date, or unowned). Do not cite them; tell the user they were excluded and which team owns them.";
 
+/** Sent with a `read` or `search` that gives a page's `superseded_by`. */
+export const SUPERSEDED_NOTE =
+  "`superseded_by` gives the ids of the pages that replace the page it's on. `read` each before you answer: where one is `citable` and says something else, go by it and cite it, not the page it replaces. If two pages each name the other, neither settles it: tell the user.";
+
 /**
  * Sent with a `read` or `search` that answers a page from its verified copy (local mode, `pending`):
  * a change waits on it, and the text given is the version its team last verified.
@@ -74,6 +78,17 @@ export const changedNote = (verified: string) =>
 /** The same, sent once with a search that returns such pages. */
 export const CHANGED_NOTE =
   "A result marked `changed_since_verified` changed after its `last_verified` date: its owning team hasn't confirmed it as it is now. You may still cite it; if you do, say that it changed since that date.";
+
+/**
+ * Sent with a `read` of a citable page that names files in other repositories (`sources`), where one changed
+ * (`source_changed`) or that couldn't be told (`source_unchecked`): silence would read as "unchanged".
+ */
+export const SOURCE_NOTES = {
+  changed:
+    "A file this page describes has changed since the version the page was last checked against, so the page may be out of date. You may still cite it; if you do, say so.",
+  unchecked:
+    "This page describes files in other repositories, and Docsworth couldn't tell whether they have changed since the page was last checked against them. You may still cite it; if you do, say that this wasn't checked.",
+} as const;
 
 /** Sent with every `read` of a page that isn't citable, in place of its text. */
 export const WITHHELD_NOTE =

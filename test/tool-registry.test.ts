@@ -95,6 +95,7 @@ describe("tool registry", () => {
     expect([ok("all", true), ok("all", "yes"), ok("recent_all", false), ok("recent_all", 1)]).toEqual([true, false, true, false]);
     expect([ok("ids", ["rb-a", "rb-b"]), ok("ids", []), ok("ids", ["Not An Id"]), ok("ids", "rb-a"), ok("ids", Array(101).fill("rb-a"))]).toEqual([true, true, false, false, false]);
     expect([ok("changes", true), ok("changes", "true")]).toEqual([true, false]);
+    expect([ok("supersedes", ["rb-a"]), ok("supersedes", ["Not An Id"]), ok("supersedes", "rb-a"), ok("supersedes", Array(21).fill("rb-a"))]).toEqual([true, false, false, false]);
     expect([ok("drafts_all", true), ok("drafts_all", "true")]).toEqual([true, false]);
     expect([ok("commit", "a".repeat(40)), ok("commit", "b".repeat(64)), ok("commit", "a".repeat(41)), ok("commit", "A".repeat(40)), ok("commit", "abc1234")]).toEqual([true, true, false, false, false]);
     expect(["canonical", "draft", "deprecated", "overdue", "due_soon", "stale", 3].map((v) => ok("status", v))).toEqual([true, true, true, true, true, false, false]);
@@ -133,19 +134,26 @@ describe("tool registry", () => {
     expect(returned("ui_tasks", { pages: [{ id: "a", tasks: [{ text: "t" }] }], others: 2, unread: 1 })).toEqual({ returned: ["a"] });
     // A page only its PR has is given no id, and so isn't recorded.
     expect(returned("ui_my_changes", { checked: true, changes: [{ number: 3, page: { id: "a", title: "A" } }, { number: 4, page: { title: "New" } }] })).toEqual({ returned: ["a"] });
+    expect(returned("ui_my_changes", { checked: true, changes: [{ number: 3, page: { id: "a", title: "A" } }], reviews: { checked: true, changes: [{ number: 5, by: "sam", page: { id: "b", title: "B" } }, { number: 6, by: "sam", page: { title: "New" } }] } })).toEqual({ returned: ["a", "b"] });
+    expect(returned("ui_my_changes", { checked: true, changes: [], reviews: { checked: false, why: "no" } })).toEqual({ returned: [] });
     expect(returned("ui_my_changes", { checked: true, folder: true, drafts: [{ id: "d" }] })).toEqual({ returned: ["d"] });
     expect(returned("ui_my_changes", { checked: false, why: "no" })).toEqual({ returned: [] });
     expect(returned("ui_overview", { due_soon: [{ id: "a" }], stale: [{ id: "b" }], recent: [{ id: "c" }], open_comments: [{ id: "d" }] })).toEqual({ returned: ["a", "b", "c", "d"] });
-    for (const name of ["ui_history", "ui_byline", "ui_gone", "ui_sources"]) expect(returned(name, { checked: true })).toEqual({});
+    for (const name of ["ui_history", "ui_byline", "ui_gone", "ui_sources", "ui_source_change"]) expect(returned(name, { checked: true })).toEqual({});
     expect(returned("ui_filters", { labels: [{ label: "service:x", pages: 2 }], folders: ["runbooks"], others: { labels: 0, folders: 1 } })).toEqual({});
     // A change's sides name the pages their supersedes lists.
     expect(returned("ui_history", { before: { fields: { supersedes: ["a"] } }, after: { fields: { supersedes: ["a", "b"] } } })).toEqual({ returned: ["a", "b"] });
     expect(returned("ui_history", { version: { fields: { supersedes: ["a"] } } })).toEqual({ returned: ["a"] });
     expect(returned("ui_history", { before: { withheld: true }, after: { absent: true } })).toEqual({});
-    for (const name of ["ui_folder", "ui_tasks", "ui_my_changes", "ui_tree", "ui_pages", "ui_filters", "ui_backlinks", "ui_related", "ui_titles", "ui_links_out", "ui_history", "ui_byline", "ui_gone", "ui_sources"]) expect(toolSpec(name)).toMatchObject({ surface: "http", write: false });
+    for (const name of ["ui_folder", "ui_tasks", "ui_my_changes", "ui_tree", "ui_pages", "ui_filters", "ui_backlinks", "ui_related", "ui_titles", "ui_links_out", "ui_history", "ui_byline", "ui_gone", "ui_sources", "ui_source_change"]) expect(toolSpec(name)).toMatchObject({ surface: "http", write: false });
     expect(toolSpec("ui_templates")).toMatchObject({ surface: "http", write: false, policy: "list", auditFields: [] });
     expect(toolSpec("ui_templates")!.returned({ templates: [{ links: { "knowledge/a.md": "a", "knowledge/b.md": "b" } }, { links: { "knowledge/a.md": "a" } }] })).toEqual({ returned: ["a", "b"] });
     // A copy's links: it's given a page's text, and returns no page.
+    // What someone types as a link is no one's to read back: neither what's asked nor what's answered is recorded.
+    expect(toolSpec("ui_link_check")).toMatchObject({ surface: "http", write: false, policy: "list", auditFields: ["with_acl"] });
+    expect(toolSpec("ui_link_check")!.returned({ none: ["knowledge/a.md"], others: 1 })).toEqual({});
+    expect(toolSpec("ui_dead_links")).toMatchObject({ surface: "http", write: false, policy: "read", auditFields: ["all", "limit"] });
+    expect(toolSpec("ui_dead_links")!.returned({ pages: [{ id: "a", places: [{ text: "words" }] }] })).toEqual({ returned: ["a"] });
     expect(toolSpec("ui_copy_links")).toMatchObject({ surface: "http", write: false, policy: "draft_page", auditFields: ["path", "type"] });
     expect(toolSpec("ui_copy_links")!.returned({ body: "[x](./a.md)" })).toEqual({});
     // Discard: a person's write in local mode alone, answering to verify's policy, recorded where it landed.
@@ -173,7 +181,10 @@ describe("tool registry", () => {
     expect(toolSpec("ui_page")!.returned(page)).toEqual({ returned: ["rb-x", "a", "old"] });
     expect(toolSpec("ui_page")!.returned({ id: "rb-x", links: { "knowledge/a.md": "a" } })).toEqual({ returned: ["rb-x", "a"] });
     for (const n of ["ui_folder", "ui_tree", "ui_pages", "ui_filters", "ui_backlinks", "ui_related", "ui_titles"]) expect(toolSpec(n)!.policy).toBe("list");
-    for (const n of ["ui_history", "ui_byline", "ui_links_out", "ui_gone", "ui_sources"]) expect(toolSpec(n)!.policy).toBe("read");
+    for (const n of ["ui_history", "ui_byline", "ui_links_out", "ui_gone", "ui_sources", "ui_source_change"]) expect(toolSpec(n)!.policy).toBe("read");
+    // Which of the page's sources, by its place: nothing of the file, or its repository, is recorded.
+    expect(toolSpec("ui_source_change")!.auditFields).toEqual(["id", "source"]);
+    expect(returned("ui_source_change", { repo: "acme/infra", path: "docs/a.md", before: "one", after: "two" })).toEqual({});
   });
 
   it("knows no tool by a name that only looks like an object property", () => {

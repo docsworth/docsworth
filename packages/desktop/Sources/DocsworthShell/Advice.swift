@@ -1,7 +1,7 @@
 /// What a window says when it can't show its page, and what it offers.
 public struct Advice: Equatable, Sendable {
   public enum Action: Equatable, Sendable {
-    case tryAgain, start, restart, repair, anotherPort, join, removeAnyway, cancelRemoval, openAtNewPort
+    case tryAgain, start, restart, repair, anotherPort, join, removeAnyway, cancelRemoval, openAtNewPort, update, notNow
 
     var label: String {
       switch self {
@@ -14,6 +14,8 @@ public struct Advice: Equatable, Sendable {
       case .removeAnyway: "Remove Anyway"
       case .cancelRemoval: "Cancel"
       case .openAtNewPort: "Open There"
+      case .update: "Update It"
+      case .notNow: "Not Now"
       }
     }
   }
@@ -58,6 +60,23 @@ public struct Advice: Equatable, Sendable {
   static func cutOff(_ problem: ServiceProblem?, _ status: ServiceStatus?, appCLI: String) -> Advice {
     guard let problem else { return Advice("Docsworth\u{2019}s service stopped", "This page works again once it\u{2019}s back.", []) }
     return of(problem, status, appCLI: appCLI)
+  }
+
+  /// While the older service is replaced. `asks`: its folders on another drive.
+  static func updating(asks: [String]) -> Advice {
+    Advice("Updating Docsworth\u{2019}s service\u{2026}", asks.isEmpty ? "This page works again in a moment." : "If macOS asks whether it may read \(asks.joined(separator: ", ")), it waits up to 2 minutes for your answer.", [])
+  }
+
+  /// Over a page of a service that an older docsworth installed (R4). `failed`: why updating it didn't work.
+  public static func older(_ older: OlderService, app version: String, failed: String?, isLasting: Bool) -> Advice {
+    let title = "Docsworth\u{2019}s service on this Mac is \(older.version), older than this app"
+    if let blocked = older.blocked {
+      return Advice(title, "The app can\u{2019}t update it: \(blocked). In a terminal, run `npm install -g @docsworth/cli`, then `docsworth service install`.", [.notNow])
+    }
+    if !isLasting { return Advice(title, FolderFlow.moveFirst, [.notNow]) }
+    let asks = older.asks.isEmpty ? "" : " macOS may ask whether it may read \(older.asks.joined(separator: ", ")), on another drive. If it may not, the old service comes back."
+    if let failed { return Advice("Docsworth\u{2019}s service couldn\u{2019}t be updated", failed, [.update, .notNow]) }
+    return Advice(title, "Update it to \(version), which comes with the app. Your folders and your sign-in stay. The service then needs the app: it stops if you delete it.\(asks)", [.update, .notNow])
   }
 
   static func moved(to origin: Origin) -> Advice {

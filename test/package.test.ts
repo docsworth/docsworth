@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -121,6 +121,9 @@ describe("the packed CLI, installed from its tarball", () => {
       "@codemirror/commands": "MIT",
       "@codemirror/lang-markdown": "MIT",
       "@codemirror/language": "MIT",
+      // The editor's find and replace (2026-12-27).
+      "@codemirror/search": "MIT",
+      crelt: "MIT",
       "@codemirror/state": "MIT",
       "@codemirror/view": "MIT",
       "@lezer/common": "MIT",
@@ -144,6 +147,8 @@ describe("the packed CLI, installed from its tarball", () => {
       mdurl: "MIT",
       preact: "MIT",
       "style-mod": "MIT",
+      // What's pasted in the editor, as Markdown (2026-12-27).
+      turndown: "MIT",
       "w3c-keyname": "MIT",
       // The page view's diagrams, in the worker that draws them: Mermaid, whole.
       ...Object.fromEntries(["mermaid", ...readdirSync("node_modules/@mermaid-js").map((n) => `@mermaid-js/${n}`)].map((n) => [n, "MIT"])),
@@ -332,6 +337,40 @@ describe("the packed CLI, installed from its tarball", () => {
     }
   });
 
+  /** What the installed login service says of a repo with this YAML in its config (`GET /repos`). */
+  async function serviceSays(yaml: string): Promise<unknown> {
+    const repo = withConfig(yaml);
+    const env = { ...ENV, XDG_CONFIG_HOME: join(repo, ".config"), XDG_STATE_HOME: join(repo, ".state") };
+    mkdirSync(join(env.XDG_CONFIG_HOME, "docsworth"), { recursive: true });
+    writeFileSync(join(env.XDG_CONFIG_HOME, "docsworth/service.yaml"), `repos:\n  - name: kb\n    path: ${repo}\n`);
+    const child = spawn(join(bin(), "docsworth"), ["service", "run", "--port", "0"], { env, stdio: ["ignore", "ignore", "pipe"] });
+    const ended = new Promise((done) => child.once("exit", done));
+    try {
+      const port = await new Promise<string>((done, fail) => {
+        let said = "";
+        child.stderr.on("data", (d: Buffer) => {
+          const at = /serving 1 repo at http:\/\/127\.0\.0\.1:(\d+)\//.exec((said += d))?.[1];
+          if (at) done(at);
+        });
+        child.once("exit", () => fail(new Error(said)));
+      });
+      const authorization = `Bearer ${readFileSync(join(env.XDG_STATE_HOME, "docsworth/service/serve-token"), "utf8").trim()}`;
+      const { repos } = (await (await fetch(`http://127.0.0.1:${port}/repos`, { headers: { authorization } })).json()) as { repos: unknown[] };
+      return repos[0];
+    } finally {
+      child.kill("SIGTERM");
+      await ended;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  }
+
+  it("the login service says when an audit collector gets nothing, for want of pro", async () => {
+    expect(await serviceSays(SINK)).toMatchObject({ name: "kb", state: "ready", collector: "off" });
+    const none = await serviceSays("");
+    expect(none).toMatchObject({ name: "kb", state: "ready" });
+    expect(none).not.toHaveProperty("collector");
+  }, 60_000);
+
   it("anything but a plainly optional sink refuses to start (fail closed)", () => {
     const cases = [
       `${SINK}  required: true\n`, // required
@@ -399,6 +438,13 @@ describe("the packed CLI, installed from its tarball", () => {
       const help = docsworth(["--help"]).stdout;
       for (const name of r.pro) expect(help, name).toMatch(new RegExp(`^  ${name.split(" ")[0]} `, "m"));
       expect(docsworth(["coverage", "--help"]).stdout).toContain("--html <file>");
+    }, 60_000);
+
+    it("the login service says nothing of an audit collector that pro sends to", async () => {
+      standIn({ "host-api.js": `export const PRO_HOST_API = ${HOST_API};\n`, "commands.js": "export const commands = { httpSinkFromRepo: () => null };\n" });
+      const says = await serviceSays(SINK);
+      expect(says).toMatchObject({ name: "kb", state: "ready" });
+      expect(says).not.toHaveProperty("collector");
     }, 60_000);
 
     it("a pro that's installed but can't be used: serve says why once, and runs without it", async () => {

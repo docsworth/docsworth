@@ -2,7 +2,7 @@ import { EditorView } from "@codemirror/view";
 import { render } from "preact";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DocsworthError } from "../src/client.js";
-import { ALREADY_HINT, EditPage, FIELDS_HINT } from "../src/components/edit.js";
+import { BEHIND, type EditedPage, EditPage, FIELDS_HINT, NO_ANSWER } from "../src/components/edit.js";
 import { QuickOpen } from "../src/components/quick-open.js";
 import { type Drawer, PAUSE_MS } from "../src/diagrams.js";
 import { PLACEHOLDER_CHANGED } from "../src/edits.js";
@@ -194,12 +194,13 @@ describe("EditPage", () => {
 
   it("explains a refusal because the page changed under the edit, and keeps the text", async () => {
     const edited = PAGE.content.replace("30 minutes", "45 minutes");
-    const calls = open({ onSubmit: vi.fn(async () => Promise.reject(new DocsworthError("invalid", "edit 1: `old` text not found in the current page"))) });
+    const calls = open({ now: async () => PAGE, onSubmit: vi.fn(async () => Promise.reject(new DocsworthError("invalid", "edit 1: `old` text not found in the current page"))) });
     type(edited);
     reason("r");
     await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
     submitButton().click();
-    await vi.waitFor(() => expect(root.textContent).toContain("Part of what you changed doesn't match the page on GitHub"));
+    await vi.waitFor(() => expect(root.textContent).toContain(BEHIND));
+    expect(root.textContent).not.toContain("`old`");
     expect(root.querySelector<HTMLTextAreaElement>(".dw-editor textarea")!.value).toBe(edited);
     expect(calls.done).not.toHaveBeenCalled();
   });
@@ -413,13 +414,13 @@ describe("EditPage, the page's details", () => {
     await vi.waitFor(() => expect(root.textContent).toContain(FIELDS_HINT));
   });
 
-  it("says it's already like that on GitHub when nothing would change there", async () => {
-    open({ onSubmit: vi.fn(async () => Promise.reject(new DocsworthError("invalid", "the change is empty"))) });
+  it("says it's already like that when nothing would change there", async () => {
+    open({ now: async () => ({ ...PAGE, status: "deprecated" }), onSubmit: vi.fn(async () => Promise.reject(new DocsworthError("invalid", "the change is empty"))) });
     choose("status", "deprecated");
     reason("r");
     await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
     submitButton().click();
-    await vi.waitFor(() => expect(root.textContent).toContain(ALREADY_HINT));
+    await vi.waitFor(() => expect(root.textContent).toContain("It says what you changed already, so there's nothing left to save."));
   });
 
   it("shows the form with writes off, and saves nothing", async () => {
@@ -597,7 +598,7 @@ describe("EditPage, Cmd-S", () => {
       await settled();
       into.mockClear();
       pressSave();
-      await vi.waitFor(() => expect(into.mock.contexts.map((e) => (e as Element).textContent)).toEqual([expect.stringContaining("Part of what you changed doesn't match")]), 4_000);
+      await vi.waitFor(() => expect(into.mock.contexts.map((e) => (e as Element).textContent)).toEqual([expect.stringContaining(NO_ANSWER)]), 4_000);
     } finally {
       into.mockRestore();
     }
@@ -655,6 +656,37 @@ describe("EditPage, Cmd-S", () => {
   });
 });
 
+describe("EditPage, a draft in a full storage", () => {
+  it("is kept with the fields it was made from, without the page", async () => {
+    const kept = new Map<string, string>();
+    const drafts = { getItem: (k: string) => kept.get(k) ?? null, removeItem: (k: string) => void kept.delete(k), setItem: (k: string, v: string) => { if (v.includes('"head"')) throw new Error("full"); kept.set(k, v); } };
+    open({ drafts, session: "s" });
+    fill("title", "Deploy, carefully");
+    await vi.waitFor(() => expect(kept.size).toBe(1));
+    expect(JSON.parse([...kept.values()][0]!)).toMatchObject({ fields: { title: "Deploy, carefully" }, was: { form: { title: PAGE.title, status: "canonical" }, locked: [] } });
+  });
+});
+
+describe("EditPage, find and replace", () => {
+  it("replaces nothing on a line whose link the reader can't see, which would have the whole save refused", async () => {
+    const calls = open({ page: { ...PAGE, content: "The k8s way.\n\nSee [restricted page] for k8s.\n" }, load: undefined });
+    await vi.waitFor(() => expect(root.querySelector(".dw-tool-find")).not.toBeNull(), { timeout: 10_000 });
+    root.querySelector<HTMLButtonElement>(".dw-tool-find")!.click();
+    const bar = root.querySelector(".dw-editor-host")!.shadowRoot!.querySelector(".cm-find")!;
+    for (const [name, value] of [["Find", "k8s"], ["Replace with", "Kubernetes"]]) {
+      const field = bar.querySelector<HTMLInputElement>(`[aria-label="${name}"]`)!;
+      field.value = value!;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    bar.querySelector<HTMLButtonElement>('[aria-label="Replace all"]')!.click();
+    expect(bar.querySelector("[role=status]")!.textContent).toBe("1 replaced, 1 left: its line links to a page you can't see");
+    reason("r");
+    await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+    submitButton().click();
+    await vi.waitFor(() => expect(calls.submit).toHaveBeenCalledWith({ edits: [{ old: "\nThe k8s way.\n", new: "\nThe Kubernetes way.\n" }] }, "r"));
+  });
+});
+
 describe("EditPage, the preview's diagrams", () => {
   it("draws them once the typing pauses, keeps the picture while other text changes, and stops with the screen", { timeout: 20_000 }, async () => {
     const drew: string[] = [];
@@ -691,5 +723,136 @@ describe("EditPage, the preview's diagrams", () => {
     leave();
     await new Promise((r) => setTimeout(r, PAUSE_MS + 100));
     expect(drew).toEqual(["one\n"]);
+  });
+});
+
+/** On GitHub, where someone else changed the page meanwhile: what a folder's own test (packages/web, clash.test.tsx) can't have. */
+describe("EditPage, a page that changed on GitHub", () => {
+  const MOVED_ON = new DocsworthError("invalid", "edit 1: `old` text not found in the current page");
+  const said = () => [...root.querySelectorAll(".dw-edit-save > .dw-note")].map((n) => n.textContent).join(" ");
+  async function send() {
+    reason("r");
+    await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+    submitButton().click();
+  }
+  const area = () => root.querySelector<HTMLTextAreaElement>(".dw-editor textarea")!.value;
+
+  it("says so where the server's copy is behind, changes nothing, and asks again at the next save", async () => {
+    let now: EditedPage = PAGE;
+    const submit = vi.fn(async (): Promise<WriteResult> => Promise.reject(MOVED_ON));
+    open({ now: async () => now, onSubmit: submit });
+    const edited = PAGE.content.replace("30 minutes", "45 minutes");
+    type(edited);
+    await send();
+    await vi.waitFor(() => expect(said()).toContain(BEHIND));
+    expect(area()).toBe(edited);
+    // The copy has caught up.
+    now = { ...PAGE, content: PAGE.content.replace("2. Promote.", "2. Promote slowly.") };
+    await vi.waitFor(() => expect(submitButton().disabled).toBe(false));
+    submitButton().click();
+    await vi.waitFor(() => expect(said()).toContain("Nothing is saved yet: read it over, then open the PR."));
+    expect(area()).toBe(edited.replace("2. Promote.", "2. Promote slowly."));
+    expect(submit).toHaveBeenCalledTimes(2);
+    // From here on it's a change to that page.
+    submit.mockResolvedValue(PR);
+    submitButton().click();
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(3));
+    expect(submit.mock.lastCall).toEqual([{ edits: [{ old: "\n1. Soak for 30 minutes.\n", new: "\n1. Soak for 45 minutes.\n" }] }, "r"]);
+  });
+
+  it("in a folder, whose page is seen changed a moment after it is, asks for it until it does", async () => {
+    let asked = 0;
+    const now = async () => (++asked < 3 ? PAGE : { ...PAGE, content: PAGE.content.replace("2. Promote.", "2. Promote slowly.") });
+    open({ caps: { ...CAPS, mode: "local" }, now, looks: [0, 5, 5, 5], onSubmit: vi.fn(async () => Promise.reject(MOVED_ON)) });
+    type(PAGE.content.replace("30 minutes", "45 minutes"));
+    reason("r");
+    await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>("button[type=submit]")!.disabled).toBe(false));
+    root.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
+    await vi.waitFor(() => expect(said()).toContain("Nothing is saved yet: read it over, then save."));
+    expect([asked, area().includes("Promote slowly")]).toEqual([3, true]);
+  });
+
+  it("shows what was typed in a title that now names a page they can't see, and sends the page's", async () => {
+    const calls = open({ now: async () => ({ ...PAGE, title: "See [restricted page]", title_redacted: true }) });
+    fill("title", "Deploy, carefully");
+    type(PAGE.content.replace("30 minutes", "45 minutes"));
+    await send();
+    await vi.waitFor(() => expect(said()).toContain("The title names a page you can't see now, so it can't be changed here. You'd typed: Deploy, carefully"));
+    expect(calls.submit).not.toHaveBeenCalled();
+    expect(root.querySelector<HTMLInputElement>("input[name=title]")!.value).toBe("See [restricted page]");
+    submitButton().click();
+    await vi.waitFor(() => expect(calls.submit).toHaveBeenCalledOnce());
+    expect(calls.submit.mock.lastCall).toEqual([{ edits: [expect.anything()] }, "r"]);
+  });
+
+  it("gives them all they typed to copy, the fields too, where a kept draft can't be put back", async () => {
+    const copied = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    const kept = new Map<string, string>();
+    const drafts = { getItem: (k: string) => kept.get(k) ?? null, removeItem: (k: string) => void kept.delete(k), setItem: (k: string, v: string) => void kept.set(k, v) };
+    try {
+      open({ drafts, session: "s" });
+      fill("title", "Deploy, carefully");
+      choose("status", "deprecated");
+      type(PAGE.content.replace("30 minutes", "45 minutes"));
+      reason("slower");
+      await vi.waitFor(() => expect([...kept.values()][0]).toContain("slower"));
+      const [[key, draft]] = [...kept] as [[string, string]];
+      leave();
+      const { was, ...rest } = JSON.parse(draft) as { was: { page?: unknown } };
+      delete was.page; // a full storage's
+      kept.set(key, JSON.stringify({ ...rest, was, dropped: [["description", "How to ship."]] }));
+      open({ drafts, session: "s", page: { ...PAGE, content: `${PAGE.content}\nMore.\n` } });
+      await vi.waitFor(() => expect(root.querySelector(".dw-draft")).not.toBeNull());
+      expect(root.innerHTML).not.toContain("carefully"); // copied, not shown
+      [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Copy your text")!.click();
+      expect(copied).toHaveBeenLastCalledWith(`Title: Deploy, carefully\nStatus: Deprecated (retired)\nDescription: How to ship.\nWhat changed and why: slower\n\n${PAGE.content.replace("30 minutes", "45 minutes")}`);
+    } finally {
+      copied.mockRestore();
+    }
+  });
+
+  it("asks before leaving while that's all there is left of it: it's nowhere else", async () => {
+    const calls = open({ now: async () => ({ ...PAGE, title: "See [restricted page]", title_redacted: true }) });
+    fill("title", "Deploy, carefully");
+    await send();
+    await vi.waitFor(() => expect(said()).toContain("You'd typed: Deploy, carefully"));
+    await settled();
+    expect([line().textContent, calls.dirty.mock.lastCall]).toEqual(["Nothing is changed yet.", [true]]);
+  });
+
+  it("sends a field's change where the page couldn't be asked for, as it would have", async () => {
+    const calls = open({ now: async () => Promise.reject(new Error("offline")) });
+    choose("status", "draft");
+    await send();
+    await vi.waitFor(() => expect(calls.submit).toHaveBeenCalledOnce());
+  });
+
+  it("says when their own PR can't take it any more, and how to go on; and gives them the text where the session ended", async () => {
+    const copied = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    try {
+      for (const [code, message, says] of [
+        ["not_found", "no open Docsworth PR #7 of yours changes only `rb-deploy-prod`", "Your PR #7 can't take this change any more"],
+        ["session_expired", "This tab's session ended.", "This tab's session with the server has ended"],
+      ] as const) {
+        const edited = PAGE.content.replace("30 minutes", "45 minutes");
+        open({ pr: { number: 7, url: null }, now: async () => PAGE, onSubmit: vi.fn(async () => Promise.reject(new DocsworthError(code, message))) });
+        type(edited);
+        await send();
+        await vi.waitFor(() => expect(said()).toContain(says));
+        expect(root.textContent).not.toContain("no open Docsworth PR");
+        [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Copy your text")!.click();
+        await vi.waitFor(() => expect(said()).toContain("Copied."));
+        expect(copied).toHaveBeenLastCalledWith(edited);
+      }
+    } finally {
+      copied.mockRestore();
+    }
+  });
+
+  it("says what to do about a file whose name someone else's has taken", async () => {
+    open({ onSubmit: vi.fn(async () => Promise.reject(new DocsworthError("invalid", "`deploy-production.assets/graph.png` already exists; give the file another name"))) });
+    type(PAGE.content.replace("30 minutes", "45 minutes"));
+    await send();
+    await vi.waitFor(() => expect(said()).toContain("A file named deploy-production.assets/graph.png is on this page already, and it isn't the one you attached."));
   });
 });

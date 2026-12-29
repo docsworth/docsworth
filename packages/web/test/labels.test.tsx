@@ -129,6 +129,14 @@ const edit = async (client: DocsworthClient) => {
 const REFUSED = /this session read pages restricted to @acme\/security/;
 
 describe("labels", () => {
+  it("a page's details name the pages it replaces too, each a link: whoever verifies a draft sees what that will do", async () => {
+    const { el } = await tab("/p/rb-deploy-prod", "Replaces");
+    const row = [...el.querySelectorAll(".dw-rail .dw-facts dt")].find((dt) => dt.textContent === "Replaces")!.nextElementSibling!;
+    expect([...row.querySelectorAll("a")].map((a) => [a.textContent, a.getAttribute("href")])).toEqual([["rb-deploy-legacy", "/p/rb-deploy-legacy"]]);
+    const other = await tab("/p/rb-rollback-deploy", "Status");
+    expect(other.el.querySelector(".dw-rail .dw-facts")!.textContent).not.toContain("Replaces");
+  });
+
   it("links each of a page's labels to the pages that carry it, which the index filters by", async () => {
     const { el } = await tab("/p/rb-deploy-prod", "Applies to");
     const link = [...el.querySelectorAll<HTMLAnchorElement>(".dw-rail .dw-facts a")].find((a) => a.textContent === "service:ledger")!;

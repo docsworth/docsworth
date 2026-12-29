@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { beforeAll, describe, expect, it } from "vitest";
+import { readGapBreak } from "../scripts/codemirror-gap-break.mjs";
 
 // Reading a page loads no editor code: CodeMirror and the edit screen are chunks of their own,
 // loaded the first time someone edits. Built with the app's own Vite config, in memory.
@@ -29,16 +30,21 @@ interface Asset {
 
 async function built(): Promise<(Chunk | Asset)[]> {
   const outDir = mkdtempSync(join(tmpdir(), "docsworth-web-build-"));
+  // As it's shipped: Vitest's own `test` gives other chunks.
+  const env = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
   try {
     const result = await build({ root: WEB, configFile: join(WEB, "vite.config.ts"), logLevel: "silent", build: { outDir, write: false } });
     const outputs = (Array.isArray(result) ? result : [result]) as { output: (Chunk | Asset)[] }[];
     return outputs.flatMap((o) => o.output);
   } finally {
+    if (env === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = env;
     rmSync(outDir, { recursive: true, force: true });
   }
 }
 
-const EDITOR = /[\\/]node_modules[\\/]@(codemirror|lezer)[\\/]|[\\/]packages[\\/]ui[\\/]src[\\/](edits\.ts|codemirror\.ts|format\.ts|blocks\.ts|insert-menu\.ts|tables\.ts|table-tools\.ts|cells\.ts|page-links\.ts|sections\.ts|scroll-sync\.ts|uploads\.ts|components[\\/]edit(or)?\.tsx)$/;
+const EDITOR = /[\\/]node_modules[\\/](@codemirror|@lezer|turndown)[\\/]|[\\/]packages[\\/]ui[\\/]src[\\/](edits\.ts|apart\.ts|join\.ts|codemirror\.ts|find\.ts|format\.ts|blocks\.ts|insert-menu\.ts|tables\.ts|table-tools\.ts|cells\.ts|page-links\.ts|sections\.ts|scroll-sync\.ts|uploads\.ts|html[\\/]\w+\.ts|components[\\/](edit(or)?|clash)\.tsx)$/;
 
 /** A PNG's width and height. */
 const pngOf = (bytes: Buffer) => [bytes.readUInt32BE(16), bytes.readUInt32BE(20)];
@@ -67,6 +73,14 @@ describe("the web app's build", () => {
     for (const src of [icon, ...manifest.icons.map((i) => i.src)]) expect(src).toMatch(/^\/assets\/home-\d+-[\w-]{8}\.png$/);
   });
 
+  // That it does what it's for, layout.e2e.test.ts says, in a real browser.
+  it("stops where CodeMirror has changed at the place it mends, by a fix of its own too: made twice, a line break would be there twice", () => {
+    const view = readFileSync(fileURLToPath(import.meta.resolve("@codemirror/view")), "utf8");
+    const mended = readGapBreak(view);
+    expect(mended.length).toBeGreaterThan(view.length);
+    expect(() => readGapBreak(mended)).toThrow("@codemirror/view has changed where");
+  });
+
   it("gives the bars a phone draws round the app each theme's own background", () => {
     const html = bytes("/index.html").toString("utf8");
     const bars = [...html.matchAll(/<meta name="theme-color" data-for="(\w+)" media="\(prefers-color-scheme: (\w+)\)" content="(#\w+)"/g)].map((m) => m.slice(1));
@@ -89,6 +103,8 @@ describe("the web app's build", () => {
       for (const f of c.imports) visit(byFile.get(f)!);
     };
     visit(entry[0]!);
+    // One script: an import the editor's chunk shares with the first load's can cut that in two, each waited for.
+    expect([...read].map((c) => c.fileName)).toHaveLength(1);
     const leaked = [...read].flatMap((c) => c.moduleIds.filter((id) => EDITOR.test(id)));
     expect(leaked).toEqual([]);
     // They're there, in chunks the app loads on demand.

@@ -67,6 +67,8 @@ export class DraftKeeper<T extends object> {
     readonly key: string,
     private readonly delay = 400,
     private readonly now: () => Date = () => new Date(),
+    /** What to keep of a value the storage has no room for. */
+    private readonly less: (value: T) => T = (value) => value,
   ) {}
 
   /** The kept draft, or null for none, or one this version didn't write. */
@@ -92,11 +94,12 @@ export class DraftKeeper<T extends object> {
     const value = this.pending;
     this.pending = null;
     if (!value) return;
-    try {
-      this.store.setItem(this.key, JSON.stringify({ ...value, v: 1, saved: this.now().toISOString() }));
-    } catch {
-      /* storage blocked or full: the draft isn't kept */
-    }
+    for (const kept of [value, this.less(value)])
+      try {
+        return this.store.setItem(this.key, JSON.stringify({ ...kept, v: 1, saved: this.now().toISOString() }));
+      } catch {
+        /* storage blocked or full: less of it, or the draft isn't kept */
+      }
   }
 
   /** Removes the kept draft and anything waiting to be written, and keeps saving after. */

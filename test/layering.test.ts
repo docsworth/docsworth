@@ -47,6 +47,8 @@ describe("layering", () => {
         "type MirrorPage", "type MirrorSource", "type Page", "type PageType", "type PrResult", "type Repo", "type StaleEntry", "type SystemName",
         "type AuditActor", "type AuditLog", "type Config", "type CommandContext", "type ProCommands",
         "buildNewPage", "NEW_PAGE_PREFIX", "slugify",
+        "readSources", "type PageSourceReport", "printable",
+        "channelViews", "type ChannelView",
       ].sort(),
     );
   });
