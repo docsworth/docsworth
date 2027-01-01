@@ -163,7 +163,7 @@ import WebKit
   try t.barsFill(editing, 0)
   // Outside the text the page leaves it, and WebKit gives it to the menu. (Whether that then opens the app's Find isn't
   // asked: it goes to the window with the keyboard, which these never take, and CI's Mac has none.)
-  try await t.js(editing, "document.querySelector('input[name=reason]').focus(); 0")
+  try await t.js(editing, "document.querySelector('.dw-edit-save button.secondary').focus(); 0")
   try t.press("f", 3, on: editing)
   try await t.until("the page to leave it") { try await t.js(editing, "window.kept") as? String == "f false" }
 }
@@ -233,7 +233,6 @@ import WebKit
   try await t.click(window, "Attach an image or PDF")
   try await t.until("the attachment's link") { await t.editorText(window).contains(".assets/") }
   try await t.type(window, "\n\nWords worth a remark.\n\n```mermaid\nflowchart LR\n  Alpha --> Beta\n```\n\n```mermaid\nsequenceDiagram\n  Ana->>Bo: Hello\n```\n\n")
-  try await t.js(window, "{ const i = document.querySelector('input[name=reason]'); i.value = 'Diagrams'; i.dispatchEvent(new Event('input', { bubbles: true })) }; 0")
   try await t.click(window, "Save")
   try await t.until("the page again") { !window.path.hasSuffix("/edit") }
   try await t.shows(window, "Words worth a remark.")

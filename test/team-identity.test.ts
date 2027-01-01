@@ -9,7 +9,7 @@ import { createMcpServer } from "../src/core/mcp/server.js";
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService } from "../src/core/service.js";
 import { namedTeams, PersonIdentity, TeamDirectory } from "../src/core/team/identity.js";
-import type { Person } from "../src/core/team/people.js";
+import type { OnGitHub } from "../src/core/team/people.js";
 import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, fixedIdentity, NOW } from "./helpers.js";
 
@@ -51,7 +51,7 @@ function fixture() {
   const server = new GitHubClient(SERVER, { fetch, sleep: async () => {} });
   const repo = loadRepo(acme.root);
   const directory = new TeamDirectory(() => server, "acme", TTL, clock);
-  const person = (login: string): Person => ({ userId: gh.userId(login), login, tokenId: `tok-${login}` });
+  const person = (login: string): OnGitHub & { tokenId: string } => ({ userId: gh.userId(login), login, tokenId: `tok-${login}` });
   const identity = (login: string, named: () => Iterable<string> = () => namedTeams(repo)) =>
     new PersonIdentity({ person: person(login), gh: () => server, repo: "acme/knowledge", directory, named, ttlMs: TTL, clock });
   const service = (login: string) => new KnowledgeService(acme.root, identity(login), () => NOW);

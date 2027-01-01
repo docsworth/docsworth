@@ -22,6 +22,10 @@ export interface ForYou {
   at: string;
   /** Its thread is resolved. */
   resolved?: true;
+  /** It reports a problem with the page. */
+  problem?: true;
+  /** With it: an agent wrote it, for the person it's `by`. */
+  agent?: true;
 }
 
 /** `threads`' comments that are for `who`, oldest first in each. `team`: the page is one of their teams', and in use. */
@@ -36,7 +40,7 @@ export function forYou(threads: readonly ThreadView[], who: Identity, team: bool
       const named = namesReader(c.text, who, mentions);
       const why: Why | null = named ? "named" : inIt ? "replied" : team && t.open ? "team" : null;
       const recent = Math.max(done, Date.parse(c.edited ?? c.at)) >= since;
-      if (why && !c.mine && !c.deleted && (t.open || recent)) found.push({ id: c.id, mark: c.mark, why, by: c.by, at: (named && c.edited) || c.at, ...(t.open ? {} : { resolved: true as const }) });
+      if (why && !c.mine && !c.deleted && (t.open || recent)) found.push({ id: c.id, mark: c.mark, why, by: c.by, at: (named && c.edited) || c.at, ...(t.open ? {} : { resolved: true as const }), ...(c === t && t.problem ? { problem: true as const, ...(t.agent ? { agent: true as const } : {}) } : {}) });
       inIt ||= named || c.mine;
     }
     return found;

@@ -27,7 +27,16 @@ export function SaveLine({ id, line, save, unmet, came, press }: { id: string; l
   // Said again later, it's no answer to that press.
   useEffect(() => setAsked((a) => (a.line === line ? a : { times: a.times })), [line]);
   useEffect(() => {
-    if (came) at.current?.closest("form")?.lastElementChild?.scrollIntoView({ block: "nearest" });
+    if (!came) return;
+    const last = () => at.current?.closest("form")?.lastElementChild;
+    last()?.scrollIntoView({ block: "nearest" });
+    // Again if that pushed it out: the editor, once it has measured what it draws there, can be a line taller than it took itself for.
+    const again = () => {
+      const end = last();
+      if (end && end.getBoundingClientRect().bottom > innerHeight) end.scrollIntoView({ block: "nearest" });
+    };
+    let frame = requestAnimationFrame(() => (frame = requestAnimationFrame(again)));
+    return () => cancelAnimationFrame(frame);
   }, [came]);
   useEffect(() => {
     let held = false;

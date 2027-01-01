@@ -63,7 +63,10 @@ export function kb(config = CONFIG) {
   const result = (now = NOW) => {
     const repo = loadRepo(root, undefined, { now });
     expect(repo.invalid).toEqual([]);
-    return { repo, ...changedSinceVerified(repo, now) };
+    const since = changedSinceVerified(repo, now);
+    // Whatever it can't tell of, it says why, and of nothing else.
+    expect([...since.why.keys()].map((p) => p.path).sort()).toEqual([...since.untold].map((p) => p.path).sort());
+    return { repo, ...since };
   };
   return {
     ...fx,
@@ -94,5 +97,7 @@ export function kb(config = CONFIG) {
     changed: (now = NOW) => [...result(now).changed].map((p) => p.id).sort(),
     /** The ids of the citable pages it can't tell of. */
     untold: (now = NOW) => [...result(now).untold].map((p) => p.id).sort(),
+    /** Why, by the path of each of those pages. */
+    why: (now = NOW) => Object.fromEntries([...result(now).why].map(([p, reason]) => [p.path, reason])),
   };
 }

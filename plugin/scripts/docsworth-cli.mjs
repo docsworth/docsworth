@@ -1,4 +1,4 @@
-// Where the plugin's scripts find the Docsworth CLI: the MCP launcher, the SessionStart hook
+// Where the plugin's scripts find the Docsworth CLI: the MCP launcher, the two hooks
 // and the skills' runner. Imported, never run.
 //   DOCSWORTH_KNOWLEDGE_DIR  local clone of the knowledge repo (default: the current project)
 //   DOCSWORTH_BIN            a local `docsworth` executable to use instead of the published
@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url";
 // owns the bare `docsworth`: never fall back to either. test/package-name.test.ts keeps it
 // equal to PACKAGE_NAME@PACKAGE_VERSION in src/core/version.ts, and the release guard
 // refuses a release where it isn't.
-const PLUGIN_PACKAGE = "@docsworth/cli@0.10.0";
+const PLUGIN_PACKAGE = "@docsworth/cli@0.10.1";
 export { PLUGIN_PACKAGE };
 
 const NAME = PLUGIN_PACKAGE.slice(0, PLUGIN_PACKAGE.lastIndexOf("@"));
@@ -101,10 +101,17 @@ export async function runInProcess(file, args) {
   await import(pathToFileURL(file).href);
 }
 
-/** The CLI's commander program, loaded without running it (`process.argv[1]` isn't the CLI). */
-export async function loadProgram(file) {
-  const mod = await import(pathToFileURL(file).href);
-  return mod.program;
+/** A hook's input (`cwd`, `session_id`, ...), or {} when there's none or it isn't JSON. */
+export async function stdinJson() {
+  if (process.stdin.isTTY) return {};
+  let text = "";
+  for await (const chunk of process.stdin) text += chunk;
+  try {
+    const value = JSON.parse(text);
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
 }
 
 /** Start the CLI as a command, as the plugin always did, and exit as it exits. */

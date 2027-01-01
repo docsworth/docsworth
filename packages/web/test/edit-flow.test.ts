@@ -1,8 +1,8 @@
 import { applyFormat, detailsOf, EditRefused, fieldChanges, type FormatOp, linkMarkdown, movedOn, newPagePath, PLACEHOLDER_CHANGED, proposeChange, proposePage, relativeLink } from "@docsworth/ui/edit";
-import { copyOf, type DraftInput } from "@docsworth/ui";
+import { copyOf, type DraftInput, type PageSources } from "@docsworth/ui";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { loadConfig } from "../../../src/core/config.js";
 import { lintRepo } from "../../../src/core/lint.js";
 import { loadRepo } from "../../../src/core/repo.js";
@@ -10,7 +10,9 @@ import { GitHubClient } from "../../../src/core/github.js";
 import { IdentityProvider } from "../../../src/core/identity.js";
 import { KnowledgeService } from "../../../src/core/service.js";
 import { FakeGitHub } from "../../../test/fake-github.js";
+import { FakeSourceRepos } from "../../../test/fake-source-repos.js";
 import { acmeOnGitHub, NOW } from "../../../test/helpers.js";
+import { namedIn, readFile, sourceLine } from "../../ui/src/source-files.js";
 
 /** The branch of a write that must have opened a PR (GitHub mode): in local mode a write has none. */
 function branchOf(answer: { branch?: string }): string {
@@ -343,6 +345,30 @@ describe("a change the page has moved on from", () => {
 });
 
 describe("the web editor's details through the real write path", () => {
+  it("names a file by its pasted address: the PR has it at the commit of the page's verified day, and the page then says it wasn't checked", async () => {
+    vi.useFakeTimers({ now: NOW, toFake: ["Date"] }); // GitHub's record of a branch goes back a year from the real day
+    onTestFinished(() => void vi.useRealTimers());
+    const fake = new FakeSourceRepos();
+    fake.add("acme/infra", { id: 11 });
+    const then = fake.commit("acme/infra", { "docs/deploy.sh": "1" }, undefined, { at: "2026-10-10T10:00:00Z" });
+    fake.commit("acme/infra", { "docs/deploy.sh": "2" }, undefined, { at: "2026-10-25T10:00:00Z" });
+    gh.sources = fake;
+    const svc = alice();
+    const page = await svc.uiPage({ id: "rb-deploy-prod" });
+    const read = readFile("https://github.com/acme/infra/blob/main/docs/deploy.sh");
+    if ("why" in read) throw new Error(read.why);
+    const { file } = read;
+    const pr = await proposePage(page.content, page.content, { sources: { add: [file] } }, (change) => svc.proposeEdit({ id: "rb-deploy-prod", ...change, reason: "It runs it." }));
+    const after = gh.file(DEPLOY, branchOf(pr))!;
+    expect(after).toContain(`\nsources:\n  - repo: acme/infra\n    path: docs/deploy.sh\n    commit: ${then}\n---\n`);
+    // Merged: what ui_sources answers, as the page's line reads it. No git here to say more than that it describes it.
+    writeFileSync(join(acme.root, DEPLOY), after);
+    gh.push("main", DEPLOY, after);
+    const shown = (await alice().uiSources({ id: "rb-deploy-prod" })) as PageSources;
+    expect(namedIn(shown)).toEqual([expect.objectContaining({ ...file, state: "changed", checked: null, day: "2026-10-10" })]);
+    expect(sourceLine(namedIn(shown))).toEqual(["Describes ", { path: "docs/deploy.sh" }, ""]);
+  });
+
   it("sends a text change and a field change as one propose_edit, and the PR holds both", async () => {
     const svc = alice();
     const page = await repoPage(svc, "rb-deploy-prod");
@@ -502,7 +528,7 @@ describe("links to pages through the real write path", () => {
   it("a link Capture writes, relative to where draft_page puts the page, resolves there: each type, with and without a directory", async () => {
     gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform", "payments", "devex"], push: true } }, acme.root);
     for (const type of ["runbook", "service", "guide", "policy"] as const)
-      for (const dir of [undefined, "onboarding"]) {
+      for (const dir of [undefined, "onboarding", "knowledge/onboarding"]) {
         const from = newPagePath("knowledge", type, dir);
         const body = `See ${linkMarkdown("Deploy to production", relativeLink(from, DEPLOY)!, DEPLOY)}.\n`;
         const d = await alice().draftPage({ type, title: `Linked ${type} ${dir ?? "default"}`, owner_team: dir ? "devex" : OWNERS[type], ...(dir ? { dir } : {}), body, reason: "r" });

@@ -9,8 +9,9 @@ import { dirname, join } from "node:path";
  */
 export function writeAtomically(abs: string, bytes: Buffer, mode: number | null, create: boolean): void {
   const tmp = join(dirname(abs), `.docsworth-${randomBytes(6).toString("hex")}.tmp`);
-  writeFileSync(tmp, bytes, { flag: "wx", mode: mode === null ? 0o666 : 0o600 });
   try {
+    // Inside the try: a write cut short (a full disk) leaves its file, which goes with the rest.
+    writeFileSync(tmp, bytes, { flag: "wx", mode: mode === null ? 0o666 : 0o600 });
     if (mode !== null) chmodSync(tmp, mode & 0o777);
     if (create) {
       linkSync(tmp, abs);

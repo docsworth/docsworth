@@ -36,6 +36,15 @@
  *    as it may be shown there.
  * 14: readSources takes its options by name, `texts` among them, with which a changed source's report
  *    carries the file's text at its pin and now.
+ * 15: a source can be a file of the knowledge repo itself (`own` in readSources' report), whose path
+ *    names that repo's pages as a title does: a channel is told it only as ChannelView.text gives it.
+ * 16: AuditActor gains `confirmed: false`, and Identity `unconfirmed`: a call answered while GitHub couldn't
+ *    be reached (`policy.github_unreachable`), whose login is the last one it confirmed.
+ * 17: how long a flag has waited: readSources takes `when`, sourceWait gives a page's from its report, waiting from a day, waitingText says one;
+ *    listProblems, whose entries have it too; changedLately, which pages the default branch changed in some days. The digest lists
+ *    problems, and tells a second team of what nobody answered (`digest.backup` in the config).
+ * 18: guests: Identity and AuditActor gain `guest`, someone on a team server with no GitHub account, whose login is
+ *    null, and the config `policy.guests`.
  */
 import type { AuditActor, AuditLog, AuditSink } from "./audit-log.js";
 import type { Config } from "./config.js";
@@ -44,7 +53,7 @@ import type { MirrorPage } from "./mirror-view.js";
 import type { Repo } from "./repo.js";
 import type { PageType } from "./schema.js";
 
-export const HOST_API = 14;
+export const HOST_API = 18;
 
 export { canSee, type Identity, visiblePages } from "./acl.js";
 export { type AuditActor, type AuditEvent, type AuditLog, type AuditSink, actorOf, resolveAuditDir, writeAll } from "./audit-log.js";
@@ -78,9 +87,11 @@ export { isPage, type Page, parsePage, type Repo, resolveLink } from "./repo.js"
 export { ACL_INTERNAL, type PageType } from "./schema.js";
 export { SearchIndex, snippet, tokenize } from "./search.js";
 export { KnowledgeService, ToolError } from "./service.js";
-export { type PageSourceReport, readSources } from "./sources.js";
+export { type ProblemEntry, listProblems, problemsUnread } from "./problems.js";
+export { changedLately, type PageSourceReport, readSources, sourceWait } from "./sources.js";
 export { listChanged, listStale, type StaleEntry } from "./stale.js";
 export { insecureUrl, urlForError } from "./url.js";
+export { type Waiting, waiting, waitingText } from "./waiting.js";
 export { openPagePr, type PrResult } from "./writes.js";
 
 // The contract's own types: what the CLI expects of pro, owned here so the CLI never

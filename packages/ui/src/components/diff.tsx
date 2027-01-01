@@ -1,6 +1,10 @@
 import type { ComponentChildren } from "preact";
+import { useMemo } from "preact/hooks";
+import { lengthChange, saidLength } from "../../../../src/core/length.js";
 import { diffBody } from "../../../../src/core/line-diff.js";
+import { fieldLabel, type FieldValue, valueText } from "../../../../src/core/page-fields.js";
 import type { HistoryChange, HistoryFields, HistorySide, SourceChange } from "../types.js";
+import { truthFact } from "./truth.js";
 
 // One history entry's change, or the change waiting on a page in local mode, for the web app's page
 // view: its own chunk, loaded the first time someone opens one. The sides come redacted from the
@@ -10,7 +14,7 @@ import type { HistoryChange, HistoryFields, HistorySide, SourceChange } from "..
 type Shown = Extract<HistorySide, { body: string }>;
 const shown = (s: HistorySide): s is Shown => "body" in s;
 
-const FIELD_LABEL: Record<keyof HistoryFields, string> = {
+const FIELD_LABEL: Record<Exclude<keyof HistoryFields, "fields">, string> = {
   type: "type",
   status: "status",
   owner_team: "owner",
@@ -21,15 +25,32 @@ const FIELD_LABEL: Record<keyof HistoryFields, string> = {
   description: "description",
   supersedes: "supersedes",
   sources: "sources",
+  source_of_truth: "where its truth lives",
 };
 
-const fieldText = (v: unknown) => (Array.isArray(v) ? v.join(", ") || "none" : v === null || v === "" ? "none" : String(v));
+const fieldText = (k: keyof typeof FIELD_LABEL, v: unknown) => (k === "source_of_truth" ? truthFact(String(v ?? "")) : Array.isArray(v) ? v.join(", ") || "none" : v === null || v === "" ? "none" : String(v));
 
 function sideNote(s: HistorySide, which: "before" | "after"): string | null {
   if ("absent" in s) return which === "before" ? "The page was added in this change." : "The page was removed in this change.";
   if ("withheld" in s) return `The page ${which} this change isn't shown here.`;
   return null;
 }
+
+/** What one side says of a field of its collection: a list's entries apart, and nothing told from the word. */
+const FieldSaid = ({ value }: { value: FieldValue | undefined }) =>
+  value === undefined ? (
+    <span class="dw-muted">none</span>
+  ) : Array.isArray(value) ? (
+    <span class="dw-tags">
+      {value.map((v: string, i: number) => (
+        <span class="dw-tag" key={i}>
+          {v}
+        </span>
+      ))}
+    </span>
+  ) : (
+    <>{valueText(value)}</>
+  );
 
 /**
  * A change's two sides. A history entry's is headed by its commit (`sha`); a waiting change's by
@@ -60,10 +81,16 @@ export function ChangeView({
   const before: HistorySide = change.before ?? { withheld: true };
   const after: HistorySide = change.after ?? { withheld: true };
   const notes = [note(before, "before"), note(after, "after")].filter((n): n is string => n !== null);
-  const fields = shown(before) && shown(after) ? (Object.keys(FIELD_LABEL) as (keyof HistoryFields)[]).filter((k) => fieldText(before.fields[k]) !== fieldText(after.fields[k])) : [];
+  const fields = shown(before) && shown(after) ? (Object.keys(FIELD_LABEL) as (keyof typeof FIELD_LABEL)[]).filter((k) => fieldText(k, before.fields[k]) !== fieldText(k, after.fields[k])) : [];
+  // Its collection's: each that either side says something else of.
+  const [had, has] = [before, after].map((s): Record<string, FieldValue> => (shown(s) && s.fields.fields) || {}) as [Record<string, FieldValue>, Record<string, FieldValue>];
+  const valueIn = (of: Record<string, FieldValue>, name: string) => (Object.hasOwn(of, name) ? of[name] : undefined);
+  const its = shown(before) && shown(after) ? [...new Set([...Object.keys(had), ...Object.keys(has)])].filter((name) => JSON.stringify(valueIn(had, name)) !== JSON.stringify(valueIn(has, name))) : [];
   // A pin replaced one for one leaves the count as it was: said, without naming the sources.
   const pinsMoved = Boolean(sourcesChanged) && shown(before) && shown(after) && !fields.includes("sources");
   const titleChanged = shown(before) && shown(after) && before.title !== after.title;
+  // Between the texts its reader is shown, as the lines under it are.
+  const length = useMemo(() => (shown(before) && shown(after) ? lengthChange(before.body, after.body) : null), [change]);
   return (
     <section class="dw-change" aria-label="Change">
       <header>
@@ -86,7 +113,7 @@ export function ChangeView({
           {n}
         </p>
       ))}
-      {(titleChanged || fields.length > 0 || pinsMoved) && (
+      {(titleChanged || fields.length > 0 || its.length > 0 || pinsMoved) && (
         <dl class="dw-change-fields">
           {titleChanged && (
             <div>
@@ -100,7 +127,21 @@ export function ChangeView({
             <div key={k}>
               <dt>{FIELD_LABEL[k]}</dt>
               <dd>
-                <del>{fieldText((before as Shown).fields[k])}</del> → <ins>{fieldText((after as Shown).fields[k])}</ins>
+                <del>{fieldText(k, (before as Shown).fields[k])}</del> → <ins>{fieldText(k, (after as Shown).fields[k])}</ins>
+              </dd>
+            </div>
+          ))}
+          {its.map((name) => (
+            <div key={`fields.${name}`}>
+              <dt>{fieldLabel(name).toLowerCase()}</dt>
+              <dd>
+                <del>
+                  <FieldSaid value={valueIn(had, name)} />
+                </del>{" "}
+                →{" "}
+                <ins>
+                  <FieldSaid value={valueIn(has, name)} />
+                </ins>
               </dd>
             </div>
           ))}
@@ -112,6 +153,7 @@ export function ChangeView({
           )}
         </dl>
       )}
+      {length && <p class="dw-muted dw-num">{saidLength(length)}</p>}
       {(shown(before) || shown(after)) && <Lines before={shown(before) ? before.body : ""} after={shown(after) ? after.body : ""} />}
     </section>
   );
@@ -152,7 +194,7 @@ export function SourceChangeView({ change, onClose }: { change: SourceChange; on
       {change.state === "unchecked" ? (
         <p class="dw-muted">Not checked: {change.reason}.</p>
       ) : change.state === "unchanged" ? (
-        <p class="dw-muted">The file is as it was: nothing has changed.</p>
+        <p class="dw-muted">The {change.folder ? "folder" : "file"} is as it was: nothing has changed.</p>
       ) : change.before !== undefined && change.after !== undefined ? (
         <Lines before={change.before} after={change.after} />
       ) : (

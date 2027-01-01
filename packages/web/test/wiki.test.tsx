@@ -35,6 +35,8 @@ beforeAll(async () => {
   write({
     "knowledge/runbooks/rotate-keys.md": page({ id: "rb-rotate-keys", title: "Rotate the signing keys", type: "runbook", owner_team: "platform", acl: "security" }),
     "knowledge/security/deploy-notes.md": page({ id: "sec-deploy-notes", title: "Deploy notes", owner_team: "security", acl: "security" }, "# Deploy notes\n\n[deploy](../runbooks/deploy-production.md)\n"),
+    "knowledge/onboarding/original.md": page({ id: "guide-original", title: "The original", type: "guide", owner_team: "devex", source_of_truth: "page" }),
+    "knowledge/onboarding/elsewhere.md": page({ id: "guide-elsewhere", title: "Kept elsewhere", type: "guide", owner_team: "devex", source_of_truth: "https://docs.example.com/prices" }),
     "knowledge/onboarding/markup.md": page({ id: "guide-markup", title: XSS, owner_team: "devex" }, `# Markup\n\n## \\<b onmouseover=alert(1)\\>Bold\\</b\\>\n\nText.\n\n\`\`\`ts\n${CODE}\n\`\`\`\n`),
   });
   const g = gitAt(acme.root);
@@ -111,6 +113,13 @@ function assertNoHiddenPage(root: HTMLElement) {
 
 const rail = (root: HTMLElement, label: string) => root.querySelector<HTMLElement>(`.dw-rail [aria-label="${label}"]`);
 
+/** The tree's button that opens and closes the folder at `path`: the arrow beside its name. */
+const arrow = (root: Element, path: string) => {
+  const found = [...root.querySelectorAll<HTMLButtonElement>(".dw-sidebar button.dw-tree-toggle")].find((b) => b.getAttribute("aria-label") === `Pages in ${path}`);
+  if (!found) throw new Error(`no arrow for ${path} in: ${root.querySelector(".dw-sidebar")?.textContent}`);
+  return found;
+};
+
 describe("the shell", () => {
   it("keeps the repo and user in the header, and the whole-repo graph out of it", async () => {
     const root = await open("/", "Knowledge overview");
@@ -122,12 +131,11 @@ describe("the shell", () => {
   it("shows the tree by folder, the current page open and marked, nothing hidden", async () => {
     const root = await open("/p/rb-rollback-deploy", "Roll back a deploy");
     await vi.waitFor(() => expect(root.querySelector(".dw-sidebar a[aria-current=page]")?.textContent).toBe("Roll back a deploy"));
-    const folders = [...root.querySelectorAll<HTMLButtonElement>(".dw-sidebar .dw-tree-folder")];
-    expect(folders.map((f) => f.textContent)).toEqual(["decisions", "onboarding", "runbooks", "services"]);
-    expect(folders.find((f) => f.textContent === "runbooks")!.getAttribute("aria-expanded")).toBe("true");
+    expect([...root.querySelectorAll(".dw-sidebar .dw-tree-folder")].map((f) => f.textContent)).toEqual(["decisions", "onboarding", "runbooks", "services"]);
+    expect(arrow(root, "runbooks").getAttribute("aria-expanded")).toBe("true");
     expect(root.querySelector(".dw-sidebar a[aria-current=page]")?.getAttribute("href")).toBe("/p/rb-rollback-deploy");
     // A folder opened by a click loads its pages.
-    folders.find((f) => f.textContent === "decisions")!.click();
+    arrow(root, "decisions").click();
     await vi.waitFor(() => expect(root.querySelector(".dw-sidebar")?.textContent).toContain("ADR-0001"));
     assertNoHiddenPage(root);
   });
@@ -169,13 +177,53 @@ describe("the shell", () => {
     // Nothing asked for while the page loaded, without it to keep.
     expect(calls.slice(clicked).filter(([n, a]) => n === "ui_tree" && !("current" in a))).toEqual([]);
     // Closed and opened again, the folder shows as it was: nothing unfiltered is asked for.
-    const runbooks = [...root.querySelectorAll<HTMLButtonElement>(".dw-sidebar .dw-tree-folder")].find((b) => b.textContent === "runbooks")!;
+    const runbooks = arrow(root, "runbooks");
     const before = calls.length;
     runbooks.click();
     await vi.waitFor(() => expect(runbooks.getAttribute("aria-expanded")).toBe("false"));
     runbooks.click();
     await vi.waitFor(() => expect(runbooks.getAttribute("aria-expanded")).toBe("true"));
     expect(calls.slice(before).filter(([n]) => n === "ui_tree")).toEqual([]);
+  });
+
+  it("goes to a folder's page by its name, and shows there where that is, marking the tab with nothing more", async () => {
+    const { client, calls } = clientWith();
+    const root = await open("/", "Knowledge overview", client);
+    const name = () => [...root.querySelectorAll<HTMLAnchorElement>(".dw-sidebar a.dw-tree-folder")].find((a) => a.textContent === "runbooks")!;
+    await vi.waitFor(() => expect(name()).toBeDefined());
+    expect(name().getAttribute("href")).toBe("/folder?path=runbooks");
+    expect(arrow(root, "runbooks").getAttribute("aria-expanded")).toBe("false");
+    const before = calls.length;
+    name().click();
+    await vi.waitFor(() => expect(root.querySelector("h1")?.textContent).toBe("runbooks"));
+    await vi.waitFor(() => expect(root.querySelector(".dw-sidebar")?.textContent).toContain("Deploy to production"));
+    expect(arrow(root, "runbooks").getAttribute("aria-expanded")).toBe("true");
+    expect(name().getAttribute("aria-current")).toBe("page");
+    expect(calls.slice(before).filter(([n]) => n === "ui_tree").map(([, a]) => a)).toEqual([{ path: "runbooks", with_acl: "internal" }]);
+    // Closed there, it stays closed.
+    arrow(root, "runbooks").click();
+    await vi.waitFor(() => expect(arrow(root, "runbooks").getAttribute("aria-expanded")).toBe("false"));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(arrow(root, "runbooks").getAttribute("aria-expanded")).toBe("false");
+    assertNoHiddenPage(root);
+  });
+
+  it("opens the tree down to a folder in a folder, by its address", async () => {
+    const root = await open("/folder?path=services/payments", "payments");
+    await vi.waitFor(() => expect(root.querySelector(".dw-sidebar a.dw-tree-folder[aria-current=page]")?.getAttribute("href")).toBe("/folder?path=services%2Fpayments"));
+    expect([arrow(root, "services"), arrow(root, "services/payments")].map((b) => b.getAttribute("aria-expanded"))).toEqual(["true", "true"]);
+  });
+
+  it("leads from a folder's own first page to the folder", async () => {
+    const root = await open("/p/svc-payments", "Payments");
+    const to = () => [...root.querySelectorAll<HTMLAnchorElement>(".dw-crumbs-row a")].find((a) => a.textContent === "Pages in this folder");
+    await vi.waitFor(() => expect(to()?.getAttribute("href")).toBe("/folder?path=services%2Fpayments"));
+    // Not from another page of it, whose breadcrumb says it, nor from the root's.
+    for (const [path, title] of [["/p/rb-rollback-deploy", "Roll back a deploy"], ["/p/index", "Acme engineering knowledge"]] as const) {
+      const other = await open(path, title);
+      await vi.waitFor(() => expect(other.querySelector(".dw-crumbs-row")).not.toBeNull());
+      expect(other.querySelector(".dw-crumbs-row")!.textContent).not.toContain("Pages in this folder");
+    }
   });
 
   it("opens the root for a page route with no page to pin: an id that's no page", async () => {
@@ -186,7 +234,7 @@ describe("the shell", () => {
   it("keeps a folder closed across a navigation, and reopened, it keeps the new page", async () => {
     const { client, calls } = clientWith();
     const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
-    const folder = () => [...root.querySelectorAll<HTMLButtonElement>(".dw-sidebar .dw-tree-folder")].find((b) => b.textContent === "runbooks")!;
+    const folder = () => arrow(root, "runbooks");
     await vi.waitFor(() => expect(folder().getAttribute("aria-expanded")).toBe("true"));
     folder().click();
     await vi.waitFor(() => expect(folder().getAttribute("aria-expanded")).toBe("false"));
@@ -352,7 +400,7 @@ describe("a page", () => {
         problem: false,
         sources: [
           { repo: "acme/payments", path: "docs/rollback.md", commit: "3de4f7e", state: "changed", change: "modified", compare_url: "https://github.com/acme/payments/compare/a..b", file_url: null },
-          { state: "unchecked", reason: "a source whose repository couldn't be confirmed as another repository" },
+          { state: "unchecked", reason: "a source whose repository couldn't be confirmed" },
         ],
       }),
       ui_page_prs: () => ({
@@ -369,10 +417,10 @@ describe("a page", () => {
       }),
     });
     const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
-    await vi.waitFor(() => expect(rail(root, "Sources")?.textContent).toContain("docs/rollback.md"));
-    expect(rail(root, "Sources")!.textContent).toContain("changed since its pin");
-    expect(rail(root, "Sources")!.querySelector("a")?.getAttribute("href")).toBe("https://github.com/acme/payments/compare/a..b");
-    expect(rail(root, "Sources")!.textContent).toContain("couldn't be confirmed");
+    await vi.waitFor(() => expect(rail(root, "Files it describes")?.textContent).toContain("docs/rollback.md"));
+    expect(rail(root, "Files it describes")!.textContent).toContain("changed since");
+    expect(rail(root, "Files it describes")!.querySelector("a")?.getAttribute("href")).toBe("https://github.com/acme/payments/compare/a..b");
+    expect(rail(root, "Files it describes")!.textContent).toContain("couldn't be confirmed");
     await vi.waitFor(() => expect(rail(root, "Pending changes")?.textContent).toContain("#12"));
     expect(rail(root, "Pending changes")!.textContent).toContain("propose by ana, 2026-10-30");
     expect(rail(root, "Pending changes")!.textContent).toContain("#14 verify, draft, 2026-11-01");
@@ -385,6 +433,108 @@ describe("a page", () => {
     expect(rail(root, "Pending changes")!.textContent).toContain("Only the newest open pull requests were checked.");
   });
 
+  it("says under the verified date what the page was checked against, and again once it's verified", async () => {
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    let verified = false;
+    const file = { repo: "acme/payments", path: "docs/rollback.md", commit: "3de4f7e" };
+    const { client, calls } = clientWith({
+      ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam", writes: true, write_tools: ["propose_edit", "verify"], teams: ["platform"] }),
+      ui_page: async (args) => ({ ...(await real.call<Record<string, unknown>>("ui_page", args)), source_count: 1, can_verify: true, ...(verified ? { last_verified: "2026-11-02" } : {}) }),
+      ui_page_prs: () => ({ id: "rb-rollback-deploy", checked: true, prs: [], truncated: false }),
+      ui_sources: () => ({ checked: true, problem: false, sources: [verified ? { ...file, state: "unchanged", checked: true, day: "2026-11-01" } : { ...file, state: "changed", change: "modified", compare_url: "https://github.com/acme/payments/compare/a..b", file_url: null, checked: false, day: "2026-10-09" }] }),
+      verify: () => ((verified = true), { id: "rb-rollback-deploy", last_verified: "2026-11-02", recorded: { branch: "docsworth/verifications", commit: "a".repeat(40), url: "https://github.com/x/y/blob/z" } }),
+    });
+    const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+    const line = () => root.querySelector(".dw-source-line")?.textContent;
+    await vi.waitFor(() => expect(line()).toBe("Describes docs/rollback.md, not checked against it yet"));
+    expect(rail(root, "Files it describes")!.textContent).toContain("Not checked against it yet");
+    // One answer says both.
+    expect(calls.filter(([name]) => name === "ui_sources")).toHaveLength(1);
+    root.querySelector<HTMLButtonElement>(".dw-more-toggle")!.click();
+    // Off until the server has said what's allowed here.
+    await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>(".dw-verify")?.disabled).toBe(false));
+    root.querySelector<HTMLButtonElement>(".dw-verify")!.click();
+    await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>(".dw-confirm button")).toBeTruthy());
+    root.querySelector<HTMLButtonElement>(".dw-confirm button")!.click();
+    await vi.waitFor(() => expect(line()).toBe("Checked against docs/rollback.md as it was on 2026-11-01"));
+    expect(rail(root, "Files it describes")!.textContent).toContain("Checked against it as it was on 2026-11-01");
+    expect(calls.filter(([name]) => name === "ui_sources")).toHaveLength(2);
+  });
+
+  it("says where a page's truth lives first, as the server gives it, and that it isn't stated where it isn't", async () => {
+    const line = (root: HTMLElement) => root.querySelector(".dw-truth-line");
+    let root = await open("/p/rb-rollback-deploy", "Roll back a deploy");
+    await vi.waitFor(() => expect(line(root)?.textContent).toMatch(/^Source of truth not stated/));
+    // Before what the page was checked against, and after its date.
+    expect(line(root)!.previousElementSibling!.classList.contains("dw-byline")).toBe(true);
+    render(null, container);
+    container.remove();
+    root = await open("/p/guide-original", "The original");
+    await vi.waitFor(() => expect(line(root)?.textContent).toBe("This page is the original"));
+    render(null, container);
+    container.remove();
+    root = await open("/p/guide-elsewhere", "Kept elsewhere");
+    await vi.waitFor(() => expect(line(root)?.textContent).toBe("The truth is at docs.example.com/prices, and Docsworth can't tell when that changes"));
+    render(null, container);
+    container.remove();
+    // Someone who can edit is taken to the question (phone.e2e.test.ts opens it).
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    const { client } = clientWith({ ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), writes: true, write_tools: ["propose_edit"] }) });
+    root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+    await vi.waitFor(() => expect(line(root)?.querySelector("a")?.getAttribute("href")).toBe("/p/rb-rollback-deploy/edit?truth"));
+  });
+
+  it("says a page names no file, with a way to name one for who can edit it, and asks nothing", async () => {
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    const as = async (caps: Record<string, unknown>) => {
+      const { client, calls } = clientWith({
+        ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam", ...caps }),
+        ui_page_prs: () => ({ id: "rb-rollback-deploy", checked: true, prs: [], truncated: false }),
+      });
+      const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+      await vi.waitFor(() => expect(rail(root, "Files it describes")?.textContent).toContain("Names no file."));
+      const link = rail(root, "Files it describes")!.querySelector("a");
+      expect(calls.some(([name]) => name === "ui_sources")).toBe(false);
+      expect(root.querySelector(".dw-source-line")).toBeNull();
+      render(null, container);
+      container.remove();
+      return link?.getAttribute("href") ?? null;
+    };
+    expect(await as({ writes: true, write_tools: ["propose_edit"] })).toBe("/p/rb-rollback-deploy/edit?sources");
+    expect(await as({ writes: false, write_tools: [], writes_off: "x" })).toBeNull();
+  });
+
+  it("tells of a source that's gone once, where the source is; and of another repository's file of the same path, and of all of them where sources can't be read", async () => {
+    const real = new DocsworthClient({ url: origin, token: TOKEN });
+    const source = (repo: string, path: string, change: string) => ({ repo, path, commit: "3de4f7e", state: "changed", change, compare_url: "https://github.com/acme/knowledge/compare/a..b", file_url: null });
+    const gone = (path: string) => ({ path, removed: "2026-10-21", commit: "0123456" });
+    const lists = async (sources: () => unknown) => {
+      const { client } = clientWith({
+        ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam", repo: "acme/knowledge" }),
+        ui_page: async (args) => ({ ...(await real.call<Record<string, unknown>>("ui_page", args)), source_count: 3 }),
+        ui_page_prs: () => ({ id: "rb-rollback-deploy", checked: true, prs: [], truncated: false }),
+        ui_since_verified: () => ({ since: null }),
+        ui_sources: sources,
+        ui_gone: () => ({ checked: true, files: [gone("tools/flush.sh"), gone("tools/theirs.sh"), gone("tools/link.sh"), gone("tools/text.sh")], undated: false }),
+      });
+      const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
+      // Its link to its own file shows once the repository's name is known, and which sources are this repository's goes by that.
+      await vi.waitFor(() => expect(root.querySelector('.dw-rail a[href^="https://github.com/acme/knowledge/blob/"]')).toBeTruthy());
+      await vi.waitFor(() => expect(rail(root, "Files it describes")?.textContent).not.toContain("Checking"));
+      await vi.waitFor(() => expect(rail(root, "Files it names that are gone")?.querySelector("li")).toBeTruthy());
+      const said = ["Files it describes", "Files it names that are gone"].map((name) => [...rail(root, name)!.querySelectorAll("li")].map((li) => li.querySelector("code")!.textContent));
+      render(null, container);
+      container.remove();
+      return said;
+    };
+    expect(await lists(() => ({ checked: true, problem: false, sources: [source("Acme/Knowledge", "tools/flush.sh", "removed"), source("acme/payments", "tools/theirs.sh", "removed"), source("acme/knowledge", "tools/link.sh", "not a file")] }))).toEqual([
+      ["tools/flush.sh", "tools/theirs.sh", "tools/link.sh"],
+      ["tools/theirs.sh", "tools/link.sh", "tools/text.sh"],
+    ]);
+    const all = ["tools/flush.sh", "tools/theirs.sh", "tools/link.sh", "tools/text.sh"];
+    expect(await lists(() => ({ checked: false, count: 3, problem: false, why: "GitHub didn't answer" }))).toEqual([[], all]);
+  });
+
   it("shows what changed in a source above the page, as text, one change at a time", async () => {
     const asked: unknown[] = [];
     const source = { repo: "acme/payments", path: "docs/rollback.md", commit: "3de4f7e", state: "changed", compare_url: "https://github.com/acme/payments/compare/a..b", file_url: null } as const;
@@ -394,16 +544,17 @@ describe("a page", () => {
       ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam" }),
       ui_page: async (args) => ({ ...(await real.call<Record<string, unknown>>("ui_page", args)), source_count: 3 }),
       ui_page_prs: () => ({ id: "rb-rollback-deploy", checked: true, prs: [], truncated: false }),
-      ui_sources: () => ({ checked: true, problem: false, sources: [{ ...source, path: "docs/same.md", state: "unchanged" }, { ...source, change: "modified" }, { ...source, path: "docs/gone.md", change: "removed" }, { ...source, path: "docs/two.md", change: "modified" }] }),
+      ui_sources: () => ({ checked: true, problem: false, sources: [{ ...source, path: "docs/same.md", state: "unchanged" }, { ...source, change: "modified" }, { ...source, path: "docs/gone.md", change: "removed" }, { ...source, path: "docs/two.md", change: "modified" }, { ...source, path: "services/worker", folder: true, change: "modified" }] }),
       ui_source_change: (args) => (asked.push(args), answer),
     });
     const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
-    const buttons = () => [...(rail(root, "Sources")?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
-    // Only a file that was modified has lines to show; one that's gone says so.
+    const buttons = () => [...(rail(root, "Files it describes")?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+    // Only a file that was modified has lines to show; one that's gone says so, and a folder has GitHub's comparison.
     await vi.waitFor(() => expect(buttons().map((b) => b.getAttribute("aria-label"))).toEqual(["Show what changed in docs/rollback.md", "Show what changed in docs/two.md"]));
-    expect(rail(root, "Sources")!.textContent).toContain("It's gone from the default branch.");
+    expect(rail(root, "Files it describes")!.textContent).toContain("It's gone from the default branch.");
+    expect([...rail(root, "Files it describes")!.querySelectorAll("li")].at(-1)!.textContent).toBe("services/worker/ in acme/payments changed sincecompare on GitHub");
     // Two things to press, told apart: run together, they read as one link.
-    expect(rail(root, "Sources")!.textContent).toContain("Show what changed · compare on GitHub");
+    expect(rail(root, "Files it describes")!.textContent).toContain("Show what changed · compare on GitHub");
     expect(asked).toEqual([]);
     buttons()[0]!.click();
     const panel = () => root.querySelector<HTMLElement>(".dw-reading .dw-change");
@@ -498,7 +649,7 @@ describe("the index of pages", () => {
   it("lists every visible page, filtered and sorted from the URL, nothing hidden", async () => {
     const root = await open("/pages", "All pages");
     await vi.waitFor(() => expect(root.querySelectorAll(".dw-index tbody tr").length).toBeGreaterThan(10));
-    expect(root.querySelectorAll(".dw-index tbody tr")).toHaveLength(22); // 25 pages, 3 of them team-only
+    expect(root.querySelectorAll(".dw-index tbody tr")).toHaveLength(24); // 25 pages, 3 of them team-only
     assertNoHiddenPage(root);
     render(null, container);
     container.remove();

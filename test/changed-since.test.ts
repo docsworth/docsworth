@@ -1,10 +1,12 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { changedSinceVerified, LIMITS } from "../src/core/changed-since.js";
 import { rewriteLinks } from "../src/core/move.js";
 import { loadRepo } from "../src/core/repo.js";
+import { untoldLines } from "../src/core/stale.js";
 import { A, B, cleanups, CONFIG, doc, kb, OWNERS } from "./changed-fixture.js";
 import { NOW } from "./helpers.js";
 
@@ -456,6 +458,110 @@ describe("what git and the files can throw at it", () => {
     k.record("a", A, k.put("2026-10-01", { [A]: doc("a", "one\n") }));
     k.write({ [A]: doc("a", "edited in the checkout\n") });
     expect(k.changed()).toEqual(["a"]);
+  });
+});
+
+describe("why a page can't be told of", () => {
+  const UNREAD = "a version can't be read: too large, with broken frontmatter, or not in this clone";
+  const DATES = "the commit that set the verified date, or one since, is dated earlier itself";
+  const UNLIKE = "not committed as a page yet: the last commit's file there has another id, or none";
+  const FETCH = "the version that was verified isn't in this clone: run `git fetch`";
+
+  it("one verified in the checkout, with the date its last commit gave it days before (an on-call team's first run, 2026-12-30)", () => {
+    const k = kb();
+    // Adopted, so dated, on 1 October, in a commit dated two days earlier; then verified, not committed.
+    k.put("2026-09-29", { [A]: doc("a", "one\n", { status: "draft" }), [B]: doc("b", "one\n", { status: "draft", last_verified: "2026-02-10" }) });
+    k.write({ [A]: doc("a", "one\n"), [B]: doc("b", "one\n") });
+    expect(k.why()).toEqual({ [A]: DATES });
+  });
+
+  it("one whose frontmatter, or whose file, no commit has yet", () => {
+    const k = kb();
+    k.put("2026-10-01", { [A]: "# One\n", [B]: doc("b", "one\n") });
+    k.write({ [A]: doc("a", "# One\n"), "knowledge/new.md": doc("new", "new\n") });
+    expect(k.why()).toEqual({ [A]: UNLIKE, "knowledge/new.md": "no commit has a file at that path yet" });
+  });
+
+  it("one whose frontmatter was broken in the version its record names", () => {
+    const k = kb();
+    k.record("a", A, k.put("2026-10-01", { [A]: doc("a", "one\n", { type: "no-such" }) }));
+    k.put("2026-10-02", { [A]: doc("a", "one\n") });
+    expect(k.why()).toEqual({ [A]: UNREAD });
+  });
+
+  it("one whose commits git won't list", () => {
+    const k = kb();
+    k.put("2026-10-01", { [A]: doc("a", "one\n") });
+    k.git(["config", "diff.algorithm", "no-such"]);
+    expect(k.why()).toEqual({ [A]: "git couldn't read the history, which takes git 2.31 or later" });
+  });
+
+  it("one whose record's version isn't in the clone, is ahead of the checkout, or is another page's", () => {
+    const k = kb();
+    const files = (body: string) => Object.fromEntries(["a", "b", "c"].map((id) => [`knowledge/${id}.md`, doc(id, body)]));
+    const old = k.put("2026-10-01", files("one\n"));
+    const ahead = k.put("2026-10-10", { [B]: doc("b", "two\n") });
+    k.record("a", A, "a".repeat(40));
+    k.record("b", B, ahead);
+    k.record("c", A, old);
+    k.git(["reset", "-q", "--hard", old]);
+    expect(k.why()).toEqual({ [A]: FETCH, [B]: "this checkout is behind the version that was verified: pull the default branch", "knowledge/c.md": "the file that was verified was another page's" });
+  });
+
+  it("one with another audience then, one too large to read, one whose link can't be followed back, and one whose id another has", () => {
+    const k = kb();
+    const [big, link] = ["knowledge/big.md", "knowledge/link.md"];
+    k.put("2026-10-01", { [A]: doc("a", "one\n", { acl: "platform" }), [B]: doc("b", "one\n"), [big]: doc("big", `${"x".repeat(1024 * 1024)}\n`), [link]: doc("link", "[x](two%0Alines.md)\n") });
+    k.put("2026-10-10", { [A]: doc("a", "two\n"), [big]: doc("big", "two\n"), [link]: doc("link", "[x](b.md)\n"), "knowledge/copy.md": doc("b", "a copy\n") });
+    expect(k.why()).toEqual({
+      [A]: "had another audience when verified",
+      [big]: UNREAD,
+      [link]: "where a link in the text led when it was verified can't be told",
+      "knowledge/copy.md": "another page has the same id",
+    });
+  });
+
+  it("`stale` names three pages for each reason and counts the rest, a team's alone where one is asked for", () => {
+    const k = kb();
+    const paths = ["c", "d", "e", "f"].map((id) => `knowledge/${id}.md`);
+    k.put("2026-10-01", { [A]: doc("a", "one\n"), ...Object.fromEntries(paths.map((p) => [p, "# Not a page yet\n"])) });
+    k.write({ [B]: doc("b", "new\n"), ...Object.fromEntries(paths.map((p) => [p, doc(p.slice(10, 11), "# One\n")])) });
+    const { repo } = k.result();
+    expect(untoldLines(repo, NOW)).toEqual([
+      "couldn't tell whether 5 citable pages changed since being verified:",
+      `  ${B}: no commit has a file at that path yet`,
+      `  ${paths.slice(0, 3).join(", ")} and 1 more: ${UNLIKE}`,
+    ]);
+    expect(untoldLines(repo, NOW, "platform")).toHaveLength(3);
+    expect(untoldLines(repo, NOW, "payments")).toEqual([]);
+  });
+
+  it("every page, where the folder's history can't say: not its repository's top, shallow, or no git", () => {
+    const why = (root: string) => [...changedSinceVerified(loadRepo(root, undefined, { now: NOW }), NOW).why.values()];
+    const k = kb();
+    k.put("2026-10-01", { [A]: doc("a", "one\n") });
+    k.put("2026-10-10", { [A]: doc("a", "two\n") });
+    const shallow = mkdtempSync(join(tmpdir(), "docsworth-shallow-"));
+    cleanups.push(() => rmSync(shallow, { recursive: true, force: true }));
+    k.git(["clone", "-q", "--depth", "1", `file://${k.root}`, shallow]);
+    expect(why(shallow)).toEqual(["this clone is shallow: run `git fetch --unshallow`"]);
+    const outer = kb();
+    outer.put("2026-10-01", Object.fromEntries([[".knowledge/config.yaml", CONFIG], ["CODEOWNERS", OWNERS], [A, doc("a", "one\n")]].map(([p, text]) => [`docs/kb/${p}`, text!])));
+    expect(why(join(outer.root, "docs/kb"))).toEqual(["this folder isn't the top of its git repository"]);
+    // A partial clone, by what its config says, with a git too old to be told to fetch nothing.
+    k.git(["config", "remote.origin.promisor", "true"]);
+    const bin = mkdtempSync(join(tmpdir(), "docsworth-old-git-"));
+    cleanups.push(() => rmSync(bin, { recursive: true, force: true }));
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    writeFileSync(join(bin, "git"), `#!/bin/sh\n[ "$3" = --version ] && echo "git version 2.40.0" && exit\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+    try {
+      expect(why(k.root)).toEqual(["this is a partial clone, and this git could fetch what it lacks: use git 2.46 or later, or a full clone"]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    rmSync(join(k.root, ".git"), { recursive: true });
+    expect(why(k.root)).toEqual(["this folder is in no git repository with a commit git can read"]);
   });
 });
 

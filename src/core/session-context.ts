@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { canSee, visiblePages } from "./acl.js";
-import { CONFIG_PATH, loadConfig } from "./config.js";
+import { type Config, CONFIG_PATH, loadConfig } from "./config.js";
 import { pageStatus } from "./gate.js";
 import { IdentityError, IdentityProvider, LOCAL_IDENTITY } from "./identity.js";
 import { isPage, loadRepo, parsePage, type Repo, served, walkMarkdown } from "./repo.js";
@@ -30,19 +30,16 @@ export type SessionContext = { text: string } | { silent: string };
  *    a page a reader on no team sees (the first, nearly always), as the counted one does.
  *
  * A config that doesn't parse throws, as every command does; the hook catches it.
+ *
+ * The plugin's SessionStart hook imports this module alone from `dist/core`, whichever version of the CLI is there: this
+ * name, its first two arguments and `text` are the plugin's to rely on.
  */
 export function sessionContextAt(root: string, now: Date, env: NodeJS.ProcessEnv = process.env, maxPages = MAX_COUNTED): SessionContext {
   if (env.DOCSWORTH_SESSION_CONTEXT === "off") return { silent: "DOCSWORTH_SESSION_CONTEXT is off" };
   if (!existsSync(join(root, CONFIG_PATH))) return { silent: `no ${CONFIG_PATH} in ${root}` };
   const config = loadConfig(root);
-  if (config.github.repo) {
-    try {
-      IdentityProvider.fromEnv(config, env, {}, root);
-    } catch (err) {
-      if (err instanceof IdentityError) return { silent: `the server couldn't start: ${err.message}` };
-      throw err;
-    }
-  }
+  const problem = serverProblem(root, config, env);
+  if (problem) return { silent: `the server couldn't start: ${problem}` };
   const files = walkMarkdown(join(root, config.knowledge_root));
   if (files.length > maxPages) {
     const seen = files.sort().some((abs) => {
@@ -53,6 +50,18 @@ export function sessionContextAt(root: string, now: Date, env: NodeJS.ProcessEnv
   }
   const text = sessionContext(loadRepo(root, config, { now }), now);
   return text === null ? { silent: "no page that a reader on no team sees" } : { text };
+}
+
+/** Why the MCP server couldn't start for the repo at `root` (GitHub mode, as above), or null. */
+export function serverProblem(root: string, config: Config, env: NodeJS.ProcessEnv): string | null {
+  if (!config.github.repo) return null;
+  try {
+    IdentityProvider.fromEnv(config, env, {}, root);
+    return null;
+  } catch (err) {
+    if (err instanceof IdentityError) return err.message;
+    throw err;
+  }
 }
 
 /** Past this many markdown files, the pointer doesn't read the pages to count them. */

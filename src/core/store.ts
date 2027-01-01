@@ -3,6 +3,7 @@ import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readd
 import { hostname } from "node:os";
 import { join, posix } from "node:path";
 import { deflateSync } from "node:zlib";
+import { AGENT_TRAILER } from "./agents.js";
 import { MAX_ATTACHMENT_BYTES } from "./attachments.js";
 import { CONFIG_PATH, type Config } from "./config.js";
 import { UserError } from "./errors.js";
@@ -520,7 +521,7 @@ export async function diskBlobs(root: string, config: Config, dir: string): Prom
  * attribute or index of the person's is involved. The caller holds the folder's lock. Null when
  * nothing changed.
  */
-async function snapshotHeld(root: string, config: Config, author: string, now: Date): Promise<string | null> {
+async function snapshotHeld(root: string, config: Config, author: string, now: Date, message = "snapshot"): Promise<string | null> {
   const why = await checkStore(root);
   if (why) throw new StoreError(why);
   const { files, skipped } = walk(root, config);
@@ -583,7 +584,7 @@ async function snapshotHeld(root: string, config: Config, author: string, now: D
   const parentTree = parent ? out(await storeGit(root, ["rev-parse", `${parent}^{tree}`])) : null;
   if (tree !== parentTree) {
     const date = `${Math.floor(now.getTime() / 1000)} +0000`;
-    const made = await storeGit(root, ["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", "snapshot"], {
+    const made = await storeGit(root, ["commit-tree", tree, ...(parent ? ["-p", parent] : []), "-m", message], {
       env: {
         GIT_AUTHOR_NAME: author,
         GIT_AUTHOR_EMAIL: "docsworth@history.example",
@@ -873,11 +874,12 @@ export function snapshot(root: string, config: Config, author: string, opts: { n
  * later), what's on disk is snapshotted first, as an outside edit, so the page's state before the
  * write is in its history even on a first save; then the write, as `author`. In a checkout, or
  * without git, nothing is snapshotted: the write lands in the work tree and is never committed (R9).
+ * `agent`: an agent wrote it, which the write's own snapshot says.
  *
  * A snapshot that fails is logged and never fails the write, and its words are never returned: they
  * can name a page's path. Returns the store's head after the write, or null without one.
  */
-export async function folderWrite(root: string, config: Config, author: string, fn: () => Promise<void>, log: (msg: string) => void = logToStderr): Promise<{ history: string | null }> {
+export async function folderWrite(root: string, config: Config, author: string, fn: () => Promise<void>, log: (msg: string) => void = logToStderr, agent = false): Promise<{ history: string | null }> {
   const keeps = !config.github.repo && !gitAbove(root) && (await storeGitUsable());
   const quietly = async <T>(what: string, step: () => Promise<T>): Promise<T | null> => {
     try {
@@ -895,7 +897,7 @@ export async function folderWrite(root: string, config: Config, author: string, 
           await snapshotHeld(root, config, OUTSIDE, new Date());
         });
       await fn();
-      const history = keeps ? await quietly("of the write", async () => (await snapshotHeld(root, config, author, new Date())) ?? (await mainOf(root))) : null;
+      const history = keeps ? await quietly("of the write", async () => (await snapshotHeld(root, config, author, new Date(), agent ? `snapshot\n\n${AGENT_TRAILER}` : undefined)) ?? (await mainOf(root))) : null;
       return { history };
     }),
   );

@@ -187,17 +187,21 @@ describe("Capture, Cmd-S", () => {
     await new Promise((r) => setTimeout(r, 100));
     expect(into).not.toHaveBeenCalled();
     fill("Title", "Drain a partition");
-    fill("Source", "https://example.com/");
-    await vi.waitFor(() => expect(field("Source").validity.valid).toBe(true));
+    fill("Captured from", "https://example.com/");
+    await vi.waitFor(() => expect(field("Captured from").validity.valid).toBe(true));
     press();
     await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
   });
 
   it("is in local mode's words there, and says when drafting is off", async () => {
-    form({ caps: { ...CAPS, mode: "local" }, onSubmit: async () => ({ ...PR, applied: true }) as unknown as DraftResult });
+    const submit = vi.fn(async () => ({ ...PR, applied: true }) as unknown as DraftResult);
+    // A folder keeps no reason, so none is asked for; the server, which wants one, is given words of the app's own.
+    form({ caps: { ...CAPS, mode: "local" }, initial: { ...WRITTEN, reason: "" }, onSubmit: submit });
+    expect([...root.querySelectorAll("label")].map((l) => l.textContent)).not.toContainEqual(expect.stringContaining("Why"));
     expect(line().textContent).toBe("Ready to save.");
     await listening();
     await vi.waitFor(() => expect(line().textContent).toBe("It's saved. Change it to save another page."));
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ title: WRITTEN.title, reason: expect.stringMatching(/\S/) }));
     leave();
     form({ caps: { ...CAPS, writes: false } as Capabilities });
     expect(line().textContent).toMatch(/^Drafting is off here: .+\.$/);
@@ -214,6 +218,39 @@ describe("Capture, Cmd-S", () => {
     await vi.waitFor(() => expect(button().disabled).toBe(true));
     fill("Title", "Drain another");
     await vi.waitFor(() => expect(button().disabled).toBe(false));
+  });
+});
+
+describe("Capture, once the page is saved close to one that's there", () => {
+  const PR = { id: "rb-drain", pr_number: 7, pr_url: "https://github.com/acme/knowledge/pull/7", branch: "b", path: "runbooks/drain.md" } as unknown as DraftResult;
+  const NEAR = [
+    { id: "rb-queue", title: "Empty a queue" },
+    { id: "rb-kafka", title: "Kafka <b>basics</b>" },
+  ];
+  const send = async (result: DraftResult, props: Partial<ComponentProps<typeof CaptureForm>> = {}) => {
+    mount(<CaptureForm caps={CAPS} teams={["platform"]} initial={{ title: "Drain a partition", body: "Drain it.", reason: "It pages people." }} onSubmit={async () => result} navigate={vi.fn()} {...props} />);
+    root.querySelector("form")!.requestSubmit();
+    await vi.waitFor(() => expect(root.querySelector("[role=status]")).not.toBeNull());
+    return [...root.querySelectorAll(".dw-note")].map((n) => n.textContent!.replace(/\s+/g, " "));
+  };
+
+  it("names each by its title, as a link that opens it, and says what's left to say in the PR", async () => {
+    const navigate = vi.fn();
+    expect(await send({ ...PR, similar: NEAR }, { navigate })).toContain("Close to what's already here: Empty a queue, Kafka <b>basics</b>. If one of them covers the same subject, say in the PR which should stay.");
+    const links = [...root.querySelectorAll<HTMLAnchorElement>(".dw-note a")].filter((a) => a.getAttribute("href")!.startsWith("/p/"));
+    expect(links.map((a) => a.getAttribute("href"))).toEqual(["/p/rb-queue", "/p/rb-kafka"]);
+    links[1]!.click();
+    expect(navigate).toHaveBeenCalledWith("/p/rb-kafka");
+  });
+
+  it("speaks of no PR in a folder without GitHub", async () => {
+    const saved = { id: "rb-drain", path: "runbooks/drain.md", applied: true, status: "draft", history: null } as unknown as DraftResult;
+    const said = await send({ ...saved, similar: [NEAR[0]!] }, { caps: { ...CAPS, mode: "local" } as Capabilities });
+    expect(said.at(-1)).toBe("Close to what's already here: Empty a queue. If it covers the same subject, keep one of the two.");
+  });
+
+  it("says nothing where none is close", async () => {
+    expect((await send(PR)).join(" ")).not.toContain("already here");
   });
 });
 

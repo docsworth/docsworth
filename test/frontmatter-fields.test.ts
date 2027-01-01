@@ -197,6 +197,23 @@ describe("setFields", () => {
   });
 });
 
+describe("removing two fields at once", () => {
+  const head = "title: T\nid: t\ntype: runbook\nstatus: canonical\nowner_team: platform\nlast_verified: 2026-10-14\nreview_every: 90d";
+  const both = { description: null, source_of_truth: null };
+  it.each([
+    ["the last two lines", [head, "description: d", "source_of_truth: page"], [head]],
+    ["the same the other way about", [head, "source_of_truth: page", "description: d # why"], [head]],
+    ["two apart, one of them last", [head, "description: d", "acl: internal", "source_of_truth: page"], [head, "acl: internal"]],
+    ["two together, not last", [head, "description: d", "source_of_truth: page", "acl: internal"], [head, "acl: internal"]],
+    ["a comment between them, which stays", [head, "description: d", "# about", "source_of_truth: page"], [head, "# about"]],
+  ])("%s", (_, before, after) => {
+    for (const eol of ["\n", "\r\n"]) {
+      const file = (lines: string[]) => `---\n${lines.join("\n")}\n---\n# Body\n`.replace(/\n/g, eol);
+      expect(setFields(file(before), both)).toBe(file(after));
+    }
+  });
+});
+
 describe("checkFields", () => {
   it("takes the five fields, description null included", () => {
     const f = { title: "T", type: "guide", status: "deprecated", review_every: "12w", description: null };
@@ -227,9 +244,9 @@ describe("checkFields", () => {
     [{ owner_team: "security" }, "propose_edit may not change `owner_team`"],
     [{ id: "x" }, "propose_edit may not change `id`"],
     [{ last_verified: "2026-11-02" }, "propose_edit may not change `last_verified`; owners bump it with the verify tool"],
-    [{ supersedes: [] }, "`frontmatter` can't change `supersedes`; edit the page's text with `edits` instead"],
     [{ applies_to: [] }, "`frontmatter` can't change `applies_to`; edit the page's text with `edits` instead"],
-    [{ sidebar_position: 1 }, "`frontmatter` takes only title, type, status, review_every and description"],
+    [{ supersedes: [] }, "`supersedes` must be `{ add, remove }`, each a list of page ids"],
+    [{ sidebar_position: 1 }, "`frontmatter` takes only title, type, status, review_every, description, source_of_truth, sources and supersedes"],
   ])("refuses %j", (fields, message) => {
     expect(refusal(() => checkFields(fields))).toBe(message);
   });

@@ -13,7 +13,7 @@ import { ADDRESS_HOST, BARE_HOST, hostTests, type MirrorPage, redactHiddenLinks,
 import { loadRepo } from "../src/core/repo.js";
 import { KnowledgeService, MIRROR_LIMIT } from "../src/core/service.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, asPr, bestInTurns, NOW } from "./helpers.js";
+import { acmeOnGitHub, asPr, bestInTurns, NOW, numbered } from "./helpers.js";
 import { ALL_SPACES, ENG_OTHER, ENG_PAGE, mirrorPage, PAY_PAGE, SEC_PAGE, serveMirror, writeMirror } from "./mirror-helpers.js";
 
 // v0.2 L2: mirrored pages served to agents as non-citable context, behind mirror.serve,
@@ -1339,7 +1339,7 @@ describe("redactHiddenLinks: input size", () => {
     const N = 64 * 1024;
     const fill = (u: string) => u.repeat(Math.ceil(N / u.length)).slice(0, N);
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE], RESTRICTED);
-    const prose = fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`);
+    const prose = numbered(fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`));
     // And spaces before a definition: two adjacent space runs backtracked (2.3 s).
     // And titles that never close after a link to a hidden page: each was read to the end.
     for (const unit of ["(]", "](", "](<", '](x "', " \t", "> ", "](/pages/900 '", "](/pages/900 ("]) {
@@ -1357,7 +1357,7 @@ describe("redactHiddenLinks: input size, a page whose URL holds no id", () => {
     const N = 64 * 1024;
     const fill = (u: string) => u.repeat(Math.ceil(N / u.length)).slice(0, N);
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE, old], RESTRICTED);
-    const prose = fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`);
+    const prose = numbered(fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`));
     for (const unit of ["https://", "https://x/(", "https://x/%2"]) {
       const [hostile, benign] = bestInTurns(redact, [fill(unit), prose]);
       expect(hostile, `${JSON.stringify(unit)}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 25 * benign));
@@ -1374,7 +1374,7 @@ describe("redactHiddenLinks: input size, a page whose URL holds no id, its host'
     const N = 64 * 1024;
     const fill = (u: string) => u.repeat(Math.ceil(N / u.length)).slice(0, N);
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE, old], RESTRICTED);
-    const prose = fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`);
+    const prose = numbered(fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`));
     // (`a=//…/../x `: a server's reading of each read from its host, review round 11; `"/a/../b",…`:
     // each run cut at a quote, round 15.)
     // And four of its host's starts in a run, each before each of what may end its URL and a
@@ -1410,7 +1410,7 @@ describe("redactHiddenLinks: input size, a page whose URL holds no id, its host'
     // Whole URLs, so the run's last is the `..` that climbs to the host, not one cut short.
     const units = (u: string) => u.repeat(Math.floor(N / u.length));
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE, old], RESTRICTED);
-    const prose = fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`);
+    const prose = numbered(fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`));
     for (const text of [
       `\`[${units('"//acme.atlassian.net/a%2F..%2Fx",')}"b/../../../../c"]\``,
       `\`[${units('"/pages/x","//acme.atlassian.net/a%2F..%2F..%2F..%2F900|b/../c",')}]\``,
@@ -1479,7 +1479,7 @@ describe("redactHiddenLinks: input size, candidate URLs in a run", () => {
       return text.slice(0, N);
     };
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE, old], RESTRICTED);
-    const prose = vary(() => `Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`);
+    const prose = numbered(vary(() => `Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`));
     const units: [string, (i: number) => string][] = [
       ["starts after quotes", (i) => `"/"/"/"/"/"/"/${i}/900/.. `],
       ["starts after parentheses", (i) => `(/(/(/(/(/(/(/(/${i}/900/..) `],
@@ -1587,7 +1587,7 @@ describe("redactHiddenLinks: input size, a URL then a run of what may close it",
     const old = mirrorPage("OLD", "901", "Old rotation", "x", { acl: "security", url: "https://acme.atlassian.net/wiki/display/OLD/Old+rotation" });
     const N = 64 * 1024;
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE, old], RESTRICTED);
-    const prose = `Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`.repeat(N / 64);
+    const prose = numbered(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`.repeat(N / 64));
     for (const run of ['")', ".,", "]'"]) {
       const [hostile, benign] = bestInTurns(redact, [`See https://x.example/${run.repeat(N / 2)}a`, prose]);
       expect(hostile, `${JSON.stringify(run)}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 10 * benign));

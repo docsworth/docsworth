@@ -17,7 +17,7 @@ import { KnowledgeService, RepoLoader } from "../src/core/service.js";
 import { body, labelsLeft, leaks, rng, titlesLeft } from "./acl-oracle.js";
 import { FUZZ_IDENTITIES, fuzzRepo, routeRepo } from "./acl-fuzz-fixture.js";
 import { gitAt } from "./git-fixture.js";
-import { ACME, acmeOnGitHub, bestInTurns, copyAcme, DEFAULT_CONFIG, INDEX, makeRepo, NOW, page } from "./helpers.js";
+import { ACME, acmeOnGitHub, bestInTurns, copyAcme, DEFAULT_CONFIG, INDEX, makeRepo, NOW, numbered, page } from "./helpers.js";
 import { mirrorPage, serveMirror, writeMirror } from "./mirror-helpers.js";
 
 // Link redaction, case by case: each way of writing a reference to a page the caller
@@ -2195,6 +2195,24 @@ describe("link redaction: where a reference starts", () => {
     }
   });
 
+  // Encoded, a space is the path's own, and a quote no start of one: as written, each says where a path may start.
+  it("reads a visible page's path past more encoded spaces than it reads back by, though it ends as a hidden one's", () => {
+    const r = makeRepo({ ...INDEX, "knowledge/a b c d/sec/x.md": page({ id: "a" }), "knowledge/sec/x.md": page({ id: "b", owner_team: "security", acl: "security" }) });
+    try {
+      for (const line of ["[x](a%20b%20c%20d/sec/x.md)", "See knowledge/a%20b%20c%20d/sec/x.md", "~See knowledge/a&#32;b&#32;c&#32;d/sec/x.md"]) expect(redactLinks(line, "knowledge/index.md", r, LOCAL_IDENTITY), line).toBe(line);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("takes no line above a hidden page's path for an encoded quote in it, nor for one further back than it reads", () => {
+    const text = (quote: string, far = "") => `They said ${quote}now is fine,\n${far}so please do go and see knowledge/security/rotate-db-credentials.md`;
+    expect(redactLinks(text("&quot;"), FROM, repo, LOCAL_IDENTITY)).toBe(`They said &quot;now is fine,\n${RESTRICTED}`);
+    expect(redactLinks(text('"'), FROM, repo, LOCAL_IDENTITY)).toBe(`${RESTRICTED}\n${RESTRICTED}`);
+    const far = `${"and so on ".repeat(50)}\n`;
+    expect(redactLinks(text('"', far), FROM, repo, LOCAL_IDENTITY)).toBe(`They said "now is fine,\n${far}${RESTRICTED}`);
+  });
+
   it("reads a hidden page's path spelled out in text, with more spaces than it reads back by", () => {
     const text = "see a b c d/notes.md for it";
     expect(leaks(text, "knowledge/glossary.md", repo, LOCAL_IDENTITY)).not.toEqual([]);
@@ -2744,11 +2762,52 @@ describe("the sweep's own reading", () => {
     }
     expect(named).toBeGreaterThan(200);
   });
+
+  it("reads an address a `<base>` resolves as its reader decodes it", () => {
+    const seen = (dest: string) => {
+      const views: string[] = [];
+      linesWhere(`<base href="https://wiki.example/a%20b/">\n<a href="${dest}">x</a>`, (v) => (views.push(v), []));
+      return views;
+    };
+    expect(seen("900")).toContain("https://wiki.example/a b/900");
+    expect(seen("/pages/900")).toContain("https://wiki.example/pages/900");
+  });
+
+  it("reads each line every way it can be read, though it keeps what a line said", () => {
+    // What each prose view says (it ends at a space, where the joined ones don't): a `{…}` where a character isn't
+    // ASCII, for what stands there, and a `<…>` where one was percent-encoded.
+    const views = new Set<string>();
+    linesWhere("a\\~b\n%2A c&shy;d &ordfe", (_, cased, opaque, wide) => {
+      views.add([...cased].map((c, k) => (c === "\u001a" ? `{${wide(k)}}` : opaque.includes(k) ? `<${c}>` : c)).join(""));
+      return [];
+    });
+    expect([...views].filter((v) => v.endsWith(" ")).sort()).toEqual(
+      [
+        "a~b <*> c{\u00ad}d &ordfe ", // with CommonMark's escapes
+        "a/~b <*> c{\u00ad}d &ordfe ", // and as raw HTML reads a `\`
+        "a~b <*> cd &ordfe ", // as it shows
+        "ab <*> cd &ordfe ", // and with no marks
+        "a/b <*> cd &ordfe ", // or a `\` before one kept
+        // Each with HTML's names that need no `;`.
+        "a~b <*> c{\u00ad}d {\u00aa}e ",
+        "a/~b <*> c{\u00ad}d {\u00aa}e ",
+        "a~b <*> cd {\u00aa}e ",
+        "ab <*> cd {\u00aa}e ",
+        "a/b <*> cd {\u00aa}e ",
+      ].sort(),
+    );
+  });
 });
 
-/** The best of up to three runs of `run` on the hostile text and on the prose, taken in turns, on this thread's clock where Node has one (`bestInTurns`). */
+/**
+ * The best of up to three runs of `run` on the hostile text and on the prose, taken in turns, on this thread's clock where Node has one (`bestInTurns`).
+ * A hostile text that's a line over and over is read with each line its own too, up to 128 KB, and counts as the slower: the same line again is read once.
+ */
 function times(run: (text: string) => unknown, hostile: string, benign: string): [number, number] {
-  return bestInTurns(run, [hostile, benign]);
+  const lines = hostile.split("\n");
+  const own = hostile.length <= 128 * 1024 && new Set(lines).size < lines.length / 2 ? lines.map((l, i) => `${l} ${i}`).join("\n").slice(0, hostile.length) : null;
+  const [prose, ...all] = bestInTurns(run, [numbered(benign), hostile, ...(own === null ? [] : [own])]) as number[];
+  return [Math.max(...all), prose!];
 }
 
 describe("link redaction: input size", () => {
@@ -3000,6 +3059,22 @@ describe("link redaction: input size", () => {
     const [hostile, benign] = times(redact, `<div>\n${unit.repeat(Math.ceil((16 * N) / unit.length))}`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)));
     expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
   }, 60_000);
+
+  // A page is read in as many ways as what it holds anywhere multiplies to, and each way decoded the whole page again:
+  // one line of these made 64 KB of prose take 5 times as long, and a real page of 88 KB took 3 times what its two
+  // halves did (2026-12-30). A line is decoded once now for all the ways that show it alike. (The prose is as long
+  // with a line of the same length that holds none of it.)
+  // Then the URLs on a docs site, which are read the same ways: with nothing hidden, alone.
+  const site = { ...repo, config: { ...repo.config, site_url: "https://docs.example.com/docs/" } };
+  it.each([
+    ["names", 3, repo],
+    ["URLs on a docs site", 1.7, { ...site, pages: repo.pages.filter((p) => p.acl === "internal"), invalid: [] }],
+  ])("one line that multiplies the ways a page is read for %s, at 64 KB: within %f× of the page without it", (_, times, repo) => {
+    const prose = Array.from({ length: Math.ceil(N / 76) }, (_, i) => `Some prose about deploys, with a [link](deploy-production.md) & 50% more: ${i}.`);
+    const page = (line: string) => [...prose.slice(0, 400), line, ...prose.slice(400)].join("\n");
+    const [all, none] = bestInTurns((text) => redactLinks(text, FROM, repo, LOCAL_IDENTITY), [page("one<br>two <?x>y?> a\\~b \\_c _d_ e_f"), page("one, two, x, y, a, b, c, d, e and f")]);
+    expect(all, `${Math.round(all)} ms against ${Math.round(none)} ms`).toBeLessThan(times * none);
+  });
 
   // Codex, round 2: in a mirrored page, each anchor under a `<base>` marked its lines to the end
   // apart: 15.9 s at 480 KB (main 0.47 s). They're merged first, as the name sweep's are.
@@ -3257,6 +3332,7 @@ describe("link redaction: a path cut up by marks", () => {
     ["one written and one a reference", "_k_eys", `~a knowledge/&#95;k_e~~ys/${L}/x~~.md`],
     ["a ~ of the page's own as a reference", "ke~ys", `~a knowledge/ke&#126;y~~s/${L}/x~~.md`],
     ["a reference between letters beyond ASCII", "k\u00e9_\u00e8ys", `~a knowledge/k\u00e9&#95;\u00e8y~~s/${L}/x~~.md`],
+    ["a * of the page's own as a reference, between letters beyond ASCII", "k\u00e9*\u00e8ys", `~a knowledge/k\u00e9&#42;\u00e8y~~s/${L}/x~~.md`],
     ["none, but a comment that ends sooner in a browser", "keys", `~a knowledge/ke<!--x--!>ys/${L}/x~.md <!-- -->`],
     ["a folder named with a mark alone", "_", `~a knowledge/_/${"a".repeat(150)}/~~${"b".repeat(150)}/x~~.md`],
     ["the page's own percent-encoded", "_keys", `~a https://github.com/acme/knowledge/blob/main/knowledge/%5Fke~~ys/${L}/x~~.md`],
@@ -3265,6 +3341,17 @@ describe("link redaction: a path cut up by marks", () => {
     const r = makeRepo({ ...INDEX, [`knowledge/${dir}/${L}/x.md`]: page({ id: "x", owner_team: "security", acl: "security" }) });
     try {
       expect(redactLinks(`Before.\n\n${line}\n\nAfter.`, "knowledge/index.md", r, nina)).toBe(`Before.\n\n${RESTRICTED}\n\nAfter.`);
+    } finally {
+      r.cleanup();
+    }
+  });
+
+  it("keeps a visible page's GitHub URL whose own name pairs as marks do, read as it shows", () => {
+    const r = makeRepo({ ...INDEX, "knowledge/_open_/x.md": page({ id: "x" }) }, { config: `${DEFAULT_CONFIG}  repo: acme/knowledge\n` });
+    const url = (name: string) => `See https://github.com/acme/knowledge/blob/main/knowledge/${name}/x.md`;
+    try {
+      expect(redactLinks(url("_open_"), "knowledge/index.md", r, nina)).toBe(url("_open_"));
+      expect(redactLinks(url("_shut_"), "knowledge/index.md", r, nina)).toBe(RESTRICTED); // no page: it fails closed
     } finally {
       r.cleanup();
     }

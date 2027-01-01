@@ -100,7 +100,7 @@ function host(name: string, warnings?: string[]): RepoHost {
   return new ManagedRepo(name, {
     start: async (): Promise<Stoppable> => {
       const sessions = new SessionTable({ root: repo.root, identity: fixedIdentity(SERVER_WHO), who: SERVER_WHO, audit: null, includeQueries: false, now: () => NOW, log: () => {} });
-      const team = warnings ? { team: { warnings: () => warnings, access: async () => null, user: async () => null } } : {};
+      const team = warnings ? { team: { repo: `acme/${name}`, takesGuests: () => false, warnings: () => warnings, access: async () => null, user: async () => null } } : {};
       return { sessions, who: SERVER_WHO, audit: null, ...team, stop: () => sessions.close() };
     },
   });
@@ -119,7 +119,9 @@ async function teamServer(origin: string, token = SERVER_TOKEN, warnings?: Recor
   const team: TeamServer = {
     config,
     people,
-    access: async (who, repo) => ACCESS[who.userId]?.[repo] ?? null,
+    // Alpha takes guests, and beta doesn't.
+    access: async (who, repo) => (who.guest ? (repo === "alpha" && people.letInNow(who.guest.id) ? "read" : null) : (ACCESS[who.userId]?.[repo] ?? null)),
+    guestRepos: async () => ["alpha", "beta"].map((name) => ({ name, repo: `acme/${name}`, takes: name === "alpha" })),
     user: async (login) => (USERS[login.toLowerCase()] ? { id: USERS[login.toLowerCase()]!, login: login.toLowerCase() } : null),
     step: async (step, who) => void steps.push([step, who]),
   };
@@ -568,4 +570,51 @@ describe("service run with a team registry (R2, R15–R23)", () => {
     });
     expect(gh.violations).toEqual([]);
   }, 120_000); // a real service run: start, invite, claim and MCP calls through the front
+});
+
+describe("guests, by name", () => {
+  const LINK = /https:\/\/localhost:\d+\/#i=[A-Za-z0-9_-]{22}/;
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  const DAY = 86_400_000;
+
+  it("are invited, renewed, listed and revoked, each saying what it did", async () => {
+    const t = await setup();
+    expect(await service.invite(t.d, undefined, { guest: "Sam Lee", days: "30" })).toBe(0);
+    const until = day(Date.now() + 30 * DAY);
+    expect(t.out.map((l) => l.replace(LINK, "LINK"))).toEqual([
+      "an invite for Sam Lee (guest), who can read the internal pages of alpha and comment on them: LINK",
+      expect.stringMatching(/^it works once, until .* UTC; send it to them alone\. Another invite for them replaces it$/),
+      `their access ends on ${until}; this command again renews it, and \`docsworth service revoke --guest "Sam Lee"\` ends it now`,
+      "what they comment is kept in the repository under this name, for everyone who can read it",
+    ]);
+    const { json } = await claim(LINK.exec(t.out[0]!)![0], t.origin);
+    expect(json).toMatchObject({ login: null, guest: "Sam Lee" });
+
+    t.out.length = 0;
+    expect(await service.invite(t.d, undefined, { guest: "sam lee", repo: ["alpha"], expires: "30m" })).toBe(0);
+    expect(t.out[0]!.replace(LINK, "LINK")).toBe(`renewed Sam Lee (guest), a guest since ${day(Date.now())}, who can read the internal pages of alpha and comment on them. A link for another browser: LINK`);
+
+    t.out.length = 0;
+    await service.people(t.d);
+    expect(t.out).toEqual([`Sam Lee (guest): reads alpha until ${day(Date.now() + 90 * DAY)}`, expect.stringMatching(/^ {2}[A-Za-z0-9_-]{12} {2}web .*Chrome on macOS.*connected .*, last used /), expect.stringMatching(/^ {2}an invite, until /)]);
+
+    t.out.length = 0;
+    expect(await service.revoke(t.d, undefined, { guest: "sam lee" })).toBe(0);
+    expect(t.out).toEqual([expect.stringMatching(/^revoked sam lee \(guest\): 1 token \([A-Za-z0-9_-]{12}\), and any invite outstanding; their sessions are closed$/), "their comments stay. A guest invited by this name later is someone else, who can't edit them"]);
+    expect((await through(t.origin, "/me", undefined, json.token)).status).toBe(401);
+    await refused(service.revoke(t.d, undefined, { guest: "Sam Lee" }), "no guest here has that name");
+  });
+
+  it("aren't mixed up with people on GitHub: one or the other is named, and only a guest has repositories and days", async () => {
+    const t = await setup();
+    const one = "name one person: a GitHub login, or `--guest <name>` for someone with no GitHub account";
+    await refused(service.invite(t.d, undefined), one);
+    await refused(service.invite(t.d, "alice", { guest: "Alice" }), one);
+    for (const more of [{ repo: ["alpha"] }, { days: "3" }]) await refused(service.invite(t.d, "alice", more), "--repo and --days are for a guest: GitHub says which repositories someone with an account can read, and until when");
+    for (const days of ["0", "366", "1.5", "x", "30d"]) await refused(service.invite(t.d, undefined, { guest: "Sam", days }), "--days takes a whole number of days, 1 to 365");
+    await refused(service.revoke(t.d, undefined), "name one: a GitHub login, a token id from `docsworth service people`, or `--guest <name>`");
+    await refused(service.revoke(t.d, "alice", { guest: "Alice" }), "name one: a GitHub login, a token id from `docsworth service people`, or `--guest <name>`");
+    await refused(service.invite(t.d, undefined, { guest: "Sam", repo: ["beta"] }), "beta doesn't take guests: set `guests: internal` under `policy` in its .knowledge/config.yaml, through a pull request, then update this server's checkout");
+    expect(t.people.guests()).toEqual([]);
+  });
 });

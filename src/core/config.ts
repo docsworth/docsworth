@@ -3,6 +3,7 @@ import { join, posix } from "node:path";
 import { parse as parseYaml, YAMLParseError } from "yaml";
 import { z } from "zod";
 import { UserError } from "./errors.js";
+import { type Collection, type FieldDef, FIELD_TYPES, MAX_COLLECTIONS, MAX_FIELDS, MAX_OPTIONS, nameProblem, optionProblem, sortable } from "./page-fields.js";
 import { ID_RE } from "./schema.js";
 import { insecureUrl } from "./url.js";
 
@@ -51,6 +52,47 @@ function repoDir(what: string) {
       `${what} can't be in git's own directory (.git) or Docsworth's (.knowledge)`,
     );
 }
+
+const FieldSchema = z
+  .object({
+    type: z.enum(FIELD_TYPES),
+    options: z
+      .array(z.string())
+      .min(1)
+      .max(MAX_OPTIONS, `at most ${MAX_OPTIONS} options`)
+      .optional(),
+  })
+  .strict()
+  .superRefine(({ type, options }, ctx) => {
+    if ((type === "select") !== (options !== undefined)) ctx.addIssue({ code: "custom", path: ["options"], message: type === "select" ? "a `select` field needs its `options`" : `only a \`select\` field has \`options\`, not a \`${type}\`` });
+    options?.forEach((o, i) => {
+      const why = optionProblem(o);
+      if (why) ctx.addIssue({ code: "custom", path: ["options", i], message: why });
+      if (options.indexOf(o) !== i) ctx.addIssue({ code: "custom", path: ["options", i], message: `\`${o}\` is listed twice` });
+    });
+  });
+
+/** A folder whose pages have fields (page-fields.ts), as `Collection` has it. */
+const CollectionSchema = z
+  .object({
+    folder: z.string().refine((f) => !/[\\\u0000-\u001f]/.test(f) && f.split("/").every((seg) => seg !== "" && !seg.startsWith(".")), "a folder under the knowledge root, by its path from there, such as `incidents` or `ops/incidents`"),
+    fields: z.record(z.string(), FieldSchema),
+    sort: z.string().optional(),
+    group: z.string().optional(),
+  })
+  .strict()
+  .superRefine(({ fields, sort, group }, ctx) => {
+    const names = Object.keys(fields);
+    if (!names.length || names.length > MAX_FIELDS) ctx.addIssue({ code: "custom", path: ["fields"], message: `a collection has 1 to ${MAX_FIELDS} fields` });
+    for (const name of names) {
+      const why = nameProblem(name);
+      if (why) ctx.addIssue({ code: "custom", path: ["fields", name], message: why });
+    }
+    if (sort !== undefined && !sortable({ fields: names.map((name) => ({ name, type: "text" })) }, sort.replace(/^-/, "")))
+      ctx.addIssue({ code: "custom", path: ["sort"], message: `\`${sort}\` is neither a field here nor \`title\`, \`owner_team\` or \`last_verified\`` });
+    if (group !== undefined && !(Object.hasOwn(fields, group) && fields[group]!.type === "select")) ctx.addIssue({ code: "custom", path: ["group"], message: `\`${group}\` isn't a \`select\` field here` });
+  })
+  .transform(({ fields, ...rest }): Collection => ({ ...rest, fields: Object.entries(fields).map(([name, def]): FieldDef => ({ name, ...def })) }));
 
 export const ConfigSchema = z.object({
   format: z.literal(1).default(1),
@@ -135,6 +177,16 @@ export const ConfigSchema = z.object({
     // `extra_field:` must fail, not quietly leave every key warned on.
     .strict()
     .default({ extra_fields: [] }),
+  /** Folders whose pages have fields, each shown as a table or a board. */
+  collections: z
+    .array(CollectionSchema)
+    .max(MAX_COLLECTIONS, `at most ${MAX_COLLECTIONS} collections`)
+    .superRefine((all, ctx) => {
+      all.forEach(({ folder }, i) => {
+        if (all.findIndex((c) => c.folder === folder) !== i) ctx.addIssue({ code: "custom", path: [i, "folder"], message: `\`${folder}\` is listed twice` });
+      });
+    })
+    .default([]),
   mirror: z
     .object({
       out_dir: z.string().default(".knowledge/mirror"),
@@ -158,11 +210,15 @@ export const ConfigSchema = z.object({
       include_stale: z.enum(["allowed", "denied"]).default("allowed"),
       /** How long team membership is cached for reads: the deprovisioning window. */
       identity_cache_seconds: z.number().int().min(30).max(3600).default(300),
+      /** While GitHub can't be reached: `internal` answers internal pages, read-only, to someone it has confirmed on this machine; `refuse`, nothing. */
+      github_unreachable: z.enum(["refuse", "internal"]).default("refuse"),
+      /** On a team server, people its admin lets in by name, with no GitHub account (team/people.ts): `internal` lets them read internal pages and comment; `none`, nothing. */
+      guests: z.enum(["none", "internal"]).default("none"),
     })
     // A typo here must be an error, not a silently ignored key: `write: disabled`
     // would otherwise leave writes on.
     .strict()
-    .default({ tools: {}, writes: "enabled", require_human_approval: false, include_stale: "allowed", identity_cache_seconds: 300 }),
+    .default({ tools: {}, writes: "enabled", require_human_approval: false, include_stale: "allowed", identity_cache_seconds: 300, github_unreachable: "refuse", guests: "none" }),
   digest: z
     .object({
       /** Env var holding the shared Slack incoming-webhook URL. */
@@ -173,6 +229,15 @@ export const ConfigSchema = z.object({
        * slack_webhook_env, where restricted pages are only counted.
        */
       team_webhooks: z.record(z.string(), z.string()).default({}),
+      /**
+       * A second team, told in the digest of the other teams' pages with a flag nobody has answered for `after_days`:
+       * past the review date, a source changed, a problem reported. Off unless named. A week at least, so that the
+       * owners' own digest has told them first; and GitHub's record of who changed what since goes back a year.
+       */
+      backup: z
+        .object({ team: TeamSlug, after_days: z.number().int().min(7).max(180) })
+        .strict()
+        .optional(),
     })
     .default({ slack_webhook_env: "SLACK_WEBHOOK_URL", team_webhooks: {} }),
   /** Pro: the audit collector. Docsworth pro parses it; core only reserves the key. */
@@ -187,6 +252,9 @@ export type MirrorSourceConfig = z.infer<typeof MirrorSourceSchema>;
 
 export class ConfigError extends UserError {}
 
+/** The folders of the repository that hold pages, its own and a wiki's mirrored ones: each has readers of its own, so none may be a page's source (`outsidePages`). */
+export const pageFolders = (config: Config): string[] => [config.knowledge_root, config.mirror.out_dir];
+
 export function loadConfig(repoRoot: string): Config {
   const abs = join(repoRoot, CONFIG_PATH);
   if (!existsSync(abs)) throw new ConfigError(`no ${CONFIG_PATH} in ${repoRoot} (run \`docsworth init\`)`);
@@ -198,6 +266,8 @@ export function parseConfig(text: string): Config {
   let raw: unknown;
   try {
     raw = parseYaml(text, { schema: "core" }) as unknown;
+    // Its collections by their texts, as a page's values are read (`writtenFields`): the option `1.0` is that, and not the number 1.
+    if (raw && typeof raw === "object" && (raw as { collections?: unknown }).collections) raw = { ...raw, collections: (parseYaml(text, { schema: "failsafe", logLevel: "error" }) as { collections: unknown }).collections };
   } catch (err) {
     // Said as any invalid config is, with where it goes wrong: the first line of the parser's
     // message, which names the line and column (the rest quotes the file).

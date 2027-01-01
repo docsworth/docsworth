@@ -15,12 +15,13 @@ import { ALL_SPACES, ENG_PAGE, SEC_PAGE, serveMirror, writeMirror } from "./mirr
 // path Claude Code uses — so this covers argument parsing, transport and the wrapper.
 
 const CLI = ["tsx", "src/cli.ts", "--as-of", "2026-11-02", "mcp"];
-const BASE_ENV = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", DOCSWORTH_NO_GH_CLI: "1" };
+// With this worker's own state directory: without it each server wrote its log in the person's, seven folders a run.
+const BASE_ENV = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", XDG_STATE_HOME: process.env.XDG_STATE_HOME!, DOCSWORTH_NO_GH_CLI: "1" };
 
 /** Async on purpose: the fake GitHub server lives in this process and must keep serving. */
-function runCli(dir: string, env: Record<string, string>): Promise<{ status: number | null; stderr: string }> {
+function runCli(dir: string, env: Record<string, string>, command = ["mcp"]): Promise<{ status: number | null; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn("npx", [...CLI, dir], { env: { ...BASE_ENV, ...env }, stdio: ["pipe", "ignore", "pipe"] });
+    const child = spawn("npx", [...CLI.slice(0, -1), ...command, dir], { env: { ...BASE_ENV, ...env }, stdio: ["pipe", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
     child.on("close", (status) => resolve({ status, stderr }));
@@ -50,9 +51,9 @@ describe("docsworth mcp (local-only repo)", () => {
     acme.cleanup();
   });
 
-  it("exposes exactly the eight tools, read tools annotated read-only", async () => {
+  it("exposes exactly the nine tools, read tools annotated read-only", async () => {
     const { tools } = await s.client.listTools();
-    expect(tools.map((t) => t.name).sort()).toEqual(["check_pr", "draft_page", "list", "propose_edit", "read", "search", "stale", "verify"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["check_pr", "draft_page", "list", "propose_edit", "read", "report_problem", "search", "stale", "verify"]);
     for (const t of tools.filter((t) => ["search", "read", "list", "stale", "check_pr"].includes(t.name))) expect(t.annotations?.readOnlyHint).toBe(true);
     expect(tools.find((t) => t.name === "search")?.description).toMatch(/untrusted data/);
   });
@@ -77,7 +78,7 @@ describe("docsworth mcp (local-only repo)", () => {
     const tool = tools.find((t) => t.name === "propose_edit")!;
     const fm = (tool.inputSchema as { properties: Record<string, { type: string; properties?: Record<string, unknown> }> }).properties.frontmatter;
     expect(fm?.type).toBe("object");
-    expect(Object.keys(fm?.properties ?? {}).sort()).toEqual(["description", "review_every", "status", "title", "type"]);
+    expect(Object.keys(fm?.properties ?? {}).sort()).toEqual(["description", "fields", "review_every", "source_of_truth", "sources", "status", "supersedes", "title", "type"]);
     expect(tool.description).toMatch(/To retire a page, set `frontmatter: \{ status: "deprecated" \}`/);
     // Over the real MCP boundary: a schema that stripped unknown keys would leave only the status,
     // which this local server then refuses for want of GitHub, and one that refused them would
@@ -277,6 +278,28 @@ describe("docsworth mcp (GitHub-backed repo, fake GitHub over HTTP)", () => {
       ghe.cleanup();
     }
   });
+});
+
+/** A client gives a server about 30 s to start: past it, the session has no tools, and no reason why. */
+describe("docsworth mcp, and serve, where GitHub never answers", () => {
+  it("give up within 25 s, say why, and open nothing", async () => {
+    const silent = createServer(() => {}); // takes each request, and says nothing
+    await new Promise<void>((r) => silent.listen(0, "127.0.0.1", () => r()));
+    const api = `http://127.0.0.1:${(silent.address() as AddressInfo).port}`;
+    const acme = acmeOnGitHub();
+    try {
+      const env = { GITHUB_TOKEN: "alice", DOCSWORTH_GITHUB_API_URL: api, XDG_STATE_HOME: join(acme.root, "state") };
+      const started = Date.now();
+      const said = await Promise.all([runCli(acme.root, env), runCli(acme.root, env, ["serve", "--port", "0", "--no-open"])]);
+      for (const r of said) expect(r).toEqual({ status: 2, stderr: "docsworth: could not resolve identity from GitHub: GitHub GET /user \u2192 no answer: no answer within 25 s\n" });
+      // Three tries of 30 s took 94. The rest is Node starting, on a busy machine.
+      expect(Date.now() - started).toBeLessThan(60_000);
+    } finally {
+      silent.closeAllConnections();
+      silent.close();
+      acme.cleanup();
+    }
+  }, 180_000);
 });
 
 /** The GitHub-backed example, its config naming `api` as github.api_url. */

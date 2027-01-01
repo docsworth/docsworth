@@ -7,8 +7,9 @@ import { TEAM_USERS, teamFixture } from "../../../test/team-fixture.js";
 
 const team = await teamFixture();
 
-process.on("message", (m: { invite?: string; tokens?: boolean; revoke?: string }) => {
+process.on("message", (m: { invite?: string; guest?: string; tokens?: boolean; revoke?: string }) => {
   if (m.invite) process.send!({ link: team.invite(m.invite) });
+  if (m.guest) process.send!({ link: team.inviteGuest(m.guest) });
   if (m.tokens) process.send!({ tokens: team.tokens() });
   // As `service revoke <login>` does to the store: their tokens stop working from the next request.
   if (m.revoke) process.send!({ revoked: team.people.revokePerson(TEAM_USERS[m.revoke]!) });

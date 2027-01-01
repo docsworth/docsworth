@@ -1,3 +1,4 @@
+import { fromRoot } from "../../../src/core/from-root.js";
 import { NEW_PAGE_DIR } from "../../../src/core/templates.js";
 
 // Links to pages, as the editor's `[[` writes them: a relative Markdown link from the edited page
@@ -62,6 +63,7 @@ const UNNAMED = "\u0000new";
  */
 export function newPagePath(root: string, type: keyof typeof NEW_PAGE_DIR, dir: string | undefined): string {
   const given = (dir ?? "").trim().replace(/\/+$/g, "");
-  const base = `${root}/${given || NEW_PAGE_DIR[type]}`;
-  return type === "service" && !given ? `${base}/${UNNAMED}/index.md` : `${base}/new-page.md`;
+  if (type === "service" && !given) return `${root}/${NEW_PAGE_DIR[type]}/${UNNAMED}/index.md`;
+  const under = given ? fromRoot(root, given) : NEW_PAGE_DIR[type];
+  return `${root}/${under && `${under}/`}new-page.md`;
 }

@@ -324,18 +324,25 @@ import WebKit
 
 /// R9: calls the page had made and the service hadn't answered when it ended are cancelled, or WebKit sends
 /// them again to whatever answers on the port next. More of them than it has connections for, so that some
-/// wait; and its network process held still while the service ends, as on a Mac too busy to run it. Then it
-/// may send a few before it reads that they're cancelled: up to one a connection, not all of them, some twice.
+/// wait; and its network process held still while the service ends, as on a Mac too busy to run it.
+///
+/// Some may still get through, and how many says nothing. WebKit gives them all up within 2 ms of running
+/// again, but macOS's networking does so on a thread of its own, some ms later on a busy Mac, and until then
+/// each connection takes the next call as soon as its last is answered: 14 of 30 did on a runner. So the
+/// answers are held here for far longer than that, and no connection may take a second call. (Not none after a
+/// time: the program that notes them can be kept from reading one.)
 @MainActor func callsWaiting(_ t: Harness) async throws {
   try await t.fixture("old-unit")
   let window = t.shell.open(.thisMac, "/r/acme/p/rb-deploy-prod")
   try await t.connected(window)
-  var reached: [Int] = []
+  var reached: [Int] = [], late: [Int] = []
   for round in 0..<4 {
     try await t.until("round \(round): the page is let back", .seconds(60)) { t.shell.thisMac.watch.allowed != nil && window.bar == nil }
     try await t.fixture("freeze")
-    try await t.js(window, "for (let i = 0; i < 30; i++) fetch('/r/acme/mcp?' + i, { method: 'POST', body: '{}', headers: { authorization: 'Bearer the-page' } }).catch(() => 0); 0")
+    try await t.js(window, "window.waiting = 30; for (let i = 0; i < 30; i++) fetch('/r/acme/mcp?' + i, { method: 'POST', body: '{}', headers: { authorization: 'Bearer the-page' } }).catch(() => 0).then(() => window.waiting--); 0")
     await t.pause(.milliseconds(300))
+    // Or none getting through would show nothing.
+    try t.equal(try await t.js(window, "window.waiting") as? Int, 30)
     let network = try need(window.webView?.configuration.websiteDataStore.value(forKey: "_networkProcessIdentifier") as? Int32)
     try t.expect(network > 0, "no network process")
     kill(network, SIGSTOP)
@@ -344,15 +351,17 @@ import WebKit
     try await t.until("round \(round): the page is cut off") { window.bar != nil }
     // It was told to give up its calls before this, so by its answer it has.
     try await t.js(window, "0")
-    try await t.fixture("impostor-start")
+    try await t.fixture("impostor-start/500")
     kill(network, SIGCONT)
     await t.pause(.seconds(2))
-    reached.append(try need(try await t.fixture("impostor-seen") as? [String]).count { $0 != "POST /pair/prove, no authorization" })
+    let calls = try need(try await t.fixture("impostor-seen") as? [String]).filter { !$0.hasPrefix("POST /pair/prove, no authorization") }
+    reached.append(calls.count)
+    late.append(calls.count { $0.hasSuffix(", after an answer") })
     try await t.fixture("impostor-stop")
     try await t.fixture("cli/start")
   }
-  print("of 30 calls waiting, \(reached) reached it")
-  try t.expect(reached.allSatisfy { $0 <= 6 }, "of 30 calls waiting, \(reached) reached it")
+  print("of 30 calls waiting, \(reached) reached it, \(late) of them after an answer")
+  try t.expect(late.allSatisfy { $0 == 0 }, "of 30 calls waiting, \(reached) reached it, \(late) of them after an answer")
 }
 
 /// Holds the service still the moment it next proves itself, so that the load that waited for it finds a

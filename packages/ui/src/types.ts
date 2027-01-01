@@ -1,5 +1,11 @@
 // What Docsworth's tools return, as the UI reads it (src/core/service.ts is the source).
 
+import type { View } from "../../../src/core/collection-view.js";
+import type { Collection, FieldValue } from "../../../src/core/page-fields.js";
+import type { SourceFile } from "../../../src/core/source-rules.js";
+
+export type { Collection, FieldValue };
+
 export type SlaState = "fresh" | "due_soon" | "overdue" | "unverified";
 export type PageType = "runbook" | "adr" | "service" | "guide" | "policy";
 export type PageStatus = "canonical" | "draft" | "deprecated";
@@ -69,6 +75,18 @@ export interface UiSearchResponse {
   left_out?: { stale?: number; filters?: number; both?: number };
 }
 
+/** What a page says of its collection's fields, as its reader may see it: by name, those that don't fit as they're written (absent before 0.10.1). */
+export interface PageFields {
+  fields?: Record<string, FieldValue>;
+  invalid_fields?: string[];
+}
+
+/** The same for the page's view and its form: the collection it's in, and those of its values that name a page the reader can't see. */
+export interface CollectionFields extends PageFields {
+  collection?: Collection;
+  redacted_fields?: string[];
+}
+
 export interface ReadResponse extends PageSummary {
   review_every: string;
   acl: string;
@@ -79,8 +97,14 @@ export interface ReadResponse extends PageSummary {
   content: string;
 }
 
+/** The pages that replace a page: those that add nothing to what the tab has read, and how many more its reader can see. */
+export interface ReplacedBy {
+  pages: { id: string; title: string }[];
+  others: number;
+}
+
 /** `ui_page`'s answer for a repo page: `read`'s view, plus the description, which `read` doesn't return. */
-export interface UiReadResponse extends ReadResponse {
+export interface UiReadResponse extends ReadResponse, CollectionFields {
   /** Set when the title (redacted as the body is, in every answer) shows other than it's written. */
   title_redacted?: true;
   /** Redacted as the body is: a link to a page the reader can't see shows as the placeholder. */
@@ -90,10 +114,18 @@ export interface UiReadResponse extends ReadResponse {
   /** How many files its `sources` names, and whether that field is malformed (absent before 0.7). */
   source_count?: number;
   sources_problem?: boolean;
+  /** Where it says its truth lives: `page`, `code` or a link, redacted as the description is; null where it doesn't (absent before 0.10.1). */
+  source_of_truth?: string | null;
+  /** Set when that redaction changed it: it names a page the reader can't see. */
+  truth_redacted?: true;
+  /** What it says isn't one of those. */
+  truth_problem?: true;
   /** Which version of the page's file this is (`ui_page`): verify sends it back, and refuses another. */
   version?: string;
   /** Local mode: a change waits on the page, and agents are answered from its verified version till it's verified or discarded. */
   verified?: WaitingChange;
+  /** What replaces it (`ui_page`; with `all`, those for other audiences by name too). Absent before 0.10.1, which isn't none. */
+  replaced_by?: ReplacedBy;
   /** The caller could verify it: on its team, with writes on, and it isn't retired (`ui_page`). The server asks GitHub again as they do. */
   can_verify?: true;
   /** The teams whose pages this session has seen, for which the server would refuse a change to this page (`ui_page`); absent for none. */
@@ -120,7 +152,7 @@ export interface WaitingChange {
  * A page as the caller's own open PR has it (ui_pr_page): its text and fields there, shown as
  * ui_page shows them, for the editor to change that version. Owner and audience are the page's.
  */
-export interface UiPrPage extends Pick<UiReadResponse, "id" | "path" | "type" | "status" | "review_every" | "content" | "title" | "description" | "title_redacted" | "description_redacted"> {
+export interface UiPrPage extends Pick<UiReadResponse, "id" | "path" | "type" | "status" | "review_every" | "content" | "title" | "description" | "title_redacted" | "description_redacted" | "source_of_truth" | "truth_redacted">, CollectionFields {
   links: Record<string, string>;
   pr: { number: number; url: string };
 }
@@ -132,6 +164,11 @@ export interface FieldChanges {
   status?: PageStatus;
   review_every?: string;
   description?: string | null;
+  source_of_truth?: string | null;
+  /** Its collection's fields; null takes one away. */
+  fields?: Record<string, FieldValue | null>;
+  /** Files the page describes, to name or to stop naming. */
+  sources?: { add?: SourceFile[]; remove?: SourceFile[] };
 }
 
 /** A mirrored wiki page (mirror.serve): context only, never citable, never edited here. */
@@ -172,6 +209,18 @@ export interface Tally {
   due_soon: number;
 }
 
+/** How long a flag on a page has waited for its team; with `before`, at least so long. */
+export interface Waiting {
+  since: string;
+  days: number;
+  before?: true;
+}
+
+/** The person's teams' pages that a file they name in `sources` changed on (`ui_source_changes`), the longest waiting first. `waiting` is null where GitHub doesn't say since when. */
+export type SourceChanges =
+  | { checked: true; pages: (PageSummary & { changed: number; waiting: Waiting | null })[]; total: number; others: number; unchecked: number }
+  | { checked: false; why: string };
+
 export interface Overview {
   as_of: string;
   totals: Tally & { draft: number; deprecated: number };
@@ -200,8 +249,8 @@ export interface Overview {
   drafts_total?: number;
   /** How many the internal filter left out. */
   drafts_others?: number;
-  /** The pages with an open comment thread, the latest first: internal ones unless asked for all (absent before 0.9). */
-  open_comments?: (PageSummary & { open: number; last: { by: string; at: string } })[];
+  /** The pages with an open comment thread, those with an open problem report first (`problems`: how many), then the latest: internal ones unless asked for all (absent before 0.9). */
+  open_comments?: (PageSummary & { open: number; problems?: number; problems_waiting?: Waiting; last: { by: string; at: string } })[];
   /** How many there are when the list was limited (list_limit). */
   open_comments_total?: number;
   /** How many open threads the internal filter left out. */
@@ -210,6 +259,10 @@ export interface Overview {
   open_comments_short?: true;
   /** With it: the server is fetching them now, so asking again soon may show more. */
   open_comments_checking?: true;
+  /** The longest of the long pages the caller's teams own: internal ones unless asked for all (absent before 0.10.1). */
+  long?: (PageSummary & { words: number })[];
+  /** How many long ones the internal filter left out, 30 at most. */
+  long_others?: number;
 }
 
 /** A comment on a page (`ui_comments`). */
@@ -236,6 +289,12 @@ export interface CommentThread extends PageComment {
   resolved?: { by: string; at: string };
   /** The words of the page it's on, as the caller's own view of the page has them; or that they aren't on it, and the commit that left the page as it was. */
   on?: { words: string; before: string; after: string } | { gone: true; at?: string };
+  /** It reports a problem with the page (`ui_comment`'s `problem`), open while the thread is. */
+  problem?: true;
+  /** With it: an agent wrote it, for the person it's `by`. */
+  agent?: true;
+  /** A guest can't resolve or reopen it: someone else started it. */
+  locked?: true;
   replies: PageComment[];
 }
 
@@ -255,6 +314,15 @@ export interface PageComments {
   checking?: boolean;
   fetched_at?: string | null;
   failed?: boolean;
+  /** Who followed the page, and it worked; absent for no one the caller may be told of, and before 0.10.1. */
+  followed?: Followed;
+}
+
+/** Who followed a page and found that it worked: of its text as it is now, or else the last who followed an earlier one. */
+export interface Followed {
+  /** `more`: that many people or more. `mine`: the day the person themself last did. */
+  now?: { people: number; more?: true; last: { by: string; on: string }; mine?: string };
+  before?: { by: string; on: string };
 }
 
 /** Why a comment is for someone (core's for-you.ts). */
@@ -266,6 +334,10 @@ export interface ForYouItem {
   by: string;
   at: string;
   resolved?: true;
+  /** It reports a problem with the page. */
+  problem?: true;
+  /** With it: an agent wrote it, for the person it's `by`. */
+  agent?: true;
 }
 
 /** What `ui_for_you` returns: the comments that are for the caller, by page, the newest first; `others`, the marks of those it wasn't asked for. */
@@ -296,22 +368,32 @@ export interface TreeFolder {
 export interface FolderPage {
   path: string;
   index: PageSummary | null;
-  pages: (PageSummary & { description?: string })[];
+  pages: (PageSummary & PageFields & { description?: string })[];
   /** How many pages there are when `limit` cut the list. */
   total: number;
   dirs: string[];
   /** Visible pages and folders left out without `all`: ones for, or naming, another team's pages. */
   others: number;
+  /** Of a collection's folder alone: then `pages` are the collection's, at any depth, each with its fields (absent before 0.10.1). */
+  collection?: Collection;
+  /** The view in force: the address's, and any `where` asked for beside it. */
+  view?: View;
+  /** Of a board: each option with how many pages say it, and `null` for those that say none. */
+  groups?: { option: string | null; total: number }[];
+  /** The values there are of the fields whose values the config doesn't declare, of those that have few. */
+  values?: Record<string, string[]>;
+  /** Those of them that have more, or a long one: a filter by one of these is typed. */
+  typed?: string[];
 }
 
-/** The visible pages with an unticked task (`ui_tasks`), the last changed first. */
+/** The visible pages with an unticked task (`ui_tasks`), those with a late one first, then the last changed. */
 export interface OpenTaskList {
   pages: (PageSummary & {
     changed?: string;
     /** How many the page has; `tasks` holds the first few. */
     open: number;
-    /** Each by its text, and the heading it's under, by place in `headings`. */
-    tasks: { text: string; heading?: number }[];
+    /** Each by its text, and the heading it's under, by place in `headings`. `late`: the day its text gives is past (absent before 0.10.1). */
+    tasks: { text: string; heading?: number; late?: true }[];
     /** The text of every heading from the page's start through the last one named (headingIdFor). */
     headings: string[];
   })[];
@@ -433,10 +515,12 @@ export interface RelatedPages {
 /**
  * What a page's history says of it (ui_byline). `created` is null where the history doesn't reach
  * the commit that made the page; `more_people` says others may have changed it, before what's listed;
- * `uncommitted`, that the file isn't the newest commit's.
+ * `uncommitted`, that the file isn't the newest commit's; `changed.agent`, that the last change says an
+ * agent wrote it (absent where nothing says so, and before 0.10.1). `text_by_agent`: where it doesn't, and it left
+ * the text as it was, the day an agent wrote that.
  */
 export type PageByline =
-  | { checked: true; changed: { date: string; by: string[] } | null; created: string | null; people: string[]; more_people: boolean; uncommitted: boolean }
+  | { checked: true; changed: { date: string; by: string[]; agent?: true } | null; text_by_agent?: string; created: string | null; people: string[]; more_people: boolean; uncommitted: boolean }
   | { checked: false; why: string };
 
 /** A commit as a page's history lists it. `merged`: its author merged the change, and may not have written it. */
@@ -446,6 +530,8 @@ export interface HistoryEntry {
   /** Empty in team mode where a commit of the server's account says nobody it was for. */
   author: string;
   merged?: true;
+  /** It says an agent wrote it (for a merge, one of the changes it brought does). */
+  agent?: true;
 }
 
 export interface HistoryList {
@@ -470,6 +556,9 @@ export interface HistoryFields {
   description: string | null;
   supersedes: string[];
   sources: number;
+  source_of_truth?: string | null;
+  /** Its collection's, by the collection the page is in now; absent where that version said none. */
+  fields?: Record<string, FieldValue>;
 }
 
 /** One side of a change: not there, not shown (one value whatever the reason), or as its reader may see it. */
@@ -510,10 +599,38 @@ export interface HistoryVersion {
 /** `undated`: a reference git couldn't date by its line, checked at the page's newest change alone (freshness's rule). */
 export type GoneFiles = { checked: true; files: { path: string; removed: string | null; commit: string | null }[]; undated: boolean } | { checked: false; why: string };
 
-export type SourceState =
+/** A file a page names that changed since the page was verified: how many commits touched it, and the last one. `url`: the change on GitHub, where the pages are there. */
+export interface FileSince {
+  path: string;
+  /** `added`: to a folder in its sources. */
+  change: "changed" | "moved" | "removed" | "added";
+  /** It's a folder in its sources with this many files changed, told of whole. */
+  files?: number;
+  /** Where one that `moved` is. */
+  to?: string;
+  /** It moved, and its text isn't what it was. */
+  edited?: true;
+  commits: number;
+  day: string;
+  commit: string;
+  url?: string;
+}
+
+/** `ui_since_verified`: `since` is null where there's nothing to say. `why`: others may have changed too, so no files isn't "none changed". `elsewhere`: how many of its sources are in other repositories, and weren't looked at. */
+export type ChangedSinceVerified = { since: null } | { since: string; named: number; folders?: number; files: FileSince[]; busy: string[]; together: number; elsewhere?: number; why?: string };
+
+export type SourceState = (
   | { repo: string; path: string; commit: string; state: "unchanged" }
   | { repo: string; path: string; commit: string; state: "changed"; change: "modified" | "removed" | "not a file"; compare_url: string; file_url: string | null }
-  | { repo?: string; path?: string; commit?: string; state: "unchecked"; reason: string };
+  | { repo?: string; path?: string; commit?: string; state: "unchecked"; reason: string }
+) & {
+  /** Its path is a folder's: it changed if anything in it did. */
+  folder?: true;
+  /** Whether a verification checked the page against the file at this commit; null, or absent, where that can't be told. */
+  checked?: boolean | null;
+  /** The day its commit was made. */
+  day?: string;
+};
 
 /** One of them, by its place in the list: where the file was modified, its text at the pin and now, or why it isn't shown. */
 export type SourceChange = SourceState & { before?: string; after?: string; why?: string };
@@ -539,10 +656,16 @@ export interface Graph {
 export interface Capabilities {
   mode: "local" | "github";
   login: string | null;
-  /** On a team server, the person's GitHub account id, which stays theirs when their login changes. */
-  person?: number;
+  /** On a team server, what stays the person's: their GitHub account's id, whatever their login, or a guest's own. */
+  person?: number | string;
+  /** On a team server, the name of someone with no GitHub account, whom its admin let in to read internal pages and comment: `login` is null. */
+  guest?: string;
+  /** The repository lets in guests (`policy.guests`), who read internal pages and the comments on them. */
+  takes_guests?: true;
   org: string;
   repo: string | null;
+  /** The GitHub it's on, where that isn't github.com. */
+  github_host?: string;
   /** Where the pages are in the repository (absent before 0.7). */
   knowledge_root?: string;
   writes: boolean;
@@ -550,6 +673,10 @@ export interface Capabilities {
   writes_off?: string;
   /** Teams the app may offer as a new page's owner (names only). */
   teams: string[];
+  /** The teams the person is on, for which a new page can be (absent before 0.10.1). */
+  on_teams?: string[];
+  /** The collections a new page can be in, as far as pages for everyone say; with `with_acl`, that team's too. Absent for none, and before 0.10.1. */
+  collections?: Collection[];
   /** The panels Docsworth pro supplies to the overview: none yet. */
   pro: string[];
   /** Docsworth pro's commands when pro is installed beside the server and loads; empty otherwise. Absent from a server before 0.3.2. */
@@ -557,7 +684,13 @@ export interface Capabilities {
 }
 
 /** A write's answer: a pull request opened (GitHub), or the folder changed (local mode). */
-export type WriteResult = PrResult | AppliedResult;
+export type WriteResult = (PrResult | AppliedResult) & StillSaid;
+
+/** The pages that still say a value a change to the text replaced, each by the line that does, and how many more there are. */
+export interface StillSaid {
+  also_said_in?: { id: string; title: string; snippet: string }[];
+  also_said_in_others?: number;
+}
 
 export interface PrResult {
   pr_url: string;
@@ -566,9 +699,13 @@ export interface PrResult {
   applied?: undefined;
   /** propose_edit with `move_to`: where the page goes, and the pages whose links to it were rewritten. */
   moved?: { from: string; to: string };
+  /** With it: the fields the page keeps that nothing shows where it goes. */
+  fields_unshown?: string[];
   links_updated?: string[];
   /** propose_edit with `attachments`: the files committed beside the page. */
   attached?: string[];
+  /** The files the change names, each at the commit looked up for it, with what changed in it since the page was last verified. */
+  sources?: { named: (SourceFile & { commit: string; changed_since?: string; /** As it is now: GitHub doesn't have it as it stood then. */ newest?: true })[]; removed?: SourceFile[]; note?: string };
   /** propose_edit with `pr_number`: the change went into that PR, as one more commit. */
   updated?: boolean;
 }
@@ -583,6 +720,8 @@ export interface AppliedResult {
   /** The folder's history's commit after the write, when it keeps one. */
   history: string | null;
   moved?: { from: string; to: string };
+  /** With it: the fields the page keeps that nothing shows where it goes. */
+  fields_unshown?: string[];
   links_updated?: string[];
   attached?: string[];
   pr_url?: undefined;
@@ -615,7 +754,7 @@ export interface MovePreview {
   /** The pages CODEOWNERS gives another team there, and the lines that keep them with their own. */
   owners: { file: string | null; pages: number; others: number; lines: string[] } | null;
   /** What a move doesn't update: links as HTML or whole URLs, and templates that link to these pages or start pages in the folder. */
-  left: { links: number; templates: { linking: string[]; starting: string[] } };
+  left: { links: number; templates: { linking: string[]; starting: string[] }; /** The folders among what moves that the config names as collections. */ collections?: string[]; /** How many of `pages` say something of a field that may not be shown where they go. */ fields?: number };
   /** The open Docsworth PRs on these pages; null in local mode. */
   prs: null | { checked: false; why: string } | { checked: true; list: { number: number; url: string | null; kind: "propose" | "verify" | "draft" | "move"; yours: boolean }[]; others: number; truncated: boolean };
 }
@@ -632,6 +771,7 @@ export interface MovedPin {
   path: string;
   from: string;
   to: string;
+  folder?: true;
   change?: { state: "changed"; compare_url: string } | { state: "unchanged" } | { state: "unchecked"; reason: string };
 }
 
@@ -671,4 +811,6 @@ export interface PageTemplate {
 export type DraftResult = WriteResult & {
   id: string;
   path: string;
+  /** Pages already there that are close to it in their words, and that this tab hasn't opened. */
+  similar?: { id: string; title: string }[];
 };

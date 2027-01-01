@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { linkSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { redactLinks } from "../src/core/acl.js";
-import { AdoptError, adoptRepo } from "../src/core/adopt.js";
+import { AdoptError, adoptRepo, assignIds, type Source } from "../src/core/adopt.js";
+import { ID_RE } from "../src/core/schema.js";
+import { isCategoryIndex, unprefixed } from "../src/core/links.js";
 import { verifyPages } from "../src/core/verify-pages.js";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { lintRepo } from "../src/core/lint.js";
@@ -86,7 +88,7 @@ describe("adopt: id is the page's own, else its file name (R1, decision 5)", () 
       "knowledge/google_chat.md": "# Google Chat\n",
       "knowledge/1.0-release.md": "# Release\n",
     };
-    const { root, read } = fixture(files);
+    const { root, read } = fixture({ ...files, "docusaurus.config.js": "export default {};\n" });
     const r = adopt(root);
     const left = reasons(r);
     // Each says how to keep the page's Docusaurus URL once its id is set by hand.
@@ -151,20 +153,29 @@ describe("adopt: on an MkDocs site (the GTM trial, 2026-11-26)", () => {
     expect(lintRepo(loadRepo(root), NOW).errors).toBe(0);
   });
 
-  it("says, in MkDocs's terms, why it leaves a page whose id it can't settle", () => {
-    const files = {
+  it("gives a page whose name is taken, or is no id, one of its own: its URL is its path's", () => {
+    const { root } = fixture({
       ...mkdocs("knowledge"),
       "knowledge/guides/index.md": "# Guides\n",
       // Not an index on MkDocs, which serves it at guides/guides/: its file name makes its id.
       "knowledge/guides/guides.md": "# Guides, again\n",
       "knowledge/google_chat.md": "# Google Chat\n",
-    };
+    });
+    expect(adopt(root).left).toEqual([]);
+    expect(Object.fromEntries(loadRepo(root).pages.map((p) => [p.path, p.id]))).toEqual({
+      "knowledge/guides/index.md": "guides",
+      "knowledge/guides/guides.md": "guides-guides",
+      "knowledge/google_chat.md": "google-chat",
+    });
+  });
+
+  it("says, in MkDocs's terms, why it leaves a page whose id it can't settle", () => {
+    const files = { ...mkdocs("knowledge"), "knowledge/a.md": "---\nid: Bad_Id\n---\n# A\n", "knowledge/b.md": "---\nid: c\n---\n# B\n", "knowledge/c.md": "# C\n" };
     const { root, read } = fixture(files);
     const left = reasons(adopt(root));
     expect(left).toEqual({
-      "knowledge/guides/index.md": "its directory makes the id `guides`, which knowledge/guides/guides.md has or would get too: set an `id` by hand",
-      "knowledge/guides/guides.md": "its file name makes the id `guides`, which knowledge/guides/index.md has or would get too: set an `id` by hand",
-      "knowledge/google_chat.md": "its file name doesn't make an id (`google_chat`: lowercase letters, digits and dashes only): set an `id` by hand",
+      "knowledge/a.md": "its id `Bad_Id` isn't a Docsworth id (lowercase letters, digits and dashes): set one by hand",
+      "knowledge/c.md": "its file name makes the id `c`, which knowledge/b.md has or would get too: set an `id` by hand",
     });
     for (const path of Object.keys(left)) expect(read(path)).toBe(files[path as keyof typeof files]);
   });
@@ -176,6 +187,266 @@ describe("adopt: on an MkDocs site (the GTM trial, 2026-11-26)", () => {
     // An mkdocs.yml that builds other pages is someone else's site: the general reason stays.
     const other = fixture({ ...mkdocs("elsewhere"), "knowledge/index.md": "# Home\n" });
     expect(reasons(adopt(other.root))["knowledge/index.md"]).toMatch(/^a category index: Docusaurus routes it by its directory/);
+  });
+});
+
+describe("adopt: in a repo with no docs site (an on-call team's first run, 2026-12-30)", () => {
+  const RUNBOOKS = { config: "format: 1\nknowledge_root: docs/runbooks\ngithub:\n  org: acme\n", codeowners: "* @acme/payments\n" };
+  const ids = (root: string) => Object.fromEntries(loadRepo(root).pages.map((p) => [p.path, p.id]));
+
+  it("gives a folder's README.md its folder's id, and lint takes the root's as the root map", () => {
+    const { root, read } = fixture({ "docs/runbooks/README.md": "# Runbooks\n\n- [Deploying](deploy.md)\n", "docs/runbooks/deploy.md": "# Deploying\n", "docs/runbooks/db/readme.md": "# Databases\n" }, RUNBOOKS);
+    // Before adopt, the README is all there is to fix: no second file is asked for.
+    expect(lintRepo(loadRepo(root), NOW).diagnostics.filter((d) => d.severity === "error" && d.path !== "docs/runbooks/deploy.md").map((d) => [d.path, d.rule])).toEqual([
+      ["docs/runbooks/README.md", "frontmatter"],
+      ["docs/runbooks/db/readme.md", "frontmatter"],
+    ]);
+    const r = adopt(root);
+    expect(r.left).toEqual([]);
+    expect(ids(root)).toEqual({ "docs/runbooks/README.md": "index", "docs/runbooks/deploy.md": "deploy", "docs/runbooks/db/readme.md": "db" });
+    expect(read("docs/runbooks/README.md")).toMatch(/^---\ntitle: Runbooks\nid: index\n[\s\S]*\n---\n# Runbooks\n\n- \[Deploying\]\(deploy\.md\)\n$/);
+    expect(lintRepo(loadRepo(root), NOW).errors).toBe(0);
+    expect(adopt(root)).toMatchObject({ adopted: [], left: [] });
+  });
+
+  it("where two pages want one id, a file's own name goes first, then index.md: the rest say so, in plain words", () => {
+    const files = {
+      "docs/runbooks/README.md": "# About this folder\n",
+      "docs/runbooks/index.md": "# Runbooks\n",
+      "docs/runbooks/db/README.md": "# Databases\n",
+      "docs/runbooks/db.md": "# The database\n",
+      "docs/runbooks/Net_Work/README.md": "# Network\n",
+      "docs/runbooks/web/README.md": "# Web\n",
+      "docs/runbooks/other.md": "---\nid: web\n---\n# Other\n",
+    };
+    const { root, read } = fixture(files, RUNBOOKS);
+    const left = reasons(adopt(root));
+    const taken = (id: string, by: string) => `its directory makes the id \`${id}\`, which ${by} has or would get too: set an \`id\` by hand`;
+    expect(left).toEqual({
+      "docs/runbooks/README.md": taken("index", "docs/runbooks/index.md"),
+      "docs/runbooks/db/README.md": taken("db", "docs/runbooks/db.md"),
+      "docs/runbooks/web/README.md": taken("web", "docs/runbooks/other.md"),
+    });
+    for (const path of Object.keys(left)) expect(read(path)).toBe(files[path as keyof typeof files]);
+    expect(loadRepo(root).pages.map((p) => [p.path, p.id])).toEqual([
+      ["docs/runbooks/Net_Work/README.md", "net-work"],
+      ["docs/runbooks/db.md", "db"],
+      ["docs/runbooks/index.md", "index"],
+      ["docs/runbooks/other.md", "web"],
+    ]);
+  });
+
+  it.each<[string, Record<string, string>]>([
+    ["its config elsewhere in the repo, for docs beside it", { "website/docusaurus.config.js": "export default { presets: [['classic', { docs: { path: '../docs/runbooks' } }]] };\n" }],
+    ["its categories, the config in another repo", { "docs/runbooks/db/_category_.json": "{}\n" }],
+    ["a page's keys", { "docs/runbooks/a.md": "---\nsidebar_position: 1\n---\n# A\n" }],
+    ["a page's slug", { "docs/runbooks/a.md": "---\nslug: /start\n---\n# A\n" }],
+    ["a page named after its folder", { "docs/runbooks/db/db.md": "# DB\n" }],
+  ])("leaves an index as ever where something says Docusaurus: %s", (_, files) => {
+    const { root } = fixture({ "docs/runbooks/README.md": "# Runbooks\n", ...files }, RUNBOOKS);
+    expect(adopt(root).left).toContainEqual({ path: "docs/runbooks/README.md", reason: expect.stringMatching(/^a category index: Docusaurus routes it by its directory/) });
+  });
+
+  it("isn't put off by a docs site's config inside an installed package", () => {
+    const { root } = fixture({ "docs/runbooks/README.md": "# Runbooks\n", "node_modules/x/mkdocs.yml": "site_name: X\n", "vendor/y/mkdocs.yml": "site_name: Y\n", ".cache/z/mkdocs.yml": "site_name: Z\n" }, RUNBOOKS);
+    expect(adopt(root).left).toEqual([]);
+  });
+
+  it("reads past a folder it may not open", () => {
+    const { root } = fixture({ "docs/runbooks/README.md": "# Runbooks\n", "data/x.txt": "x\n" }, RUNBOOKS);
+    chmodSync(join(root, "data"), 0);
+    try {
+      expect(adopt(root).left).toEqual([]);
+    } finally {
+      chmodSync(join(root, "data"), 0o755);
+    }
+  });
+});
+
+describe("adopt: an id from the page's whole path, where no URL depends on it", () => {
+  /** The ids given to pages at `paths` under the knowledge root, those in `own` having one already; what's left, by its reason. */
+  const idsOf = (paths: string[], own: Record<string, string> = {}) => {
+    const sources = paths.map((path): Source => {
+      const dirs = path.split("/");
+      const stem = dirs.pop()!;
+      return { abs: `/${path}.md`, path: `${path}.md`, dirs, stem, index: isCategoryIndex(stem, dirs.at(-1)), text: "", body: "", data: path in own ? { id: own[path] } : {} };
+    });
+    const ids: Record<string, string> = {};
+    const left: Record<string, string> = {};
+    for (const [s, r] of assignIds(sources, "none")) "id" in r ? (ids[s.path.slice(0, -3)] = r.id) : (left[s.path.slice(0, -3)] = r.problem);
+    return { ids, left };
+  };
+
+  it("tells pages with one file name apart by their folders, nearest first, as few as it takes", () => {
+    const paths = ["plan", "x/plan", "sdlc/new-login/plan", "a/m1/plan", "b/m1/plan", "sdlc/new-login/notes"];
+    expect(idsOf(paths)).toEqual({
+      ids: { plan: "plan", "x/plan": "x-plan", "sdlc/new-login/plan": "new-login-plan", "a/m1/plan": "a-m1-plan", "b/m1/plan": "b-m1-plan", "sdlc/new-login/notes": "notes" },
+      left: {},
+    });
+  });
+
+  it("makes an id of a name that isn't one, and keeps one that is", () => {
+    expect(idsOf(["GOOGLE_CHAT", "1.0-release", "01-set up (new)", "R\u00e9sum\u00e9", "a--b", "x/a__c", "Net_Work/plan", "y/plan"]).ids).toEqual({
+      GOOGLE_CHAT: "google-chat",
+      "1.0-release": "1-0-release",
+      "01-set up (new)": "set-up-new",
+      "R\u00e9sum\u00e9": "resume",
+      "a--b": "a--b",
+      "x/a__c": "a-c",
+      "Net_Work/plan": "net-work-plan",
+      "y/plan": "y-plan",
+    });
+  });
+
+  it("never touches an id a page has, and takes one more folder where another would be the same", () => {
+    expect(idsOf(["x/launch", "a/b/x", "other"], { "x/launch": "x", other: "b-x" }).ids).toEqual({ "x/launch": "x", other: "b-x", "a/b/x": "a-b-x" });
+  });
+
+  it("gives a page adopted later the id it would have got with the rest", () => {
+    // Alone, the second would be `plan`: the first has its id, and doesn't want that one any more.
+    expect(idsOf(["a/plan", "b/plan"], { "a/plan": "a-plan" }).ids).toEqual({ "a/plan": "a-plan", "b/plan": "b-plan" });
+  });
+
+  it("names a page by its folder where its own name leaves nothing, after the folder's own index", () => {
+    const [guide, more] = ["\u6848\u5185", "\u4e2d\u6587"]; // two names in Chinese characters
+    expect(idsOf([`net/${guide}`, `db/${guide}`, "db/README", `ops/${guide}/README`, "ops/README"])).toEqual({
+      ids: { [`net/${guide}`]: "net", "db/README": "db", "ops/README": "ops" },
+      left: {
+        [`db/${guide}`]: "its directory makes the id `db`, which db/README.md has or would get too: set an `id` by hand",
+        [`ops/${guide}/README`]: "its directory makes the id `ops`, which ops/README.md has or would get too: set an `id` by hand",
+      },
+    });
+    expect(idsOf([guide, `${more}/README`])).toEqual({
+      ids: {},
+      left: {
+        [guide]: `its file name doesn't make an id (\`${guide}\`: lowercase letters, digits and dashes only): set an \`id\` by hand`,
+        [`${more}/README`]: `its directory doesn't make an id (\`${more}\`: lowercase letters, digits and dashes only): set an \`id\` by hand`,
+      },
+    });
+  });
+
+  it("leaves pages nothing tells apart, but one: a file whose name is the id as it's written, then another file, before an index", () => {
+    expect(idsOf(["Net_Work", "net work", "deploy", "Deploy", "m1/plan", "m2/plan", "m1-plan", "x/a/b/c", "x/a-b/c", "y/b/c", "On_Call", "on-call/README"])).toEqual({
+      ids: { deploy: "deploy", On_Call: "on-call", "m1-plan": "m1-plan", "m2/plan": "m2-plan", "y/b/c": "y-b-c" },
+      left: {
+        Net_Work: "its file name makes the id `net-work`, which net work.md has or would get too: set an `id` by hand",
+        "net work": "its file name makes the id `net-work`, which Net_Work.md has or would get too: set an `id` by hand",
+        Deploy: "its file name makes the id `deploy`, which deploy.md has or would get too: set an `id` by hand",
+        "on-call/README": "its directory makes the id `on-call`, which On_Call.md has or would get too: set an `id` by hand",
+        "m1/plan": "its path makes the id `m1-plan`, which m1-plan.md has or would get too: set an `id` by hand",
+        "x/a/b/c": "its path makes the id `x-a-b-c`, which x/a-b/c.md has or would get too: set an `id` by hand",
+        "x/a-b/c": "its path makes the id `x-a-b-c`, which x/a/b/c.md has or would get too: set an `id` by hand",
+      },
+    });
+  });
+
+  it("names three other pages in a reason, and counts the rest", () => {
+    const paths = ["A_B", "A B", "a_b", "a b", "A.B"];
+    expect(idsOf(paths).left["A.B"]).toBe("its file name makes the id `a-b`, which A_B.md, A B.md, a_b.md and 1 more has or would get too: set an `id` by hand");
+    expect(idsOf(paths.slice(1)).left["A.B"]).toBe("its file name makes the id `a-b`, which A B.md, a_b.md, a b.md has or would get too: set an `id` by hand");
+  });
+
+  it("gives every page an id of its own or a reason, the same in any order and in two goes (random trees)", () => {
+    let seed = 7;
+    const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const pick = <T>(all: readonly T[]) => all[rand(all.length)]!;
+    const NAMES = ["plan", "Plan", "a", "b", "a-b", "a_b", "a-plan", "01-plan", "index", "README", "\u6848"];
+    const FOLDERS = ["a", "b", "a-b", "A_B", "02-a", "\u6848"];
+    const seen = new Set<string>();
+    let apart = 0;
+    let left = 0;
+    for (let i = 0; i < 3000; i++) {
+      const paths = [...new Set(Array.from({ length: 2 + rand(9) }, () => [...Array.from({ length: rand(4) }, () => pick(FOLDERS)), pick(NAMES)].join("/")))];
+      const own = Object.fromEntries(paths.filter(() => rand(6) === 0).map((p, n) => [p, pick(["a-plan", "plan", "a", `own-${n}`, "Not_One"])]));
+      const what = JSON.stringify({ paths, own });
+      seen.add(what);
+      const all = idsOf(paths, own);
+      expect(Object.keys({ ...all.ids, ...all.left }).sort(), what).toEqual([...paths].sort());
+      const given = Object.values(all.ids);
+      expect(new Set(given).size, what).toBe(given.length);
+      expect(given.filter((id) => !ID_RE.test(id)), what).toEqual([]);
+      for (const [path, id] of Object.entries(own)) {
+        if (all.ids[path] !== undefined) expect(all.ids[path], what).toBe(id);
+        else expect(all.left[path], what).toMatch(/^its id `/);
+        // Nobody else is given an id a page has, one that's left included.
+        expect(paths.filter((p) => p !== path && all.ids[p] === id), what).toEqual([]);
+      }
+      const shuffled = paths.map((p) => [rand(1000), p] as const).sort((x, y) => x[0] - y[0]).map(([, p]) => p);
+      expect(idsOf(shuffled, own).ids, what).toEqual(all.ids);
+      // Some of them adopted first, then the rest: each gets what it would have got.
+      const first = Object.fromEntries(Object.entries(all.ids).filter(() => rand(2) === 0));
+      expect(idsOf(paths, { ...own, ...first }).ids, what).toEqual(all.ids);
+      // A name two pages have is neither's, where they have folders to be told apart by.
+      const plain = paths.filter((p) => unprefixed(p.split("/").at(-1)!).toLowerCase() === "plan" && /[ab]/i.test(p.split("/").slice(0, -1).join("")));
+      if (plain.length > 1) expect(plain.filter((p) => !(p in own) && all.ids[p] === "plan"), what).toEqual([]);
+      apart += plain.length > 1 ? 1 : 0;
+      left += Object.keys(all.left).length ? 1 : 0;
+    }
+    // It went over as many trees as it says, and the ones that matter are among them.
+    expect(seen.size).toBeGreaterThan(2900);
+    expect(apart).toBeGreaterThan(300);
+    expect(left).toBeGreaterThan(300);
+  });
+
+  it("does so in a repo with no docs site, reports the ids that aren't the file's name, and lints clean", () => {
+    const { root, read } = fixture({
+      "knowledge/index.md": "# Home\n",
+      "knowledge/alerts.md": "# Alerts\n",
+      "knowledge/login/plan.md": "# Login plan\n",
+      "knowledge/search/plan.md": "# Search plan\n",
+      "knowledge/GOOGLE_CHAT.md": "# Google Chat\n",
+      "knowledge/ops/README.md": "---\nid: operations\n---\n# Ops\n",
+    });
+    const r = adopt(root);
+    expect(r.left).toEqual([]);
+    expect(r.madeIds).toEqual([
+      { path: "knowledge/GOOGLE_CHAT.md", id: "google-chat" },
+      { path: "knowledge/login/plan.md", id: "login-plan" },
+      { path: "knowledge/search/plan.md", id: "search-plan" },
+    ]);
+    expect(read("knowledge/login/plan.md")).toMatch(/^---\ntitle: Login plan\nid: login-plan\n/);
+    expect(lintRepo(loadRepo(root), NOW).errors).toBe(0);
+    expect(adopt(root)).toMatchObject({ adopted: [], madeIds: [], left: [] });
+  });
+
+  it("makes none on a Docusaurus site, and reports none", () => {
+    const files = { "knowledge/01-intro.md": "# Intro\n", "knowledge/login/plan.md": "# Login plan\n", "knowledge/search/plan.md": "# Search plan\n", "knowledge/GOOGLE_CHAT.md": "# Google Chat\n" };
+    const { root } = fixture({ ...files, "website/docusaurus.config.js": "export default {};\n" });
+    const r = adopt(root);
+    expect(r).toMatchObject({ adopted: ["knowledge/01-intro.md"], madeIds: [] });
+    expect(Object.keys(reasons(r)).sort()).toEqual(["knowledge/GOOGLE_CHAT.md", "knowledge/login/plan.md", "knowledge/search/plan.md"]);
+  });
+
+  it("still links to a page by its path once it has such an id: no URL there comes from one", () => {
+    const { root, read } = fixture({ "knowledge/login/plan.md": "# Login plan\n", "knowledge/search/plan.md": "# Search plan\n" });
+    adopt(root);
+    writeAll(root, { "knowledge/new.md": "# New\n\n[login](/login/plan) [search](search/plan)\n" });
+    const r = adopt(root);
+    expect(r).toMatchObject({ adopted: ["knowledge/new.md"], linksRewritten: 2, linksLeft: [] });
+    expect(read("knowledge/new.md")).toMatch(/\n\[login\]\(login\/plan\.md\) \[search\]\(search\/plan\.md\)\n$/);
+  });
+
+  it("says so in the terminal, with the first few", () => {
+    const { root } = fixture(Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((d) => [`knowledge/${d}/plan.md`, `# ${d}\n`])));
+    const run = (...args: string[]) => execFileSync(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "adopt", root, ...args], { encoding: "utf8" });
+    const lines = run("--dry-run").split("\n");
+    const at = lines.findIndex((l) => l.startsWith("ids "));
+    expect(lines.slice(at, at + 7)).toEqual([
+      "ids        6 pages would get an id that isn't the file's name. Pages are cited by id, so change one before you commit it, not later:",
+      ...["a", "b", "c", "d", "e"].map((d) => `           knowledge/${d}/plan.md: ${d}-plan`),
+      "           and 1 more (--json lists them all)",
+    ]);
+    expect(JSON.parse(run("--json")).madeIds).toHaveLength(6);
+    expect(run()).not.toMatch(/^ids /m);
+  });
+
+  it("once it has written them, says where the rest are: a second run has none to list", () => {
+    const files = Object.fromEntries(["a", "b", "c", "d", "e", "f"].map((d) => [`knowledge/${d}/plan.md`, `# ${d}\n`]));
+    const rest = (root: string) => /^ {11}and .*$/m.exec(execFileSync(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "adopt", root], { encoding: "utf8" }))?.[0];
+    const inGit = fixture(files).root;
+    execFileSync("git", ["init", "-q", inGit]);
+    expect(rest(inGit)).toBe("           and 1 more: each is an `id:` line in the diff");
+    expect(rest(fixture(files).root)).toBe("           and 1 more: each is the `id:` line of its page");
   });
 });
 
@@ -207,6 +478,22 @@ describe("adopt: title, type, owner and dates (R1)", () => {
     expect(types).toEqual({ r: "runbook", d: "adr", a: "adr", s: "service", p: "policy", n: "guide", c: "guide", deep: "runbook" });
   });
 
+  it("takes it from the knowledge root's own name too, and from no folder above it", () => {
+    const types = (knowledge_root: string, files: string[]) => {
+      const { root } = fixture(Object.fromEntries(files.map((f) => [`${knowledge_root}/${f}.md`, "# x\n"])), {
+        config: `format: 1\nknowledge_root: ${knowledge_root}\ngithub:\n  org: acme\n`,
+        codeowners: "* @acme/platform\n",
+      });
+      adopt(root);
+      return Object.fromEntries(loadRepo(root).pages.map((p) => [p.id, p.type]));
+    };
+    // One folder of runbooks, named to init as docs/runbooks or as docs.
+    expect(types("docs/runbooks", ["deploy", "db/pool", "decisions/why"])).toEqual({ deploy: "runbook", pool: "runbook", why: "adr" });
+    expect(types("docs", ["runbooks/deploy", "runbooks/db/pool", "other"])).toEqual({ deploy: "runbook", pool: "runbook", other: "guide" });
+    // A service's own docs folder: `services` holds its code, and says nothing of the pages.
+    expect(types("services/checkout/docs", ["deploy"])).toEqual({ deploy: "guide" });
+  });
+
   it("takes the owner from CODEOWNERS, else --team with the line to add, else leaves the page", () => {
     const owned = fixture({ "knowledge/x.md": "# x\n" });
     adopt(owned.root, { team: "docs" });
@@ -216,6 +503,10 @@ describe("adopt: title, type, owner and dates (R1)", () => {
     const r = adopt(unowned.root, { team: "docs" });
     expect(loadRepo(unowned.root).byId.get("x")?.owner_team).toBe("docs");
     expect(r.hints).toEqual(["add `/knowledge/ @acme/docs` to CODEOWNERS: no rule there covers 1 adopted page, and lint needs one team for each"]);
+
+    // Where another page has a team, the line goes first: last, it would take that page from it.
+    const some = fixture({ "knowledge/x.md": "# x\n", "knowledge/db/y.md": "# y\n" }, { codeowners: "/knowledge/db/ @acme/data\n" });
+    expect(adopt(some.root, { team: "docs" }).hints).toEqual(["add `/knowledge/ @acme/docs` to CODEOWNERS as its first line: no rule there covers 1 adopted page, and lint needs one team for each"]);
 
     // A knowledge root with a space in its name: escaped, and the line does what it says.
     const spaced = fixture({ "team docs/x.md": "# x\n" }, { config: "format: 1\nknowledge_root: team docs\ngithub:\n  org: acme\n", codeowners: "/src/ @acme/platform\n" });

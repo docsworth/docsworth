@@ -12,7 +12,13 @@ it.each(["ci", "release"])("%s runs every suite `npm test` runs, each one whole"
   const jobs: string[] = test.strategy.matrix.suite;
   expect(test.steps.map((s: { run?: string }) => s.run)).toContain("npm run ${{ matrix.suite }}");
 
-  const suites = scripts.test!.split(" && ").map((s) => s.replace(/^npm run /, ""));
+  /** A suite made only of others is run as those. */
+  const partsOf = (suite: string): string[] => {
+    const parts = scripts[suite]!.split(" && ");
+    return parts.every((p) => /^npm run test:[a-z]+$/.test(p)) ? parts.flatMap((p) => partsOf(p.replace(/^npm run /, ""))) : [suite];
+  };
+  const suites = partsOf("test");
+  expect(suites).toContain("test:extension"); // `test:web` was taken apart
   expect(jobs).toEqual(
     suites.flatMap((suite) => {
       const shards = jobs.filter((j) => j.split(" ")[0] === suite).length;

@@ -53,3 +53,16 @@ export function urlForError(raw: string): string {
     return "(not a URL)";
   }
 }
+
+/**
+ * The GitHub the config names, by the host its repositories are cloned from: github.com, or
+ * `github.api_url`'s host. GitHub Enterprise Server serves its API under the same host
+ * (`https://ghe.example.com/api/v3`); GHE.com from `api.` before it (`https://api.acme.ghe.com`).
+ */
+export function githubHost(config: { github: { api_url?: string } }): string {
+  const api = config.github.api_url;
+  if (!api || isGithubApi(api)) return "github.com";
+  const u = new URL(api);
+  const host = u.hostname.toLowerCase();
+  return host.startsWith("api.") && u.pathname.replace(/\/+$/, "") === "" ? host.slice("api.".length) : host;
+}

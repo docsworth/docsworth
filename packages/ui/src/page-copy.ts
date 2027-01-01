@@ -1,3 +1,4 @@
+import { inFull } from "../../../src/core/from-root.js";
 import { titleLine } from "../../../src/core/title-line.js";
 import { appPath } from "./base.js";
 import type { DraftInput } from "./components/forms.js";
@@ -54,7 +55,7 @@ export function copyOf(page: UiReadResponse, knowledgeRoot: string): Partial<Dra
     title: `Copy of ${oneLine(page.title)}`.slice(0, 200),
     owner_team: page.owner_team,
     acl: page.acl,
-    ...(folder === "." || ownFolder ? {} : { dir: folder }),
+    ...(folder === "." || ownFolder ? {} : { dir: inFull(knowledgeRoot.replace(/\/+$/, ""), folder) }),
     // One line, as the server takes it: YAML can fold a description over several.
     ...(page.description?.trim() ? { description: oneLine(page.description) } : {}),
     links_from: page.path,

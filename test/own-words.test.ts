@@ -245,6 +245,9 @@ describe("a page whose own text names a restricted page", () => {
       { body: `${content}\nThen the vault drill.\n`, reason: "r" },
       { content: `${gh.file(file(id))}\nThen the vault drill.\n`, reason: "r" },
       { move_to: "runbooks/the-vault-drill.md", reason: "r" },
+      // A file it's to name, or to stop naming: refused before anyone asks whether it's there.
+      { frontmatter: { sources: { add: [{ repo: "acme/infra", path: "the-vault-drill.sh" }] } }, reason: "r" },
+      { frontmatter: { sources: { remove: [{ repo: "acme/infra", path: "the-vault-drill.sh" }] } }, reason: "r" },
       { move_to: "runbooks/elsewhere.md", edits: [{ old: LAST, new: "Then the vault drill." }], reason: "r" },
     ])
       expect(await failure(s.proposeEdit({ id, ...change })), JSON.stringify(change)).toMatchObject(words("vault drill"));

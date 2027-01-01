@@ -4,7 +4,7 @@ import { pageStatus } from "./gate.js";
 import { gitBytesAt, READ_ONLY } from "./git.js";
 import { EXTERNAL, linkPath, readDestination } from "./links.js";
 import { isPage, type Page, parsePage, type Repo, resolveLink } from "./repo.js";
-import { ACL_INTERNAL, COMMIT_RE } from "./schema.js";
+import { ACL_INTERNAL, COMMIT_RE, type Source } from "./schema.js";
 import { cloneRemote, NO_FETCH } from "./verifications.js";
 
 // Which citable pages say something else than when they were last verified (docs/format-spec.md,
@@ -21,7 +21,36 @@ export interface ChangedSince {
   changed: ReadonlySet<Page>;
   /** The citable pages it couldn't be told of: never as good as unchanged. */
   untold: ReadonlySet<Page>;
+  /** Of each of those, why: words that follow the page's name (`WHY`). */
+  why: ReadonlyMap<Page, string>;
+  /** Of the citable pages that name files (`sources`), those they named then; none for a page it can't be told of. */
+  named: ReadonlyMap<Page, NamedThen>;
 }
+
+/** The files a page named as it was verified, and in its version just before: null where it was new, undefined where that can't be told. */
+export interface NamedThen {
+  verified: readonly Source[];
+  before: readonly Source[] | null | undefined;
+}
+
+/** Why a page can't be told of: what the folder is first, then the page. They read after one page's name, or several. */
+const WHY = {
+  noHistory: "this folder is in no git repository with a commit git can read",
+  notTop: "this folder isn't the top of its git repository",
+  shallow: "this clone is shallow: run `git fetch --unshallow`",
+  partial: "this is a partial clone, and this git could fetch what it lacks: use git 2.46 or later, or a full clone",
+  log: "git couldn't read the history, which takes git 2.31 or later",
+  sharedId: "another page has the same id",
+  uncommitted: "no commit has a file at that path yet",
+  unlike: "not committed as a page yet: the last commit's file there has another id, or none",
+  unread: "a version can't be read: too large, with broken frontmatter, or not in this clone",
+  dates: "the commit that set the verified date, or one since, is dated earlier itself",
+  fetch: "the version that was verified isn't in this clone: run `git fetch`",
+  behind: "this checkout is behind the version that was verified: pull the default branch",
+  other: "the file that was verified was another page's",
+  audience: "had another audience when verified",
+  links: "where a link in the text led when it was verified can't be told",
+} as const;
 
 /** In bytes: an old version over the first isn't read, as history reads none; nor more than the second in all (tests lower it). */
 export const LIMITS = { version: 1024 * 1024, all: 256 * 1024 * 1024 };
@@ -45,10 +74,12 @@ interface Verified {
 function compare(repo: Repo, now: Date): ChangedSince {
   const pages = repo.config.github.repo ? repo.pages.filter((p) => pageStatus(p, repo, now).citable) : [];
   const changed = new Set<Page>();
-  const head = pages.length ? headOf(repo) : null;
-  if (!head) return { changed, untold: new Set(pages) };
+  const why = new Map<Page, string>();
+  const at = pages.length ? headOf(repo) : { why: WHY.noHistory };
+  if ("why" in at) return { changed, untold: new Set(pages), why: new Map(pages.map((p) => [p, at.why])), named: new Map() };
+  const { head } = at;
   // An id two pages claim names the first of them: a record is that one's.
-  const mine = pages.filter((p) => repo.byId.get(p.id) === p);
+  const mine = pages.filter((p) => repo.byId.get(p.id) === p || void why.set(p, WHY.sharedId));
   const byDate = mine.filter((p) => !p.verification);
   const log = pageLog(repo, head, byDate);
 
@@ -65,37 +96,71 @@ function compare(repo: Repo, now: Date): ChangedSince {
   for (const [p, name] of recorded) {
     const blob = objects.get(name);
     if (blob?.type === "blob") verified.set(p, { blob: blob.sha, path: p.verification!.path, commit: p.verification!.commit });
+    else why.set(p, blob === undefined ? WHY.log : WHY.fetch);
   }
   const cut = new Set<Page>();
+  const prior = new Map<Page, Verified | null | undefined>();
   for (const [p, name] of atHead) {
     // A page no commit has at its path may have been moved there, and changed, in the checkout.
     const committed = objects.get(name);
     const found = log && committed && verifiedAt(p, committed.sha, head, log, read);
     if (found) verified.set(p, found.version);
+    if (found) prior.set(p, found.prior);
     if (found?.cut) cut.add(p);
+    if (!found) {
+      const there = committed && read.get(committed.sha);
+      why.set(p, !log || committed === undefined ? WHY.log : !committed ? WHY.uncommitted : there && there.id !== p.id ? WHY.unlike : WHY.unread);
+    }
+  }
+
+  /** The version `at` names, unless it isn't one of page `p`, or is one for an audience that today's readers may not be in. */
+  const versionOf = (p: Page, at: Verified) => {
+    const v = read.get(at.blob);
+    return v && isPage(v) && v.id === p.id && (v.acl === ACL_INTERNAL || v.acl === p.acl) ? v : null;
+  };
+  const named = new Map<Page, NamedThen>();
+  for (const [p, then] of verified) {
+    if (!p.sources?.length) continue;
+    // As the file has them: today's page may be the version, its pins moved by a record.
+    const files = (at: Verified | undefined) => {
+      const v = at && versionOf(p, at);
+      return v && !v.sourcesProblem ? (v.frontmatter_sources ?? v.sources ?? []) : undefined;
+    };
+    const verifiedFiles = files(then);
+    const was = prior.get(p);
+    if (verifiedFiles) named.set(p, { verified: verifiedFiles, before: was === null ? null : files(was) });
   }
 
   // What's told of a page, and what's left to ask of the ones whose links alone differ.
   const told = new Set<Page>();
   const links = new Map<Page, { then: Verified; pairs: LinkPair[] }>();
   for (const [p, then] of verified) {
-    const v = read.get(then.blob);
-    // Not a version of this page, or one for an audience that today's readers may not be in.
-    if (!v || !isPage(v) || v.id !== p.id || !(v.acl === ACL_INTERNAL || v.acl === p.acl)) continue;
+    const v = versionOf(p, then);
+    if (!v) {
+      const other = read.get(then.blob);
+      why.set(p, other && other.id !== p.id ? WHY.other : other && isPage(other) ? WHY.audience : WHY.unread);
+      continue;
+    }
     const pairs = linksApart(v.body, p.body);
     if (!pairs) changed.add(p);
     else if (pairs.length) links.set(p, { then, pairs });
     else if (!cut.has(p)) told.add(p);
+    else why.set(p, WHY.dates);
   }
   for (const [p, led] of whereLed(repo, links)) {
     if (led === "elsewhere") changed.add(p);
     else if (led === "same" && !cut.has(p)) told.add(p);
+    else why.set(p, led === "same" ? WHY.dates : WHY.links);
   }
 
   // A record at a commit that isn't in this checkout's history: the text here is older than it, not changed since.
   const elsewhere = notIn(repo.root, head, [...new Set([...changed].flatMap((p) => (p.verification ? [p.verification.commit] : [])))]);
-  for (const p of changed) if (p.verification && (!elsewhere || elsewhere.has(p.verification.commit))) changed.delete(p);
-  return { changed, untold: new Set(pages.filter((p) => !changed.has(p) && !told.has(p))) };
+  for (const p of changed)
+    if (p.verification && (!elsewhere || elsewhere.has(p.verification.commit))) {
+      changed.delete(p);
+      why.set(p, WHY.behind);
+    }
+  return { changed, untold: new Set(pages.filter((p) => !changed.has(p) && !told.has(p))), why, named };
 }
 
 const git = (root: string, args: string[], lines?: string[]) => {
@@ -103,11 +168,14 @@ const git = (root: string, args: string[], lines?: string[]) => {
   return r.status === 0 ? r.stdout : null;
 };
 
-/** The checkout's HEAD; null where its history can't say: not the top of one, shallow, or a partial clone that would fetch. */
-function headOf(repo: Repo): string | null {
+/** The checkout's HEAD; or why its history can't say: not the top of one, shallow, or a partial clone that would fetch. */
+function headOf(repo: Repo): { head: string } | { why: string } {
   const out = git(repo.root, ["rev-parse", "--show-prefix", "--is-shallow-repository", "HEAD"])?.toString("utf8").split("\n");
-  if (!out || out[0] !== "" || out[1] !== "false" || !COMMIT_RE.test(out[2] ?? "")) return null;
-  return cloneRemote(repo.root, repo.config.github.repo!)?.readable ? out[2]! : null;
+  if (!out || !COMMIT_RE.test(out[2] ?? "")) return { why: WHY.noHistory };
+  if (out[0] !== "") return { why: WHY.notTop };
+  if (out[1] !== "false") return { why: WHY.shallow };
+  const clone = cloneRemote(repo.root, repo.config.github.repo!);
+  return clone?.readable ? { head: out[2]! } : { why: clone ? WHY.partial : WHY.log };
 }
 
 interface GitObject {
@@ -227,24 +295,28 @@ function pageLog(repo: Repo, head: string, pages: readonly Page[]): PageLog | nu
  * The version of `page` that was verified, where its own date says so: going back from its file through
  * the versions with the date it has now, the last canonical one, so the one the date came with (a draft
  * may have had the same date first, or in between; one whose frontmatter was broken for a while is
- * looked past). `cut`: the log ends before that commit, so an earlier change could be missed. Null where a version on the way can't be read, or the file at HEAD is
- * another page: this one was moved there since.
+ * looked past). `prior`: what the page was just before it; null where it wasn't, undefined where the log
+ * doesn't say. `cut`: the log ends before that commit, so an earlier change could be missed. Null where a
+ * version on the way can't be read, or the file at HEAD is another page: this one was moved there since.
  */
-function verifiedAt(page: Page, atHead: string, head: string, log: PageLog, read: Versions): { version: Verified; cut: boolean } | null {
+function verifiedAt(page: Page, atHead: string, head: string, log: PageLog, read: Versions): { version: Verified; prior: Verified | null | undefined; cut: boolean } | null {
   // The file as it was loaded, which may hold a change no commit has.
   let version: Verified = { blob: page.blob!, path: page.path, commit: head };
   let before: Verified | null = { blob: atHead, path: page.path, commit: head };
+  let prior: Verified | null | undefined = before;
   let wrote = log.last.get(page.path);
   if (read.get(atHead)?.id !== page.id) return null;
   for (;;) {
     const v = read.get(before.blob);
     if (!v) return null;
-    if (isPage(v) && v.last_verified !== page.last_verified) return { version, cut: false };
+    if (isPage(v) && v.last_verified !== page.last_verified) return { version, prior, cut: false };
     // Where its links led is as of the commit that wrote it, not of the one that changed it later.
-    if (isPage(v) && v.status === "canonical") version = wrote ? { ...before, commit: wrote.sha } : before;
-    if (!wrote) return { version, cut: isPage(v) };
+    const dated = isPage(v) && v.status === "canonical";
+    if (dated) version = wrote ? { ...before, commit: wrote.sha } : before;
+    if (!wrote) return { version, prior: dated ? undefined : prior, cut: isPage(v) };
     before = beforeCommit(wrote, before.path, page.id, read);
-    if (!before) return { version, cut: false };
+    if (dated) prior = before;
+    if (!before) return { version, prior, cut: false };
     wrote = wrote.pages.get(before.path)!.older;
   }
 }

@@ -5,19 +5,22 @@ import { explicitId, hashFor } from "../headings.js";
 import { pageRoute } from "../markdown.js";
 import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
 import { headingIdFor } from "../search.js";
-import type { DeadLinkList, MyChanges, OpenChange, OpenTaskList } from "../types.js";
+import type { DeadLinkList, MyChanges, OpenChange, OpenTaskList, Overview, SourceChanges, Waiting } from "../types.js";
+import { saidWords } from "../../../../src/core/words.js";
 import { Link, type Navigate } from "./basics.js";
 import { type Kept, useKept } from "./call.js";
 import { Others } from "./personal.js";
 
 // The overview's work to finish: the person's changes that aren't in yet and what waits for their review
 // (`ui_my_changes`, which reads GitHub once for both), the open tasks on the pages they can see
-// (`ui_tasks`), and the links on their teams' pages that lead to no page they can see (`ui_dead_links`). All are
-// asked for once the overview has come, since one asks GitHub and the others read page text, and each only for
+// (`ui_tasks`), the links on their teams' pages that lead to no page they can see (`ui_dead_links`), and those of
+// them whose files changed (`ui_source_changes`). All are
+// asked for once the overview has come, since two ask GitHub and the others read page text, and each only for
 // what taints nothing until the person asks for more. Titles, tasks and words are text nodes, never HTML.
 
 /** Pages with open tasks, or such links, to ask for first: with their tasks, a screenful. */
 const TASK_PAGES = 10;
+const SOURCE_PAGES = 20;
 /** The most either list gives. */
 const ALL = 1000;
 
@@ -25,6 +28,7 @@ export interface OpenWork {
   changes: Kept<MyChanges>;
   tasks: Looked<OpenTaskList>;
   links: Looked<DeadLinkList>;
+  sources: Kept<SourceChanges>;
 }
 /** A list read out of the pages' text, and the button that looks through the pages left. */
 interface Looked<T> extends Kept<T> {
@@ -34,7 +38,7 @@ interface Looked<T> extends Kept<T> {
 
 /** The lists, asked for once `ready`. Called above anything the overview draws again, so asking it for more of its own asks none again. */
 export function useOpenWork(client: DocsworthClient, ready: boolean): OpenWork {
-  return { changes: useKept(client, "ui_my_changes", { reviews: true }, ready), tasks: useLooked(client, "ui_tasks", ready), links: useLooked(client, "ui_dead_links", ready) };
+  return { changes: useKept(client, "ui_my_changes", { reviews: true }, ready), tasks: useLooked(client, "ui_tasks", ready), links: useLooked(client, "ui_dead_links", ready), sources: useKept(client, "ui_source_changes", { limit: SOURCE_PAGES }, ready) };
 }
 
 /**
@@ -63,6 +67,59 @@ function useLooked<T extends { unread: number }>(client: DocsworthClient, tool: 
 /** A server from before the tool has no such list to show. */
 export const missing = (error: unknown) => error instanceof DocsworthError && /^Tool \S+ not found$/i.test(error.message.trim());
 const why = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** "waiting 58 days", its day on a mouse over it: how long nobody has answered. */
+export function Waited({ waiting: w }: { waiting: Waiting | null }) {
+  if (!w) return <>since when, GitHub doesn't say</>;
+  if (w.days === 0) return <>since today{w.before && " or earlier"}</>;
+  return (
+    <span title={`since ${w.since}${w.before ? " or earlier" : ""}`}>
+      waiting <span class="dw-num">{w.days}</span> {w.days === 1 ? "day" : "days"}
+      {w.before && " or more"}
+    </span>
+  );
+}
+
+/**
+ * The person's teams' pages whose files changed since the version each page names, the longest waiting first. The page says which file,
+ * and what changed. Nothing at all when there are none.
+ */
+export function SourcesChanged({ list, navigate }: { list: Kept<SourceChanges>; navigate: Navigate }) {
+  const { data, error, busy, args, ask } = list;
+  // A folder with no GitHub repository names none, and one with no token has said so above.
+  if (missing(error) || (!data && !error) || (data && !data.checked)) return null;
+  if (data?.checked && !data.pages.length && !data.others && !data.unchecked && !error) return null;
+  return (
+    <section class="dw-sources-changed" aria-labelledby="dw-sources-changed">
+      <h2 id="dw-sources-changed">Pages whose files changed</h2>
+      {data?.checked && (
+        <>
+          {data.pages.length > 0 && (
+            <>
+              <p class="dw-muted">Pages your teams own, where a file the page describes changed since the version it names. The page says which. Verifying it clears this.</p>
+              <ul class="dw-drafts">
+                {data.pages.map((p) => (
+                  <li key={p.id}>
+                    <Link href={pageRoute(p.id)} navigate={navigate}>
+                      {p.title}
+                    </Link>{" "}
+                    <span class="dw-muted">
+                      · {p.owner_team} · {p.changed === 1 ? "1 file changed" : `${p.changed} files changed`}, <Waited waiting={p.waiting} />
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+          <First shown={data.pages.length} total={data.total} busy={busy} onAll={() => ask({ ...args, limit: ALL })} />
+          <Others n={data.others} one="Another of your teams' pages has a file that changed" many="more of your teams' pages have files that changed" onShow={() => ask({ ...args, all: true })} />
+          {data.unchecked > 0 && <p class="dw-muted">{data.unchecked === 1 ? "1 file wasn't" : `${data.unchecked} files weren't`} checked, so {data.unchecked === 1 ? "it" : "they"} may have changed. The page says why.</p>}
+        </>
+      )}
+      {Boolean(error) && <p class="dw-muted">Couldn't check: {why(error)}</p>}
+    </section>
+  );
+}
 
 /** "The first 10 of 42", and a button for the rest. */
 function First({ shown, total, busy, onAll }: { shown: number; total: number; busy: boolean; onAll: () => void }) {
@@ -308,6 +365,7 @@ export function OpenTasks({ list, navigate }: { list: Looked<OpenTaskList>; navi
                 <ul>
                   {p.tasks.map((t, i) => (
                     <li key={i}>
+                      {t.late && <span class="dw-badge bad">late</span>}{" "}
                       <Link href={taskHref(p, t.heading)} navigate={navigate} class="dw-task-text">
                         {t.text || "(no text)"}
                       </Link>
@@ -326,5 +384,62 @@ export function OpenTasks({ list, navigate }: { list: Looked<OpenTaskList>; navi
       )}
       {Boolean(error) && <p class="dw-muted">Couldn't look for open tasks: {why(error)}</p>}
     </section>
+  );
+}
+
+/** What a person gives their agent to have page `id` shortened. The id alone: a title is page text, which mustn't stand where instructions do. */
+export const shortenRequest = (id: string): string =>
+  `Shorten the Docsworth page \`${id}\`. First \`read\` all of it, with \`include_stale\`. Open with what the page is for. Keep every step, command, number, limit and warning that someone needs to act on. Take out what it says twice, what the code or another page already says (link that instead), and what nobody would act on. Before you propose the edit, tell me what you would take out.`;
+
+/**
+ * The longest pages the person's teams own, which the overview's own answer brings, each with a request to copy for an agent. `through`:
+ * goes through the pages listed, by their ids. Nothing at all when there are none.
+ */
+export function LongPages({ pages, others, onAll, navigate, through }: { pages: NonNullable<Overview["long"]>; others: number; onAll: () => void; navigate: Navigate; through?: (ids: string[]) => ComponentChildren }) {
+  const [said, setSaid] = useState<{ id: string; refused: boolean } | null>(null);
+  if (!pages.length && !others) return null;
+  const copy = (id: string) =>
+    // Refused by the browser, or not there at all.
+    void (navigator.clipboard?.writeText(shortenRequest(id)) ?? Promise.reject(new Error("no clipboard"))).then(
+      () => setSaid({ id, refused: false }),
+      () => setSaid({ id, refused: true }),
+    );
+  return (
+    <>
+      <h2>Your teams' longest pages</h2>
+      <p class="dw-muted">People skip long pages. An agent can propose a shorter one: copy the request, and paste it to yours.</p>
+      {through?.(pages.map((p) => p.id))}
+      {pages.length > 0 && (
+        <ul class="dw-drafts dw-long">
+          {pages.map((p) => (
+            <li key={p.id}>
+              <Link href={pageRoute(p.id)} navigate={navigate}>
+                {p.title}
+              </Link>{" "}
+              <span class="dw-muted">
+                · {p.owner_team} · <span class="dw-num">{saidWords(p.words)}</span>
+              </span>{" "}
+              <button type="button" class="secondary" aria-label={`Copy a request to shorten ${p.title}`} onClick={() => copy(p.id)}>
+                Copy request
+              </button>
+              {said?.id === p.id && (
+                <span class="dw-muted" role="status">
+                  {" "}
+                  {said.refused ? (
+                    <>
+                      The browser didn't let it be copied. Here it is:
+                      <input type="text" readOnly value={shortenRequest(p.id)} aria-label="The request" onFocus={(e) => e.currentTarget.select()} />
+                    </>
+                  ) : (
+                    "Copied: paste it to your agent."
+                  )}
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      <Others n={others} one="Your teams own another long page" many="more long pages belong to your teams" onShow={onAll} />
+    </>
   );
 }

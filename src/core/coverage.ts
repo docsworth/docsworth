@@ -9,6 +9,7 @@ export interface CoverageRow {
   owned_pct: number;
   /** Pages subject to review: everything except deprecated pages. */
   reviewable: number;
+  /** Canonical and inside its review date: a draft isn't verified, whatever its date says. */
   within_sla: number;
   within_sla_pct: number;
 }
@@ -51,7 +52,7 @@ export function computeCoverage(repo: Repo, now: Date): Coverage {
 
   for (const page of repo.pages as Page[]) {
     const s = pageStatus(page, repo, now);
-    add(page.owner_team, { owned: s.owned, reviewable: page.status !== "deprecated", within: withinSla(s.sla.state) });
+    add(page.owner_team, { owned: s.owned, reviewable: page.status !== "deprecated", within: page.status === "canonical" && withinSla(s.sla.state) });
   }
   for (const _ of repo.invalid) add(UNASSIGNED, { owned: false, reviewable: true, within: false });
 

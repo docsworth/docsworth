@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 
 // Which docs site, if any, builds a folder of pages: init asks before it picks a knowledge
 // root, adopt before it explains an index page. Only what a site's config says plainly is read.
@@ -39,11 +39,30 @@ export function siteBuilding(repo: string, knowledge: string): DocsSite | null {
   }
 }
 
-/** How many markdown pages are under `dir` (directories starting with a dot skipped, as the loader does). */
-export function countPages(dir: string): number {
-  if (!existsSync(dir)) return 0;
-  let n = 0;
-  for (const e of readdirSync(dir, { withFileTypes: true, recursive: true }))
-    if (e.isFile() && e.name.endsWith(".md") && !/(^|[/\\])\./.test(join(e.parentPath, e.name).slice(dir.length))) n++;
-  return n;
+/** A file only a docs site has: its config, or Docusaurus's own for a folder of pages. */
+const SITE_FILE = /^(?:mkdocs\.ya?ml|docusaurus\.config\.[cm]?[jt]s|_category_\.(?:json|ya?ml))$/;
+/** Folders of installed packages, whose sites aren't the repo's. */
+const PACKAGES = new Set(["node_modules", "vendor"]);
+
+/** Whether anything under `dir` says it holds a docs site, whatever pages it builds. Hidden folders, packages and links aside. */
+export function holdsSite(dir: string): boolean {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false; // a folder that can't be read
+  }
+  return (
+    entries.some((e) => e.isFile() && SITE_FILE.test(e.name)) ||
+    entries.some((e) => e.isDirectory() && !e.name.startsWith(".") && !PACKAGES.has(e.name) && holdsSite(join(dir, e.name)))
+  );
+}
+
+/** The markdown pages under `dir`, by path from it (directories starting with a dot skipped, as the loader does). */
+export function pagesUnder(dir: string): string[] {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((e) => e.isFile() && e.name.endsWith(".md"))
+    .map((e) => relative(dir, join(e.parentPath, e.name)).split(sep).join("/"))
+    .filter((p) => !/(^|\/)\./.test(p));
 }

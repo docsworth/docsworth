@@ -26,11 +26,11 @@ export const SHORTCUTS = {
 export type ShortcutName = keyof typeof SHORTCUTS;
 
 /** Where each works, in the order the sheet has them. */
-export const SHORTCUT_GROUPS: readonly { where: string; names: readonly ShortcutName[] }[] = [
+export const SHORTCUT_GROUPS: readonly { where: string; names: readonly ShortcutName[]; /** Only where a page is changed. */ writes?: true }[] = [
   { where: "Anywhere", names: ["open", "help"] },
   { where: "On a page", names: ["words", "send"] },
-  { where: "In the editor", names: ["bold", "italic", "code", "link", "find", "findNext"] },
-  { where: "Editing or writing a page", names: ["save"] },
+  { where: "In the editor", names: ["bold", "italic", "code", "link", "find", "findNext"], writes: true },
+  { where: "Editing or writing a page", names: ["save"], writes: true },
 ];
 
 export const MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);

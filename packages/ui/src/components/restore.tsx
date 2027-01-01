@@ -2,8 +2,9 @@ import type { TargetedEvent } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { DocsworthClient } from "../client.js";
 import type { Capabilities, HistoryVersion, WriteResult } from "../types.js";
+import { AlsoSaid } from "./also-said.js";
 import { ErrorNotice, type Navigate, Link } from "./basics.js";
-import { PrDone, writeBlocked } from "./forms.js";
+import { NO_REASON, PrDone, writeBlocked } from "./forms.js";
 import { compareHref } from "./rail.js";
 
 // Putting an old version of a page back (ui_restore), from the version's own view: a pull request,
@@ -21,20 +22,28 @@ export function RestoreForm(props: { client: DocsworthClient; caps: Capabilities
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [done, setDone] = useState<WriteResult | null>(null);
-  const why = useRef<HTMLInputElement>(null);
-  // The button that opened it is gone, and the keyboard's place with it.
+  const why = local ? NO_REASON : reason.trim();
+  const whyField = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  // The button that opened it is gone, and the keyboard's place with it. Never to "Restore it": a key held down would press it.
   useEffect(() => {
-    if (open) why.current?.focus();
+    if (open) (whyField.current ?? form.current)?.focus();
   }, [open]);
   const blocked = data.redacted ? "it links to pages you can't see, or that aren't there" : writeBlocked(caps, "ui_restore");
-  if (done) return <PrDone result={done} what="Restore proposed" />;
+  if (done)
+    return (
+      <>
+        <PrDone result={done} what="Restore proposed" />
+        <AlsoSaid said={done} navigate={props.navigate} />
+      </>
+    );
   const submit = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (blocked || busy || !reason.trim()) return;
+    if (blocked || busy || !why) return;
     setBusy(true);
     setError(null);
     try {
-      setDone(await client.call<WriteResult>("ui_restore", { id, at: sha, reason: reason.trim(), version: props.now }));
+      setDone(await client.call<WriteResult>("ui_restore", { id, at: sha, reason: why, version: props.now }));
     } catch (err) {
       setError(err);
     } finally {
@@ -52,7 +61,7 @@ export function RestoreForm(props: { client: DocsworthClient; caps: Capabilities
     );
   const more = data.broken.length - BROKEN_SHOWN;
   return (
-    <form class="dw-form dw-restore" onSubmit={submit} aria-label="Restore this version">
+    <form ref={form} class="dw-form dw-restore" tabIndex={-1} onSubmit={submit} aria-label="Restore this version">
       <p>
         {local ? "Puts" : "Opens a pull request that puts"} the page's text, title and description back to this version{local && ", as a draft until someone on its owning team verifies it"}. Everything
         else stays as it is today, its owner, audience and verified date included.{" "}
@@ -78,15 +87,17 @@ export function RestoreForm(props: { client: DocsworthClient; caps: Capabilities
         </div>
       )}
       {data.broken_cut && <p>It links more files than are looked for, so there may be others.</p>}
-      <label>
-        <span>
-          Why{!local && <span class="dw-muted"> · goes in the PR</span>}
-        </span>
-        <input ref={why} value={reason} onInput={(e) => setReason(e.currentTarget.value)} />
-      </label>
+      {!local && (
+        <label>
+          <span>
+            Why<span class="dw-muted"> · goes in the PR</span>
+          </span>
+          <input ref={whyField} value={reason} onInput={(e) => setReason(e.currentTarget.value)} />
+        </label>
+      )}
       {error ? <ErrorNotice error={error} /> : null}
       <div>
-        <button type="submit" disabled={busy || !reason.trim()}>
+        <button type="submit" disabled={busy || !why}>
           {local ? (busy ? "Restoring…" : "Restore it") : busy ? "Opening the PR…" : "Propose the restore"}
         </button>{" "}
         <button type="button" class="secondary" disabled={busy} onClick={() => setOpen(false)}>

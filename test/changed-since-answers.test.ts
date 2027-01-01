@@ -134,8 +134,10 @@ describe("a page that changed since it was verified", () => {
   it("docsworth stale lists it after the stale ones, and says of how many it can't tell", () => {
     const k = kb();
     const other = "knowledge/other.md";
+    const odd = "knowledge/odd\u001b.md"; // a name a terminal would obey
     k.put("2026-10-01", { [A]: doc("a", "one\n"), [B]: doc("b", "one\n", { review_every: "14d" }), [other]: doc("other", "one\n", { acl: "platform" }) });
     k.put("2026-10-10", { [A]: doc("a", "two\n"), [B]: doc("b", "two\n", { review_every: "14d" }), [other]: doc("other", "two\n") });
+    k.write({ [odd]: doc("odd", "one\n") });
     const run = (...args: string[]) => spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "--as-of", "2026-11-02", "stale", k.root, ...args], { encoding: "utf8" });
     const text = run();
     expect(text.stdout.split("\n")).toEqual([
@@ -145,7 +147,7 @@ describe("a page that changed since it was verified", () => {
       "1 page changed since being verified: still citable, and verifying it clears this",
       "",
     ]);
-    expect(text.stderr).toBe("docsworth: couldn't tell whether 1 citable page changed since being verified: this folder must be the top of a full clone, up to date with the default branch, and git 2.31 or later (or the page had another audience then)\n");
+    expect(text.stderr).toBe(`docsworth: couldn't tell whether 2 citable pages changed since being verified:\n  knowledge/odd\\x1b.md: no commit has a file at that path yet\n  ${other}: had another audience when verified\n`);
     // Another team is told nothing of that page.
     expect(run("--owner-team", "payments").stderr).toBe("");
     expect((JSON.parse(run("--json").stdout) as { id: string; reason: string }[]).map((e) => [e.id, e.reason])).toEqual([["b", "overdue"], ["a", "changed"]]);

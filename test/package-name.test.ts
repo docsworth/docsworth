@@ -61,8 +61,11 @@ describe("only our package is ever fetched", () => {
   it("docsworth init --ci runs the published package unless told another", () => {
     const root = fresh();
     initRepo(root, { org: "acme", team: "platform", ci: true, now: NOW });
-    const wf = readFileSync(join(root, ".github/workflows/knowledge.yml"), "utf8");
-    expect(wf.match(/npx -y \S+/g)).toEqual(Array(1).fill('npx -y "@docsworth/cli@^0.10"'));
+    // affected.yml runs it twice, for the summary and for the notes.
+    for (const [name, runs] of [["knowledge.yml", 1], ["affected.yml", 2]] as const) {
+      const wf = readFileSync(join(root, ".github/workflows", name), "utf8");
+      expect(wf.match(/npx -y \S+/g), name).toEqual(Array(runs).fill('npx -y "@docsworth/cli@^0.10"'));
+    }
   });
 
   it("docsworth init --ci refuses a package we don't own, before writing anything", () => {
@@ -73,12 +76,14 @@ describe("only our package is ever fetched", () => {
     expect(readdirSync(root)).toEqual([]);
   });
 
-  it("with a package, the workflow runs exactly that package", () => {
+  it("with a package, each workflow runs exactly that package", () => {
     const root = fresh();
     initRepo(root, { org: "acme", team: "platform", ci: true, package: "@example/docsworth@^0.2", now: NOW });
-    const wf = readFileSync(join(root, ".github/workflows/knowledge.yml"), "utf8");
-    expect(wf.match(/npx -y \S+/g)).toEqual(Array(1).fill('npx -y "@example/docsworth@^0.2"'));
-    expect(wf).not.toContain("__DOCSWORTH_PACKAGE__");
+    for (const [name, runs] of [["knowledge.yml", 1], ["affected.yml", 2]] as const) {
+      const wf = readFileSync(join(root, ".github/workflows", name), "utf8");
+      expect(wf.match(/npx -y \S+/g), name).toEqual(Array(runs).fill('npx -y "@example/docsworth@^0.2"'));
+      expect(wf, name).not.toContain("__DOCSWORTH_PACKAGE__");
+    }
   });
 
   describe("the plugin launcher", () => {

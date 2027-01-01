@@ -46,6 +46,10 @@ For each affected page, call `propose_edit` with:
   Reviewers read this first.
 - **`draft`:** `true` when you're unsure whether a change is right.
 
+Where the incident showed that a step is wrong but not what's right, don't guess an edit. Ask the
+user, then call `report_problem` with what was tried and what happened: the page's team sees it, and
+`read` tells the next agent that a problem is reported.
+
 Never try to change `id`, `owner_team`, `acl` or `last_verified`; the tool refuses.
 Verification belongs to the owners, through the `verify` tool.
 
@@ -55,6 +59,6 @@ separately.
 
 ## 4. Report
 
-List each PR URL with its page and owning team. Then list the gaps the incident
+List each PR URL with its page and owning team, and each problem you reported. Then list the gaps the incident
 revealed where no page exists yet. Each gap is a candidate for the `draft-runbook`
 skill.

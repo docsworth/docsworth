@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { Identity } from "./acl.js";
 import type { Config } from "./config.js";
 import { UserError } from "./errors.js";
+import type { Person, Who } from "./team/people.js";
 import { PACKAGE_VERSION } from "./version.js";
 import { logToStderr } from "./printable.js";
 
@@ -29,6 +30,10 @@ export interface AuditActor {
   token?: string;
   /** Team mode: the person reached the server through it, with their own token. */
   via?: "team";
+  /** Team mode: a guest, whom the server's admin let in by name. They have no login. */
+  guest?: { id: string; name: string };
+  /** GitHub couldn't be reached: `login` is who it last said this token is, and nothing was confirmed for this event. */
+  confirmed?: false;
 }
 
 export interface AuditEvent {
@@ -107,15 +112,17 @@ function scrub(input: AuditInput): AuditInput {
 }
 
 export function actorOf(who: Identity): AuditActor {
-  return { login: who.login ?? localUser(), mode: who.mode, teams: [...who.teams].sort() };
+  // A guest has no login, and is never recorded as the server's own user.
+  if (who.guest) return { login: null, guest: { ...who.guest }, mode: who.mode, teams: [] };
+  return { login: who.login ?? localUser(), mode: who.mode, teams: [...who.teams].sort(), ...(who.unconfirmed ? { confirmed: false as const } : {}) };
 }
 
 /**
  * A person in team mode, as the actor of a step they took with their token. Their teams aren't
  * resolved for a step (that would ask GitHub), so they're empty here; a call's actor has them.
  */
-export function personActor(who: { login: string; tokenId: string }): AuditActor {
-  return { login: who.login, mode: "github", teams: [], token: who.tokenId, via: "team" };
+export function personActor(who: Person): AuditActor {
+  return { ...(who.guest ? { login: null, guest: { ...who.guest } } : { login: who.login }), mode: "github", teams: [], token: who.tokenId, via: "team" };
 }
 
 /** Team mode's admin: whoever holds the server token, the OS user the server runs as. */
@@ -126,11 +133,7 @@ export function adminActor(): AuditActor {
 /** A step in the life of a personal token (team mode). */
 export type TeamStep = "invited" | "self_invited" | "claimed" | "claimed_again" | "revoked" | "expired";
 /** Who a step is about: the person, and the token when there is one. */
-export interface StepSubject {
-  userId: number;
-  login: string;
-  tokenId?: string;
-}
+export type StepSubject = Who & { tokenId?: string };
 /** Who took a step: the admin, the person with their token, or no one known (a link used again, a token found expired). */
 export type StepBy = "admin" | "person" | "server";
 /** Steps that issue something: when a required log can't record one, nothing is issued. */
@@ -142,8 +145,8 @@ export const FAILS_CLOSED: ReadonlySet<TeamStep> = new Set<TeamStep>(["invited",
  * whether that undoes the step (FAILS_CLOSED).
  */
 export async function recordTeamStep(logs: readonly (AuditLog | null)[], step: TeamStep, who: StepSubject, by: StepBy): Promise<void> {
-  const actor = by === "admin" ? adminActor() : by === "person" && who.tokenId ? personActor({ login: who.login, tokenId: who.tokenId }) : undefined;
-  const detail = { step, user_id: who.userId, login: who.login, ...(who.tokenId ? { token: who.tokenId } : {}) };
+  const actor = by === "admin" ? adminActor() : by === "person" && who.tokenId ? personActor({ ...who, tokenId: who.tokenId }) : undefined;
+  const detail = { step, ...(who.guest ? { guest: who.guest.id, name: who.guest.name } : { user_id: who.userId, login: who.login }), ...(who.tokenId ? { token: who.tokenId } : {}) };
   await Promise.all(logs.map((log) => log?.emit({ kind: "team", ...(actor ? { actor } : {}), detail })));
 }
 

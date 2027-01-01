@@ -2,7 +2,7 @@ import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { EFFORT, findWords, type Place, placesOf, touches, type Words, WORDS_MAX, wordsAt } from "../../../../src/core/comment-words.js";
 import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
-import { type DrawnText, drawnText, isApart, placeOf, rangesOf, skipsRows, UNSAID } from "../page-words.js";
+import { type DrawnText, drawnText, isApart, placeOf, rangesOf, skipsRows, trimmed, UNSAID } from "../page-words.js";
 import { pressed, shortcutLabel } from "../shortcuts.js";
 import { showRow } from "../table-filter.js";
 import { TOUCH, useMedia } from "../touch.js";
@@ -143,6 +143,32 @@ function selected(page: { root: HTMLElement }): { words: Words | null; problem: 
     };
   const place = placeOf(text, range);
   return place && { words: wordsAt(text.page.text, place.start, place.end), problem: problemWith(text, place), range };
+}
+
+/**
+ * The words of `step` that a report of it is on: its own, not those of the steps in it, and no more than a comment can
+ * be on. A link its reader can't see and an image with no words, which a comment can't run over, part them: the longest
+ * part is taken. Null where none of it can be: the report is then on the page.
+ */
+export function stepWords(root: HTMLElement, step: Element): Words | null {
+  const range = document.createRange();
+  range.selectNodeContents(step);
+  const within = step.querySelector("ol, ul");
+  if (within) range.setEndBefore(within);
+  const text = drawnText(root);
+  const own = placeOf(text, range);
+  if (!own) return null;
+  const said = text.page.text.slice(own.start, own.end).replaceAll(RESTRICTED_PLACEHOLDER, UNSAID.repeat(RESTRICTED_PLACEHOLDER.length));
+  const [longest] = [...said.matchAll(new RegExp(`[^${UNSAID}]+`, "g"))].sort((a, b) => b[0].length - a[0].length);
+  const start = own.start + (longest?.index ?? 0);
+  const place = longest && trimmed(text, { start, end: start + longest[0].length });
+  if (!place) return null;
+  if (place.end - place.start > WORDS_MAX) {
+    // To the end of a word.
+    const at = text.page.text.slice(place.start, place.start + WORDS_MAX + 1).search(/\s\S*$/);
+    place.end = place.start + (at > 0 ? at : WORDS_MAX);
+  }
+  return problemWith(text, place) ? null : wordsAt(text.page.text, place.start, place.end);
 }
 
 /** The shortcut: `choose`s the words selected in `page`, or, with none that can be, asks to `type` them. */

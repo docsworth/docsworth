@@ -107,7 +107,7 @@ function templateAt(repo: Repo, file: string, name: string, open: (text: string,
   // Everyone is offered it, so it may name only what everyone sees: in its text, its title, and its
   // directory, which says there is one where all that's in it is hidden.
   if (![title, body].every((t) => open(t, path))) return { problem: "links or names a page that not everyone can see, or that isn't there" };
-  const inside = `${posix.join(root, dir ?? NEW_PAGE_DIR[type as NewPageType])}/`;
+  const inside = `${posix.dirname(path)}/`;
   const there = [...repo.pages, ...repo.invalid].filter((p) => p.path.startsWith(inside));
   if (dir !== undefined && there.length && !there.some((p) => "acl" in p && p.acl === ACL_INTERNAL)) return { problem: "`dir` names a directory whose pages not everyone can see" };
   return { template: { name, title, type: type as NewPageType, ...(dir !== undefined ? { dir } : {}), path, body }, unread: Object.keys(doc.data).filter((k) => !FIELDS.has(k)) };

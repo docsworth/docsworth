@@ -9,7 +9,7 @@ import { fixedIdentity, makeRepo, NOW, page } from "./helpers.js";
 
 // "For you": which comments are for someone, and that the answer says nothing of what they can't see
 // (R16, and R9 to R12 as they bear on it). Through the service, so that what's read and where a list is
-// cut short are in it.
+// cut short are in it. An agent's `read`, which says that a problem is reported, is held to the same.
 
 const CONFIG = "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n  repo: acme/knowledge\n";
 const person = (login: string, userId: number, ...teams: string[]): Identity => ({ mode: "github", login, userId, teams: new Set(teams), repoAccess: true, canWrite: true });
@@ -198,6 +198,7 @@ function randomFiles(r: Rng): Record<string, StoredComment[]> {
       if (!("reply_to" in c)) {
         firsts.push(c.id);
         if (r() < 0.5) c.resolved = marks();
+        if (r() < 0.5) Object.assign(c, { problem: true }, r() < 0.5 ? { agent: true } : {});
         if (r() < 0.1) return { ...c, text: "", deleted: true, names: undefined };
       }
       return c;
@@ -276,6 +277,41 @@ describe.each([1, 2, 3])("whatever is written, seed %i", (seed) => {
     }
     // Or it proves nothing.
     for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThan(what === "short" ? 20 : 60);
+  });
+});
+
+describe.each([1, 2, 3])("an agent's read, whatever is written, seed %i", (seed) => {
+  it("is the same without what they can't see, and taints with its page alone; and says as many problems are open as the page shows, unasked, to someone on no other team", { timeout: 60_000 }, async () => {
+    const r = rng(seed);
+    const seen = { told: 0, untold: 0, changed: 0, compared: 0 };
+    for (let run = 0; run < 40; run++) {
+      const files = randomFiles(r);
+      for (const who of PEOPLE) {
+        const read = async () => {
+          const out: { id: string; problem_reported?: { count: number; since: string } }[] = [];
+          for (const p of PAGES.filter((p) => canSee(p, who))) {
+            const agent = as(who);
+            out.push(await agent.read({ id: p.id }));
+            expect(taintOf(agent)).toEqual(p.acl === "internal" ? [] : [p.acl]);
+          }
+          return out;
+        };
+        put(files);
+        const mine = await read();
+        for (const { id, problem_reported } of mine) {
+          problem_reported ? seen.told++ : seen.untold++;
+          if (![...who.teams].every((t) => t === "platform" || t === aclOf.get(id))) continue;
+          const open = (await as(who).uiComments({ id })).threads.filter((t) => t.open && t.problem);
+          expect(problem_reported, `run ${run}, ${who.login}, ${id}`).toEqual(open.length ? { count: open.length, since: open.map((t) => t.at.slice(0, 10)).sort()[0] } : undefined);
+          seen.compared += open.length;
+        }
+        const other = otherwise(r, files, who);
+        put(other.files);
+        expect(await read(), `run ${run}, ${who.login}`).toEqual(mine);
+        seen.changed += other.changed;
+      }
+    }
+    for (const [what, times] of Object.entries(seen)) expect(times, what).toBeGreaterThan(60);
   });
 });
 

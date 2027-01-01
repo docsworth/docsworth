@@ -112,7 +112,7 @@ describe("More", () => {
       expect(el.querySelector(".dw-more-group")).not.toBeNull();
       return el.querySelector(".dw-more-panel")!;
     });
-    await until(() => expect([...panel.querySelectorAll("a, button")].map((x) => x.textContent)).toEqual(["Verify (still true)", "Copy link", "Copy as Markdown", "Download as Markdown", "Print or save as PDF", "Move…", "Make a copy…", "Retire this page…"]));
+    await until(() => expect([...panel.querySelectorAll("a, button")].map((x) => x.textContent)).toEqual(["Verify (still true)", "Report a problem", "I followed this, and it worked", "Copy link", "Copy as Markdown", "Download as Markdown", "Print or save as PDF", "Move…", "Make a copy…", "Retire this page…"]));
     await new Promise((r) => setTimeout(r, 300)); // the page's own calls
     const before = calls.length;
     const copied: string[] = [];
@@ -160,7 +160,6 @@ describe("Make a copy", () => {
     await until(() => expect([...el.querySelectorAll(".dw-edit-preview a")].map((a) => a.getAttribute("href"))).toEqual(["/p/pol-secrets", `/p/${DEPLOY}`]));
     type(field(el, "Title"), "Rotate the EU signing keys");
     type(field(el, "Directory"), "runbooks/eu");
-    type(field(el, "Why"), "the EU region has its own");
     const source = readFileSync(join(root, "knowledge/runbooks/rotate-keys.md"), "utf8");
     await until(() => expect(save(el).disabled).toBe(false));
     save(el).click();
@@ -187,7 +186,6 @@ describe("Make a copy", () => {
     await form(el);
     const before = files();
     type(field(el, "Audience"), "internal");
-    type(field(el, "Why"), "everyone should have it");
     await until(() => expect(save(el).disabled).toBe(false));
     save(el).click();
     await until(() => expect(el.textContent).toContain("this session read pages restricted to @acme/security"));
@@ -220,7 +218,6 @@ describe("Make a copy", () => {
   it("waits for a link the reader can't see to be taken out", async () => {
     const { el } = await tab(`/capture?from=${NOTES}`, "Make a copy of");
     await form(el);
-    type(field(el, "Why"), "r");
     await until(() => expect(el.querySelector("[role=alert]")?.textContent).toContain("The body can't hold [restricted page]"));
     expect(save(el).disabled).toBe(true);
   });
@@ -280,7 +277,6 @@ describe("A repository's own templates", () => {
     expect(el.querySelector(".dw-edit-preview script")).toBeNull();
     type(field(el, "Title"), "The November outage");
     type(field(el, "Directory"), "incidents/2026");
-    type(field(el, "Why"), "so it doesn't happen again");
     await until(() => expect(save(el).disabled).toBe(false));
     save(el).click();
     await vi.waitFor(() => expect(el.textContent).toContain("Saved."), { timeout: 25_000 });
@@ -310,7 +306,6 @@ describe("A repository's own templates", () => {
     owner.value = "platform"; // whose the runbooks are
     owner.dispatchEvent(new Event("change", { bubbles: true }));
     type(field(el, "Title"), "Plain");
-    type(field(el, "Why"), "r");
     await until(() => expect(save(el).disabled).toBe(false));
     save(el).click();
     await vi.waitFor(() => expect(el.textContent).toContain("Saved."), { timeout: 25_000 });

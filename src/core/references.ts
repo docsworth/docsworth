@@ -41,7 +41,8 @@ import type { Page, Repo } from "./repo.js";
  * redacted as if hidden.
  *
  * Linear: each file name ending is read back at most REACH characters (past that, the line
- * is redacted without resolving), and what a text repeats is resolved once (`Memo`).
+ * is redacted without resolving), what a text repeats is resolved once (`Memo`), and a line
+ * is decoded once for all the readings that show it alike (`lineReader`).
  *
  * A link to a path under the knowledge root that is no page (one that didn't load, or no
  * file at all) has no name to look for, so a second pass reads every link destination,
@@ -747,19 +748,92 @@ function percentInto(written: Chars, into: Chars, dropBreaks: boolean, opaque?: 
  * as one, so a path with spaces wrapped at one still reads whole). Or joined: line breaks
  * and tabs (written or decoded) are dropped, as URL parsing drops them from a value.
  */
-function readerView(lines: string[], joined: boolean, escapes: boolean, rendered: Show | false = false, markers = false, legacy = false): View {
-  const first = chars();
-  lines.forEach((whole, at) => {
+function readerView(lines: string[], joined: boolean, escapes: boolean, rendered: Show | false = false, markers = false, legacy = false, read: ReadLines = new Map(), without = ""): View {
+  const contents = lines.map((whole) => {
     const content = markers ? whole : whole.slice(CONTAINER.exec(whole)![0].length);
-    unescapeInto((rendered ? rendered(content) : content).normalize("NFC"), at, first, escapes, !!rendered, legacy);
-    if (!joined) put(first, " ", at, true);
+    return (rendered ? rendered(content) : content).normalize("NFC");
   });
+  if (!joined) return viewOf(contents.map(lineReader({ escapes, rendered: !!rendered, legacy, without }, read)));
+  const first = chars();
+  contents.forEach((l, at) => unescapeInto(l, at, first, escapes, !!rendered, legacy));
   const out = chars();
   const opaque: number[] = [];
-  percentInto(first, out, joined, opaque);
+  percentInto(first, out, true, opaque);
   // Lower case only changes ASCII letters here: offsets stay put.
   const cased = out.c.join("");
   return { text: cased.toLowerCase(), cased, lineOf: (k) => out.line[k]!, raw: (k) => out.raw[k]!, opaque, wide: (k) => out.wide[k] };
+}
+
+/**
+ * One line of a prose view, with the space it ends at: its characters, and what `View` says of each, by its place in
+ * the line: a 1 where one was `decoded`, and what a SUB stands for (`wide`). Small, as a page may keep as many of a
+ * line as it has readings.
+ */
+type LineView = { cased: string; decoded: Uint8Array; opaque: number[]; wide: Map<number, string> };
+/** How the lines of a prose view are read, once they're as they show. `without`: the marks that go when all is decoded (`bareLine`). */
+type LineReading = { escapes: boolean; rendered: boolean; legacy: boolean; without: string };
+/** One text's readers of a line, by how each reads one (`lineReader`). */
+type ReadLines = Map<string, (line: string) => LineView>;
+
+/**
+ * What reads a line for a prose view, each line once however many views show it so. A page is read in as many ways as
+ * what it holds anywhere multiplies to (a `<br>`, a `<?`, a `\` before a mark, a `_`: over 40), and a line that holds
+ * none of it says the same in each. Each by itself, as it ends at a space as written: no reference, percent-encoding
+ * or run of characters that aren't ASCII goes on past one.
+ */
+function lineReader(how: LineReading, read: ReadLines): (line: string) => LineView {
+  const { escapes, rendered, legacy, without } = how;
+  const plainly = escapes && !rendered && !legacy;
+  return memoized(read, `${escapes} ${rendered} ${legacy} ${without}`, () =>
+    eachOnce((line) => {
+      if (without) return bareLine(lineReader({ ...how, without: "" }, read)(line), without);
+      // How it's read matters only to a `\` or a `&` (`unescapeInto`).
+      if (!plainly && !/[\\&]/.test(line)) return lineReader({ escapes: true, rendered: false, legacy: false, without }, read)(line);
+      const first = chars();
+      unescapeInto(line, 0, first, escapes, rendered, legacy);
+      put(first, " ", 0, true);
+      const out = chars();
+      const opaque: number[] = [];
+      percentInto(first, out, false, opaque);
+      const decoded = new Uint8Array(out.c.length);
+      const wide = new Map<number, string>();
+      for (let k = 0; k < out.c.length; k++) {
+        if (!out.raw[k]) decoded[k] = 1;
+        if (out.wide[k] !== undefined) wide.set(k, out.wide[k]!);
+      }
+      return { cased: out.c.join(""), decoded, opaque, wide };
+    }),
+  );
+}
+
+/** A line with the `marks` decoded into it gone, and the characters a mark split one SUB again: for `scan` alone, which reads no `opaque` or `wide`. */
+function bareLine(l: LineView, marks: string): LineView {
+  const at: number[] = [];
+  for (let k = 0; k < l.cased.length; k++) {
+    const c = l.cased[k]!;
+    if (marks.includes(c) || (c === SUB && at.length && l.cased[at[at.length - 1]!] === SUB)) continue;
+    at.push(k);
+  }
+  return { cased: at.map((k) => l.cased[k]).join(""), decoded: new Uint8Array(at.map((k) => l.decoded[k]!)), opaque: [], wide: new Map() };
+}
+
+/** The view its lines make, one after another. */
+function viewOf(lines: LineView[]): View {
+  const cased = lines.map((l) => l.cased).join("");
+  const line = new Int32Array(cased.length);
+  const decoded = new Uint8Array(cased.length);
+  const start: number[] = [];
+  const opaque: number[] = [];
+  let at = 0;
+  lines.forEach((l, i) => {
+    start.push(at);
+    line.fill(i, at, at + l.cased.length);
+    decoded.set(l.decoded, at);
+    for (const k of l.opaque) opaque.push(at + k);
+    at += l.cased.length;
+  });
+  // Lower case only changes ASCII letters here: offsets stay put.
+  return { text: cased.toLowerCase(), cased, lineOf: (k) => line[k]!, raw: (k) => decoded[k] === 0, opaque, wide: (k) => lines[line[k]!]?.wide.get(k - start[line[k]!]!) };
 }
 
 /**
@@ -814,16 +888,6 @@ function plainView(lines: string[], joined: boolean, rendered: Show | false = fa
 
 /** What `scan` reads of a view. */
 type ScanView = Pick<View, "text" | "lineOf" | "raw">;
-/** A view with the `marks` decoded into it gone, and the characters a mark split one SUB again. */
-function bareView(v: View, marks: string): ScanView {
-  const at: number[] = [];
-  for (let k = 0; k < v.text.length; k++) {
-    const c = v.text[k]!;
-    if (marks.includes(c) || (c === SUB && at.length && v.text[at[at.length - 1]!] === SUB)) continue;
-    at.push(k);
-  }
-  return { text: at.map((k) => v.text[k]).join(""), lineOf: (k) => v.lineOf(at[k]!), raw: (k) => v.raw(at[k]!) };
-}
 
 // Anything a reader might decode. Any `&` or `%`, not only a whole reference or `%XX`:
 // joining lines can complete one (`index%2` then `emd` on the next line).
@@ -3607,34 +3671,34 @@ function repoUrlLines(text: string, names: PageNames, loose: () => boolean[], li
   // them, as HTML reads them there), and again as it renders (markup inside a URL is gone
   // on screen), each with its paths' folding. Then every token that may be a URL is read
   // by the URL parser, which maps a host as a browser does (`ｇithub.com`, `github。com`).
-  const readings: [(l: string, i: number) => string, PageNames][] = [[(l, i) => decodeText(l, block[i] === undefined), names]];
+  // What a line reads as is asked once of each names, as most read alike in every reading.
+  // Not normalized here: the parser maps a host itself, and NFKC would change a path
+  // (`𝔄.md` is `A.md` to it).
+  // And percent-decoded, as a hidden page's path is read in text (`…%2Fdocs/moved%2Fsecret`):
+  // there a hidden page's route hides it, naming nothing doesn't (no link reads it so).
+  const hiding = (folded: PageNames) =>
+    eachOnce((line) => repoUrlNamesNoPage(line, folded) || (!!folded.site && (siteUrlsHide(line, folded, links) || (line.includes("%") && siteUrlsHide(percentDecoded(line), folded, NO_LINKS)))));
+  const written = hiding(names);
+  const readings: [(l: string, i: number) => string, (line: string) => boolean][] = [[(l, i) => decodeText(l, block[i] === undefined), written]];
   // And with CommonMark's escapes on a raw HTML block's lines too, as the name sweep reads
   // both: a reader sees `broken\-route` there as the route `broken-route` (found by the fuzz).
-  if (block.some((p) => p !== undefined)) readings.push([(l) => decodeText(l, true), names]);
-  if (names.rendered) for (const show of renderings(text)) readings.push([(l) => decodeText(show(l), true), names.rendered]);
-  for (const [read, folded] of readings) {
+  if (block.some((p) => p !== undefined)) readings.push([(l) => decodeText(l, true), written]);
+  if (names.rendered) {
+    const rendered = hiding(names.rendered);
+    for (const show of renderings(text)) readings.push([(l) => decodeText(show(l), true), rendered]);
+  }
+  for (const [read, hides] of readings) {
     lines.forEach((l, i) => {
-      if (marked.has(i)) return;
-      // Not normalized here: the parser maps a host itself, and NFKC would change a path
-      // (`𝔄.md` is `A.md` to it).
-      const line = read(l, i);
-      if (repoUrlNamesNoPage(line, folded)) {
-        marked.add(i);
-        return;
-      }
-      // And percent-decoded, as a hidden page's path is read in text (`…%2Fdocs/moved%2Fsecret`):
-      // there a hidden page's route hides it, naming nothing doesn't (no link reads it so).
-      if (folded.site && (siteUrlsHide(line, folded, links) || (line.includes("%") && siteUrlsHide(percentDecoded(line), folded, NO_LINKS)))) marked.add(i);
+      if (!marked.has(i) && hides(read(l, i))) marked.add(i);
     });
   }
   // And with no mark at all, as `namingLines` reads a path. There a docs site's route hides only a
   // hidden page's: one a mark cut short names nothing.
   for (const { bare, only } of bareReadings(names, lines, loose)) {
+    const hides = eachOnce((line) => repoUrlNamesNoPage(bare.strip(line), bare) || (!!bare.site && siteUrlsHide(bare.read(line), bare, NO_LINKS)));
     for (const shown of bareRenderings(text, bare.marks)) {
       lines.forEach((l, i) => {
-        if (marked.has(i) || !only[i]) return;
-        const line = decodeText(shown(l), true);
-        if (repoUrlNamesNoPage(bare.strip(line), bare) || (bare.site && siteUrlsHide(bare.read(line), bare, NO_LINKS))) marked.add(i);
+        if (!marked.has(i) && only[i] && hides(decodeText(shown(l), true))) marked.add(i);
       });
     }
   }
@@ -3842,22 +3906,15 @@ function scan(v: ScanView, from: string, names: PageNames, marked: Set<number>, 
   const relative = new Map<string, string[]>();
   const relativeTo = (name: string) =>
     memoized(relative, name, () => (names.spelled.get(name) ?? []).map((path) => posix.relative(posix.dirname(from), path)).filter((r) => r.includes("/")));
-  // For each offset, the nearest `<`, `"` and `'` as written at or before it (-1 for none),
-  // built once on first use: a reference that may hold spaces starts after the nearest one
-  // of its delimiter.
-  let nearest: Int32Array[] | undefined;
-  const quotes = (): Int32Array[] => {
-    if (nearest) return nearest;
-    const at = [new Int32Array(D.length), new Int32Array(D.length), new Int32Array(D.length)];
-    const last = [-1, -1, -1];
-    for (let i = 0; i < D.length; i++) {
-      const c = D[i];
-      const x = c === "<" ? 0 : c === '"' ? 1 : c === "'" ? 2 : -1;
-      if (x >= 0 && v.raw(i)) last[x] = i;
-      for (let y = 0; y < 3; y++) at[y]![i] = last[y]!;
-    }
-    return (nearest = at);
-  };
+  // Where each `<`, `"` and `'` stands as written, found once on first use: a reference that
+  // may hold spaces starts after the nearest one of its delimiter.
+  const quotes = once(() =>
+    ["<", '"', "'"].map((c) => {
+      const at: number[] = [];
+      for (let i = D.indexOf(c); i >= 0; i = D.indexOf(c, i + 1)) if (v.raw(i)) at.push(i);
+      return at;
+    }),
+  );
   // From offset `i` to `j`, no line above the first of the block holding `name` (an offset)
   // or of the first block holding raw HTML, unless the pass in place changed a line above that.
   const mark = (i: number, j: number, name: number) => {
@@ -3919,7 +3976,10 @@ function scan(v: ScanView, from: string, names: PageNames, marked: Set<number>, 
         if (q < floor && floor > 0) break;
         starts.push(q + 1);
       }
-      if (k > 0) for (const at of quotes()) if (at[k - 1]! >= floor) starts.push(at[k - 1]! + 1);
+      for (const at of quotes()) {
+        const before = at[firstAtOrAfter(at, k) - 1]; // the nearest before `k`, if any
+        if (before !== undefined && before >= floor) starts.push(before + 1);
+      }
     }
     if (unsure) {
       mark(Math.max(floor, k + 1), end - 1, s);
@@ -4049,6 +4109,12 @@ function bareReadings(names: PageNames, lines: string[], loose: () => boolean[])
 }
 const MARKED = new RegExp(`${anyOf(MARKS_BUT_UNDERSCORE)}|${ENCODED.source}`);
 
+/** `f`, worked out once for each text it's asked of. */
+const eachOnce = <T>(f: (s: string) => T): ((s: string) => T) => {
+  const said = new Map<string, T>();
+  return (s) => memoized(said, s, () => f(s));
+};
+
 const once = <T>(f: () => T): (() => T) => {
   let got: { value: T } | undefined;
   return () => (got ??= { value: f() }).value;
@@ -4095,8 +4161,9 @@ export function namingLines(text: string, from: string, names: PageNames, depth 
   // Read with CommonMark's escapes and without (as raw HTML reads `\`); the same text
   // when there's no backslash, and as written when there's nothing to decode at all.
   const encoded = ENCODED.test(text);
+  const read: ReadLines = new Map();
   for (const escapes of text.includes("\\") ? [true, false] : [true]) {
-    scan(encoded ? readerView(lines, false, escapes) : plainView(lines, false), fromKey, names, marked, block());
+    scan(encoded ? readerView(lines, false, escapes, false, false, false, read) : plainView(lines, false), fromKey, names, marked, block());
     scan(encoded ? readerView(lines, true, escapes) : plainView(lines, true), fromKey, names, marked, block());
     // Joined again with every line as written: inside a value broken across lines, what
     // looks like a list marker is part of it (`href="../x/` then `1. secret.md">`).
@@ -4104,17 +4171,17 @@ export function namingLines(text: string, from: string, names: PageNames, depth 
   }
   // As written, but for what renders as nothing: a mark beside that may show, though `unmark` pairs it
   // (`a~~ b~~c~~x/y<b></b>.md, then a~~`). With no mark, that's the reading as rendered, below.
-  if (/[<\]]/.test(text) && MARKED.test(text)) for (const show of shows(text, untagged)) scan(encoded ? readerView(lines, false, true, show) : plainView(lines, false, show), fromKey, names, marked, block());
+  if (/[<\]]/.test(text) && MARKED.test(text)) for (const show of shows(text, untagged)) scan(encoded ? readerView(lines, false, true, show, false, false, read) : plainView(lines, false, show), fromKey, names, marked, block());
   // As rendered prose: markup inside a path (`team/**secret.md**`) is gone on screen.
   if (names.rendered) {
-    for (const show of renderings(text)) scan(encoded ? readerView(lines, false, true, show) : plainView(lines, false, show), foldRendered(from), names.rendered, marked, block());
+    for (const show of renderings(text)) scan(encoded ? readerView(lines, false, true, show, false, false, read) : plainView(lines, false, show), foldRendered(from), names.rendered, marked, block());
   }
   // And with no mark at all, paired or not, a `_` gone only where it may be one.
   for (const { bare, only } of bareReadings(names, lines, loose)) {
     for (const shown of bareRenderings(text, bare.marks)) {
       const show = (l: string) => bare.strip(shown(l));
       // Those decoded (`&#42;`, `%2A`) show, and are the name's own: gone too, as from the names.
-      scan(encoded ? bareView(readerView(lines, false, true, show), bare.marks) : plainView(lines, false, show), bare.fold(from), bare, marked, block(), only);
+      scan(encoded ? readerView(lines, false, true, show, false, false, read, bare.marks) : plainView(lines, false, show), bare.fold(from), bare, marked, block(), only);
     }
   }
   return withLinked(text, marked, gone, ds);
@@ -4131,16 +4198,17 @@ export function linesWhere(text: string, find: (view: string, cased: string, opa
   const lines = text.split("\n");
   const encoded = ENCODED.test(text);
   const views: View[] = [];
+  const read: ReadLines = new Map();
   // And again with HTML's legacy names decoded, where the text holds one: raw HTML's text reads
   // `&ordf` as `ª`, where markdown and an attribute before a letter read it as written.
   for (const legacy of encoded && holdsLegacy(text) ? [false, true] : [false]) {
     for (const escapes of text.includes("\\") ? [true, false] : [true]) {
-      views.push(encoded ? readerView(lines, false, escapes, false, false, legacy) : plainView(lines, false));
+      views.push(encoded ? readerView(lines, false, escapes, false, false, legacy, read) : plainView(lines, false));
       views.push(encoded ? readerView(lines, true, escapes, false, false, legacy) : plainView(lines, true));
       views.push(encoded ? readerView(lines, true, escapes, false, true, legacy) : plainView(lines, true, false, true));
     }
     // As rendered, and with no mark at all (`unmarked`), as `namingLines` reads a path.
-    for (const show of [...renderings(text), ...bareRenderings(text, MARKS).map((shown): Show => (l) => unmarked(shown(l)))]) views.push(encoded ? readerView(lines, false, true, show, false, legacy) : plainView(lines, false, show));
+    for (const show of [...renderings(text), ...bareRenderings(text, MARKS).map((shown): Show => (l) => unmarked(shown(l)))]) views.push(encoded ? readerView(lines, false, true, show, false, legacy, read) : plainView(lines, false, show));
   }
   for (const v of views) for (const [i, j] of find(v.text, v.cased, v.opaque, v.wide)) for (let l = v.lineOf(i); l <= v.lineOf(Math.max(i, j - 1)); l++) marked.add(l);
   // A destination resolved against a `<base href>` (a relative `pages/900` under a wiki's
@@ -4155,7 +4223,7 @@ export function linesWhere(text: string, find: (view: string, cased: string, opa
         const r = againstBase(b, d.dest, d.html, ".knowledge/x.md");
         if (r === undefined) continue;
         // Decoded, as the views are, with what it decoded said: a server reads `%2F` as a `/`.
-        const v = readerView([r], true, false, false, true);
+        const v = ENCODED.test(r) ? readerView([r], true, false, false, true) : plainView([r], true, false, true);
         if ([...find(v.text, v.cased, v.opaque, v.wide)].length) spans.push(d.lines);
       }
     }

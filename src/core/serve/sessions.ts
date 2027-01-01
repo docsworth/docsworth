@@ -10,7 +10,7 @@ import { auditTransport } from "../mcp/audit-transport.js";
 import { createMcpServer } from "../mcp/server.js";
 import { type IdentitySource, KnowledgeService, RepoLoader } from "../service.js";
 import { settled, snapshotIfKept } from "../store.js";
-import type { Person } from "../team/people.js";
+import { type Person, whoKey } from "../team/people.js";
 import type { TeamWrites } from "../team/writes.js";
 import { WRITE_TOOLS } from "../tool-registry.js";
 
@@ -63,8 +63,8 @@ interface Session {
   writing: Set<RequestId>;
   /** In team mode, the id of the personal token that opened it: no other token finds it. */
   owner?: string;
-  /** In team mode, its person, whose cap it counts against. */
-  userId?: number;
+  /** In team mode, its person (`whoKey`), whose cap it counts against. */
+  who?: string;
 }
 
 /** A server's sessions in local mode, one person's in team mode. */
@@ -137,7 +137,7 @@ export class SessionTable {
   /** Sessions being set up: counted against the cap before they have an id. */
   private starting = 0;
   /** Team mode: each person's sessions being set up, counted against their own cap. */
-  private readonly startingBy = new Map<number, number>();
+  private readonly startingBy = new Map<string, number>();
   /** One load of the repo for every session; its watcher marks it stale on any change. */
   readonly loader: RepoLoader;
   private readonly sweeper: NodeJS.Timeout;
@@ -216,9 +216,9 @@ export class SessionTable {
     let reclaimed: Session | undefined;
     const full = this.sessions.size + this.starting >= this.max;
     if (person) {
-      const mine = [...this.sessions.values()].filter((s) => s.userId === person.userId).length + (this.startingBy.get(person.userId) ?? 0);
+      const mine = [...this.sessions.values()].filter((s) => s.who === whoKey(person)).length + (this.startingBy.get(whoKey(person)) ?? 0);
       if (mine >= this.perPerson) {
-        reclaimed = this.idlest((s) => s.userId === person.userId);
+        reclaimed = this.idlest((s) => s.who === whoKey(person));
         if (!reclaimed)
           return json(res, 503, { error: { code: "unavailable", message: `you have ${this.perPerson} sessions open on this repository, all busy; try again in a moment` } });
       } else if (full) {
@@ -235,15 +235,15 @@ export class SessionTable {
     // This start's slot: counted in `starting` until its session joins the table, then
     // there instead (never in both, or a start beside a slow first answer finds no room).
     this.starting++;
-    if (person) this.startingBy.set(person.userId, (this.startingBy.get(person.userId) ?? 0) + 1);
+    if (person) this.startingBy.set(whoKey(person), (this.startingBy.get(whoKey(person)) ?? 0) + 1);
     let reserved = true;
     const joined = () => {
       if (reserved) {
         this.starting--;
         if (person) {
-          const n = this.startingBy.get(person.userId)! - 1;
-          if (n) this.startingBy.set(person.userId, n);
-          else this.startingBy.delete(person.userId);
+          const n = this.startingBy.get(whoKey(person))! - 1;
+          if (n) this.startingBy.set(whoKey(person), n);
+          else this.startingBy.delete(whoKey(person));
         }
       }
       reserved = false;
@@ -273,7 +273,7 @@ export class SessionTable {
     // (the server's would list what the server may call); if that fails, every call still
     // resolves it, and is checked against it.
     const identity = person ? o.personIdentity!(person) : o.identity;
-    const who = person ? await identity.get().catch(() => undefined) : o.who;
+    const who = person ? await identity.get().catch(() => undefined) : (identity.known?.() ?? o.who);
     const actor = person ? (id: Identity) => ({ ...actorOf(id), token: person.tokenId, via: "team" as const }) : actorOf;
     const service = new KnowledgeService(o.root, identity, o.now, this.loader, person && o.teamWrites ? o.teamWrites(person) : undefined);
     const http = new StreamableHTTPServerTransport({
@@ -289,7 +289,7 @@ export class SessionTable {
     const transport = o.audit
       ? auditTransport(http, o.audit, () => identity.get(), {
           includeQueries: o.includeQueries,
-          initialActor: who ? actor(who) : personActor({ login: person!.login, tokenId: person!.tokenId }),
+          initialActor: who ? actor(who) : personActor(person!),
           actorOf: actor,
           known: () => service.knownValues(),
           snapshot: () => service.snapshot(),
@@ -303,7 +303,7 @@ export class SessionTable {
       service.close();
     };
     const server = createMcpServer(service, { who, whoami: () => identity.get(), surface: "http", proCommands: o.proCommands });
-    const session: Session = { http, server, service, lastUsed: Date.now(), active: 1, writing: new Set(), ...(person ? { owner: person.tokenId, userId: person.userId } : {}) };
+    const session: Session = { http, server, service, lastUsed: Date.now(), active: 1, writing: new Set(), ...(person ? { owner: person.tokenId, who: whoKey(person) } : {}) };
     await server.connect(transport);
     noteWrites(http, session.writing); // not on the wrapper: a call is audited, which takes a while, before that has it
     return session;

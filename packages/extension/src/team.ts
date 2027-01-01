@@ -25,6 +25,7 @@ export const TEAM = {
   denied: (host: string) => `Chrome didn't allow the extension to reach ${host}. Click Connect with this invite again, and allow it.`,
   used: "This invite was already used, or has expired: an invite works once. Ask your team's Docsworth admin for a new one.",
   limited: "Too many invite links that didn't work were tried on that server in the last minute. Try again in a minute.",
+  browserOnly: "This invite is for a guest, who reads in a browser: open its link there. It hasn't been used.",
   forbidden: "That server doesn't answer this extension's id: its admin can allow it with --allow-extension.",
   unreachable: (host: string) => `${host} didn't answer. Check the address, and that you're on the network it's on (its tailnet, say).`,
   garbled: "That server gave an answer this extension doesn't understand.",
@@ -80,6 +81,7 @@ export async function joinTeam(input: string, d: JoinDeps): Promise<Joined> {
   if (res.status === 404) return { ok: false, message: TEAM.used };
   if (res.status === 429) return { ok: false, message: TEAM.limited };
   if (res.status === 403) return { ok: false, message: TEAM.forbidden };
+  if (res.status === 409) return { ok: false, message: TEAM.browserOnly };
   if (!res.ok) return { ok: false, message: TEAM.other(res.status) };
   const body = (await res.json().catch(() => null)) as { token?: unknown; login?: unknown } | null;
   if (typeof body?.token !== "string" || !PERSONAL_TOKEN_RE.test(body.token) || typeof body.login !== "string" || !/^[A-Za-z0-9-]{1,39}$/.test(body.login))

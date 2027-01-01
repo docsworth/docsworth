@@ -70,6 +70,7 @@ export interface TeamServer {
   people: PeopleStore;
   access: TeamContext["access"];
   user: TeamContext["user"];
+  guestRepos: TeamContext["guestRepos"];
   /** Records a step of a token's life. By default, in every started repo's audit log (tests may replace it). */
   step?: TeamContext["step"];
 }
@@ -259,6 +260,7 @@ export async function startServer(opts: ServeOptions | ReposServeOptions): Promi
     repoNames: () => hosts.map((h) => h.name),
     access: team!.access,
     user: team!.user,
+    guestRepos: team!.guestRepos,
     step: team!.step ?? recordTeam,
     closeTokens: async (ids) => {
       await Promise.all(hosts.map((h) => h.started()?.sessions.closeTokens(ids)));
@@ -361,7 +363,7 @@ export async function startServer(opts: ServeOptions | ReposServeOptions): Promi
           .step("expired", who.person, "server")
           .catch((err: unknown) => opts.log?.(`couldn't record an expired token: ${(err as Error).message}`));
       if (!who.ok)
-        return refuse(res, { ok: false, status: 401, message: who.code === "token_expired" ? "this token went unused too long and has expired: ask for a new invite" : "a valid bearer token is required" }, cors, who.code);
+        return refuse(res, { ok: false, status: 401, message: who.code !== "token_expired" ? "a valid bearer token is required" : who.ended ? "your access as a guest has ended: ask for a new invite" : "this token went unused too long and has expired: ask for a new invite" }, cors, who.code);
       person = who.person;
     } else {
       if (team && namesTeamHost(req, rules)) return refuse(res, { ok: false, status: 403, message: "the admin's routes answer only on 127.0.0.1" }, cors);

@@ -43,8 +43,10 @@ describe("parseSources: the field's rules", () => {
       expect(one({ repo, path: "x", commit: C1 })).toEqual({ problem: "`sources[0].repo` must be a repository as `owner/name`" });
     const pathRule =
       "`sources[0].path` must be a file's path from the repository's top: `/`-separated, with no empty, `.` or `..` segment, no backslash or control character, and at most 1024 characters";
-    for (const path of ["/abs.md", "a//b.md", "a/./b.md", "a/../b.md", "..", "a\\b.md", "a\nb.md", "a\u2028b.md", "dir/", "x".repeat(1025), "", 7])
+    for (const path of ["/abs.md", "a//b.md", "a/./b.md", "a/../b.md", "..", "a\\b.md", "a\nb.md", "a\u2028b.md", "dir//", "/", "x".repeat(1025), "", 7])
       expect(one({ repo: "acme/p", path, commit: C1 })).toEqual({ problem: pathRule });
+    // A folder is named without it: an older Docsworth refuses the whole list for one (folder-sources.test.ts).
+    expect(one({ repo: "acme/p", path: "dir/", commit: C1 })).toEqual({ problem: "`sources[0].path` ends in `/`: write a folder's path without it" });
     const commitRule = "`sources[0].commit` must be a full commit id: 40 or 64 lowercase hex characters (quoted, where YAML would read it as a number)";
     for (const commit of ["abc1234", C1.toUpperCase(), `${C1}0`, 1234, null])
       expect(one({ repo: "acme/p", path: "x", commit })).toEqual({ problem: commitRule });
@@ -61,15 +63,15 @@ describe("parseSources: the field's rules", () => {
   });
 });
 
-describe("the knowledge repo itself is no source", () => {
+describe("a page of the knowledge repo is no source", () => {
   const config = "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n  repo: acme/knowledge\n";
   it("is refused by slug, case ignored, without the path; lint says so, and the page is still served", () => {
     const repo = makeRepo({ "knowledge/a.md": page({ sources: [src("acme/payments", "docs/x.md"), src("Acme/Knowledge", "knowledge/secret.md", C2)] }) }, { config });
     try {
       const p = repo.byId.get("a-page")!;
-      expect(p).toMatchObject({ sources: [], sourcesProblem: "`sources[1]` names this knowledge repository: a page's sources are files in other repositories" });
+      expect(p).toMatchObject({ sources: [], sourcesProblem: "`sources[1]` is in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" });
       const lint = lintRepo(repo, NOW).diagnostics.filter((d) => d.path === "knowledge/a.md");
-      expect(lint).toEqual([{ severity: "error", path: "knowledge/a.md", rule: "sources", message: "`sources[1]` names this knowledge repository: a page's sources are files in other repositories" }]);
+      expect(lint).toEqual([{ severity: "error", path: "knowledge/a.md", rule: "sources", message: "`sources[1]` is in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" }]);
       expect(JSON.stringify(lint)).not.toContain("secret");
     } finally {
       repo.cleanup();
@@ -142,21 +144,21 @@ describe("checkSources: one outcome per source, none read as another", () => {
 
   it("unchecked, never changed or unchanged, where it can't read the pinned side", async () => {
     const { fake, gh, pageWith } = world();
-    const old = fake.commit("acme/payments", { "docs/a.md": "A", "docs/link.md": { symlink: "a.md" }, "docs/dir/x.md": "X" });
+    const old = fake.commit("acme/payments", { "docs/a.md": "A", "docs/link.md": { symlink: "a.md" }, "docs/sub": { gitlink: C2 } });
     fake.commit("acme/payments", { "docs/a.md": "A2" });
     const p = pageWith("p", [
       src("acme/gone", "x.md"),
       src("acme/payments", "docs/a.md", C2), // a commit the repo doesn't have
       src("acme/payments", "docs/missing.md", old),
       src("acme/payments", "docs/link.md", old),
-      src("acme/payments", "docs/dir", old),
+      src("acme/payments", "docs/sub", old),
     ]);
     expect(outcomes(await checkSources([p], gh))).toEqual({
       "p:x.md": { state: "unchecked", reason: "GitHub doesn't show this repository to your token: it doesn't exist, or the token can't read it" },
       "p:docs/a.md": { state: "unchecked", reason: "the pinned commit isn't in the repository" },
       "p:docs/missing.md": { state: "unchecked", reason: "the file isn't at the pinned commit" },
-      "p:docs/link.md": { state: "unchecked", reason: "it isn't a regular file at the pinned commit (a directory, symbolic link or submodule)" },
-      "p:docs/dir": { state: "unchecked", reason: "it isn't a regular file at the pinned commit (a directory, symbolic link or submodule)" },
+      "p:docs/link.md": { state: "unchecked", reason: "it isn't a regular file or a folder at the pinned commit (a symbolic link or submodule)" },
+      "p:docs/sub": { state: "unchecked", reason: "it isn't a regular file or a folder at the pinned commit (a symbolic link or submodule)" },
     });
   });
 
@@ -211,12 +213,12 @@ describe("checkSources: one outcome per source, none read as another", () => {
     expect(fake.requests).toHaveLength(2 + 2 + 3);
   });
 
-  it("refuses the knowledge repo by id, under another name, without reading its files", async () => {
+  it("refuses the knowledge repo's pages by id, under another name, without reading its files", async () => {
     const { fake, gh, pageWith } = world();
     fake.rename("acme/old-name", "acme/knowledge");
     fake.commit("acme/knowledge", { "knowledge/secret.md": "S" });
     const r = await checkSources([pageWith("p", [src("acme/old-name", "knowledge/secret.md")])], gh, { knowledgeRepo: "acme/knowledge" });
-    expect(r[0]!.sources[0]!.outcome).toEqual({ state: "unchecked", reason: "this is the knowledge repository itself" });
+    expect(r[0]!.sources[0]!.outcome).toEqual({ state: "unchecked", reason: "it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" });
     expect(fake.requests.some((q) => q.includes("/git/"))).toBe(false);
   });
 
@@ -343,7 +345,7 @@ describe("readSources: what stale, drafts and the digest say wasn't checked", ()
 });
 
 describe("checkSources for the web app: confirmed, and reads kept per caller", () => {
-  it("says a source is confirmed only once its repo resolved as another one than a knowledge repo it was given", async () => {
+  it("says a source is confirmed only once its repo resolved, with a knowledge repo given, and none of that one's pages", async () => {
     const { fake, gh, pageWith } = world();
     const old = fake.commit("acme/payments", { "docs/a.md": "A" });
     fake.rename("acme/old-name", "acme/knowledge");
@@ -402,7 +404,7 @@ describe("resolvePins: what verify may pin, and why the rest stays", () => {
     expect(r.left).toEqual([
       { repo: "acme/payments", path: "b.md", from: old, reason: "the file is gone from the default branch: remove or replace this source", confirmed: true },
       { repo: "acme/payments", path: "c.md", from: old, reason: "it isn't a regular file on the default branch: remove or replace this source", confirmed: true },
-      { repo: "acme/gone", path: "d.md", from: C1, reason: "a source whose repository couldn't be confirmed as another repository", confirmed: false },
+      { repo: "acme/gone", path: "d.md", from: C1, reason: "a source whose repository couldn't be confirmed", confirmed: false },
     ]);
   });
 
@@ -447,16 +449,16 @@ describe("resolvePins: what verify may pin, and why the rest stays", () => {
     fake.add("acme/other", { id: 12 });
     fake.commit("acme/other", { "c.md": "C" });
     expect((await resolve([src("acme/other", "c.md", old)])).left).toEqual([
-      { repo: "acme/other", path: "c.md", from: old, confirmed: false, reason: "a source whose repository couldn't be confirmed as another repository" },
+      { repo: "acme/other", path: "c.md", from: old, confirmed: false, reason: "a source whose repository couldn't be confirmed" },
     ]);
     expect(fake.requests).toHaveLength(4);
   });
 
-  it("refuses the knowledge repo by name, case ignored, before asking GitHub anything", async () => {
+  it("refuses the knowledge repo's pages by name, case ignored, before asking GitHub anything", async () => {
     const { fake, gh } = world();
     fake.fail = () => ({ status: 500, json: {} });
     const r = await resolvePins([src("ACME/Knowledge", "knowledge/secret.md")], gh, { knowledgeRepo: "acme/knowledge" });
-    expect(r.left).toEqual([{ repo: "ACME/Knowledge", path: "knowledge/secret.md", from: C1, confirmed: false, reason: "this is the knowledge repository itself" }]);
+    expect(r.left).toEqual([{ repo: "ACME/Knowledge", path: "knowledge/secret.md", from: C1, confirmed: false, reason: "it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" }]);
     expect(fake.requests).toEqual([]);
   });
 
@@ -466,18 +468,18 @@ describe("resolvePins: what verify may pin, and why the rest stays", () => {
     fake.commit("acme/knowledge", { "knowledge/secret.md": "S" });
     const alias = [src("acme/old-name", "knowledge/secret.md")];
     const unconfirmed = { repo: "acme/old-name", path: "knowledge/secret.md", from: C1, confirmed: false };
-    expect((await resolvePins(alias, gh, { knowledgeRepo: "acme/knowledge" })).left).toEqual([{ ...unconfirmed, reason: "this is the knowledge repository itself" }]);
+    expect((await resolvePins(alias, gh, { knowledgeRepo: "acme/knowledge" })).left).toEqual([{ ...unconfirmed, reason: "it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" }]);
     fake.fail = (_m, path) => (path === "/repos/acme/old-name" ? { status: 500, json: {} } : null);
-    expect((await resolvePins(alias, gh, { knowledgeRepo: "acme/knowledge" })).left).toEqual([{ ...unconfirmed, reason: "a source whose repository couldn't be confirmed as another repository" }]);
+    expect((await resolvePins(alias, gh, { knowledgeRepo: "acme/knowledge" })).left).toEqual([{ ...unconfirmed, reason: "a source whose repository couldn't be confirmed" }]);
     fake.fail = (_m, path) => (path === "/repos/acme/knowledge" ? { status: 500, json: {} } : null);
     const old = fake.commit("acme/payments", { "a.md": "A" });
     fake.commit("acme/payments", { "a.md": "A2" });
     expect(await resolvePins([src("acme/payments", "a.md", old)], gh, { knowledgeRepo: "acme/knowledge" })).toEqual({
       pins: [],
-      left: [{ repo: "acme/payments", path: "a.md", from: old, confirmed: false, reason: "a source whose repository couldn't be confirmed as another repository" }],
+      left: [{ repo: "acme/payments", path: "a.md", from: old, confirmed: false, reason: "a source whose repository couldn't be confirmed" }],
     });
     fake.fail = null;
-    expect((await resolvePins(alias, gh, { knowledgeRepo: "acme/knowledge", budget: 1 })).left).toEqual([{ ...unconfirmed, reason: "a source whose repository couldn't be confirmed as another repository" }]);
+    expect((await resolvePins(alias, gh, { knowledgeRepo: "acme/knowledge", budget: 1 })).left).toEqual([{ ...unconfirmed, reason: "a source whose repository couldn't be confirmed" }]);
   });
 });
 
@@ -592,7 +594,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     head = fake.commit("acme/infra", { "docs/scale.md": "v2" });
     fake.commit("acme/old-name", { "knowledge/policies/secret.md": "s" });
     const file = join(acme.root, PAGE);
-    const sources = `sources:\n  - repo: acme/infra\n    path: docs/scale.md\n    commit: ${old}\n  - repo: acme/infra\n    path: docs/gone.md\n    commit: ${old}\n  - repo: acme/old-name\n    path: "\`@sam [x](https:e.org/p)"\n    commit: ${C1}\n`;
+    const sources = `sources:\n  - repo: acme/infra\n    path: docs/scale.md\n    commit: ${old}\n  - repo: acme/infra\n    path: docs/gone.md\n    commit: ${old}\n  - repo: acme/old-name\n    path: "knowledge/\`@sam [x](https:e.org/p)"\n    commit: ${C1}\n`;
     writeFileSync(file, withSources(readFileSync(file, "utf8"), sources));
     gh = new FakeGitHub("acme/knowledge", "acme", { alice: { login: "alice", teams: ["platform"], push: true } }, acme.root);
     gh.sources = fake;
@@ -605,13 +607,13 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
   const record = () => parseRecord(Buffer.from(gh.file(recordPath("rb-scale-cluster"), RECORDS_BRANCH) ?? "", "utf8"));
   const service = () => new KnowledgeService(acme.root, new IdentityProvider(loadConfig(acme.root), new GitHubClient("alice", { fetch: gh.fetch, sleep: async () => {} })), () => NOW);
 
-  it("moves the pin it can confirm, and names no repo or path it couldn't confirm as another repository", async () => {
+  it("moves the pin it can confirm, and names no repo or path it couldn't confirm", async () => {
     const r = await readAndVerify(service(), "rb-scale-cluster");
     expect(r.sources).toEqual({
       repinned: [{ repo: "acme/infra", path: "docs/scale.md", from: old, to: head, change: { state: "changed", compare_url: `https://github.com/acme/infra/compare/${old}..${head}` } }],
       left: [
         { repo: "acme/infra", path: "docs/gone.md", reason: "the file is gone from the default branch: remove or replace this source" },
-        { reason: "this is the knowledge repository itself" },
+        { reason: "it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" },
       ],
     });
     // The record carries the one pin it moved, from the commit the page's file names.
@@ -655,7 +657,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     const third = await readAndVerify(s, "rb-scale-cluster");
     expect(third.sources?.repinned).toEqual([]);
     // A left source whose repository wasn't confirmed shows no repository or path.
-    expect(third.sources?.left).toContainEqual({ reason: "a source whose repository couldn't be confirmed as another repository" });
+    expect(third.sources?.left).toContainEqual({ reason: "a source whose repository couldn't be confirmed" });
     expect(JSON.stringify(third.sources)).not.toContain("docs/scale.md");
     expect(record()?.sources).toEqual([{ repo: "acme/infra", path: "docs/scale.md", from: old, to: next }]);
 
@@ -751,7 +753,7 @@ describe("MCP verify: re-pins in its record, on the page as the caller may see i
     expect(body).toContain(
       `Moved the pin of ${codeSpan("docs/scale.md")} in ${codeSpan("acme/infra")} from \`${old.slice(0, 7)}\` to \`${head.slice(0, 7)}\`. The file changed in between: check the page against <https://github.com/acme/infra/compare/${old}..${head}>.`,
     );
-    expect(body).toContain("Left a source's pin: this is the knowledge repository itself.");
+    expect(body).toContain("Left a source's pin: it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files.");
     expect(body).not.toContain("old-name");
   });
 
@@ -806,7 +808,7 @@ describe("docsworth stale and verify, through the real CLI", () => {
       expect(r.stdout.split("\n")).toEqual([
         expect.stringMatching(/^overdue +old /),
         "1 stale or unowned pages",
-        `${"source".padEnd(10)} ${"changed".padEnd(30)} @${"platform".padEnd(10)} acme/infra/a.md changed since ${old.slice(0, 7)}: https://github.com/acme/infra/compare/${old}..${head}`,
+        `${"source".padEnd(10)} ${"changed".padEnd(30)} @${"platform".padEnd(10)} acme/infra/a.md changed since ${old.slice(0, 7)} (GitHub doesn't say since when): https://github.com/acme/infra/compare/${old}..${head}`,
         "1 page with a changed source",
         "",
       ]);
@@ -817,7 +819,8 @@ describe("docsworth stale and verify, through the real CLI", () => {
       );
       const json = JSON.parse((await run([repo.root, "--owner-team", "platform", "--json"], env)).stdout) as { id: string; reason: string; sources?: unknown[] }[];
       expect(json.map((e) => [e.id, e.reason])).toEqual([["old", "overdue"], ["changed", "source_changed"]]);
-      expect(json[1]!.sources).toEqual([{ repo: "acme/infra", path: "a.md", commit: old, change: "modified", head, compare_url: `https://github.com/acme/infra/compare/${old}..${head}`, file_url: `https://github.com/acme/infra/blob/${head}/a.md` }]);
+      expect(json[1]!.sources).toEqual([{ repo: "acme/infra", path: "a.md", commit: old, change: "modified", head, compare_url: `https://github.com/acme/infra/compare/${old}..${head}`, file_url: `https://github.com/acme/infra/blob/${head}/a.md`, changed_on: null }]);
+      expect(json).toMatchObject([{ waiting: { since: "2026-04-01", days: 215 } }, { waiting: null }]);
 
       const none = await run([repo.root], { DOCSWORTH_GITHUB_API_URL: api });
       expect(none.stdout).not.toContain("source ");
@@ -871,7 +874,7 @@ describe("docsworth stale and verify, through the real CLI", () => {
     }
   });
 
-  it("--diff shows a source's lines in a folder with no github.repo, and never the knowledge repo's own under an old name", async () => {
+  it("--diff shows a source's lines in a folder with no github.repo, and never the knowledge repo's pages under an old name", async () => {
     const gh = new FakeGitHub("acme/knowledge", "acme", { tok: { login: "alice", teams: ["platform"], push: true } });
     const fake = new FakeSourceRepos();
     fake.add("acme/infra", { id: 11 });
@@ -879,9 +882,9 @@ describe("docsworth stale and verify, through the real CLI", () => {
     gh.sources = fake;
     const old = fake.commit("acme/infra", { "a.md": "one" });
     fake.commit("acme/infra", { "a.md": "two" });
-    const pin = fake.commit("acme/old-name", { "s.md": "SECRET one" });
-    fake.commit("acme/old-name", { "s.md": "SECRET two" });
-    const files = { "knowledge/p.md": page({ id: "p", sources: [src("acme/infra", "a.md", old), src("acme/old-name", "s.md", pin)] }) };
+    const pin = fake.commit("acme/old-name", { "knowledge/s.md": "SECRET one" });
+    fake.commit("acme/old-name", { "knowledge/s.md": "SECRET two" });
+    const files = { "knowledge/p.md": page({ id: "p", sources: [src("acme/infra", "a.md", old), src("acme/old-name", "knowledge/s.md", pin)] }) };
     const folder = makeRepo({ "knowledge/p.md": page({ id: "p", sources: [src("acme/infra", "a.md", old)] }) });
     const onGitHub = makeRepo(files, { config: "format: 1\nknowledge_root: knowledge\ngithub:\n  org: acme\n  repo: acme/knowledge\n" });
     const api = await gh.listen();
@@ -891,7 +894,7 @@ describe("docsworth stale and verify, through the real CLI", () => {
       expect(local!.stdout).toContain("\n    - one\n    + two\n");
       expect(r!.stdout).toContain("\n    - one\n    + two\n");
       expect(r!.stdout).not.toContain("SECRET");
-      expect(r!.stderr).toContain("1 this is the knowledge repository itself");
+      expect(r!.stderr).toContain("1 it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files");
     } finally {
       await gh.close();
       folder.cleanup();
@@ -951,7 +954,7 @@ describe("docsworth stale and verify, through the real CLI", () => {
       expect(r.stderr).toBe(
         "docsworth: 1 page names sources; not checked: the config's github.api_url, https://ghe.example.com, isn't github.com's API, and a token goes only there or to DOCSWORTH_GITHUB_API_URL: set DOCSWORTH_GITHUB_API_URL to the config's github.api_url\n" +
           // The folder isn't in git, so what the page said when it was verified isn't there to compare.
-          "docsworth: couldn't tell whether 1 citable page changed since being verified: this folder must be the top of a full clone, up to date with the default branch, and git 2.31 or later (or the page had another audience then)\n",
+          "docsworth: couldn't tell whether 1 citable page changed since being verified:\n  knowledge/a.md: this folder is in no git repository with a commit git can read\n",
       );
       // Named by the environment, that API is read.
       await run([repo.root], { GITHUB_TOKEN: "tok", DOCSWORTH_GITHUB_API_URL: api });
@@ -1033,7 +1036,7 @@ describe("docsworth drafts and stale agree on a draft whose source changed (dogf
       ]);
       expect(json[0]!.changed_sources).toEqual([{ repo: "acme/infra", path: "a.md", commit: old, change: "modified", head, compare_url: compare, file_url: `https://github.com/acme/infra/blob/${head}/a.md` }]);
       // stale says the same of it.
-      expect((await cli(["stale", repo.root], env)).stdout).toContain(`acme/infra/a.md changed since ${old.slice(0, 7)}: ${compare}`);
+      expect((await cli(["stale", repo.root], env)).stdout).toContain(`acme/infra/a.md changed since ${old.slice(0, 7)} (GitHub doesn't say since when): ${compare}`);
     } finally {
       await gh.close();
       repo.cleanup();

@@ -3,10 +3,11 @@
 Answers to the questions a vendor security review usually asks. Each one says which
 mode it holds in:
 
-- **[both]:** local mode (each user runs `docsworth mcp`) and central mode (one server for
-  everyone, planned)
+- **[both]:** local mode (each user runs `docsworth mcp` or the web app on their own machine)
+  and team mode (one server the customer runs, which people reach from the web app and the
+  browser extension). Agents run on local mode only.
 - **[local]:** local mode only
-- **[central]:** central mode only, which isn't shipped yet
+- **[team]:** team mode only
 
 The modes, the checklist and the responsibility matrix are in [README.md](README.md).
 Where an answer depends on GitHub or the IdP being configured a certain way, it says so.
@@ -30,7 +31,8 @@ supported through `github.api_url` and, wherever Docsworth runs, `DOCSWORTH_GITH
 a GitHub token goes only to github.com's API or to `DOCSWORTH_GITHUB_API_URL`, never to an
 API that only a config names.
 That path is covered by tests but hasn't yet been run against a live GHES instance. With no `github.repo` configured it runs fully
-offline in local-only mode, serving only `internal` pages and refusing writes.
+offline on a folder of the user's own. It serves `internal` pages and those of the teams the user's own `local.yaml` claims, and
+writes to that folder: access there is the file system's, not Docsworth's.
 
 **Which data residency options do you offer?** [both]
 Docsworth runs no service, so it adds no location of its own. Where data lives is set by
@@ -40,29 +42,47 @@ wiki, their SIEM, Slack, and the model provider behind their agent client.
 ## Identity and access
 
 **Do you support SSO (SAML/OIDC)?** [both]
-Through GitHub. Docsworth identifies every caller by their own GitHub token, so the org's
-SSO enforcement applies to it. A token that isn't SSO-authorized for the org is refused,
-with GitHub's authorization link. The prerequisite is SAML SSO (or EMU) configured on the
-GitHub org.
+Through GitHub. In local mode Docsworth identifies every caller by their own GitHub token, so
+the org's SSO enforcement applies to it. A token that isn't SSO-authorized for the org is
+refused, with GitHub's authorization link. The prerequisite is SAML SSO (or EMU) configured on
+the GitHub org. **In team mode SSO doesn't gate each request:** the admin invites each person by
+a link that works once, and the server reads that person's access from GitHub with its own account.
+A person's client then holds a personal token, which the admin can revoke and which stops working
+after 90 days unused (`token_idle_days`).
 
 **Is MFA enforced?** [both]
-By the GitHub org or the IdP, not by Docsworth.
+By the GitHub org or the IdP, not by Docsworth. In team mode that covers the org's members and
+the server's account, **not each request**: Docsworth asks for no second factor when a person
+connects by their invite or uses their token. If you need one there, put it in your TLS front.
 
 **How are leavers removed?** [both]
 - **Removed from the org** (SCIM or EMU): the token loses repository access. Writes
   stop at once, because they re-check identity live. Reads stop within
-  `policy.identity_cache_seconds` (default 300, settable from 30 to 3600).
+  `policy.identity_cache_seconds` (default 300, settable from 30 to 3600). In local mode, a team
+  that sets `policy.github_unreachable: internal` accepts one exception: a machine GitHub doesn't
+  answer at all can go on reading `internal` pages from its own clone, until GitHub answers it
+  or for 90 days. It's off by default.
 - **Removed from a team:** needs IdP group to team sync in GitHub. That team's pages
   are hidden within the same window.
+- **In team mode, by the admin too:** `docsworth service revoke <login>` ends a person's tokens,
+  invites and sessions from their next request on (one already admitted can finish), and `docsworth service people` lists who is connected, and from what.
+- **Guests of a team server** have no account that could be removed: the admin let them in by name. Each one's access ends on a day set then (90 days by default, 365 at most)
+  unless it's renewed, and `docsworth service revoke --guest <name>` ends it at once.
 
-**What roles are there, and who can do what?** [both, enforced against the user in central]
+**What roles are there, and who can do what?** [both, enforced against the user in team mode]
 Reader, contributor, owner and admin, derived from GitHub and `policy:` in
 `.knowledge/config.yaml`; none are stored by Docsworth. Admins can restrict any tool to
 named teams, switch writes off, deny stale results, and require a human approval prompt
 on every write. In local mode the policy lives in the user's clone, so it steers agents
-but a user can edit it; GitHub still enforces every write.
+but a user can edit it; GitHub still enforces every write. In team mode it's the server's
+clone, which users can't edit.
 
-**Can an agent do more than its user?** [both]
+**Can people outside GitHub get in?** [team]
+Only if both of two people say so, and it's off by default. A repository turns it on in its config, through a reviewed pull request (`policy.guests: internal`), and the server's admin then invites
+each guest by name. A guest reads the pages open to everyone who can read the repository, never a team's, and comments on them under their name. They can't change, verify or move a page, see
+another file or a pull request, or connect an agent. What they're told, and what that costs: [security-model.md](../security-model.md#guests).
+
+**Can an agent do more than its user?** [local]
 No. The agent calls the server with the user's own token and is limited to what that
 token can do. GitHub App installation tokens, which act for no person, are refused.
 
@@ -93,7 +113,7 @@ Yes. `audit_http` sends each event as it happens, HTTPS only, redirects refused,
 bounded retries and queue. Set `required: true` and a call is refused rather than
 answered unrecorded.
 
-**Can the log be tampered with?** [local: yes, by the machine's owner; central: by the server's operator]
+**Can the log be tampered with?** [local: yes, by the machine's owner; team: by the server's operator]
 A file on a user's machine can be edited by that user; per-session sequence numbers
 show a deleted line as a gap, but don't prevent it. The SIEM copy is the record of
 reference.
@@ -106,8 +126,10 @@ follows the SIEM's policy.
 
 **What data does Docsworth store?** [both]
 Every store is listed in [data-inventory.md](data-inventory.md) with its owner,
-retention and how to delete it: the pages (in git), PR branches, the audit and usage
-logs, the mirror cache and its ownership records, reports and benchmark results.
+retention and how to delete it: the pages, comments and verifications (in git), PR branches,
+the audit and usage logs, what GitHub last said of the user, the servers' tokens, a team server's
+people and pull requests, what a browser and the Mac app keep, the mirror cache and its ownership
+records, reports and benchmark results.
 
 **Can data be deleted on request?** [both]
 Yes. Each store has a deletion path. Erasing a page from git history needs a history
@@ -144,7 +166,8 @@ Page text is returned only in `content` and `snippet` fields, and the tool descr
 and server instructions tell the agent it's data. Docsworth's own write path is limited to opening a pull request, which a human on the
 owning team must approve, after a taint check that blocks copying team-only content into
 a broader page; or to recording an owner's verification of a page, which changes no page's
-text, on a branch of its own. People's comments in the web app are never sent to an agent. The agent around it may have other tools (a shell, a browser, other MCP
+text, on a branch of its own; or to reporting a problem with a page, a comment that people read and that no agent
+is sent. Of the comments on a page, an agent is told only how many problem reports are open, and since when. The agent around it may have other tools (a shell, a browser, other MCP
 servers), and a server can't stop a model from following text it reads. So pages should
 be reviewed like code before they merge, and the agent's other tools governed by the
 client's own permissions.
@@ -154,7 +177,8 @@ Only by opening a pull request from a `docsworth/` branch. Docsworth never write
 branch. A page's owner can renew its review date without a PR, as a verification record on the
 `docsworth/verifications` branch; that changes no page's text (the security model's
 "Verification records" says what a record can and can't do). People can comment on a page in the web
-app, on the `docsworth/comments` branch; no agent tool writes or reads one. Merging is a person's decision, routed by CODEOWNERS to the owning team once
+app, on the `docsworth/comments` branch. An agent can add one kind, a report of a problem with a page, under the user's name
+and marked as an agent's; no agent tool reads one. Merging is a person's decision, routed by CODEOWNERS to the owning team once
 branch protection requires code-owner review. A `polish` PR is additionally checked by
 the server to keep every command, number, link and negation, and the order of its numbered steps
 where they can be matched. That check is structural, so the owners still read the diff.
@@ -163,18 +187,19 @@ where they can be matched. That check is structural, so the owners still read th
 
 **How is the software built and tested?** [both]
 Every PR and push to `main` runs CI: a clean install, type checks and the full test
-suite (over 400 tests, including an ACL matrix that fails if any response carries a
+suite (thousands of tests, including an ACL matrix that fails if any response carries a
 hidden page's id, title, path or description), a production dependency audit, a build
 and a pack check. Actions are pinned by commit SHA, in this repo's CI and in the workflow `docsworth init --ci` writes for customers. Changes are reviewed by a second
 model before merge.
 
 **Do you publish an SBOM? Are releases signed?** [both]
-CI produces a CycloneDX SBOM for every run. Signed releases with npm provenance are
-planned for the first published release.
+Yes to both. Each release of the CLI is published to npm from CI with provenance, which says
+which commit and workflow built it: `npm audit signatures` checks it. Its CycloneDX SBOM is
+attached to the GitHub release.
 
 **What third-party dependencies are there?** [both]
-Six in production: `@modelcontextprotocol/sdk`, `zod`, `yaml`, `commander`, `turndown`,
-and `@anthropic-ai/sdk` (benchmark only).
+The CLI has six in production: `@modelcontextprotocol/sdk`, `zod`, `yaml`, `commander`,
+`commonmark` and `diff`. Pro adds `turndown` and `@anthropic-ai/sdk` (benchmark only).
 
 **How do we report a vulnerability? How fast do you respond?** [both]
 Through GitHub private vulnerability reporting, as in [SECURITY.md](../../SECURITY.md):
@@ -186,6 +211,6 @@ No. They certify a vendor's hosted operations, and Docsworth has none.
 
 ## Not offered
 
-BYOK, region choice, HIPAA, FedRAMP, legal hold, DLP, IP allowlists (for central mode,
-that's the customer's ingress), multiple IdPs, a web editor, and write-back to
-Confluence, Notion or Google.
+BYOK, region choice, HIPAA, FedRAMP, legal hold, DLP, IP allowlists (for team mode,
+that's the customer's TLS front), multiple IdPs, and write-back to Confluence, Notion or
+Google.

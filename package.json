@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/cli",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Git-native knowledge layer for coding agents: team-owned pages, review SLAs, a citation gate, and an MCP server agents read for free.",
   "mcpName": "io.github.docsworth/docsworth",
   "type": "module",
@@ -49,7 +49,10 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run test:core && npm run test:web",
     "test:core": "npm run typecheck && vitest run",
-    "test:web": "npm test -w @docsworth/ui && npm test -w @docsworth/web && npm test -w @docsworth/extension",
+    "test:web": "npm run test:ui && npm run test:app && npm run test:extension",
+    "test:ui": "npm test -w @docsworth/ui",
+    "test:app": "npm test -w @docsworth/web --",
+    "test:extension": "npm test -w @docsworth/extension",
     "build:desktop": "npm run build && node packages/desktop/scripts/bundle.mjs",
     "test:desktop": "swift test --package-path packages/desktop && swift build --package-path packages/desktop && tsc -p packages/desktop && npm run build:desktop && vitest run --root packages/desktop",
     "test:watch": "vitest",
@@ -64,7 +67,8 @@
     "live:write-path": "tsx scripts/live/write-path.ts",
     "live:verify-record": "tsx scripts/live/verify-record.ts",
     "live:comments": "tsx scripts/live/comments.ts",
-    "live:team": "tsx scripts/live/team.ts"
+    "live:team": "tsx scripts/live/team.ts",
+    "live:confluence-import": "tsx scripts/live/confluence-import.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",

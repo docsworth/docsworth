@@ -68,7 +68,44 @@ describe("openTasks: what a page's open tasks are", () => {
   });
 });
 
+describe("the day a task says it's for", () => {
+  const due = (text: string) => openTasks(`- [ ] ${text}\n`, "Page").tasks[0]!.due;
+
+  it("is one written `by YYYY-MM-DD` or `due YYYY-MM-DD`, and in no other way", () => {
+    expect(due("Alert on lag, by 2026-11-12 (Priya)")).toBe("2026-11-12");
+    expect(due("**Due** 2026-11-12: write it up")).toBe("2026-11-12");
+    for (const other of ["by Friday", "by 12 November", "by 11/12/2026", "2026-11-12", "since 2026-11-12", "due: 2026-11-12", "due on 2026-11-12", "standby 2026-11-12", "by 2026-11-12-rc1", "by 2026-02-30", "by 2026-11"]) expect(due(other), other).toBeUndefined();
+  });
+
+  it("is the last of several, and one past where its text is cut", () => {
+    expect(due("by 2026-12-01, moved from due 2026-11-12")).toBe("2026-12-01");
+    expect(due(`${"word ".repeat(MAX_TASK_TEXT / 5)} by 2026-11-12`)).toBe("2026-11-12");
+  });
+});
+
 describe("ui_tasks", () => {
+  it("marks a task late once its day is past, and gives late ones first: on their page, and their pages", async () => {
+    // NOW is 2026-11-02. More tasks than a page's row has, the late one last.
+    const many = [...Array.from({ length: TASKS_A_PAGE + 1 }, (_, i) => `- [ ] step ${i + 1}`), "- [ ] ends by 2026-11-02", "- [ ] tell legal by 2026-11-01"].join("\n");
+    const root = repo({ [at("a")]: page({ id: "a" }, "- [ ] a, by 2026-11-03"), [at("b")]: page({ id: "b" }, `## Next\n\n${many}`), [at("c")]: page({ id: "c" }, "- [ ] c") });
+    const r = await service(root).uiTasks();
+    expect(r.pages.map((p) => p.id)).toEqual(["b", "a", "c"]);
+    expect(r.pages[0]).toMatchObject({ open: TASKS_A_PAGE + 3, headings: ["Next"] });
+    expect(r.pages[0]!.tasks).toHaveLength(TASKS_A_PAGE);
+    expect(r.pages[0]!.tasks.slice(0, 2)).toEqual([{ text: "tell legal by 2026-11-01", heading: 0, late: true }, { text: "step 1", heading: 0 }]);
+    expect(r.pages.slice(1).flatMap((p) => p.tasks)).toEqual([{ text: "a, by 2026-11-03" }, { text: "c" }]);
+  });
+
+  it("judges a day by the clock it answers by, not by the one it read the page at", async () => {
+    const root = repo({ [at("a")]: page({ id: "a" }, "- [ ] a, by 2026-11-03") });
+    let now = NOW;
+    const s = new KnowledgeService(root, fixedIdentity(LOCAL_IDENTITY), () => now);
+    cleanups.push(() => s.close());
+    expect((await s.uiTasks()).pages[0]!.tasks[0]).not.toHaveProperty("late");
+    now = new Date("2026-11-04T00:00:00Z");
+    expect((await s.uiTasks()).pages[0]!.tasks[0]).toHaveProperty("late", true);
+  });
+
   it("lists each page with its first tasks, how many it has, and the headings the app links them by", async () => {
     const many = Array.from({ length: TASKS_A_PAGE + 2 }, (_, i) => `- [ ] step ${i + 1}`).join("\n");
     const root = repo({ [at("plan")]: page({ id: "plan", title: "Plan" }, `# Plan\n\n- [ ] before any heading\n\n## Next\n\n- [ ] [write it](on-call.md)\n\n# Loud\n\n- [ ] under an h1\n\n## After\n`), [at("many")]: page({ id: "many", title: "Many" }, many) });

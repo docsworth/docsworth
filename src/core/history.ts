@@ -1,7 +1,8 @@
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import type { Identity } from "./acl.js";
 import { canSee } from "./acl.js";
+import { AGENT_LINES, isAgentAddress } from "./agents.js";
 import { type GitRunner, type GitVersion, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./git.js";
 import { type InvalidPage, isPage, type Page, parsePage, type Repo } from "./repo.js";
 
@@ -10,7 +11,7 @@ import { type InvalidPage, isPage, type Page, parsePage, type Repo } from "./rep
 // one process), with the flags GitRunner always passes.
 //
 // Commit subjects are never read: a subject can name a page the reader can't see ("Add the
-// payments-secret runbook"), so history is a date, an author and a sha.
+// payments-secret runbook"), so history is a date, an author, a sha, and whether an agent wrote it.
 
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 const ZERO = /^0+$/;
@@ -37,14 +38,14 @@ function versionOfGit(git: GitRunner): Promise<GitVersion | null> {
  * The git checkout `root` is in, and its HEAD, or why it isn't read: outside git or before the
  * first commit; a shallow clone, whose oldest commit would date every page it holds; or a partial
  * clone with a git that would fetch what it lacks (it ignores GIT_NO_LAZY_FETCH), as freshness
- * refuses them.
+ * refuses them. `shallowToo`: a shallow one is read all the same, by a caller that dates nothing.
  */
-async function inspect(git: GitRunner, root: string): Promise<Checkout | { why: string }> {
+async function inspect(git: GitRunner, root: string, shallowToo: boolean): Promise<Checkout | { why: string }> {
   const r = await git.run(root, ["rev-parse", "--show-toplevel", "--show-prefix", "--is-shallow-repository", "HEAD"]);
   if (r.status !== 0) return { why: NOT_A_CHECKOUT };
   const [top, prefix, shallow, head] = r.stdout.toString("utf8").split("\n");
   if (!top || !head || !SHA.test(head)) return { why: NOT_A_CHECKOUT };
-  if (shallow === "true") return { why: "this is a shallow clone, whose oldest commit would date every page it holds" };
+  if (shallow === "true" && !shallowToo) return { why: "this is a shallow clone, whose oldest commit would date every page it holds" };
   // The hidden store is never a partial clone: its config can hold no remote or extension.
   if (git.store) return { top, prefix: prefix ?? "", head };
   const config = await git.run(root, ["config", "--get-regexp", "^(extensions\\.partialclone|remote\\..*\\.(promisor|partialclonefilter))$"]);
@@ -61,12 +62,12 @@ async function inspect(git: GitRunner, root: string): Promise<Checkout | { why: 
 }
 
 /**
- * Whether git could find a repository from `root`: a `.git` (a directory, or a worktree's file) in
+ * The top of the repository git could find from `root`, by its real path, or null: a `.git` (a directory, or a worktree's file) in
  * it or a folder above. Git runs here with GIT_DIR and the ceiling variables taken out
  * (`gitEnv`), so this is the search it makes; asking it spawns a process, and the overview asks
  * on every visit. Found, git is asked; not found, it isn't a checkout.
  */
-export function gitAbove(root: string): boolean {
+export function gitTop(root: string): string | null {
   // From the folder's real path, as git finds it: a folder reached through a link into a checkout is
   // in that checkout, though no `.git` is above the link's own path.
   let start = resolve(root);
@@ -76,16 +77,24 @@ export function gitAbove(root: string): boolean {
     /* not there: the path as given */
   }
   for (let dir = start; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, ".git"))) return true;
-    if (dirname(dir) === dir) return false;
+    if (existsSync(join(dir, ".git"))) return dir;
+    if (dirname(dir) === dir) return null;
   }
+}
+export const gitAbove = (root: string): boolean => gitTop(root) !== null;
+
+/** A knowledge folder's path from the top of the repository it's in, with a trailing slash: "" at the top, and outside git. */
+export function knowledgePrefix(root: string): string {
+  const top = gitTop(root);
+  const path = top === null ? "" : relative(top, realpathSync(root)).split(sep).join("/");
+  return path && `${path}/`;
 }
 
 /** The checkout `root` is in, or why it isn't read: `NOT_A_CHECKOUT` only where there's no checkout at all. */
-export async function inspectKept(git: GitRunner, root: string): Promise<Checkout | { why: string }> {
+export async function inspectKept(git: GitRunner, root: string, { shallowToo = false } = {}): Promise<Checkout | { why: string }> {
   // A runner that can't read history says why; the hidden store's has no `.git` above to find.
   if (git.why) return { why: git.why };
-  return git.store || gitAbove(root) ? inspect(git, root) : { why: NOT_A_CHECKOUT };
+  return git.store || gitAbove(root) ? inspect(git, root, shallowToo) : { why: NOT_A_CHECKOUT };
 }
 
 /** The git checkout `root` is in, and its HEAD; null where it isn't read (`noHistory` says why). */
@@ -173,6 +182,54 @@ async function walkDates(git: GitRunner, root: string, head: string, knowledgeRo
   return status === 0 || (status === null && done) ? dates : null;
 }
 
+/** The day of the commit that added a page, and how many commits back it is: the greater came first, whatever their dates say. */
+export interface Added {
+  day: string;
+  back: number;
+}
+
+/**
+ * When each of `paths` (from `root`) came into the history, by the path it has now, a move followed back to where it
+ * was: along the first-parent chain, a merge as one change. One not committed is left out. Or why that can't be told.
+ */
+export async function addedIn(git: GitRunner, root: string, knowledgeRoot: string, paths: readonly string[]): Promise<Map<string, Added> | { why: string }> {
+  const at = await inspectKept(git, root);
+  if ("why" in at) return at;
+  const added = new Map<string, Added>();
+  /** Each page by what it was called at the commit being read. */
+  const named = new Map(paths.map((p) => [p, p]));
+  let [back, day] = [0, ""];
+  // NUL-separated, as in `walkDates`: `\x01<date>`, then for each file its status, after a line end for the first, and its name, or two where it moved.
+  let status = "";
+  let from: string | null = null;
+  const code = await git.lines(
+    root,
+    ["log", "-z", "--first-parent", "--diff-merges=first-parent", "--find-renames", "--diff-filter=ADR", "--relative", "--name-status", "--format=%x01%cs", at.head, "--", knowledgeRoot],
+    (record) => {
+      if (record.startsWith("\x01")) {
+        back++;
+        day = record.slice(1);
+        return named.size > 0;
+      }
+      const field = record.replace(/^\n/, "");
+      if (!status) status = field;
+      else if (status.startsWith("R") && from === null) from = field;
+      else {
+        const page = named.get(field);
+        named.delete(field);
+        // A page whose name was given up here, and that nothing gave it since, isn't committed: what had the name before was another.
+        if (from !== null) named.delete(from);
+        if (page !== undefined && from !== null) named.set(from, page);
+        else if (page !== undefined && status === "A") added.set(page, { day, back });
+        [status, from] = ["", null];
+      }
+      return true;
+    },
+    "\0",
+  );
+  return code === 0 || (code === null && named.size === 0) ? added : { why: "git couldn't read this checkout's history" };
+}
+
 export interface FileCommit {
   sha: string;
   author: string;
@@ -185,6 +242,8 @@ export interface FileCommit {
   root: boolean;
   /** The logins its `Co-authored-by` trailers credit by GitHub's noreply address, as a team server's do. */
   credits: string[];
+  /** Its author, or a line of its message, says that an agent wrote it. Absent where nothing does, which isn't a no. */
+  agent?: true;
   /** The file's blob before and after the commit; null where it wasn't there. */
   before: string | null;
   after: string | null;
@@ -232,7 +291,15 @@ export async function fileLog(git: GitRunner, root: string, path: string, limit:
       c.after = now && !ZERO.test(now) ? now : null;
     }
   }
+  const said = out.length ? await saidAgent(git, root, out.map((c) => c.sha)) : null;
+  for (const c of out) if (isAgentAddress(c.email) || said?.has(c.sha)) c.agent = true;
   return out;
+}
+
+/** Which of `shas` say in their message that an agent wrote them. git looks for the lines and answers with ids, so no message is read here. */
+async function saidAgent(git: GitRunner, root: string, shas: readonly string[]): Promise<Set<string>> {
+  const r = await git.run(root, ["rev-list", "--no-walk", "--extended-regexp", "--regexp-ignore-case", ...AGENT_LINES.map((line) => `--grep=${line}`), "--stdin"], { input: Buffer.from(shas.map((sha) => `${sha}\n`).join("")) });
+  return new Set(r.stdout.toString("utf8").split("\n"));
 }
 
 /**
@@ -249,7 +316,7 @@ export async function replacedIn(git: GitRunner, root: string, sha: string, dir:
 }
 
 /** Blobs by id, as text; one over `max` bytes, or missing, is left out. */
-export async function readBlobs(git: GitRunner, root: string, ids: string[], max: number): Promise<Map<string, string>> {
+export async function readBlobs(git: GitRunner, root: string, ids: string[], max: number, decode = (bytes: Buffer) => bytes.toString("utf8")): Promise<Map<string, string>> {
   const unique = [...new Set(ids.filter((id) => SHA.test(id)))];
   const texts = new Map<string, string>();
   if (!unique.length) return texts;
@@ -271,7 +338,7 @@ export async function readBlobs(git: GitRunner, root: string, ids: string[], max
     const header = /^([0-9a-f]+) blob (\d+)$/.exec(cat.stdout.subarray(at, eol).toString("latin1"));
     if (!header || header[1] !== id) break;
     const size = Number(header[2]);
-    texts.set(id, cat.stdout.subarray(eol + 1, eol + 1 + size).toString("utf8"));
+    texts.set(id, decode(cat.stdout.subarray(eol + 1, eol + 1 + size)));
     at = eol + 1 + size + 1;
   }
   return texts;

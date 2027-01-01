@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { Identity } from "../acl.js";
 import type { AuditLog } from "../audit-log.js";
+import type { Who } from "../team/people.js";
 import type { RepoAccess } from "../team/routes.js";
 import { SessionTable, type SessionOptions } from "./sessions.js";
 
@@ -27,8 +28,12 @@ export function repoName(dir: string): string {
 
 /** Team mode: what a started repo answers about people, from GitHub, as the server's account. */
 export interface TeamRepo {
+  /** The repository on GitHub, `owner/name`: what a guest is let into, since the registry's name for it can be given to another. */
+  readonly repo: string;
+  /** Whether it lets in people with no GitHub account (`policy.guests`), as its config is now. */
+  takesGuests(): boolean;
   /** A person's access to the repo, as their identity has it; null for none. */
-  access(who: { userId: number; login: string }): Promise<RepoAccess | null>;
+  access(who: Who): Promise<RepoAccess | null>;
   /** The teams the repo names that the server's account can't list. */
   warnings(): string[];
   /** GitHub's user for a login: its id and current login; null for none, or an organization. */
@@ -40,6 +45,8 @@ export interface Started {
   sessions: SessionTable;
   who: Identity;
   audit: AuditLog | null;
+  /** The caller as last settled, asking nothing: whether GitHub can be reached. */
+  known?: () => Identity | null;
   /** Its config names an audit collector, and there's no Docsworth pro here to send to it. */
   noCollector?: boolean;
   team?: TeamRepo;
@@ -58,6 +65,8 @@ export interface RepoInfo {
   warnings?: string[];
   /** "off": its config names an audit collector, which nothing is sent to without Docsworth pro. */
   collector?: "off";
+  /** GitHub can't be reached, so only internal pages are answered, read-only (`policy.github_unreachable`). */
+  github?: "unreachable";
 }
 
 export interface RepoHost {
@@ -74,7 +83,7 @@ export interface RepoHost {
 
 const infoOf = (name: string, s: Started): RepoInfo => {
   const warnings = s.team?.warnings() ?? [];
-  return { name, state: "ready", mode: s.who.mode, login: s.who.login, ...(warnings.length ? { warnings } : {}), ...(s.noCollector ? { collector: "off" as const } : {}) };
+  return { name, state: "ready", mode: s.who.mode, login: s.who.login, ...(warnings.length ? { warnings } : {}), ...(s.noCollector ? { collector: "off" as const } : {}), ...(s.known?.()?.unconfirmed ? { github: "unreachable" as const } : {}) };
 };
 
 /**
@@ -82,7 +91,7 @@ const infoOf = (name: string, s: Started): RepoInfo => {
  * closed at start). Stopping it closes its sessions; the CLI records server_stop itself.
  */
 export function fixedRepo(name: string, opts: SessionOptions): RepoHost {
-  const started: Started = { sessions: new SessionTable(opts), who: opts.who, audit: opts.audit };
+  const started: Started = { sessions: new SessionTable(opts), who: opts.who, known: () => opts.identity.known?.() ?? null, audit: opts.audit };
   return {
     name,
     info: () => infoOf(name, started),

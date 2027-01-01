@@ -61,6 +61,8 @@ interface CommitRec {
   /** A merge commit's second parent (mergePush). */
   merged?: string;
   message: string;
+  /** When it was made, by GitHub's clock (`now`). */
+  at: string;
 }
 
 /** A fault to inject into the next matching request (R16). */
@@ -142,6 +144,10 @@ export class FakeGitHub {
   /** Run after the request being handled has answered (a `late` fault's write). */
   private deferred: (() => void)[] = [];
   private commitCount = 0;
+  /** GitHub's clock: when what's pushed next is pushed. */
+  now = "2026-01-05T09:00:00Z";
+  /** The default branch's pushes and merges, oldest first, as GET …/activity gives them. */
+  private readonly moves: { before: string; after: string; timestamp: string }[] = [];
   /** When set, GET …/git/blobs/:sha answers this instead (a rate limit, a 5xx). */
   blobError: { status: number; json: unknown; headers?: Record<string, string> } | null = null;
   /** PR number → how many more GET …/pulls/:n answer with the head before its branch's last move, as GitHub does for a moment. */
@@ -209,13 +215,16 @@ export class FakeGitHub {
 
   private newCommit(files: Map<string, FileRec>, parent: string | null, message: string): string {
     const c = sha(`commit ${++this.commitCount}\n${parent ?? ""}\n${message}`);
-    this.commits.set(c, { files: new Map(files), parent, message });
+    this.commits.set(c, { files: new Map(files), parent, message, at: this.now });
     return c;
   }
 
   /** Record a branch's files as a new commit on its head (a PUT, a push, a merge). */
   private advance(branch: string, message: string): void {
-    this.heads.set(branch, this.newCommit(this.branches.get(branch)!, this.heads.get(branch) ?? null, message));
+    const before = this.heads.get(branch) ?? null;
+    const after = this.newCommit(this.branches.get(branch)!, before, message);
+    this.heads.set(branch, after);
+    if (branch === this.defaultBranch) this.moves.push({ before: before ?? "0".repeat(40), after, timestamp: this.now });
   }
 
   /**
@@ -542,7 +551,7 @@ export class FakeGitHub {
       const token = Object.keys(this.users).find((k) => this.users[k]!.login.toLowerCase() === login.toLowerCase());
       return token ? this.userId(token) : undefined;
     };
-    const source = this.sources?.handle(method, path, q.size ? `?${q}` : "");
+    const source = this.sources?.graphql(path, JSON.stringify(body ?? null)) ?? this.sources?.handle(method, path, q.size ? `?${q}` : "");
     if (source) return source;
     if (!path.startsWith(repoPrefix) || user.access === false) return { status: 404, json: { message: "Not Found" } };
     const rest = decodeURIComponent(path.slice(repoPrefix.length));
@@ -653,8 +662,9 @@ export class FakeGitHub {
       const c = this.commits.get(commitGet[1]!);
       if (!c) return { status: 404, json: { message: "Not Found" } };
       const parents = [c.parent, c.merged].filter((p): p is string => Boolean(p)).map((p) => ({ sha: p }));
-      return { status: 200, json: { sha: commitGet[1], message: c.message, tree: { sha: this.treeOf(this.filesAt(commitGet[1]!)!) }, parents } };
+      return { status: 200, json: { sha: commitGet[1], message: c.message, tree: { sha: this.treeOf(this.filesAt(commitGet[1]!)!) }, parents, committer: { date: c.at } } };
     }
+    if (method === "GET" && rest === "/activity" && q.get("ref") === `refs/heads/${this.defaultBranch}`) return { status: 200, json: [...this.moves].reverse() };
     const treeGet = /^\/git\/trees\/([0-9a-f]{40})$/.exec(rest);
     if (method === "GET" && treeGet) {
       const files = this.trees.get(treeGet[1]!);

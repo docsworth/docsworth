@@ -1,6 +1,6 @@
 import { GitHubError, type GitHubClient } from "../github.js";
 import type { PrLedger } from "./ledger.js";
-import type { Person } from "./people.js";
+import { type Person, whoKey } from "./people.js";
 
 // What a person's writes need in team mode, beyond their identity. The server's account opens
 // every PR and makes every commit, with the server's token; the person is checked as the caller
@@ -14,8 +14,8 @@ export interface TeamWrites {
   readonly serverCanWrite: boolean;
   /** Whether the server's account made a commit, by its author and the logins it credits: the person is then among those. */
   isServer(c: { author: string; email: string; credits: readonly string[] }): boolean;
-  /** The person's GitHub user id, for the co-author trailer. */
-  readonly userId: number;
+  /** The person's GitHub user id, for the co-author trailer; null for a guest, whom no commit can credit. */
+  readonly userId: number | null;
   /** Whether PR `n`, from `branch`, was opened for this person. */
   owns(n: number, branch: string): boolean;
   /** The login PR `n` was opened for, or null where the server opened it for no one. */
@@ -33,15 +33,15 @@ export const COMMENTS_A_MINUTE = 10;
 
 /** One count per person over every repo of the server: they all spend the server account's GitHub allowance. */
 export class CommentLimit {
-  private readonly made = new Map<number, number[]>();
+  private readonly made = new Map<string | number, number[]>();
 
   constructor(private readonly clock: () => number = Date.now) {}
 
-  /** Counts one now for `userId`: 0, or, where that's one too many, the seconds to wait (and it isn't counted). */
-  take(userId: number): number {
+  /** Counts one now for `who` (`whoKey`): 0, or, where that's one too many, the seconds to wait (and it isn't counted). */
+  take(who: string | number): number {
     const now = this.clock();
-    const recent = (this.made.get(userId) ?? []).filter((t) => now - t < 60_000);
-    this.made.set(userId, recent);
+    const recent = (this.made.get(who) ?? []).filter((t) => now - t < 60_000);
+    this.made.set(who, recent);
     if (recent.length >= COMMENTS_A_MINUTE) return Math.max(1, Math.ceil((recent[0]! + 60_000 - now) / 1000));
     recent.push(now);
     return 0;
@@ -64,11 +64,12 @@ export function withCredit(message: string, credit: string | null): string {
 /**
  * Whether the user `userId` may read `repo`, asked with the server's client: a public repo, or
  * a permission above none for their login now, read by their id, on an answer GitHub gives for
- * that same id (a login can pass to someone else between two reads).
+ * that same id (a login can pass to someone else between two reads). A guest (null) may read a public one alone.
  */
-export async function personCanRead(gh: GitHubClient, repo: string, userId: number): Promise<true | string> {
+export async function personCanRead(gh: GitHubClient, repo: string, userId: number | null): Promise<true | string> {
   try {
     if (!(await gh.getRepo(repo)).private) return true;
+    if (userId === null) return CANT_READ;
     const { login } = await gh.getUserById(userId);
     const answer = await gh.getUserPermissionFor(repo, login);
     return answer.userId === userId && answer.permission !== "none" ? true : CANT_READ;
@@ -114,19 +115,24 @@ export function teamWrites(args: {
 }): TeamWrites {
   const { person, ledger, gh } = args;
   const now = args.now ?? (() => new Date());
+  const userId = person.guest ? null : person.userId;
   return {
     serverLogin: args.serverLogin,
     serverCanWrite: args.serverCanWrite,
     isServer: (c) => isAccount(c, args.serverLogin, args.serverProfile?.()),
-    userId: person.userId,
+    userId,
     owns: (n, branch) => {
       const e = ledger.get(n);
-      return e !== null && e.userId === person.userId && e.branch === branch;
+      return userId !== null && e !== null && e.userId === userId && e.branch === branch;
     },
     forOf: (n) => ledger.get(n)?.login ?? null,
-    record: (n, branch, login) => ledger.record({ number: n, branch, userId: person.userId, login, opened: now().toISOString() }),
-    takeComment: () => args.comments.take(person.userId),
+    record: (n, branch, login) => {
+      // None of a guest's tools opens one. Were one to, it mustn't be on the record as anybody's.
+      if (userId === null) throw new Error("a guest opens no pull request");
+      ledger.record({ number: n, branch, userId, login, opened: now().toISOString() });
+    },
+    takeComment: () => args.comments.take(whoKey(person)),
     // Read live, each time: a person removed from a repository stops reading it at once.
-    canRead: (repo) => personCanRead(gh(), repo, person.userId),
+    canRead: (repo) => personCanRead(gh(), repo, userId),
   };
 }

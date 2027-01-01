@@ -168,7 +168,7 @@ describe("what a comment is refused for, before anything is written (R2)", () =>
     const tab = onGitHub().tab("alice");
     const c = "0".repeat(16);
     for (const [args, message] of [
-      [{ action: "add", text: "x", comment: c }, "`add` takes `text`, `reply_to` and `on` alone"],
+      [{ action: "add", text: "x", comment: c }, "`add` takes `text`, `reply_to`, `on` and `problem` alone"],
       [{ action: "edit", text: "x", comment: c }, "`edit` needs `comment` and `seen`, as `ui_comments` gave them, and no `reply_to`"],
       [{ action: "delete", comment: c, seen: "s", text: "x" }, "`delete` takes no `text`"],
       [{ action: "resolve", comment: c, seen: "s", reply_to: c }, "`resolve` needs `comment` and `seen`, as `ui_comments` gave them, and no `reply_to`"],
@@ -651,8 +651,10 @@ describe("agents (R1, R13)", () => {
     expect(users.sort()).toEqual([
       "core/comment-names.ts",
       "core/comment-store.ts",
+      "core/followed.ts", // who wrote one, for who followed a page: no comment
       "core/for-you.ts",
       "core/mcp/server.ts",
+      "core/problems.ts", // who reported a problem and when, for `docsworth stale`
       "core/service.ts",
       "core/tool-registry.ts",
       "core/writes.ts",

@@ -20,8 +20,11 @@ export interface Steps {
   again: () => void;
 }
 
-/** The steps of `page` as it's drawn, and what's ticked of them; null where it has fewer than two, or this browser keeps nothing. */
-export function useSteps(drawn: { root: HTMLElement } | null, page: Pick<UiReadResponse, "id" | "content"> | null, mine: Mine | null): Steps | null {
+/**
+ * The steps of `page` as it's drawn, and what's ticked of them; null where it has fewer than two, or this browser
+ * keeps nothing. `onFailed`: a problem with one can be reported, so each says "Didn't work" beside its words.
+ */
+export function useSteps(drawn: { root: HTMLElement } | null, page: Pick<UiReadResponse, "id" | "content"> | null, mine: Mine | null, onFailed?: (step: Element) => void): Steps | null {
   const steps = useRef<Element[]>([]);
   const [of, setOf] = useState(0);
   const id = page?.id ?? "";
@@ -37,12 +40,17 @@ export function useSteps(drawn: { root: HTMLElement } | null, page: Pick<UiReadR
     steps.current = drawn ? stepsIn(drawn.root) : [];
     setOf(steps.current.length);
   }, [drawn]);
-  useLayoutEffect(() => showBoxes(steps.current, on && steps.current.length > 1 ? new Set(done) : null), [drawn, on, done.join()]);
+  const reported = onFailed !== undefined;
+  useLayoutEffect(() => showBoxes(steps.current, on && steps.current.length > 1 ? new Set(done) : null, reported), [drawn, on, done.join(), reported]);
   const change = useRef(mine?.change);
   change.current = mine?.change;
+  const failed = useRef(onFailed);
+  failed.current = onFailed;
   useEffect(() => {
     if (!drawn) return;
     const onClick = (e: MouseEvent) => {
+      const step = (e.target as Element | null)?.closest?.(".dw-step-failed")?.closest("li");
+      if (step) return failed.current?.(step);
       const box = (e.target as Element | null)?.closest?.(".dw-step");
       const n = box ? stepOf(steps.current, box) : -1;
       if (n < 0) return;

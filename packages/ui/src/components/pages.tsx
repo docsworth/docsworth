@@ -1,3 +1,4 @@
+import { Fragment } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent, TargetedMouseEvent } from "preact";
 import { downloadAttachment, drawAttachments, type LoadAttachment } from "../attachments.js";
@@ -6,9 +7,11 @@ import { hashTarget, type Target, titleLine } from "../headings.js";
 import { renderMarkdown } from "../markdown.js";
 import { addFilters, filterRows, watchWidths } from "../table-filter.js";
 import { addSorting, printInPageOrder, sortBy } from "../table-sort.js";
-import { type AnyPage, isMirror, type SearchResponse, type UiReadResponse } from "../types.js";
-import { Link, type Navigate, PageMeta } from "./basics.js";
+import { type AnyPage, isMirror, type PageStatus, type ReplacedBy, type SearchResponse, type UiReadResponse } from "../types.js";
+import { ErrorNotice, Link, type Navigate, PageMeta } from "./basics.js";
+import { FieldList } from "./fields.js";
 import { FullSize, withdraw } from "./full-size.js";
+import { Others } from "./personal.js";
 
 /**
  * A markdown snippet as plain text: link targets, heading marks, emphasis and code ticks taken
@@ -323,6 +326,43 @@ export function Prose(props: {
 
 const NO_IDS: ReadonlyMap<string, string> = new Map();
 
+/** What replaced a page, or, of a retired one, that nothing did. `showAll` asks for those the page's own answer only counts. */
+function Replacements({ status, by, navigate, showAll }: { status: PageStatus; by: ReplacedBy; navigate: Navigate; showAll?: () => Promise<ReplacedBy | undefined> }) {
+  const [all, setAll] = useState<ReplacedBy>();
+  const [error, setError] = useState<unknown>();
+  const { pages, others } = all ?? by;
+  const show = async () => {
+    try {
+      setAll(await showAll?.());
+      setError(undefined);
+    } catch (e) {
+      setError(e);
+    }
+  };
+  // "You can see": a page they can't see is never hinted at, and this is so whether there's one or not.
+  if (!pages.length && !others) return status === "deprecated" ? <div class="dw-note">Retired. No page you can see says that it replaces this one.</div> : null;
+  return (
+    <div class="dw-note dw-replaced">
+      {pages.length > 0 && (
+        <>
+          Replaced by{" "}
+          {pages.map((p, i) => (
+            <Fragment key={p.id}>
+              {i > 0 && (i === pages.length - 1 ? " and " : ", ")}
+              <Link href={`/p/${encodeURIComponent(p.id)}`} navigate={navigate}>
+                {p.title}
+              </Link>
+            </Fragment>
+          ))}
+          .{status === "canonical" && " This page isn't retired yet."}
+        </>
+      )}
+      {showAll && <Others n={others} one="Another page replaces this one" many="more pages replace this one" onShow={() => void show()} />}
+      {error !== undefined && <ErrorNotice error={error} />}
+    </div>
+  );
+}
+
 /**
  * A page as `read` returns it, rendered safely (markdown.ts). Links to other visible pages
  * route inside the app; `pageIds` maps their repo paths to ids. A host that scrolls passes
@@ -359,9 +399,12 @@ export function PageView(props: {
   /** Local mode, a change waiting on the page: a host that can show the change says whether it does, and toggles it. */
   changeShown?: boolean;
   onToggleChange?: () => void;
+  /** Asks for every page that replaces this one, those of other audiences too, which counts as reading them. */
+  allReplacements?: () => Promise<ReplacedBy | undefined>;
 }) {
   const { page, pageIds, navigate, children, target } = props;
   const waiting = !isMirror(page) && "verified" in page ? (page as UiReadResponse).verified : undefined;
+  const replaced = isMirror(page) ? undefined : (page as UiReadResponse).replaced_by;
   // Pages usually open with "# <title>", which the view already shows above the meta. Its
   // heading still counts toward the ids after it, as in Docusaurus.
   const line = titleLine(page.content, page.title);
@@ -393,6 +436,7 @@ export function PageView(props: {
         <PageMeta page={page} navigate={navigate} />
       )}
       {props.byline}
+      {!isMirror(page) && <FieldList page={page as UiReadResponse} />}
       {waiting ? (
         // The file is a draft, which agents don't cite; what they cite is the verified version, if they cite any.
         <div class="dw-note dw-waiting" role="status">
@@ -416,6 +460,8 @@ export function PageView(props: {
       ) : (
         page.gate_reason && <div class="dw-note">Agents won't cite this page: {page.gate_reason}.</div>
       )}
+      {/* Nothing from a server before 0.10.1, which doesn't say: not that no page replaces it. */}
+      {!isMirror(page) && replaced && <Replacements key={page.id} status={page.status} by={replaced} navigate={navigate} showAll={props.allReplacements} />}
       {props.statusAction && <div class="dw-status-action">{props.statusAction}</div>}
       {page.acl !== "internal" && <div class="dw-note">Docsworth shows this page only to the {page.acl} team.</div>}
       {children}

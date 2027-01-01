@@ -85,7 +85,7 @@ async function tab(path: string, text: string | RegExp, over: Over = {}) {
   document.body.appendChild(el);
   containers.push(el);
   render(<App client={client} />, el);
-  await until(() => expect(el.textContent).toMatch(text));
+  await until(() => expect(el.querySelector("main")?.textContent).toMatch(text)); // not the tree, which lists a folder's pages too
   return { el, client, moves };
 }
 const button = (el: Element, name: string) => {
@@ -143,17 +143,16 @@ describe("moving a folder from its page (R12)", () => {
     expect(words(el)).toContain("1 link to these pages, or on them, written as HTML or as a whole URL");
     expect(words(el)).toContain(SENTENCE);
     expect(existsSync(join(root, "knowledge/hb/one.md"))).toBe(true);
-    expect(button(el, "Move it").disabled).toBe(true); // no reason yet
+    expect(button(el, "Move it").disabled).toBe(false); // with no reason asked for, which a folder wouldn't keep
+    expect(form(el).querySelectorAll("input")).toHaveLength(1);
     const tree = () => [...el.querySelectorAll(".dw-tree-folder")].map((b) => b.textContent);
     await until(() => expect(tree()).toContain("hb"));
     expect(tree()).not.toContain("team");
-    type(el, "Why", "It's the team's now");
-    await until(() => expect(button(el, "Move it").disabled).toBe(false));
     submit(el);
     await until(() => expect(el.textContent).toContain("Moved 2 pages, with links updated in 1 other page."));
     expect(moves).toEqual([
       { from: "hb", to: "team/handbook" },
-      { from: "hb", to: "team/handbook", reason: "It's the team's now", seen: expect.stringMatching(/^[0-9a-f]{64}$/) },
+      { from: "hb", to: "team/handbook", reason: expect.stringMatching(/\S/), seen: expect.stringMatching(/^[0-9a-f]{64}$/) },
     ]);
     expect(existsSync(join(root, "knowledge/hb"))).toBe(false);
     // The sidebar lists the folder where it is now.
@@ -173,14 +172,15 @@ describe("moving a folder from its page (R12)", () => {
     expect(words(el)).toContain(`${XSS} to team/marked/index.md`);
     expect(form(el).querySelector("b")).toBeNull();
     writeFileSync(join(root, "knowledge/marked/two.md"), page({ id: "marked-two", title: "Two" }));
-    type(el, "Why", "r");
-    await until(() => expect(button(el, "Move it").disabled).toBe(false));
+    // Once the server has it: a move sent before that is refused as "changed on disk", to try again.
+    const client = new DocsworthClient({ url: origin, token });
+    await until(() => client.call("ui_page", { id: "marked-two" }));
     submit(el);
     await until(() => expect(words(el)).toContain("The folder changed since you looked, so nothing was moved. This is what would move now."));
     expect(words(el)).toContain("3 pages would go");
     expect(existsSync(join(root, "knowledge/marked/one.md"))).toBe(true);
     expect(moves).toHaveLength(2);
-    // The reason stays, and what's shown now can be sent.
+    // What's shown now can be sent.
     expect(button(el, "Move it").disabled).toBe(false);
   });
 
@@ -239,6 +239,7 @@ describe("moving a folder from its page (R12)", () => {
       "2 things here aren't listed. Only some teams can see them, or pages they name.",
     ])
       expect(said).toContain(part);
+    expect(button(el, "Propose the move").disabled).toBe(true); // no reason yet
     type(el, "Why", "r");
     await until(() => expect(button(el, "Propose the move").disabled).toBe(false));
     submit(el);

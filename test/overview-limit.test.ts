@@ -111,12 +111,14 @@ describe("ui_overview with list_limit", () => {
     }
   });
 
-  it("is audited with the drafts it returns, and drafts_all as asked", async () => {
-    // Two platform drafts, one for platform's eyes, served to someone on platform.
+  it("is audited with the drafts and the long pages it returns, and drafts_all and long_all as asked", async () => {
+    // Two platform drafts, one for platform's eyes, and two long pages the same way, served to someone on platform.
     const r = makeRepo({
       ...INDEX,
       "knowledge/draft-open.md": page({ id: "draft-open", title: "Open draft", status: "draft" }),
       "knowledge/draft-team.md": page({ id: "draft-team", title: "Team draft", status: "draft", acl: "platform" }),
+      "knowledge/long-open.md": page({ id: "long-open", title: "Open long" }, `${"word ".repeat(1600)}\n`),
+      "knowledge/long-team.md": page({ id: "long-team", title: "Team long", acl: "platform" }, `${"word ".repeat(1600)}\n`),
     });
     cleanups.push(r.cleanup);
     const who = { ...LOCAL_IDENTITY, login: "me", teams: new Set(["platform"]) };
@@ -128,11 +130,12 @@ describe("ui_overview with list_limit", () => {
     try {
       const c = new Client({ name: "docsworth-web", version: "0" });
       await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${s.port}/mcp`), { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
-      const o = (await c.callTool({ name: "ui_overview", arguments: { drafts_all: true } })).structuredContent as { drafts: { id: string }[] };
+      const o = (await c.callTool({ name: "ui_overview", arguments: { drafts_all: true, long_all: true } })).structuredContent as { drafts: { id: string }[]; long: { id: string }[] };
       expect(o.drafts.map((d) => d.id).sort()).toEqual(["draft-open", "draft-team"]);
+      expect(o.long.map((d) => d.id).sort()).toEqual(["long-open", "long-team"]);
       const event = events.find((e) => e.kind === "tool_call" && e.tool === "ui_overview") as AuditEvent & { returned: string[] };
-      expect(event).toMatchObject({ outcome: "ok", args: { drafts_all: true } });
-      expect(event.returned).toEqual(expect.arrayContaining(["draft-open", "draft-team"]));
+      expect(event).toMatchObject({ outcome: "ok", args: { drafts_all: true, long_all: true } });
+      expect(event.returned).toEqual(expect.arrayContaining(["draft-open", "draft-team", "long-open", "long-team"]));
       await c.close();
     } finally {
       await s.close();

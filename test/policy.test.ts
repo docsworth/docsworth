@@ -71,7 +71,7 @@ describe("per-tool allowlists", () => {
   it("drops refused tools from that identity's tools/list, and a call to one is refused", async () => {
     const root = acmeWithPolicy("tools:\n  stale: { teams: [platform] }");
     const bob = await tools(root, BOB);
-    expect(bob.list.map((t) => t.name).sort()).toEqual(["check_pr", "draft_page", "list", "propose_edit", "read", "search", "verify"]);
+    expect(bob.list.map((t) => t.name).sort()).toEqual(["check_pr", "draft_page", "list", "propose_edit", "read", "report_problem", "search", "verify"]);
     const r = await bob.client.callTool({ name: "stale", arguments: {} });
     expect(r).toMatchObject({ isError: true, content: [{ text: "MCP error -32602: Tool stale disabled" }] });
     const alice = await tools(root, ALICE);
@@ -123,7 +123,7 @@ describe("per-tool allowlists", () => {
   // Codex merge gate, PR 1, round 17: a session with every tool disabled must still see a
   // policy relaxation, since its calls never reach a handler; the approval flag follows too.
   it("re-enables tools and updates the approval flag on a timer, with no calls at all", async () => {
-    const root = acmeWithPolicy("tools:\n    search: { teams: [] }\n    read: { teams: [] }\n    list: { teams: [] }\n    stale: { teams: [] }\n    propose_edit: { teams: [] }\n    verify: { teams: [] }\n    draft_page: { teams: [] }");
+    const root = acmeWithPolicy("tools:\n    search: { teams: [] }\n    read: { teams: [] }\n    list: { teams: [] }\n    stale: { teams: [] }\n    propose_edit: { teams: [] }\n    verify: { teams: [] }\n    draft_page: { teams: [] }\n    comment: { teams: [] }");
     const service = new KnowledgeService(root, fixedIdentity(BOB), () => NOW);
     const [c, s] = InMemoryTransport.createLinkedPair();
     await createMcpServer(service, { who: BOB, resyncMs: 30 }).connect(s);
@@ -138,7 +138,7 @@ describe("per-tool allowlists", () => {
     (await import("node:fs")).utimesSync(cfg, later, later);
     await new Promise((r) => setTimeout(r, 120));
     const tools = (await client.listTools()).tools;
-    expect(tools.map((t) => t.name).sort()).toEqual(["check_pr", "draft_page", "list", "propose_edit", "read", "search", "stale", "verify"]);
+    expect(tools.map((t) => t.name).sort()).toEqual(["check_pr", "draft_page", "list", "propose_edit", "read", "report_problem", "search", "stale", "verify"]);
     expect(tools.find((t) => t.name === "verify")?._meta?.[REQUIRES_USER_INTERACTION]).toBe(true);
   });
 
@@ -186,7 +186,7 @@ describe("require_human_approval", () => {
   it("marks only the write tools, and only when on", async () => {
     const on = await tools(acmeWithPolicy("require_human_approval: true"), ALICE);
     const meta = Object.fromEntries(on.list.map((t) => [t.name, t._meta?.[REQUIRES_USER_INTERACTION] ?? null]));
-    expect(meta).toEqual({ search: null, read: null, list: null, stale: null, propose_edit: true, verify: true, draft_page: true, check_pr: null });
+    expect(meta).toEqual({ search: null, read: null, list: null, stale: null, propose_edit: true, verify: true, draft_page: true, report_problem: true, check_pr: null });
     const off = await tools(acmeWithPolicy("writes: enabled"), ALICE);
     expect(off.list.every((t) => t._meta?.[REQUIRES_USER_INTERACTION] === undefined)).toBe(true);
   });

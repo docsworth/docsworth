@@ -86,6 +86,17 @@ describe("GitHub reads retry what passes", () => {
     expect(calls).toEqual([]);
   });
 
+  it("a refusal is one from its status on: a reason that never comes is waited for two seconds, not thirty", async () => {
+    let calls = 0;
+    const never = () => new Response(new ReadableStream({ start() {} }), { status: 404 });
+    const gh = new GitHubClient("ghp_test", { fetch: async () => (calls++, never()), sleep: async () => {} });
+    const began = Date.now();
+    const said = await Promise.all([gh.getUser(), gh.request("POST", "/x", {})].map((p) => p.catch((e: GitHubError) => e)));
+    for (const e of said) expect(e).toMatchObject({ status: 404, message: expect.stringContaining("its reason didn't arrive") });
+    expect(Date.now() - began).toBeLessThan(15_000);
+    expect(calls).toBe(2); // and it isn't asked again
+  });
+
   it("gives up after three tries, with GitHub's error", async () => {
     const { gh, calls } = client([{ status: 503 }, { status: 503 }, { status: 503 }, { status: 200, body: {} }]);
     const err = await gh.getUser().catch((e) => e);
@@ -110,6 +121,18 @@ describe("GitHub reads retry what passes", () => {
     expect(err).toMatchObject({ status: 0 });
     expect(err.message).toBe("GitHub GET /user → no answer: no answer within 0.02 s");
     expect(calls).toHaveLength(3);
+  });
+
+  it("`within` gives up once that long has passed in all, however many tries are left, in the same words", async () => {
+    const { gh, calls } = client(["hang", "hang", "hang"], 200);
+    await expect(gh.within(40).getUser()).rejects.toMatchObject({ status: 0, message: "GitHub GET /user → no answer: no answer within 0.04 s" });
+    expect(calls).toHaveLength(1);
+    // What fails at once is tried again while there's time for it, and not once there isn't.
+    const quick = client([{ status: 502 }, { status: 200, body: { login: "alice" } }]);
+    await expect(quick.gh.within(2000).getUser()).resolves.toEqual({ login: "alice" });
+    const late = client([{ status: 502, body: { message: "Bad Gateway" } }, { status: 200, body: { login: "alice" } }]);
+    await expect(late.gh.within(400).getUser()).rejects.toMatchObject({ status: 502 });
+    expect([late.calls.length, late.waits]).toEqual([1, []]);
   });
 
   it("doesn't retry a 404 or a plain 403", async () => {
@@ -170,6 +193,19 @@ describe("identity under GitHub's limits", () => {
     expect(err.message).toMatch(/^GitHub's rate limit for this token is reached; it lifts in 2 min/);
     expect(logs.join("\n")).not.toMatch(/read:org/);
   });
+
+  // As `mcp` starts: 25 s, where a client gives it about 30, and each of GitHub's answers takes 10. They're asked for in two rounds.
+  it("within a time, starts by a GitHub that takes two fifths of it for each answer, and gives up on one that takes it all", async () => {
+    const github = fakeGh();
+    const slow = (ms: number): FetchLike => (url, init) =>
+      new Promise((resolve, reject) => {
+        const t = setTimeout(() => resolve(github.fetch(url, init)), ms);
+        init?.signal?.addEventListener("abort", () => (clearTimeout(t), reject(init.signal!.reason)));
+      });
+    const start = (ms: number) => new IdentityProvider(config, new GitHubClient("alice", { fetch: slow(ms) })).fresh(3000);
+    await expect(start(1200)).resolves.toMatchObject({ login: "alice", teams: new Set(["platform"]) });
+    await expect(start(60_000)).rejects.toThrow("could not resolve identity from GitHub: GitHub GET /user → no answer: no answer within 3 s");
+  }, 30_000);
 
   it("rides out a brief outage when the cache refreshes", async () => {
     const fetch = failing(fakeGh(), "/user", { status: 502, body: { message: "Bad Gateway" } }, 1);

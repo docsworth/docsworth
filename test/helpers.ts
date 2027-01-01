@@ -129,6 +129,12 @@ export const threadMs: () => number =
     : () => performance.now();
 
 /**
+ * `text`, each line ending in its number, as long as it was: prose to hold a hostile text against. A page says a thing
+ * once, and redaction reads a line said again once (`lineReader`), so the same line over and over measures no page.
+ */
+export const numbered = (text: string): string => text.split("\n").map((l, i) => l.slice(0, Math.max(0, l.length - `${i}`.length)) + `${i}`.slice(0, l.length)).join("\n");
+
+/**
  * The best of up to three runs of `run` on each of `texts`, by `clock`, the texts taken in turns
  * (each once, then each again): an input-size check holds a hostile text's time against prose
  * of the same size, and taken one text after another, a stretch of load could fall on every run
@@ -156,6 +162,27 @@ export async function until(ok: () => boolean, ms = 60_000): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 25))) if (ok()) return true;
   return ok();
 }
+
+/**
+ * Arguments for node that have the process sent SIGTERM the moment it has written `line` to stderr, before anything
+ * after that write runs: a program that waits for the line and stops it at once, at its quickest. Sent from outside,
+ * the signal came too late to matter in five runs of six.
+ */
+export const stoppedAt = (line: string): string[] => [
+  "--import",
+  `data:text/javascript,${encodeURIComponent(`
+    const write = process.stderr.write.bind(process.stderr);
+    let sent = false;
+    process.stderr.write = (text, ...rest) => {
+      const wrote = write(text, ...rest);
+      if (!sent && String(text).includes(${JSON.stringify(line)})) {
+        sent = true;
+        process.kill(process.pid, "SIGTERM");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      }
+      return wrote;
+    };`)}`,
+];
 
 /** How a child process ended, or "still running" after `ms`, rather than a test timeout. */
 export function exitOf(child: ChildProcess, ms = 60_000): Promise<{ code: number | null; signal: NodeJS.Signals | null } | "still running"> {

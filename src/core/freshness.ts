@@ -1,10 +1,11 @@
-import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, join, posix, relative, resolve, sep } from "node:path";
 import { CONFIG_PATH, loadConfig } from "./config.js";
 import { addDuration, daysBetween, type Duration, type DurationUnit, formatDate, parseDate, parseDuration, subtractDuration, utcToday } from "./duration.js";
 import { UserError } from "./errors.js";
 import { frontmatterSpan, splitFrontmatter } from "./frontmatter.js";
-import { gitAtLeast as atLeast, GIT_OUTPUT_MAX, gitAt, gitBytesAt, type GitRunner, type GitVersion, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./git.js";
+import { GIT, gitAtLeast as atLeast, GIT_OUTPUT_MAX, gitAt, gitBytesAt, type GitRunner, type GitVersion, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./git.js";
 import { checkoutOf, noHistory } from "./history.js";
 import { knowledgeRootCheck } from "./init.js";
 import type { Node } from "commonmark";
@@ -19,9 +20,10 @@ import { readRecords, recordCounts, type RecordedPage } from "./verifications.js
 // a number about their own docs in a minute. Read-only: it runs git with lazy fetching off,
 // and reads page files only inside the repository.
 //
-// A page's date is when its content last changed on the checked-out branch: the first-parent
+// A page's date is when its text last changed on the checked-out branch: the first-parent
 // chain, each commit against its first parent, so a merge lands as one change. A pure move
-// between markdown files keeps the page's date.
+// between markdown files keeps the page's date, and so does a change to its frontmatter alone:
+// adopting a folder, or verifying it, says nothing of how old its pages are.
 
 export class FreshnessError extends UserError {}
 
@@ -92,17 +94,23 @@ export interface Freshness {
   report: FreshnessReport;
   /** The repository's top, by real path. */
   repo: string;
+  /** The repository's own files under `dir` (a README, say), which aren't counted as pages, by path under it: said beside the count. */
+  aside: string[];
   /** The cap on old trees this run read, for the line that says what wasn't checked. */
   treeCap: number;
   /** The cap on line reads (blames and later-added lookups), for the line that says what was checked only at a page's newest change. */
   blameCap: number;
 }
 
-const PAGE = /\.(md|mdx|markdown|md\.erb)$/i;
+/** A page of docs, by its file's name. */
+export const PAGE = /\.(md|mdx|markdown|md\.erb)$/i;
 /** A repository's own files, not docs pages, in any folder (the hand count's rule). */
 const REPO_FILES = new Set(["README", "CHANGELOG", "LICENSE", "CONTRIBUTING", "CODE_OF_CONDUCT", "SECURITY", "AGENTS", "CLAUDE"]);
-/** Every markdown file in the repository, so a move into `dir` from elsewhere is seen. */
-const PATHSPECS = ["md", "mdx", "markdown", "md.erb"].map((ext) => `:(glob,icase)**/*.${ext}`);
+/**
+ * Every markdown file in the repository, so a move into `dir` from elsewhere is seen. One loose pattern, whose
+ * names PAGE then picks from: git tries each pattern on every name in each folder a commit touched.
+ */
+const PATHSPEC = ":(icase)*.m[da]*";
 /** On every git call: a missing object is an error, never a fetch (git 2.44.1, 2.45.1, 2.46+). */
 const NO_FETCH = { GIT_NO_LAZY_FETCH: "1" };
 /** Frontmatter is at most 16 KB (FRONTMATTER_MAX), and the delimiters fit in the rest. */
@@ -131,18 +139,18 @@ export const GONE_SHOWN = 10;
 // test only ASCII (`/`, extensions, file names, a leading dot), which latin1 keeps as it is.
 const asBytes = (b: Buffer) => b.toString("latin1");
 /** A name as text to print: UTF-8, any invalid byte as U+FFFD. */
-const asText = (name: string) => Buffer.from(name, "latin1").toString("utf8");
+export const asText = (name: string) => Buffer.from(name, "latin1").toString("utf8");
 
 // Which git can be kept from fetching: shared with history.ts, from git.ts.
 export { type GitVersion, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./git.js";
 const versionText = (v: GitVersion) => `${v.major}.${v.minor}.${v.patch}`;
 
-/** A page: a markdown file, not under a dot folder below `dir`, not a repository file like a README. */
-function isPage(rel: string): boolean {
+/** What a file below `dir` is: a page; a repository file like a README, left out of the count (`aside`); or null, where it isn't markdown or is under a dot folder. */
+function kindOf(rel: string): "page" | "aside" | null {
   const segs = rel.split("/");
   const name = segs.at(-1)!;
-  if (!PAGE.test(name) || segs.slice(0, -1).some((s) => s.startsWith("."))) return false;
-  return !REPO_FILES.has(name.replace(PAGE, "").toUpperCase());
+  if (!PAGE.test(name) || segs.slice(0, -1).some((s) => s.startsWith("."))) return null;
+  return REPO_FILES.has(name.replace(PAGE, "").toUpperCase()) ? "aside" : "page";
 }
 
 interface Entry {
@@ -164,7 +172,7 @@ function parseLog(out: string): Commit[] {
   for (const raw of out.split("\0")) {
     // The token after an entry is its path, as it is: a name can start with a line break.
     if (entry) {
-      commits.at(-1)!.entries.push({ ...entry, path: raw });
+      if (PAGE.test(raw)) commits.at(-1)!.entries.push({ ...entry, path: raw });
       entry = null;
       continue;
     }
@@ -178,21 +186,27 @@ function parseLog(out: string): Commit[] {
   return commits;
 }
 
+/** A commit that changed a page, and the page's blobs before it (all zeros where it wasn't there) and after. */
+interface Change {
+  date: string;
+  sha: string;
+  before: string;
+  after: string;
+}
+
 /**
- * Each page's date and the commit that gave it, walking from HEAD back to the root. A page
- * tracks a name, its path to start with:
- * - an entry that changes the name's content counts, and the newest committer date wins: on
- *   one line dates can still run backwards (a rebase, an import), so the walk doesn't stop at
- *   the first change;
+ * Each page's changes, walking from HEAD back to the root. A page tracks a name, its path to
+ * start with:
+ * - an entry that changes the name's content counts;
  * - an `A` is the page's creation, and tracking stops, unless exactly one `D` and one `A` in
  *   the commit share its blob: a pure move, which dates nothing and moves tracking to the old
  *   name. Any other identical blob is ambiguous, and read as a creation;
  * - a `D`, and a mode change (the same blob both sides), date nothing.
  */
-function datePages(pages: string[], commits: Commit[]): { date: string; sha: string; latest: string; name: string }[] {
+function changesOf(pages: string[], commits: Commit[]): { changes: Change[]; latest: string; name: string }[] {
   // `latest` is the first commit in the walk that changed the page's content: its newest change,
   // whatever the dates say. `name` is what the page was called there.
-  const dated = pages.map(() => ({ date: "", sha: "", latest: "", name: "" }));
+  const changed = pages.map(() => ({ changes: [] as Change[], latest: "", name: "" }));
   const tracked = new Map(pages.map((p, i) => [p, i]));
   for (const c of commits) {
     if (tracked.size === 0) break;
@@ -213,15 +227,59 @@ function datePages(pages: string[], commits: Commit[]): { date: string; sha: str
           continue;
         }
       }
-      const d = dated[i]!;
-      if (!d.latest) Object.assign(d, { latest: c.sha, name: e.path });
-      if (c.date > d.date) Object.assign(d, { date: c.date, sha: c.sha });
+      const p = changed[i]!;
+      if (!p.latest) Object.assign(p, { latest: c.sha, name: e.path });
+      p.changes.push({ date: c.date, sha: c.sha, before: e.before, after: e.after });
     }
   }
   // On one first-parent line, the `A` or change that put each path there is in the walk.
-  const missing = dated.findIndex((d) => !d.date);
+  const missing = changed.findIndex((p) => !p.changes.length);
   // Not a UserError, so the CLI doesn't escape it: escaped here, since a page's name could hold anything.
   if (missing >= 0) throw new Error(printable(`freshness: no commit dated ${asText(pages[missing]!)}, which can't happen on a first-parent line: please report it`));
+  return changed;
+}
+
+/** What's kept of a page's version to compare it by: many are read at once, so not its text. */
+interface Version {
+  /** Its text after the frontmatter, blank lines before it aside, as a hash. */
+  text: string;
+  /** What's before that, 16 KB at most. */
+  top: Buffer;
+}
+
+function versionOf(bytes: Buffer): Version {
+  const all = asBytes(bytes);
+  const start = frontmatterSpan(all)?.bodyStart ?? 0;
+  const text = all.slice(start).replace(/^(?:[ \t]*\r?\n)+/, "");
+  return { text: createHash("sha256").update(text, "latin1").digest("hex"), top: Buffer.from(bytes.subarray(0, start)) };
+}
+
+/** Whether two versions of a page differ in their frontmatter alone. False where one can't be read, or what's between its rules isn't fields. */
+const sameText = (a: Version | undefined, b: Version | undefined): boolean =>
+  a !== undefined && b !== undefined && a.text === b.text && [a, b].every(({ top }) => !top.length || splitFrontmatter(top.toString("utf8"), { quiet: true }).data !== null);
+
+/**
+ * The change that dates each page: the newest of its text. By committer date, since on one line
+ * dates can still run backwards (a rebase, an import). A version git doesn't have (a partial clone)
+ * or over PAGE_READ_MAX can't be compared, and counts as a change of the text.
+ */
+function* datePages(pages: { changes: Change[] }[], chunkBytes: number, failed: Failed): GitSteps<Change[]> {
+  const queues = pages.map((p) => [...p.changes].sort((a, b) => (a.date === b.date ? 0 : a.date < b.date ? 1 : -1)));
+  // Where every newer change left the text as it was, the last dates it.
+  const dated = queues.map((q) => q.at(-1)!);
+  let left = queues.flatMap((q, i) => (q.length > 1 ? [i] : []));
+  // One change of each page, then two, four, …: most are dated by their newest, and one whose
+  // frontmatter a bot has written a hundred times takes seven reads.
+  for (let at = 0, look = 1; left.length; at += look, look *= 2) {
+    const next = (i: number) => queues[i]!.slice(at, at + look);
+    const versions = new Set(left.flatMap(next).filter((c) => !/^0+$/.test(c.before)).flatMap((c) => [c.before, c.after]));
+    const texts = yield* blobTexts([...versions], chunkBytes, failed, versionOf);
+    left = left.filter((i) => {
+      const c = next(i).find((c) => !sameText(texts.get(c.before), texts.get(c.after)));
+      if (c) dated[i] = c;
+      return !c && queues[i]!.length > at + look;
+    });
+  }
   return dated;
 }
 
@@ -322,9 +380,9 @@ export function techDocsDue(lastReviewedOn: unknown, reviewIn: unknown): Date | 
   return addDuration(date, { n: Number(m[1]), unit: UNITS[m[2]!.toLowerCase()]! } satisfies Duration);
 }
 
-// Files a page names that are gone: a page names a file in the repository (a link, or a path in
-// an inline code span) that existed when the page last changed and exists nowhere now. That's an
-// observation, not a guess: the page points at something that isn't there.
+// Files a page names that are gone: a page names a file in the repository (a link, a path in an
+// inline code span, or one in a command there or in a code block) that existed when the page last changed and
+// exists nowhere now. That's an observation, not a guess: the page points at something that isn't there.
 //
 // Nothing goes back to git as a path but the removal lookup: arguments become UTF-8, which would
 // change a latin1 name's bytes, a path is pathspec syntax, and a name can hold a line break. So
@@ -332,11 +390,22 @@ export function techDocsDue(lastReviewedOn: unknown, reviewIn: unknown): Date | 
 
 /** A path in an inline code span: two segments or more, the last with an extension, and an optional line number. */
 const SPAN_PATH = /^(?:\.\/)?((?:[\p{L}\p{N}_.@-]+\/)+[\p{L}\p{N}_@-][\p{L}\p{N}_.@-]*\.[\p{L}\p{N}]+)(?::\d+(?:-\d+)?)?$/u;
+/** For `candidatesIn`'s `all`: two segments or more whatever the last one's name, or a name alone with an extension. */
+const ANY_PATH = /^(?:\.\/)?((?:[\p{L}\p{N}_.@-]+\/)+[\p{L}\p{N}_@-][\p{L}\p{N}_.@-]*|[\p{L}\p{N}_@-][\p{L}\p{N}_.@-]*\.[\p{L}\p{N}]+)(?::\d+(?:-\d+)?)?$/u;
+/** What stands between the words of a command or a config: a shell's own characters, and a list's. */
+const WORD_ENDS = /[\s"'`=(){}<>|;,&]+/;
+/** A URL from its `://`, its query too: `https://ci.example.org/run?file=src/a.py` names no file here. */
+const URL_REST = /:\/\/[^\s"'`<>]+/g;
+/** What ends a word that ends a sentence, as in a script's comment: `# as in scripts/deploy.sh.` Tried once a run, not at each of its dots. */
+const WORD_STOP = /(?<![.:])[.:]+$/;
 /** A destination with a scheme: a URL, not a file in the repository. */
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 
-interface Candidate {
-  kind: "link" | "span";
+export interface Candidate {
+  /** A word is one of a code block's, or of a code span that isn't itself a path, and read as a span is. */
+  kind: "link" | "span" | "word";
+  /** A span read only as written, from the page's folder or the top: never by a unique ending. */
+  exact?: true;
   /**
    * A span's path, in latin1 (its UTF-8 bytes) so it compares with tree names; a link's path as
    * CommonMark reads it, still percent-encoded (ASCII), resolved by `linkPath`.
@@ -344,13 +413,13 @@ interface Candidate {
   text: string;
   /** A link's whole destination, as CommonMark reads it: what `linkSpans` locates. */
   dest?: string;
-  /** A span's whole literal (`:12` and all), as UTF-8 text. */
+  /** A span's whole literal, or a word's (`:12` and all), as UTF-8 text. */
   literal?: string;
-  /** A span's block: its first and last line in the body (the nearest node with a source position). */
+  /** A span's block, and its words': its first and last line in the body (the nearest node with a source position). A code block's word: its own line. */
   block?: [number, number];
 }
 
-interface TreeIndex {
+export interface TreeIndex {
   /** Every entry that isn't a folder: files, links, submodules. */
   files: Set<string>;
   /** Every folder, without its slash. */
@@ -359,7 +428,7 @@ interface TreeIndex {
   byBase: Map<string, string[]>;
 }
 
-function indexTree(names: Iterable<string>): TreeIndex {
+export function indexTree(names: Iterable<string>): TreeIndex {
   const idx: TreeIndex = { files: new Set(), dirs: new Set(), byBase: new Map() };
   for (const name of names) {
     idx.files.add(name);
@@ -372,7 +441,7 @@ function indexTree(names: Iterable<string>): TreeIndex {
   return idx;
 }
 
-const latin1 = (text: string) => Buffer.from(text, "utf8").toString("latin1");
+export const latin1 = (text: string) => Buffer.from(text, "utf8").toString("latin1");
 
 /** A URL path segment as a server reads it: decoded, in latin1; as written where it doesn't decode. */
 function decodeSegment(seg: string): string {
@@ -406,8 +475,13 @@ function linkPath(page: string, raw: string): string | null {
   return served === "." || served === ".." || served.startsWith("../") ? null : served.replace(/\/+$/, "");
 }
 
-/** What a page's body names: link and image destinations, and paths in inline code spans. */
-function candidatesIn(body: string): Candidate[] {
+/**
+ * What a page's body names: link and image destinations, paths that are an inline code span, and paths among
+ * the words of its other code spans and its code blocks. With `all` (`affected`, which asks only about files that
+ * are there or just were), those a file that's gone can't be told by too: a name alone (`deploy.sh`), or one with
+ * no extension.
+ */
+export function candidatesIn(body: string, all = false): Candidate[] {
   const out: Candidate[] = [];
   for (const dest of pageLinks(body)) {
     if (!dest || dest.startsWith("#") || dest.startsWith("//") || SCHEME.test(dest)) continue;
@@ -419,13 +493,27 @@ function candidatesIn(body: string): Candidate[] {
   const walker = new Parser().parse(body).walker();
   for (let e = walker.next(); e; e = walker.next()) {
     // `code` is an inline code span; fenced and indented code are `code_block`.
-    if (!e.entering || e.node.type !== "code") continue;
+    const block = e.node.type === "code_block";
+    if (!e.entering || !(block || e.node.type === "code")) continue;
     const literal = e.node.literal ?? "";
-    const m = SPAN_PATH.exec(literal);
-    if (!m || PAGE.test(m[1]!)) continue;
-    let n: Node | null = e.node.parent;
+    let n: Node | null = e.node;
     while (n && !n.sourcepos) n = n.parent;
-    out.push({ kind: "span", text: latin1(m[1]!), literal, block: n ? [n.sourcepos[0][0], n.sourcepos[1][0]] : undefined });
+    const within: Candidate["block"] = n ? [n.sourcepos[0][0], n.sourcepos[1][0]] : undefined;
+    // A span that is a path is read whole, and any other as the words of a command: `scripts/deploy.sh payments-api`.
+    const m = block || all ? null : SPAN_PATH.exec(literal);
+    if (m) {
+      if (!PAGE.test(m[1]!)) out.push({ kind: "span", text: latin1(m[1]!), literal, block: within });
+      continue;
+    }
+    // A block's text is its source's lines, one for one: a fenced one's from the line after its fence.
+    const first = block ? e.node.sourcepos[0][0] + (e.node.info === null ? 0 : 1) : 0;
+    literal.split("\n").forEach((line, i) => {
+      for (const word of line.replace(URL_REST, " ").split(WORD_ENDS)) {
+        const path = (all ? ANY_PATH : SPAN_PATH).exec(word.replace(WORD_STOP, ""))?.[1];
+        if (!path || PAGE.test(path)) continue;
+        out.push({ kind: "word", text: latin1(path), ...(SPAN_PATH.test(path) ? {} : { exact: true }), literal: word, block: block ? [first + i, first + i] : within });
+      }
+    });
   }
   return out;
 }
@@ -433,8 +521,8 @@ function candidatesIn(body: string): Candidate[] {
 /**
  * The body lines (from 1) that name each candidate, where that's certain; null where it isn't.
  * A link: where `linkSpans` (which commonmark.js confirms) finds its destination written, a
- * reference link's definition included. A span: commonmark.js gives inline nodes no position,
- * but a path span's literal has no whitespace, so it stands in the source as it is, on one line
+ * reference link's definition included. A span, or a word of one: commonmark.js gives inline nodes no position,
+ * but its literal has no whitespace, so it stands in the source as it is, on one line
  * of its block (as does every code span's with that literal): the line, when every occurrence of
  * the literal in the block's text is on one line. Otherwise (the path on two lines, a nested
  * span, a multi-line one beside it) none: another line's age says nothing about the reference's.
@@ -490,25 +578,31 @@ function namingLines(body: string, cands: Candidate[]): Map<Candidate, number[] 
   return out;
 }
 
-type Resolved = { kind: "file" | "dir"; path: string } | { kind: "ambiguous" } | null;
+export type Resolved = { kind: "file" | "dir"; path: string } | { kind: "ambiguous" } | null;
 
 /** A normalized path, or null where it climbs above the top or is the top itself. */
 const inside = (p: string) => (p === ".." || p.startsWith("../") || p === "." ? null : p.replace(/\/+$/, ""));
 
-/** Where a candidate points in a tree, read from a page named `page`: a link exactly, a span with a unique ending too. */
-function resolveIn(c: Candidate, page: string, t: TreeIndex): Resolved {
+/**
+ * Where a candidate points in a tree, read from a page named `page`: a link exactly, a span with a unique ending too. A file that `hides` says its
+ * reader isn't told of is as one that isn't there, so it can neither be what a path means nor make it mean two.
+ */
+export function resolveIn(c: Candidate, page: string, t: TreeIndex, hides: (path: string) => boolean = () => false): Resolved {
+  const there = (p: string) => t.files.has(p) && !hides(p);
   if (c.kind === "link") {
     const p = linkPath(page, c.text);
-    if (p && t.files.has(p)) return { kind: "file", path: p };
+    if (p && there(p)) return { kind: "file", path: p };
     if (p && t.dirs.has(p)) return { kind: "dir", path: p };
     return null;
   }
   const fromPage = inside(posix.normalize(posix.join(posix.dirname(page), c.text)));
-  if (fromPage && t.files.has(fromPage)) return { kind: "file", path: fromPage };
-  const top = inside(posix.normalize(c.text));
+  if (fromPage && there(fromPage)) return { kind: "file", path: fromPage };
+  // A name alone is a file beside the page, or none: every page's `package.json` isn't the one at the top.
+  const top = c.text.includes("/") ? inside(posix.normalize(c.text)) : null;
   if (!top) return null;
-  if (t.files.has(top)) return { kind: "file", path: top };
-  const ending = (t.byBase.get(posix.basename(top)) ?? []).filter((f) => f.endsWith(`/${top}`));
+  if (there(top)) return { kind: "file", path: top };
+  if (c.exact) return null;
+  const ending = (t.byBase.get(posix.basename(top)) ?? []).filter((f) => f.endsWith(`/${top}`) && !hides(f));
   if (ending.length === 1) return { kind: "file", path: ending[0]! };
   return ending.length > 1 ? { kind: "ambiguous" } : null;
 }
@@ -577,6 +671,42 @@ function* treeOf(sha: string, what: string, failed: Failed): GitSteps<TreeIndex>
   return indexTree(parseTree(asBytes(out.stdout)).map((e) => e.name));
 }
 
+/**
+ * What `keep` keeps of each page's text, by blob id, read in requests of at most `chunkBytes` each: of
+ * those over PAGE_READ_MAX, or that a partial clone doesn't have, nothing.
+ */
+function* blobTexts<T>(oids: string[], chunkBytes: number, failed: Failed, keep: (bytes: Buffer) => T): GitSteps<Map<string, T>> {
+  const texts = new Map<string, T>();
+  const check = yield { args: ["cat-file", "--batch-check"], input: Buffer.from([...new Set(oids)].map((oid) => `${oid}\n`).join("")) };
+  if (check.status !== 0) throw failed("the pages' sizes", check);
+  const sizeOf = new Map<string, number>();
+  for (const line of check.stdout.toString("latin1").split("\n")) {
+    const m = /^([0-9a-f]+) blob (\d+)$/.exec(line); // or `<oid> missing`
+    if (m && Number(m[2]) <= PAGE_READ_MAX) sizeOf.set(m[1]!, Number(m[2]));
+  }
+  const readable = oids.filter((oid) => sizeOf.has(oid));
+  for (let i = 0; i < readable.length; ) {
+    const chunk: string[] = [];
+    let bytes = 0;
+    while (i < readable.length && (chunk.length === 0 || bytes + sizeOf.get(readable[i]!)! <= chunkBytes)) {
+      bytes += sizeOf.get(readable[i]!)!;
+      chunk.push(readable[i++]!);
+    }
+    const cat = yield { args: ["cat-file", "--batch"], input: Buffer.from(chunk.map((oid) => `${oid}\n`).join("")) };
+    if (cat.status !== 0) throw failed("the pages' text", cat);
+    let at = 0;
+    for (const oid of chunk) {
+      const eol = cat.stdout.indexOf(10, at);
+      const header = /^([0-9a-f]+) blob (\d+)$/.exec(cat.stdout.subarray(at, eol).toString("latin1"));
+      if (!header || header[1] !== oid) throw new Error(printable(`freshness: unexpected output from git cat-file for ${oid}`));
+      const size = Number(header[2]);
+      texts.set(oid, keep(cat.stdout.subarray(eol + 1, eol + 1 + size)));
+      at = eol + 1 + size + 1;
+    }
+  }
+  return texts;
+}
+
 /** The lines (from 1) of the file blame reads that name each candidate, where that's certain; null where it isn't. */
 type NamingLines = (cands: Candidate[]) => Map<Candidate, number[] | null>;
 
@@ -588,7 +718,7 @@ type Removal = { removed: string | null; commit: string | null };
 const byRemoval = (a: { removed: string | null; path: string }, b: { removed: string | null; path: string }) =>
   a.removed === b.removed ? (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) : a.removed === null ? 1 : b.removed === null ? -1 : a.removed < b.removed ? -1 : 1;
 
-/** Trees kept from one read to the next, by commit: a commit's tree never changes. */
+/** Trees kept from one read to the next, by commit: a commit's tree never changes, nor does what was removed by then. */
 interface TreesKept {
   get(sha: string): TreeIndex | undefined;
   set(sha: string, tree: TreeIndex): void;
@@ -629,6 +759,38 @@ function goneRule(commit: string, head: TreeIndex, limits: { maxTrees: number; m
       if (lineTrees.size > LINE_TREES_KEPT) lineTrees.delete(lineTrees.keys().next().value!);
     }
     return t;
+  }
+
+  let removed: TreeIndex | null | undefined;
+  /** `wasThere`'s answers: a page can have one word ten thousand times. */
+  const asked = new Map<string, boolean>();
+  /**
+   * Whether a command's word could name a file some commit removed, read from any page. Most words
+   * that aren't in HEAD never were (`config/my-app.yaml`), and an old tree and a blame for each would
+   * leave none for the rest: one read of what was removed answers for them all.
+   */
+  function* wasThere(c: Candidate): GitSteps<boolean> {
+    if (removed === undefined) removed = kept?.get(`removed by ${commit}`);
+    if (removed === undefined) {
+      // separate: a merge can discard a file its second parent had.
+      const log = yield { args: ["-c", "log.showSignature=false", "log", "--diff-merges=separate", "--no-renames", "--diff-filter=D", "--name-only", "-z", "--format=", commit] };
+      // Where git can't say, any word could: each is read as a span is.
+      removed = log.status === 0 ? indexTree(new Set(asBytes(log.stdout).split("\0").filter(Boolean))) : null;
+      if (removed) kept?.set(`removed by ${commit}`, removed);
+    }
+    // Every reading of it, from whatever page, ends with this.
+    const end = posix.normalize(c.text).replace(/^(?:\.\.\/)+/, "");
+    let there = asked.get(end);
+    if (there === undefined) asked.set(end, (there = !removed || (removed.byBase.get(posix.basename(end)) ?? []).some((f) => f === end || f.endsWith(`/${end}`))));
+    return there;
+  }
+
+  /**
+   * Whether `c`, read from the page at `path`, could name a file that's gone: nothing at HEAD, and, but for a link, something
+   * some commit removed. A page none of whose references could needs no reading of its history.
+   */
+  function* mayBeGone(path: string, c: Candidate): GitSteps<boolean> {
+    return !resolveIn(c, path, head) && (c.kind === "link" || (yield* wasThere(c)));
   }
 
   /**
@@ -743,7 +905,7 @@ function goneRule(commit: string, head: TreeIndex, limits: { maxTrees: number; m
     const unresolved: Candidate[] = [];
     for (const c of candidates) {
       if (resolveIn(c, p.path, head)) names = true;
-      else unresolved.push(c);
+      else if (c.kind !== "word" || (yield* wasThere(c))) unresolved.push(c);
     }
     const dead = new Map<string, string>();
     let dated = true;
@@ -809,7 +971,7 @@ function goneRule(commit: string, head: TreeIndex, limits: { maxTrees: number; m
     return got;
   }
 
-  return { page, removalOf };
+  return { page, removalOf, mayBeGone };
 }
 
 function* gonePaths(commit: string, pages: GonePage[], prefix: string, limits: { chunkBytes: number; maxTrees: number; maxBlames: number }, failed: Failed): GitSteps<GoneReport> {
@@ -820,52 +982,16 @@ function* gonePaths(commit: string, pages: GonePage[], prefix: string, limits: {
   const headEntries = parseTree(asBytes(ls.stdout));
   const head = indexTree(headEntries.map((e) => e.name));
   const oidOf = new Map(headEntries.map((e) => [e.name, e.oid]));
-  const pageOids = [...new Set(pages.map((p) => oidOf.get(p.path)!))];
-  const check = yield { args: ["cat-file", "--batch-check"], input: Buffer.from(pageOids.map((oid) => `${oid}\n`).join("")) };
-  if (check.status !== 0) throw failed("the pages' sizes", check);
-  const sizeOf = new Map<string, number>();
-  for (const line of check.stdout.toString("latin1").split("\n")) {
-    const m = /^([0-9a-f]+) blob (\d+)$/.exec(line);
-    if (m) sizeOf.set(m[1]!, Number(m[2])); // `<oid> missing`: a blob a partial clone doesn't have
-  }
-
-  let unchecked = 0;
-  const readable: (GonePage & { oid: string; size: number })[] = [];
-  for (const p of pages) {
-    const oid = oidOf.get(p.path)!;
-    const size = sizeOf.get(oid);
-    if (size === undefined || size > PAGE_READ_MAX) unchecked++;
-    else readable.push({ ...p, oid, size });
-  }
-
-  // Page text by blob id, in requests of at most chunkBytes each.
-  const texts = new Map<string, string>();
-  for (let i = 0; i < readable.length; ) {
-    const chunk: string[] = [];
-    let bytes = 0;
-    while (i < readable.length && (chunk.length === 0 || bytes + readable[i]!.size <= limits.chunkBytes)) {
-      bytes += readable[i]!.size;
-      chunk.push(readable[i++]!.oid);
-    }
-    const cat = yield { args: ["cat-file", "--batch"], input: Buffer.from(chunk.map((oid) => `${oid}\n`).join("")) };
-    if (cat.status !== 0) throw failed("the pages' text", cat);
-    let at = 0;
-    for (const oid of chunk) {
-      const eol = cat.stdout.indexOf(10, at);
-      const header = /^([0-9a-f]+) blob (\d+)$/.exec(cat.stdout.subarray(at, eol).toString("latin1"));
-      if (!header || header[1] !== oid) throw new Error(printable(`freshness: unexpected output from git cat-file for ${oid}`));
-      const size = Number(header[2]);
-      texts.set(oid, cat.stdout.subarray(eol + 1, eol + 1 + size).toString("utf8"));
-      at = eol + 1 + size + 1;
-    }
-  }
+  const texts = yield* blobTexts(pages.map((p) => oidOf.get(p.path)!), limits.chunkBytes, failed, (bytes) => bytes.toString("utf8"));
+  const readable = pages.filter((p) => texts.has(oidOf.get(p.path)!));
+  let unchecked = pages.length - readable.length;
 
   const rule = goneRule(commit, head, limits, failed);
   let naming = 0;
   let undated = 0;
   const found: { path: string; dead: Map<string, string> }[] = []; // each dead file, with the commit that showed it
   for (const p of readable) {
-    const text = texts.get(p.oid)!;
+    const text = texts.get(oidOf.get(p.path)!)!;
     const span = frontmatterSpan(text);
     const bodyStart = span ? span.bodyStart : 0;
     const body = text.slice(bodyStart);
@@ -928,9 +1054,9 @@ function readings(c: Candidate, page: string): string[] {
   return [...exact(inside(posix.normalize(posix.join(posix.dirname(page), c.text)))), ...exact(top), ...(ending === null ? [] : [`:(glob)**/${ending}`])];
 }
 
-/** Rule 1's trees between page views, by commit, the last few. */
+/** HEAD's tree, the files removed by then, and rule 1's trees between page views, the last few: room for two repositories' turns. */
 const TREES = new Map<string, TreeIndex>();
-const TREES_KEPT = 4;
+const TREES_KEPT = 6;
 const KEPT: TreesKept = {
   get(sha) {
     const t = TREES.get(sha);
@@ -951,8 +1077,8 @@ const RAIL_LIMITS = { maxTrees: 2, maxBlames: 60 };
 
 /**
  * The page's newest content change on the first-parent chain, and its name there, following moves:
- * a move that changed nothing, or a change of mode alone, isn't one (freshness's dates read the
- * same way). Null where git has none.
+ * a move that changed nothing, or a change of mode alone, isn't one (freshness finds gone files
+ * from the same one). Null where git has none.
  */
 async function newestContent(git: GitRunner, root: string, head: string, pagePath: string): Promise<{ sha: string; name: string } | null> {
   // NUL-separated, so a name git would quote on a line (a quote, a backslash, a control
@@ -989,6 +1115,36 @@ async function newestContent(git: GitRunner, root: string, head: string, pagePat
   return found;
 }
 
+/**
+ * Where each line of `shown`, a text redaction has been over, is in `raw` (both from 0); null for a line it changed, or whose
+ * place isn't certain. The lines it left keep their order, so they're laid out in `raw` as early as they can be, then as late: a
+ * line both put at one place is there. So a hidden line with a shown one's very words doesn't make that one's place uncertain,
+ * unless nothing but such lines is between them.
+ */
+function keptLines(raw: string[], shown: string[]): (number | null)[] {
+  const lay = (raw: string[], shown: string[]) => {
+    // Each line's places, the last first, so the next is popped.
+    const places = new Map<string, number[]>();
+    for (let i = raw.length - 1; i >= 0; i--) {
+      const at = places.get(raw[i]!);
+      if (at) at.push(i);
+      else places.set(raw[i]!, [i]);
+    }
+    let from = 0;
+    return shown.map((line) => {
+      const left = places.get(line) ?? [];
+      while (left.length && left.at(-1)! < from) left.pop();
+      const at = left.pop();
+      if (at === undefined) return null;
+      from = at + 1;
+      return at;
+    });
+  };
+  const early = lay(raw, shown);
+  const late = lay(raw.toReversed(), shown.toReversed()).reverse();
+  return early.map((at, i) => (at !== null && late[i] !== null && raw.length - 1 - late[i]! === at ? at : null));
+}
+
 export interface GoneFile {
   path: string;
   removed: string | null;
@@ -1003,9 +1159,9 @@ class Unread extends Error {}
  * `docsworth serve`. The references are read from `shown`, the body as its reader is shown it,
  * never the raw file, and dated by the lines of `raw`, the page's file in the checkout (null where
  * it couldn't be read as the page loaded). Where redaction left the body as it is, those are the
- * same lines. Otherwise a reference's line is the one raw line with that line's text: a line
- * redaction changed, or one whose text two lines share, has none, and the reference is checked at
- * the page's newest change alone (`undated`). `pagePath` is from `root`.
+ * same lines. Otherwise a reference's line is where `keptLines` finds it: a line redaction changed, or one
+ * whose place isn't certain, has none, and the reference is checked at the page's newest change alone
+ * (`undated`). `pagePath` is from `root`.
  */
 export async function goneFiles(
   git: GitRunner,
@@ -1024,24 +1180,14 @@ export async function goneFiles(
 
   const bodyStart = raw === null ? 0 : (frontmatterSpan(raw)?.bodyStart ?? 0);
   const linesOf: NamingLines = (cs) => {
-    if (raw === null || /\r(?!\n)/.test(raw)) return new Map(cs.map((c) => [c, null]));
+    // A lone CR ends a line to commonmark.js, which counts the shown text's, and not to blame.
+    if (raw === null || /\r(?!\n)/.test(shown)) return new Map(cs.map((c) => [c, null]));
     const offset = raw.slice(0, bodyStart).split("\n").length - 1;
     const named = namingLines(shown, cs);
     const body = raw.slice(bodyStart);
     if (body === shown) return shifted(named, offset);
-    const rawAt = new Map<string, number[]>();
-    body.split("\n").forEach((line, i) => {
-      const lines = rawAt.get(line);
-      if (lines) lines.push(i + 1);
-      else rawAt.set(line, [i + 1]);
-    });
-    const shownLines = shown.split("\n");
-    return new Map(
-      [...named].map(([c, lines]) => {
-        const mapped = lines?.map((l) => rawAt.get(shownLines[l - 1]!));
-        return [c, mapped?.every((m) => m?.length === 1) ? mapped.map((m) => m![0]! + offset) : null] as const;
-      }),
-    );
+    const at = keptLines(body.split("\n"), shown.split("\n"));
+    return new Map([...named].map(([c, lines]) => [c, lines?.every((l) => at[l - 1] !== null) ? lines.map((l) => at[l - 1]! + 1 + offset) : null] as const));
   };
 
   const failed: Failed = (what) => new Unread(what);
@@ -1061,6 +1207,85 @@ export async function goneFiles(
     if (e instanceof Unread) return { checked: false, why: `git couldn't read ${e.message}` };
     throw e;
   }
+}
+
+/** A page to look for gone files in: its path from the root, its file (null where it can't be read), and its body as its reader is shown it. */
+export interface NamingPage {
+  path: string;
+  raw: string | null;
+  shown: string;
+}
+
+/**
+ * What `goneNamed` found in a page, by HEAD and both its texts. An agent's `read` waits a second at most, and a long history can take
+ * longer: what was asked goes on, and the next read has it. One still being asked is shared.
+ */
+const NAMED = new Map<string, Promise<GoneFile[]>>();
+const NAMED_KEPT = 500;
+/**
+ * The look at a checkout's HEAD under way, by its top; the next waits for it. The first after a commit reads HEAD's files and all that
+ * was ever removed, and the rest find both kept: on a shared server, ten people's agents don't each read the whole history.
+ */
+const LOOKING = new Map<string, Promise<unknown>>();
+
+/**
+ * The files each of `pages` names that are gone, by the rail's rule (`goneFiles`), for what says so in passing: an agent's `read`,
+ * `docsworth verify` and `docsworth alerts`. None where git can't say, so an empty list never means that every file is there. Git is
+ * asked nothing where no page names a path, and nothing of a page's own history unless a path it names could be gone. It never fails.
+ */
+export async function goneNamed(git: GitRunner, root: string, pages: NamingPage[]): Promise<GoneFile[][]> {
+  const none = pages.map((): GoneFile[] => []);
+  try {
+    const named = pages.map((p) => candidatesIn(p.shown));
+    if (!named.some((cs) => cs.length)) return none;
+    const at = await checkoutOf(git, root);
+    if (!at) return none;
+    const failed: Failed = (what) => new Unread(what);
+    const look = async (i: number): Promise<GoneFile[]> => {
+      const { path, raw, shown } = pages[i]!;
+      function* couldBe(): GitSteps<boolean> {
+        let head = KEPT.get(at!.head);
+        if (!head) KEPT.set(at!.head, (head = yield* treeOf(at!.head, "HEAD's files", failed)));
+        const rule = goneRule(at!.head, head, RAIL_LIMITS, failed, KEPT);
+        for (const c of named[i]!) if (yield* rule.mayBeGone(latin1(at!.prefix + path), c)) return true;
+        return false;
+      }
+      const could = (LOOKING.get(at.top) ?? Promise.resolve()).then(() => runAsync(git, at.top, couldBe()));
+      LOOKING.set(at.top, could.catch(() => {}));
+      if (!(await could)) return [];
+      const got = await goneFiles(git, root, path, raw, shown);
+      if (!got.checked) throw new Unread(got.why);
+      return got.files;
+    };
+    const out: GoneFile[][] = [];
+    for (const [i, p] of pages.entries()) {
+      const key = createHash("sha256").update(JSON.stringify([at.top, at.head, at.prefix + p.path, p.raw, p.shown])).digest("hex");
+      let found = named[i]!.length ? NAMED.get(key) : Promise.resolve([]);
+      if (!found) {
+        NAMED.set(key, (found = look(i)));
+        found.catch(() => NAMED.delete(key)); // git couldn't say this time: the next one asks again
+        while (NAMED.size > NAMED_KEPT) NAMED.delete(NAMED.keys().next().value!);
+      }
+      out.push(await found.catch(() => []));
+    }
+    return out;
+  } catch {
+    return none;
+  }
+}
+
+/** `goneNamed` for the pages at `paths` as their files are now, by path: only those that name one. */
+export async function goneInFiles(root: string, paths: string[]): Promise<Map<string, GoneFile[]>> {
+  const pages = [...new Set(paths)].flatMap((path) => {
+    try {
+      const raw = readFileSync(join(root, path), "utf8");
+      return [{ path, raw, shown: raw.slice(frontmatterSpan(raw)?.bodyStart ?? 0) }];
+    } catch {
+      return []; // gone since it was listed
+    }
+  });
+  const found = await goneNamed(GIT, root, pages);
+  return new Map(pages.flatMap(({ path }, i) => (found[i]!.length ? [[path, found[i]!] as const] : [])));
 }
 
 /** Folders that hold plans and specs, and the words a plan's or spec's file name is or starts or ends with. */
@@ -1123,21 +1348,27 @@ export function freshness(dirArg: string, opts: FreshnessOptions): Freshness {
   const tree = gitBytesAt(dir, ["ls-tree", "-r", "-z", "--full-name", commit], NO_FETCH);
   if (tree.status !== 0) throw failed("HEAD's files", tree);
   const paths: string[] = [];
+  const aside: string[] = [];
   for (const line of asBytes(tree.stdout).split("\0")) {
     const m = /^(\d{6}) (\w+) [0-9a-f]+\t([\s\S]*)$/.exec(line);
     // Regular files only: no symbolic links (120000), no submodules (commit).
-    if (m && m[2] === "blob" && (m[1] === "100644" || m[1] === "100755") && m[3]!.startsWith(prefix) && isPage(m[3]!.slice(prefix.length))) paths.push(m[3]!);
+    if (!m || m[2] !== "blob" || (m[1] !== "100644" && m[1] !== "100755") || !m[3]!.startsWith(prefix)) continue;
+    const kind = kindOf(m[3]!.slice(prefix.length));
+    if (kind === "page") paths.push(m[3]!);
+    else if (kind) aside.push(asText(m[3]!.slice(prefix.length)));
   }
 
   // --diff-merges=first-parent spells out what --first-parent implies from git 2.31, the oldest
   // accepted: each merge against its first parent. No test can tell it's there, by design.
   const log = gitBytesAt(
     repo,
-    ["-c", "log.showSignature=false", "log", "-z", "--first-parent", "--diff-merges=first-parent", "--full-history", "--topo-order", "--root", "--no-renames", "--raw", "--no-abbrev", "--format=dw:%H %cs", commit, "--", ...PATHSPECS],
+    ["-c", "log.showSignature=false", "log", "-z", "--first-parent", "--diff-merges=first-parent", "--full-history", "--topo-order", "--root", "--no-renames", "--raw", "--no-abbrev", "--format=dw:%H %cs", commit, "--", PATHSPEC],
     NO_FETCH,
   );
   if (log.status !== 0) throw failed("the history", log);
-  const dated = datePages(paths, parseLog(asBytes(log.stdout)));
+  const chunkBytes = opts.chunkBytes ?? CHUNK_BYTES;
+  const changed = changesOf(paths, parseLog(asBytes(log.stdout)));
+  const dated = runSync(repo, datePages(changed, chunkBytes, failed));
 
   const today = utcToday(opts.now);
   const cutoff = formatDate(subtractDuration(today, dur));
@@ -1190,9 +1421,9 @@ export function freshness(dirArg: string, opts: FreshnessOptions): Freshness {
     repo,
     gonePaths(
       commit,
-      paths.map((path, i) => ({ path, latest: dated[i]!.latest, name: dated[i]!.name })),
+      paths.map((path, i) => ({ path, latest: changed[i]!.latest, name: changed[i]!.name })),
       prefix,
-      { chunkBytes: opts.chunkBytes ?? CHUNK_BYTES, maxTrees: treeCap, maxBlames: blameCap },
+      { chunkBytes, maxTrees: treeCap, maxBlames: blameCap },
       failed,
     ),
   );
@@ -1202,6 +1433,7 @@ export function freshness(dirArg: string, opts: FreshnessOptions): Freshness {
     .sort((a, b) => (a.changed !== b.changed ? (a.changed < b.changed ? -1 : 1) : a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return {
     repo,
+    aside,
     treeCap,
     blameCap,
     report: {
@@ -1274,13 +1506,24 @@ export function adoptionLines(run: Freshness, cwd: string): string[] {
   return lines;
 }
 
+/** A gone file as it's printed: when it went, and the commit to look at. */
+const goneFile = (f: GoneFile, more = 0) => `${f.path}${more ? ` and ${more} more` : ""}, ${f.removed ? `removed ${f.removed} (${f.commit})` : "its removal not found"}`;
+
+/** What `docsworth verify` says, under its count, of the pages it verified that name a file that's gone. It verifies them all the same: that's for their owner to judge. */
+export function goneLines(found: Map<string, GoneFile[]>): string[] {
+  if (!found.size) return [];
+  const files = [...found].flatMap(([page, gone]) => gone.map((f) => `  ${page}: ${goneFile(f)}`));
+  return [`${plural(found.size, "page")} ${found.size === 1 ? "names" : "name"} a file that's gone, so a step that uses it will fail:`, ...files];
+}
+
 /** The report as text, every line escaped for a terminal: names and subjects come from the repository. */
 export function formatFreshness(run: Freshness, adoption: string[]): string {
   const r = run.report;
-  const where = r.dir === "." ? `in ${basename(run.repo)}` : `under ${r.dir}`;
+  const aside = run.aside.length > 1 ? `, ${run.aside.length} files like ${run.aside[0]} aside` : run.aside.length ? `, ${run.aside[0]} aside` : "";
+  const where = `${r.dir === "." ? `in ${basename(run.repo)}` : `under ${r.dir}`}${aside}`;
   if (r.pages === 0) return printable(`0 pages ${where}.`);
   const pct = Math.round((100 * r.unchanged) / r.pages);
-  const out = [`${plural(r.pages, "page")} ${where}: ${r.unchanged} (${pct}%) unchanged by any commit in over ${periodText(r.older_than)} (last changed before ${r.cutoff}).`, ""];
+  const out = [`${plural(r.pages, "page")} ${where}: ${r.unchanged} (${pct}%) whose text no commit has changed in over ${periodText(r.older_than)} (last changed before ${r.cutoff}).`, ""];
 
   const shown = r.folders.slice(0, FOLDERS_SHOWN);
   const width = Math.max("folder".length, ...shown.map((f) => f.folder.length));
@@ -1296,8 +1539,7 @@ export function formatFreshness(run: Freshness, adoption: string[]): string {
   const list = (pages: typeof g.pages, more: (n: number) => string) => {
     for (const p of pages.slice(0, GONE_SHOWN)) {
       const [first, ...rest] = p.files;
-      const when = first!.removed ? `removed ${first!.removed} (${first!.commit})` : "its removal not found";
-      out.push(`  ${p.path}: ${first!.path}${rest.length ? ` and ${rest.length} more` : ""}, ${when}`);
+      out.push(`  ${p.path}: ${goneFile(first!, rest.length)}`);
     }
     if (pages.length > GONE_SHOWN) out.push(`… and ${more(pages.length - GONE_SHOWN)} (--json lists them all)`);
   };
@@ -1329,10 +1571,10 @@ export function formatFreshness(run: Freshness, adoption: string[]): string {
       `Review dates (tech-docs' last_reviewed_on + review_in): ${plural(tech_docs.pages, "page")} carry them; ${tech_docs.past_due} past due` +
         (tech_docs.unread ? `, ${tech_docs.unread} with no review_in freshness reads.` : "."),
     );
-  for (const b of r.bulk) out.push(`Bulk change: ${b.commit} (${b.date}, "${b.subject}") is the last change to ${b.pages} of these pages.`);
+  for (const b of r.bulk) out.push(`Bulk change: ${b.commit} (${b.date}, "${b.subject}") is the last change to the text of ${b.pages} of these pages.`);
   if (r.bulk.length) out.push("A reformat or a bulk edit makes every page it touches look changed: git can't tell an edit from a rewrite.");
   out.push(
-    "Git dates changes, not reviews: an unchanged page may still be right. A page moved without edits keeps its date. A page that names a file that's gone points at something that isn't there.",
+    "Git dates changes, not reviews: an unchanged page may still be right. A page moved without edits, or whose frontmatter alone changed, keeps its date. A page that names a file that's gone points at something that isn't there.",
   );
   if (adoption.length) out.push("", ...adoption);
   return out.map(printable).join("\n");

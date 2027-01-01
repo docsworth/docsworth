@@ -82,7 +82,7 @@ describe("propose_edit with frontmatter", () => {
     expect(gh.pulls).toHaveLength(1);
     expect(gh.pulls[0]).toMatchObject({ head: r.branch, base: "main", title: "Retire: Deploy to production" });
     expect(gh.pulls[0]!.body).toContain("**Fields changed:** review_every, status");
-    expect(commitMessage()).toMatch(/^docs\(rb-deploy-prod\): retire\n\nReplaced by the Argo runbook\.$/);
+    expect(commitMessage()).toMatch(/^docs\(rb-deploy-prod\): retire\n\nReplaced by the Argo runbook\.\n\nDocsworth-Agent: yes$/);
   });
 
   it("names the fields the PR changes from the default branch's, whichever argument changed them (self-review)", async () => {
@@ -126,7 +126,8 @@ describe("propose_edit with frontmatter", () => {
     [{ acl: "security" }, "propose_edit may not change `acl`"],
     [{ owner_team: "security" }, "propose_edit may not change `owner_team`"],
     [{ last_verified: "2026-11-02" }, "propose_edit may not change `last_verified`; owners bump it with the verify tool"],
-    [{ supersedes: [] }, "`frontmatter` can't change `supersedes`; edit the page's text with `edits` instead"],
+    [{ applies_to: [] }, "`frontmatter` can't change `applies_to`; edit the page's text with `edits` instead"],
+    [{ supersedes: [] }, "`supersedes` must be `{ add, remove }`, each a list of page ids"],
     [{ title: "See [restricted page]" }, "`title` can't hold `[restricted page]`, which `read` shows in place of a link you can't see"],
     [{ description: "[restricted page]" }, "`description` can't hold `[restricted page]`, which `read` shows in place of a link you can't see"],
   ])("refuses frontmatter %j with its message, before GitHub is asked anything", async (frontmatter, message) => {

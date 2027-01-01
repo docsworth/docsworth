@@ -5,7 +5,8 @@ import { loadConfig } from "../config.js";
 import { printable } from "../printable.js";
 import type { Opened } from "../serve/open-browser.js";
 import type { RepoInfo } from "../serve/repo-host.js";
-import type { Invited, PersonListing } from "../team/routes.js";
+import { GUEST_DAYS_MAX, guestLabel } from "../guest.js";
+import type { GuestInvited, GuestListing, Invited, PersonListing } from "../team/routes.js";
 import { type FrontCheck, ServiceAnswer, type ServiceState, ServiceUnreachable, type Proven } from "./client.js";
 import { type ManagerState, type ServiceManager, ServiceError } from "./manager.js";
 import { serviceStateDir } from "./paths.js";
@@ -30,7 +31,9 @@ export interface Client {
 export interface TeamClient extends Client {
   proveThrough(): Promise<FrontCheck>;
   invite(login: string, hours?: number): Promise<Invited>;
-  people(): Promise<PersonListing[]>;
+  people(): Promise<{ people: PersonListing[]; guests: GuestListing[] }>;
+  inviteGuest(guest: string, opts: { repos?: readonly string[]; days?: number; hours?: number }): Promise<GuestInvited>;
+  revokeGuest(guest: string): Promise<string[]>;
   revoke(target: string): Promise<string[]>;
 }
 
@@ -74,6 +77,7 @@ export function repoLines(infos: readonly RepoInfo[], reg: Registry): string[] {
     if (r.state === "ready")
       return [
         `  ${name}  ready        ${(r.mode === "github" ? `github as ${printable(r.login ?? "?")}` : "local").padEnd(22)}  ${path ? printable(tilde(path)) : ""}`.trimEnd(),
+        ...(r.github === "unreachable" ? [`  ${" ".repeat(width)}  GitHub can't be reached: only internal pages are answered, read-only, until it answers`] : []),
         // Team mode: a team the server's account can't list hides its pages from everyone.
         ...(r.warnings ?? []).map((w) => `  ${" ".repeat(width)}  warning: ${printable(w)}`),
       ];
@@ -428,9 +432,26 @@ function reach(repos: readonly { name: string; access: string }[]): string {
   return [by("write").length ? `write ${list(by("write"))}` : "", by("read").length ? `read ${list(by("read"))}` : ""].filter(Boolean).join(" and ");
 }
 
-/** `docsworth service invite <login>`: a link that connects one browser as that person, once. */
-export async function invite(d: ServiceDeps, login: string, opts: { expires?: string } = {}): Promise<number> {
+/** A day from the service, in UTC. */
+const day = (iso: string) => new Date(iso).toISOString().slice(0, 10);
+const all = (names: readonly string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+
+/** `--days`: how long a guest is let in for. */
+function guestDays(v: string): number {
+  const days = /^[1-9]\d{0,2}$/.test(v) ? Number(v) : 0;
+  if (!(days >= 1 && days <= GUEST_DAYS_MAX)) throw new ServiceError(`--days takes a whole number of days, 1 to ${GUEST_DAYS_MAX}`);
+  return days;
+}
+
+/**
+ * `docsworth service invite <login>`: a link that connects one browser as that person, once. With `--guest <name>`
+ * instead, someone with no GitHub account, let into the repositories that take guests; again, they're renewed.
+ */
+export async function invite(d: ServiceDeps, login: string | undefined, opts: { expires?: string; guest?: string; repo?: readonly string[]; days?: string } = {}): Promise<number> {
+  if ((login === undefined) === (opts.guest === undefined)) throw new ServiceError("name one person: a GitHub login, or `--guest <name>` for someone with no GitHub account");
   const hours = opts.expires === undefined ? undefined : expiresHours(opts.expires);
+  if (login === undefined) return inviteGuest(d, opts.guest!, { ...(hours === undefined ? {} : { hours }), repos: opts.repo ?? [], ...(opts.days === undefined ? {} : { days: guestDays(opts.days) }) });
+  if (opts.repo?.length || opts.days !== undefined) throw new ServiceError("--repo and --days are for a guest: GitHub says which repositories someone with an account can read, and until when");
   const { reg, client } = admin(d);
   const r = await asAdmin(reg, () => client.invite(login, hours));
   const who = printable(r.login);
@@ -439,24 +460,57 @@ export async function invite(d: ServiceDeps, login: string, opts: { expires?: st
   return 0;
 }
 
+async function inviteGuest(d: ServiceDeps, name: string, opts: { repos: readonly string[]; days?: number; hours?: number }): Promise<number> {
+  const { reg, client } = admin(d);
+  const r = await asAdmin(reg, () => client.inviteGuest(name, opts));
+  const who = printable(guestLabel(r.guest));
+  const reads = `read the internal pages of ${all(r.repos.map(printable))} and comment on them`;
+  d.out(r.renewed ? `renewed ${who}, a guest since ${day(r.since)}, who can ${reads}. A link for another browser: ${printable(r.link)}` : `an invite for ${who}, who can ${reads}: ${printable(r.link)}`);
+  d.out(`it works once, until ${when(r.expires)}; send it to them alone. Another invite for them replaces it`);
+  d.out(`their access ends on ${day(r.until)}; this command again renews it, and \`docsworth service revoke --guest "${printable(r.guest)}"\` ends it now`);
+  d.out("what they comment is kept in the repository under this name, for everyone who can read it");
+  return 0;
+}
+
 /** `docsworth service people`: who is connected or invited, what they reach, and each client. */
 export async function people(d: ServiceDeps): Promise<number> {
   const { reg, client } = admin(d);
-  const list = await asAdmin(reg, () => client.people());
-  if (!list.length) return void d.out("nobody is connected or invited: `docsworth service invite <login>`"), 0;
+  const { people: list, guests } = await asAdmin(reg, () => client.people());
+  if (!list.length && !guests.length) return void d.out("nobody is connected or invited: `docsworth service invite <login>`"), 0;
   for (const p of list) {
     const access = p.repos.length ? `${reach(p.repos).replace(/^write/, "writes").replace(/ and read /, " and reads ").replace(/^read/, "reads")}` : "no access now: GitHub gives them none on this server's repos";
     d.out(`@${printable(p.login)} (GitHub id ${p.userId}): ${access}`);
-    for (const t of p.tokens)
-      d.out(`  ${t.id}  ${t.client.padEnd(9)}  ${t.label ? `${printable(t.label)}  ` : ""}connected ${t.created.slice(0, 10)}, last used ${t.lastUsed}${t.parent ? `, from ${t.parent}` : ""}`);
-    if (p.invite) d.out(`  an invite, until ${when(p.invite)}`);
+    clients(d, p);
+  }
+  for (const g of guests) {
+    const now = g.ended
+      ? `ended on ${day(g.until)}: invite them again to renew, or revoke them to forget them`
+      : g.repos.length
+        ? `reads ${all(g.repos.map((r) => printable(r.name)))} until ${day(g.until)}`
+        : `no access now, until ${day(g.until)}: let into ${all(g.let_into.map(printable))}, which this server doesn't serve now, or which takes no guests`;
+    d.out(`${printable(guestLabel(g.name))}: ${now}`);
+    clients(d, g);
   }
   return 0;
 }
 
-/** `docsworth service revoke <login | token id>`: from the next request, and their sessions now. */
-export async function revoke(d: ServiceDeps, target: string): Promise<number> {
+/** What someone is connected by, and their invite. */
+function clients(d: ServiceDeps, p: Pick<PersonListing, "tokens" | "invite">): void {
+  for (const t of p.tokens)
+    d.out(`  ${t.id}  ${t.client.padEnd(9)}  ${t.label ? `${printable(t.label)}  ` : ""}connected ${t.created.slice(0, 10)}, last used ${t.lastUsed}${t.parent ? `, from ${t.parent}` : ""}`);
+  if (p.invite) d.out(`  an invite, until ${when(p.invite)}`);
+}
+
+/** `docsworth service revoke <login | token id>`, or `--guest <name>`: from the next request, and their sessions now. */
+export async function revoke(d: ServiceDeps, target: string | undefined, opts: { guest?: string } = {}): Promise<number> {
+  if ((target === undefined) === (opts.guest === undefined)) throw new ServiceError("name one: a GitHub login, a token id from `docsworth service people`, or `--guest <name>`");
   const { reg, client } = admin(d);
+  if (target === undefined) {
+    const gone = await asAdmin(reg, () => client.revokeGuest(opts.guest!));
+    d.out(`revoked ${printable(guestLabel(opts.guest!))}${gone.length ? `: ${gone.length} token${gone.length === 1 ? "" : "s"} (${gone.join(", ")})` : ""}, and any invite outstanding; their sessions are closed`);
+    d.out("their comments stay. A guest invited by this name later is someone else, who can't edit them");
+    return 0;
+  }
   const revoked = await asAdmin(reg, () => client.revoke(target));
   const what = printable(target);
   if (!revoked.length) return void d.out(`revoked ${what}'s outstanding invite; no client of theirs was connected`), 0;

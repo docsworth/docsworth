@@ -2,13 +2,16 @@ import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { canSee, type Identity } from "./acl.js";
 import { AROUND, type Words, WORDS_MAX } from "./comment-words.js";
+import { GUEST_ID, guestLabel } from "./guest.js";
 import { mentionsIn } from "./mentions.js";
 import { ACL_INTERNAL, ID_RE } from "./schema.js";
 
 // Comments on pages (docs/format-spec.md, "Comments"): one small file per page, on a branch only
 // Docsworth writes, never the default branch, or in local mode in the folder. People write and
-// read them in the web app. No agent is ever sent one, so nothing here is part of a loaded page or
-// repo: only the web app's tools import it (and team mode, for the teams comments name).
+// read them in the web app. A comment can report a problem with its page (`problem`), and an agent
+// can write such a one. No agent is ever sent any: of a page's open reports it's told how many there
+// are and since what day (`openProblems`), and nothing else. So nothing here is part of a loaded page
+// or repo.
 //
 // This file holds what a comments file is, what one reader is shown of it (`viewComments`), and
 // each change to it (`applyComment`), as functions of their arguments alone. A change finds its
@@ -19,6 +22,8 @@ export const COMMENTS_BRANCH = "docsworth/comments";
 export const COMMENTS_FORMAT = 1;
 /** The most characters a comment holds, as a browser's `maxlength` counts them. */
 export const COMMENT_MAX = 4000;
+/** The most an agent's problem report holds: what was tried and what happened, not a log. */
+export const REPORT_MAX = 1000;
 /** The most comments a page's file holds. Showing one with a link takes about a millisecond of CPU, whoever wrote it. */
 export const COMMENTS_MAX = 1000;
 /** A page's file past this takes no more text. Resolving and reopening go through up to COMMENTS_MARKS_MAX, and deleting always. */
@@ -38,8 +43,12 @@ const TIME = z
 const COMMENT_ID = /^[0-9a-f]{16}$/;
 export const isCommentId = (s: string) => COMMENT_ID.test(s);
 
-/** Who wrote it: a GitHub account, by login and by the id that stays its own; in local mode, a name. */
-const AuthorSchema = z.union([z.strictObject({ login: z.string().min(1).max(100), id: z.number().int().positive() }), z.strictObject({ name: z.string().min(1).max(200) })]);
+/** Who wrote it: a GitHub account, by login and by the id that stays its own; in local mode, a name; on a team server, a guest too, by name and by an id of theirs. */
+export const AuthorSchema = z.union([
+  z.strictObject({ login: z.string().min(1).max(100), id: z.number().int().positive() }),
+  z.strictObject({ name: z.string().min(1).max(200) }),
+  z.strictObject({ name: z.string().min(1).max(200), guest: z.string().regex(GUEST_ID) }),
+]);
 /** An audience, as a page's `acl` is one. Not checked for shape: one that names no team shows to no one. */
 const AUDIENCE = z.string().min(1).max(200);
 
@@ -65,6 +74,10 @@ const CommentSchema = z.strictObject({
    * link's label. They're sent the same words from their own view of the page, where it has them.
    */
   on: z.strictObject({ version: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/), exact: z.string().min(1).max(WORDS_MAX), before: z.string().max(AROUND), after: z.string().max(AROUND) }).optional(),
+  /** On a first comment: it reports a problem with the page, open until the thread is resolved. One taken back reports none. */
+  problem: z.literal(true).optional(),
+  /** Beside it: an agent wrote it (`report_problem`), for the person it's by. */
+  agent: z.literal(true).optional(),
 });
 
 const FileSchema = z
@@ -148,6 +161,14 @@ export interface ThreadView extends CommentView {
   resolved?: { by: string; at: string };
   /** The words of the page it's on; absent where it's on the whole page. */
   on?: OnWords;
+  /** It reports a problem with the page: shown whatever its text, which the reader may not be. */
+  problem?: true;
+  /** With it: an agent wrote it, for the person it's `by`. */
+  agent?: true;
+  /** The reader, a guest, can't resolve or reopen it: it's someone else's. */
+  locked?: true;
+  /** An open one that was resolved once: when it was opened again. */
+  open_since?: string;
   replies: CommentView[];
 }
 
@@ -165,22 +186,28 @@ export interface CommentsView {
 /** `who` as a comment's reader: on the teams only comments name too. */
 export const commentReader = (who: Identity): Identity => (who.commentTeams?.size ? { ...who, teams: new Set([...who.teams, ...who.commentTeams]) } : who);
 
-const nameOf = (by: Author) => ("name" in by ? by.name : by.login);
+export const nameOf = (by: Author) => ("guest" in by ? guestLabel(by.name) : "name" in by ? by.name : by.login);
 const time = (iso: string) => Date.parse(iso);
 
 /** The author `who` writes as; null where their account's id isn't known, so nothing they wrote could be known as theirs. */
 export function authorOf(who: Identity): Author | null {
+  if (who.guest) return { name: who.guest.name, guest: who.guest.id };
   if (who.login === null) return null;
   if (who.mode === "local") return { name: who.login };
   const id = who.userId ?? who.accountId;
   return id === undefined ? null : { login: who.login, id };
 }
 
-/** Whether `who` wrote it: on GitHub by the account's id, since a login can pass to someone else. */
+/** Whether both are one person: on GitHub by the account's id, since a login can pass to someone else, and a guest by theirs, since a later one can have the name. */
+export function sameAuthor(a: Author, b: Author): boolean {
+  if ("guest" in a || "guest" in b) return "guest" in a && "guest" in b && a.guest === b.guest;
+  return "name" in a ? "name" in b && a.name === b.name : !("name" in b) && a.id === b.id;
+}
+
+/** Whether `who` wrote it. */
 function wrote(by: Author, who: Identity): boolean {
   const me = authorOf(who);
-  if (!me) return false;
-  return "name" in by ? "name" in me && by.name === me.name : !("name" in me) && by.id === me.id;
+  return me !== null && sameAuthor(by, me);
 }
 
 /**
@@ -201,6 +228,9 @@ function namesVisible(c: StoredComment, ctx: CommentContext): boolean {
     return canSee(n, ctx.who) && now !== null && canSee({ acl: now }, ctx.who);
   });
 }
+
+/** A first comment's marks, as a reader is shown them. */
+const problemOf = (c: StoredComment): Pick<ThreadView, "problem" | "agent"> => (c.problem && !c.deleted ? { problem: true, ...(c.agent ? { agent: true as const } : {}) } : {});
 
 /** Everything of a thread the reader may see, before asking what would taint their tab. */
 interface Visible {
@@ -231,6 +261,33 @@ function visibleThreads(file: CommentsFile, who: Identity): Visible[] {
 function stateOf(t: Visible, sees: (acl: string) => boolean): { last: Resolution | null; open: boolean } {
   const last = (t.first.resolved ?? []).filter((r) => sees(r.acl)).reduce<Resolution | null>((a, b) => (a && time(a.at) >= time(b.at) ? a : b), null);
   return { last, open: !last || Boolean(last.reopened) || t.replies.some((r) => time(r.at) > time(last.at)) };
+}
+
+/** When an open thread was opened: by its first comment, or after `last`, its newest resolving, by the reopening or the first reply. */
+function openedAt(t: Visible, last: Resolution | null): string {
+  if (!last) return t.first.at;
+  return last.reopened ? last.at : t.replies.find((r) => time(r.at) > time(last.at))!.at;
+}
+
+/**
+ * The open problem reports on a page whose audience is `acl`, oldest first: what an agent is told the
+ * number of, and `docsworth stale` who made them and when. They're those that everyone who can see the
+ * page may see, open by what those people did: so the answer is the same for each of them, adds nothing
+ * to what the page itself taints with, and doesn't move for a report, a reply or a resolving kept for
+ * another audience. No text is looked at, so none can change it or slow it.
+ */
+export function openProblems(file: CommentsFile, acl: string): StoredComment[] {
+  return openReports(file, acl).map((r) => r.report);
+}
+
+/** `openProblems`, each with when it was opened: as it was made, or since it was last resolved, by whoever opened it again. */
+export function openReports(file: CommentsFile, acl: string): { report: StoredComment; since: string }[] {
+  const reader: Identity = { mode: "github", login: null, teams: new Set([acl.toLowerCase()]), repoAccess: true, canWrite: false };
+  const sees = (a: string) => canSee({ acl: a }, reader);
+  return visibleThreads(file, reader)
+    .filter((t) => t.first.problem && !t.first.deleted && stateOf(t, sees).open)
+    .map((t) => ({ report: t.first, since: openedAt(t, stateOf(t, sees).last) }))
+    .sort((a, b) => time(a.report.at) - time(b.report.at));
 }
 
 /**
@@ -278,7 +335,9 @@ export function viewComments(file: CommentsFile, ctx: CommentContext, all: boole
 
   /** One comment's view and the teams it taints with, or null where it waits behind the click. */
   const show = (c: StoredComment): CommentView | null => {
-    const text = c.deleted ? "" : namesVisible(c, ctx) ? ctx.shown(c.text) : null;
+    // A guest's words are shown as they wrote them, to whoever can see the pages they linked to. They can't have known of a
+    // page hidden from them, and a comment of theirs that went unshown would tell them, or another guest, that one is there.
+    const text = c.deleted ? "" : !namesVisible(c, ctx) ? null : "guest" in c.by ? (c.text.length > COMMENT_MAX ? null : c.text) : ctx.shown(c.text);
     // What it carries: its own audience, and those of the pages it names, as they were and are. The
     // text alone would miss one that has moved, whose link now shows as no page's.
     const named = text ? [...ctx.teams(c.text), ...(c.names ?? []).flatMap((n) => [n.acl, ctx.audienceNow(n.id) ?? n.acl])] : [];
@@ -329,7 +388,7 @@ export function viewComments(file: CommentsFile, ctx: CommentContext, all: boole
     if (shown.length === replies.length && stateOf(drawn, (acl) => canSee({ acl }, who)).open !== open) others++;
     // What a resolution says is its audience's, as a comment is.
     if (last && last.acl.toLowerCase() !== ACL_INTERNAL) audiences.add(last.acl.toLowerCase());
-    threads.push({ ...first, seen: seenOf(t, who), open, ...(last && !open ? { resolved: { by: nameOf(last.by), at: last.at } } : {}), ...onOf(t.first), replies: shown.map((r) => r.view!) });
+    threads.push({ ...first, seen: seenOf(t, who), open, ...(last && !open ? { resolved: { by: nameOf(last.by), at: last.at } } : {}), ...(last && open ? { open_since: openedAt(drawn, last) } : {}), ...onOf(t.first), ...problemOf(t.first), ...(who.guest && !first.mine ? { locked: true as const } : {}), replies: shown.map((r) => r.view!) });
   }
   threads.sort((a, b) => time(b.at) - time(a.at));
   return { threads, others, audiences: [...audiences].sort(), ...(versions.size ? { versions } : {}) };
@@ -339,7 +398,7 @@ export function viewComments(file: CommentsFile, ctx: CommentContext, all: boole
 
 export const COMMENT_ACTIONS = ["add", "edit", "delete", "resolve", "reopen"] as const;
 export type CommentChange =
-  | { action: "add"; text: string; names: NamedPage[]; reply_to?: string; on?: StoredComment["on"] }
+  | { action: "add"; text: string; names: NamedPage[]; reply_to?: string; on?: StoredComment["on"]; problem?: true; agent?: true }
   | { action: "edit"; comment: string; seen: string; text: string; names: NamedPage[] }
   | { action: "delete" | "resolve" | "reopen"; comment: string; seen: string };
 
@@ -370,8 +429,11 @@ function stamp(t: Visible | undefined, who: Identity, now: Date): string {
  * `file` with one change by `ctx.who`, and the comment it was to. Everything about the comment is
  * checked on this file, as the caller sees it: a comment they can't see is one that isn't there.
  * Then whose it is; then, for a change to a thread, that it's as they saw it. Throws CommentError.
+ *
+ * Agents call twice. So a report from one that says what an open one by the same person says already
+ * changes nothing: `first` is that one, and `comment` its id.
  */
-export function applyComment(file: CommentsFile, change: CommentChange, ctx: CommentContext, now: Date): { file: CommentsFile; comment: string } {
+export function applyComment(file: CommentsFile, change: CommentChange, ctx: CommentContext, now: Date): { file: CommentsFile; comment: string; first?: StoredComment } {
   const { page, who } = ctx;
   const by = authorOf(who);
   if (!by) throw new CommentError("forbidden", "GitHub didn't say which account this is, so it can't comment");
@@ -386,8 +448,10 @@ export function applyComment(file: CommentsFile, change: CommentChange, ctx: Com
 
   if (change.action === "add") {
     if (change.reply_to !== undefined && !threads.some((t) => t.id === change.reply_to)) throw missing();
+    const first = change.agent && openProblems(file, page.acl).find((c) => c.text === change.text && wrote(c.by, who));
+    if (first) return { file, comment: first.id, first };
     const id = randomBytes(8).toString("hex");
-    const added = put([...file.comments, { id, ...(change.reply_to === undefined ? {} : { reply_to: change.reply_to }), by, at: timeIn(change.reply_to), acl: page.acl, ...withText(change.text, change.names), ...(change.on ? { on: change.on } : {}) }]);
+    const added = put([...file.comments, { id, ...(change.reply_to === undefined ? {} : { reply_to: change.reply_to }), by, at: timeIn(change.reply_to), acl: page.acl, ...withText(change.text, change.names), ...(change.on ? { on: change.on } : {}), ...(change.problem ? { problem: true as const } : {}), ...(change.agent ? { agent: true as const } : {}) }]);
     return { file: withinLimit(added), comment: id };
   }
 
@@ -416,7 +480,7 @@ export function applyComment(file: CommentsFile, change: CommentChange, ctx: Com
       unchanged();
       const replies = file.comments.some((c) => c.reply_to === view.id);
       if (isFirst && replies) {
-        const { names: _names, on: _on, edited: _edited, ...rest } = stored;
+        const { names: _names, on: _on, edited: _edited, problem: _problem, agent: _agent, ...rest } = stored;
         return { file: readable(replace(view.id, () => ({ ...rest, text: "", deleted: true }))), comment: view.id };
       }
       const left = file.comments.filter((c) => c.id !== view.id);
@@ -427,6 +491,7 @@ export function applyComment(file: CommentsFile, change: CommentChange, ctx: Com
     case "resolve":
     case "reopen": {
       if (!isFirst) throw new CommentError("invalid", "a thread is resolved by its first comment, not a reply");
+      if (thread.locked) throw new CommentError("forbidden", "a guest resolves and reopens the threads they started; the others are for the people who look after the page");
       unchanged();
       const reopened = change.action === "reopen";
       // One entry an audience: this one's replaces its last, and no other's.

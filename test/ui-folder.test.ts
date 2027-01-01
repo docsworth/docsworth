@@ -57,6 +57,20 @@ describe("ui_folder", () => {
     expect(await refusal(s.uiFolder({ path: "../.." }))).toMatchObject({ code: "invalid" });
   });
 
+  it("opens a folder with its README.md where it has no index.md, as `list` and ui_tree do; with both, the README is a page", async () => {
+    const readme = { "knowledge/ops/README.md": page({ id: "ops", title: "Ops" }), "knowledge/ops/a.md": page({ id: "ops-a", title: "A" }) };
+    const both = { ...readme, "knowledge/ops/index.md": page({ id: "ops-map", title: "Map" }) };
+    const asked = async (root: string) => {
+      const s = service(root);
+      return Promise.all([s.uiFolder({ path: "ops" }), s.uiTree({ path: "ops" }), s.list({ path: "ops" }) as ReturnType<KnowledgeService["uiTree"]>]).then((all) => all.map((r) => [r.index?.id, idsOf(r)]));
+    };
+    expect(await asked(repo(readme))).toEqual(Array(3).fill(["ops", ["ops-a"]]));
+    expect((await asked(repo(both))).map(([index, pages]) => [index, [...pages!].sort()])).toEqual(Array(3).fill(["ops-map", ["ops", "ops-a"]]));
+    // An index.md the reader can't see reads as one that isn't there.
+    const hidden = { ...readme, "knowledge/ops/index.md": page({ id: "ops-map", title: "Map", acl: "security", owner_team: "security" }) };
+    expect(await asked(repo(hidden))).toEqual(await asked(repo(readme)));
+  });
+
   it("without `all`, counts what names or is a team's, and taints nothing; with it, gives them and taints", async () => {
     const root = repo(HANDBOOK);
     const s = service(root, ON_SECURITY);

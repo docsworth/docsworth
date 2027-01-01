@@ -1,9 +1,13 @@
 import { stringify } from "yaml";
 import { resolveTeamOwner } from "./codeowners.js";
 import { formatDate, utcToday } from "./duration.js";
+import { fromRoot } from "./from-root.js";
+import { sourcesLines } from "./frontmatter.js";
+import type { Collection, Written } from "./page-fields.js";
 import { isPage, parsePage, type Repo } from "./repo.js";
-import { ACL_INTERNAL, type PageType } from "./schema.js";
+import { ACL_INTERNAL, type PageType, type Source } from "./schema.js";
 import { NEW_PAGE_DIR } from "./templates.js";
+import { setPageFields, WriteError } from "./writes.js";
 
 // A new page, built so that it lints where it lands: a path under the knowledge root that
 // CODEOWNERS assigns to the owning team, frontmatter serialized by the YAML library (a
@@ -25,12 +29,18 @@ export interface NewPageInput {
   slug: string;
   ownerTeam: string;
   status: "canonical" | "draft";
-  /** A directory under the knowledge root; the type's default when absent. */
+  /** A directory under the knowledge root (`fromRoot`); the type's default when absent. */
   dir?: string;
   acl?: string;
   description?: string;
   /** Ids of the pages it replaces: none when absent or empty. */
   supersedes?: readonly string[];
+  /** The files it describes, each at the commit looked up for it: none when absent or empty. */
+  sources?: readonly Source[];
+  /** Where its truth lives (`source_of_truth`), where that's been said. */
+  truth?: string;
+  /** What it says of the fields of the collection it goes in (`fitFields`). */
+  fields?: { values: Record<string, Written | null>; of: Collection };
   reviewEvery?: string;
   body: string;
   now: Date;
@@ -53,7 +63,9 @@ export type NewPage = { ok: true; path: string; id: string; content: string } | 
 export function newPagePath(root: string, type: NewPageType, dir: string | undefined, slug: string): string | null {
   const at = (dir ?? NEW_PAGE_DIR[type]).replace(/\/+$/g, "");
   if (!at || at.startsWith("/") || at.includes("\\") || at.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) return null;
-  return type === "service" && dir === undefined ? `${root}/${at}/${slug}/index.md` : `${root}/${at}/${slug}.md`;
+  if (type === "service" && dir === undefined) return `${root}/${at}/${slug}/index.md`;
+  const under = dir === undefined ? at : fromRoot(root, at);
+  return `${root}/${under && `${under}/`}${slug}.md`;
 }
 
 export function buildNewPage(repo: Repo, input: NewPageInput): NewPage {
@@ -81,8 +93,16 @@ export function buildNewPage(repo: Repo, input: NewPageInput): NewPage {
     ...(input.supersedes?.length ? { supersedes: input.supersedes } : {}),
     ...(input.acl && input.acl !== ACL_INTERNAL ? { acl: input.acl } : {}),
     ...(input.description !== undefined ? { description: input.description } : {}),
+    ...(input.truth !== undefined ? { source_of_truth: input.truth } : {}),
   };
-  const content = `---\n${stringify(fm)}---\n${input.body}`;
+  const written = `---\n${stringify(fm)}${input.sources?.length ? sourcesLines(input.sources, "\n") : ""}---\n${input.body}`;
+  let content = written;
+  try {
+    if (input.fields) content = setPageFields(written, input.fields.values, input.fields.of);
+  } catch (err) {
+    if (err instanceof WriteError) return fail({ kind: "invalid", issues: [err.message] }); // together they're over what frontmatter may be
+    throw err;
+  }
   const parsed = parsePage(path, content);
   if (!isPage(parsed)) return fail({ kind: "invalid", issues: parsed.issues.map((i) => i.message) });
   return { ok: true, path, id: input.id, content };

@@ -60,6 +60,8 @@ export interface Verification {
   /** The default branch's head when it was verified, and the page's path there. */
   commit: string;
   path: string;
+  /** The source pins it holds, as its file has them. */
+  sources?: readonly RecordPin[];
 }
 
 /** A record file's bytes as a record, or null: too big, not JSON, or any field missing, extra or malformed. */
@@ -120,7 +122,7 @@ export function applyRecords(pages: Page[], candidates: ReadonlyMap<string, read
     if (!chosen || chosen.verified < page.last_verified) continue;
     page.frontmatter_verified = page.last_verified;
     page.last_verified = chosen.verified;
-    page.verification = { verified: chosen.verified, by: chosen.by, team: chosen.team, commit: chosen.commit, path: chosen.path };
+    page.verification = { verified: chosen.verified, by: chosen.by, team: chosen.team, commit: chosen.commit, path: chosen.path, ...(chosen.sources?.length ? { sources: chosen.sources } : {}) };
     if (page.sources?.length && chosen.sources?.length) {
       const moved = page.sources.map((s) => {
         const pin = chosen.sources!.find((p) => p.repo.toLowerCase() === s.repo.toLowerCase() && p.path === s.path && p.from === s.commit);
@@ -283,14 +285,14 @@ export function filesAt(root: string, commit: string, dir: string): Map<string, 
 
 /**
  * The bytes of each of `shas`, blobs none larger than `max` (its caller asked their sizes), in one
- * git call with nothing fetched; null when git couldn't read them. One git answers for otherwise
- * than asked is left out.
+ * git call with nothing fetched; null when git couldn't read them (in `timeout` ms, if it's given). One git
+ * answers for otherwise than asked is left out.
  */
-export function readBlobs(root: string, shas: readonly string[], max: number): Map<string, Buffer> | null {
+export function readBlobs(root: string, shas: readonly string[], max: number, timeout?: number): Map<string, Buffer> | null {
   const blobs = new Map<string, Buffer>();
   if (!shas.length) return blobs;
   // Never more than the blobs' own size, and their headers.
-  const read = gitBytesAt(root, ["cat-file", "--batch"], NO_FETCH, Buffer.from(shas.map((sha) => `${sha}\n`).join(""), "utf8"), shas.length * (max + 128));
+  const read = gitBytesAt(root, ["cat-file", "--batch"], NO_FETCH, Buffer.from(shas.map((sha) => `${sha}\n`).join(""), "utf8"), shas.length * (max + 128), timeout);
   if (read.status !== 0) return null;
   let at = 0;
   const out = read.stdout;

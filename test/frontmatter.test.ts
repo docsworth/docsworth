@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { splitFrontmatter } from "../src/core/frontmatter.js";
+import { parse } from "yaml";
+import { splitFrontmatter, yamlScalar } from "../src/core/frontmatter.js";
 import { extractLinks, isPage, parsePage } from "../src/core/repo.js";
 
 const VALID = `---
@@ -17,6 +18,17 @@ applies_to: [service:payments]
 
 See [the ADR](../decisions/ADR-0001-x.md#why), [external](https://x.io) and [anchor](#top).
 `;
+
+describe("a string as YAML", () => {
+  it("is on one line whatever it starts with, and reads back as it was", () => {
+    for (const v of ["---", "--- x", "...", "...and more", "two\nlines", "- x", "a: b", "# c", "yes", "2026-01-01", "", " ", "plain"])
+      for (const yaml11 of [true, false]) {
+        const yaml = yamlScalar(v, yaml11);
+        expect(yaml).not.toContain("\n");
+        expect(parse(`key: ${yaml} # note\nnext: 1\n`)).toEqual({ key: v, next: 1 });
+      }
+  });
+});
 
 describe("frontmatter", () => {
   it("keeps dates as strings (core schema)", () => {

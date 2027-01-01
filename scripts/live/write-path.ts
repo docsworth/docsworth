@@ -3,7 +3,8 @@
 // seeds. It moves a page (with an attachment and the pages that link to it), adds to its own PR,
 // moves a folder, reads each PR back with check_pr, serves an attachment from the checkout, and proves on real
 // GitHub that an update built on a stale head is refused. Then draft_page: `verified` from the
-// scratch account, which is on no team (refused), and a second page added to its own draft PR. Then it closes every PR it opened and
+// scratch account, which is on no team (refused), a second page added to its own draft PR, and what that page replaces said there. Then the text of a page it
+// drafted, written again on its open draft PR, and refused once someone changed it on GitHub. Then it closes every PR it opened and
 // deletes their branches: scratch PRs are never merged. main is never written.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -226,9 +227,17 @@ try {
     const added = await call("draft_page", { ...page("Live draft two"), pr_number: n });
     check("pr_number adds the page to the same draft PR", !added.isError && added.data.updated === true && added.data.pr_number === n && added.data.branch === draft.data.branch, added.isError ? JSON.stringify(added.data) : "");
     if (!added.isError) {
+      // What it replaces, said twice while the PR is open, and again at once: the second keeps the first.
+      const says = (add: string[]) => call("propose_edit", { id: added.data.id, pr_number: n, frontmatter: { supersedes: { add } }, reason: "live:write-path: it replaces that one" });
+      const said = [await says(["rb-rollback-deploy"]), await says(["rb-hotfix"])];
+      check("propose_edit says what a page in its draft PR replaces", said.every((r) => !r.isError && r.data.updated === true && r.data.pr_number === n), said.map((r) => (r.isError ? JSON.stringify(r.data) : "ok")).join(", "));
+      const there = (await fileAt(added.data.path, draft.data.branch))?.toString("utf8") ?? "";
+      check("both are in the page on the branch, and the rest is as it was", there.includes("\nsupersedes:\n  - rb-rollback-deploy\n  - rb-hotfix\n---\n# Live draft two\n"), there.slice(0, 400));
+      const nowhere = await call("propose_edit", { id: "rb-never-was", pr_number: n, frontmatter: { supersedes: { add: ["rb-hotfix"] } }, reason: "live:write-path" });
+      check("a page the PR doesn't add isn't found", nowhere.isError && nowhere.data.error?.code === "not_found", JSON.stringify(nowhere.data));
       let commits = 0;
-      for (let i = 0; i < 20 && (commits = await commitsOf(n)) !== 2; i++) await new Promise((r) => setTimeout(r, 750));
-      check("two commits on one draft PR", commits === 2, `${commits}`);
+      for (let i = 0; i < 20 && (commits = await commitsOf(n)) !== 4; i++) await new Promise((r) => setTimeout(r, 750));
+      check("four commits on one draft PR", commits === 4, `${commits}`);
       for (const d of [draft.data, added.data]) check(`${d.path} is a draft on the branch`, ((await fileAt(d.path, draft.data.branch))?.toString("utf8") ?? "").includes("\nstatus: draft\n"));
       let c = await call("check_pr", { pr_number: n });
       for (let i = 0; i < 20 && !c.isError && c.data.pages.length !== 2; i++) {
@@ -246,6 +255,33 @@ try {
       check("an add built on an older draft head is refused, as 'changed'", stale === prMoved(n), stale);
       check("the draft PR's head is where it was", (await gh.getBranchSha(repo, pr.head.ref)) === pr.head.sha);
     }
+  }
+  // A page's text, changed by the session that drafted it while its draft PR is open: over its own words only. Nothing but the text moves.
+  const source = "https://example.com/live-write-path";
+  const own = await call("draft_page", { ...page("Live draft to shorten"), body: `# Live draft to shorten\n\nlive:write-path. ${"A longer text than it needs. ".repeat(20)}\n`, source_url: source });
+  check("draft_page opens a draft PR whose text is to change", !own.isError, own.isError ? JSON.stringify(own.data) : `#${own.data.pr_number}`);
+  if (!own.isError) {
+    const { id, path, branch, pr_number: n } = own.data;
+    opened.push({ number: n, branch });
+    const onBranch = async () => (await fileAt(path, branch))?.toString("utf8") ?? "";
+    const before = await onBranch();
+    const rewritten = (body: string) => call("propose_edit", { id, pr_number: n, body, reason: "live:write-path: shorter" });
+    const shorter = await rewritten("# Live draft to shorten\n\nlive:write-path: first, shortened.\n");
+    check("propose_edit `body` rewrites the text of its own open draft, on the same PR", !shorter.isError && shorter.data.updated === true && shorter.data.pr_number === n && shorter.data.branch === branch, shorter.isError ? JSON.stringify(shorter.data) : "");
+    // What's above the text: the frontmatter, then the line saying where it was captured from.
+    const above = before.slice(0, before.indexOf("# Live draft to shorten"));
+    check("the frontmatter and the 'Captured from' line are as they were", above.includes(source) && (await onBranch()) === `${above}# Live draft to shorten\n\nlive:write-path: first, shortened.\n`, (await onBranch()).slice(0, 400));
+    const message = (await gh.request<{ message: string }>("GET", `/repos/${repo}/git/commits/${await gh.getBranchSha(repo, branch)}`)).data.message;
+    check("its commit says how the length changed", message.startsWith(`docs(${id}): new text for the draft\n`) && /\nLength: \d+ to \d+ words/.test(message), message);
+    // At once, as an agent would: the second is over what the first put there.
+    const again = await rewritten("# Live draft to shorten\n\nlive:write-path: then again.\n");
+    check("and again, over its own text", !again.isError && (await onBranch()).endsWith("live:write-path: then again.\n"), again.isError ? JSON.stringify(again.data) : "");
+    // Someone changes it on GitHub: their words aren't the session's to write over.
+    const file = await gh.getFile(repo, path, branch);
+    const theirs = `${await onBranch()}\nA reviewer's own line.\n`;
+    await gh.putFile(repo, path, { message: "live: a reviewer's edit", content: theirs, sha: file.sha, branch });
+    const over = await rewritten("# Live draft to shorten\n\nlive:write-path: over theirs.\n");
+    check("a text someone changed on GitHub since is refused, and stays", over.isError && over.data.error?.code === "invalid" && /isn't what this session last put there/.test(over.data.error?.message ?? "") && (await onBranch()) === theirs, JSON.stringify(over.data));
   }
   check("main is still unchanged", (await gh.getBranchSha(repo, "main")) === mainSha);
   await client.close();

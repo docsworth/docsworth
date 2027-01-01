@@ -1,6 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useId, useRef, useState } from "preact/hooks";
 import { saveBlob } from "../attachments.js";
+import { useGuest } from "../guest.js";
 import { canCopy, onlyHere, pageLink, pageMarkdown } from "../page-copy.js";
 import type { UiReadResponse } from "../types.js";
 import { Link, type Navigate } from "./basics.js";
@@ -110,8 +111,9 @@ export function printPage(id: string): void {
  * In More: the page's link, its Markdown (as this reader is shown it: nothing is asked for again),
  * its printed form, and the way to a move or a copy of it. What a click did is said under them.
  */
-export function PageMenu({ page, navigate, steps }: { page: UiReadResponse; navigate: Navigate; /** Working through its steps, where that isn't offered above the text. */ steps?: Steps | null }) {
+export function PageMenu({ page, navigate, steps, onReport, onWorked }: { /** Says that the person followed the page, and it worked. */ onWorked?: () => void; page: UiReadResponse; navigate: Navigate; /** Working through its steps, where that isn't offered above the text. */ steps?: Steps | null; /** Opens the comments' box on a problem with the page, where one can be reported. */ onReport?: () => void }) {
   const [said, setSaid] = useState<ComponentChildren>(null);
+  const mayChange = useGuest() === false;
   const link = pageLink(page.id, location.origin);
   const audience = page.acl === "internal" ? "" : ` Docsworth shows this page only to the ${page.acl} team.`;
   const copy = (text: string, done: string, refused: ComponentChildren) => {
@@ -124,7 +126,17 @@ export function PageMenu({ page, navigate, steps }: { page: UiReadResponse; navi
   };
   const path = `/p/${encodeURIComponent(page.id)}`;
   return (
-    <div class="dw-more-group" role="group" aria-label="Copy, print, move">
+    <div class="dw-more-group" role="group" aria-label="Report, copy, print, move">
+      {onReport && (
+        <button type="button" data-dw-closes onClick={onReport}>
+          Report a problem
+        </button>
+      )}
+      {onWorked && (
+        <button type="button" data-dw-closes onClick={onWorked}>
+          I followed this, and it worked
+        </button>
+      )}
       {steps && (
         <button type="button" data-dw-closes onClick={steps.start}>
           {stepsLabel(steps)}
@@ -160,10 +172,12 @@ export function PageMenu({ page, navigate, steps }: { page: UiReadResponse; navi
       <button type="button" onClick={() => printPage(page.id)}>
         Print or save as PDF
       </button>
-      <Link href={`${path}/edit?move`} navigate={navigate}>
-        Move…
-      </Link>
-      {canCopy(page.type) && (
+      {mayChange && (
+        <Link href={`${path}/edit?move`} navigate={navigate}>
+          Move…
+        </Link>
+      )}
+      {mayChange && canCopy(page.type) && (
         <Link href={`/capture?${new URLSearchParams({ from: page.id })}`} navigate={navigate}>
           Make a copy…
         </Link>
@@ -178,13 +192,15 @@ export function PageMenu({ page, navigate, steps }: { page: UiReadResponse; navi
 }
 
 /** `marks` (the reader's own: star, watch), Edit, then More with `children` (Verify, the page's menu, Retire): the page view's actions, beside its title. */
-export function PageActions({ editHref, navigate, marks, children }: { editHref: string; navigate: Navigate; marks?: ComponentChildren; children: ComponentChildren }) {
+export function PageActions({ editHref, navigate, marks, children }: { /** Null for a guest, who edits nothing. */ editHref: string | null; navigate: Navigate; marks?: ComponentChildren; children: ComponentChildren }) {
   return (
     <div class="dw-page-tools">
       {marks}
-      <Link href={editHref} navigate={navigate} class="dw-button secondary">
-        Edit
-      </Link>
+      {editHref !== null && (
+        <Link href={editHref} navigate={navigate} class="dw-button secondary">
+          Edit
+        </Link>
+      )}
       <MoreMenu label="More page actions">{children}</MoreMenu>
     </div>
   );

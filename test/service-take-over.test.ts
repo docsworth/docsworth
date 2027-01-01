@@ -209,7 +209,7 @@ describe("whether a service is older than this docsworth", () => {
     const t = world();
     const file = registryPath(t.env);
     writeFileSync(file, `${readFileSync(file, "utf8")}team:\n  origin: https://docs.example.com\n`);
-    t.d.teamClient = () => ({ ...t.d.client(4747, ""), proveThrough: async () => ({ ok: true }), invite: async () => ({}) as never, people: async () => [], revoke: async () => [] });
+    t.d.teamClient = () => ({ ...t.d.client(4747, ""), proveThrough: async () => ({ ok: true }), invite: async () => ({}) as never, people: async () => ({ people: [], guests: [] }), revoke: async () => [], inviteGuest: async () => ({}) as never, revokeGuest: async () => [] });
     expect(await t.older()).toBeUndefined();
     expect(await refusal(takeOver(t.d))).toBe("the installed service isn't an older docsworth's, so it stays as it is");
     expect(t.m.units).toEqual([]);

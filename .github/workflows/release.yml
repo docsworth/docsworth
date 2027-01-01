@@ -119,7 +119,10 @@ jobs:
           - test:core -- --shard=1/3
           - test:core -- --shard=2/3
           - test:core -- --shard=3/3
-          - test:web
+          - test:ui
+          - test:app -- --shard=1/2
+          - test:app -- --shard=2/2
+          - test:extension
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

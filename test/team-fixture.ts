@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Identity } from "../src/core/acl.js";
@@ -6,6 +6,7 @@ import { ManagedRepo, type Stoppable } from "../src/core/serve/repo-host.js";
 import { startServer, type TeamServer } from "../src/core/serve/server.js";
 import { SessionTable } from "../src/core/serve/sessions.js";
 import type { TeamConfig } from "../src/core/service/registry.js";
+import { GuestIdentity } from "../src/core/team/identity.js";
 import { PeopleStore } from "../src/core/team/people.js";
 import type { RepoAccess } from "../src/core/team/routes.js";
 import { copyAcme, fixedIdentity, NOW } from "./helpers.js";
@@ -30,8 +31,10 @@ export interface TeamFixture {
   people: PeopleStore;
   /** An invite link for one of TEAM_USERS, as `service invite` prints it. */
   invite(login: string): string;
+  /** The same for a guest: someone with no GitHub account, let into alpha, which takes guests, and not beta. */
+  inviteGuest(name: string): string;
   /** The tokens the server holds now: never a secret. */
-  tokens(): { id: string; login: string; client: string; label: string }[];
+  tokens(): { id: string; login: string | undefined; client: string; label: string }[];
   close(): Promise<void>;
 }
 
@@ -45,6 +48,10 @@ export async function teamFixture(opts: { extensions?: ReadonlySet<string>; webR
   const state = mkdtempSync(join(tmpdir(), "docsworth-team-fixture-"));
   const people = new PeopleStore(state, { idleDays: 90 });
   const copies = ["alpha", "beta"].map(() => copyAcme());
+  const config0 = join(copies[0]!.root, ".knowledge/config.yaml");
+  writeFileSync(config0, `${readFileSync(config0, "utf8").trimEnd()}\npolicy:\n  guests: internal\n`);
+  const guestIn = (name: string, guest: { id: string; name: string }) =>
+    new GuestIdentity({ guest, gh: () => null as never, repo: `acme/${name}`, find: (id) => people.letInNow(id), takesGuests: () => name === "alpha" });
   const hosts = ["alpha", "beta"].map(
     (name, i) =>
       new ManagedRepo(name, {
@@ -57,7 +64,7 @@ export async function teamFixture(opts: { extensions?: ReadonlySet<string>; webR
             includeQueries: false,
             now: () => NOW,
             log: () => {},
-            personIdentity: (person) => fixedIdentity({ ...personWho(person.login), userId: person.userId }),
+            personIdentity: (person) => person.guest ? { get: () => guestIn(name, person.guest!).get(), fresh: () => guestIn(name, person.guest!).get(), github: null } : fixedIdentity({ ...personWho(person.login), userId: person.userId }),
           });
           return { sessions, who: SERVER_WHO, audit: null, stop: () => sessions.close() };
         },
@@ -66,7 +73,8 @@ export async function teamFixture(opts: { extensions?: ReadonlySet<string>; webR
   const team: TeamServer = {
     config,
     people,
-    access: async (who, repo) => ACCESS[who.userId]?.[repo] ?? null,
+    access: async (who, repo) => (who.guest ? guestIn(repo, who.guest).access() : (ACCESS[who.userId]?.[repo] ?? null)),
+    guestRepos: async () => ["alpha", "beta"].map((name) => ({ name, repo: `acme/${name}`, takes: name === "alpha" })),
     user: async (login) => (TEAM_USERS[login] ? { id: TEAM_USERS[login]!, login } : null),
     step: async () => {},
   };
@@ -77,6 +85,7 @@ export async function teamFixture(opts: { extensions?: ReadonlySet<string>; webR
     cert: keys.cert,
     people,
     invite: (login) => `${origin}/#i=${people.invite({ userId: TEAM_USERS[login]!, login, ttlMs: 3_600_000, issuedBy: "admin" }).code}`,
+    inviteGuest: (name) => `${origin}/#i=${people.letIn({ id: people.guestNamed(name)?.id ?? people.newGuestId(), renews: people.guestNamed(name) !== null, name, repos: ["acme/alpha"], days: 90, ttlMs: 3_600_000, issuedBy: "admin" })!.code}`,
     tokens: () => people.list().tokens.map((t) => ({ id: t.id, login: t.login, client: t.client, label: t.label })),
     async close() {
       await Promise.all([s.close(), front.close()]);

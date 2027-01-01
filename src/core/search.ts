@@ -6,6 +6,7 @@
 // bench measures, and test/agent-search-unchanged.test.ts holds it to its recorded answers.
 // `match()` is people's (`ui_search`, the web app): the same BM25, plus the last word completed
 // as it's typed, one typo forgiven, and "quoted phrases". Nothing of `match()` reaches agents.
+// Both look for a name in capitals (`DiskFull`) as its words where no page has it whole.
 
 import type { Node, NodeWalker } from "commonmark";
 import { isTableCell, parseGfm, textIn } from "./gfm.js";
@@ -49,6 +50,19 @@ function stem(t: string): string {
   return t;
 }
 
+/** Where a name in capitals has a word's end: `Disk|Full`, `HTTP|Error|Rate`, `Kafka2|Consumer|Lag`. */
+const NAME_JOINT = /(?<=[\p{Ll}\p{N}])(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/gu;
+const apart = (name: string) => name.replace(NAME_JOINT, " ");
+
+/**
+ * `query` with each name in capitals written as its words, as if they had been typed, but for one that's a term some
+ * page has (`whole`). So an alert called `KubePodCrashLooping` finds the page on pods that crash.
+ */
+export function namesAsWords(query: string, whole: (term: string) => boolean): string {
+  const names = new Set([...new Set(query.match(WORD))].filter((w) => apart(w) !== w && !tokenize(w).some(whole)));
+  return names.size ? query.replace(WORD, (w) => (names.has(w) ? apart(w) : w)) : query;
+}
+
 // People's search: how much a word's other forms count, and how many it may take.
 const PREFIX_WEIGHT = 0.8;
 const TYPO_WEIGHT = 0.6;
@@ -81,6 +95,8 @@ export interface ParsedQuery {
   phrases: string[][];
   /** The word being completed, as typed; null when the query doesn't end inside a word. */
   last: string | null;
+  /** Each name in capitals outside quotes, lowercased, and its words: `diskfull`, `Disk Full`. */
+  names: Map<string, string>;
 }
 
 /**
@@ -96,6 +112,7 @@ export function parseQuery(query: string): ParsedQuery {
   const open = parts.length % 2 === 0 ? parts.length - 1 : -1;
   const words: QueryWord[] = [];
   const phrases: string[][] = [];
+  const names = new Map<string, string>();
   let lastPlain = -1;
   parts.forEach((part, i) => {
     if (i % 2 === 1 && i !== open) {
@@ -105,6 +122,7 @@ export function parseQuery(query: string): ParsedQuery {
       return;
     }
     for (const raw of part.toLowerCase().match(WORD) ?? []) words.push({ raw, term: STOPWORDS.has(raw) ? null : stem(raw), complete: false, fixable: true });
+    for (const name of part.match(WORD) ?? []) if (apart(name) !== name) names.set(name.toLowerCase(), apart(name));
     if (i === parts.length - 1) lastPlain = words.length - 1;
   });
   let last: string | null = null;
@@ -127,7 +145,7 @@ export function parseQuery(query: string): ParsedQuery {
     if (w.term !== null) seen.set(w.term, w);
     kept.push(w);
   }
-  return { words: kept, phrases, last };
+  return { words: kept, phrases, last, names };
 }
 
 /** What a people's query matched: its hits, best first, and the terms and phrases to mark in what's shown. */
@@ -158,11 +176,27 @@ function oneEditApart(a: string, b: string): boolean {
   return rest(i + 1, i + 1) || (a[i] === b[i + 1] && a[i + 1] === b[i] && rest(i + 2, i + 2));
 }
 
+/** How often a page uses each term, a use in its title or headings counting as several. */
+function counted(doc: SearchDoc): Map<string, number> {
+  const tf = new Map<string, number>();
+  const add = (text: string | undefined, boost: number) => {
+    for (const t of tokenize(text ?? "")) tf.set(t, (tf.get(t) ?? 0) + boost);
+  };
+  add(doc.title, BOOST.title);
+  add(doc.keywords?.join(" "), BOOST.keywords);
+  add(doc.headings?.join(" "), BOOST.headings);
+  add(doc.description, BOOST.description);
+  add(doc.body, BOOST.body);
+  return tf;
+}
+
 const byLengthThenName = (a: string, b: string) => a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
 
 export class SearchIndex {
   private postings = new Map<string, { doc: number; tf: number }[]>();
   private lengths: number[] = [];
+  /** Each page's title, as terms: `similar()` asks how much of it another page says. */
+  private titles: string[][] = [];
   private avgLength = 0;
   /** People's phrases: the pages, kept (positions only), and each one's terms as ids, built on first need. */
   private docs: SearchDoc[] | null = null;
@@ -178,17 +212,9 @@ export class SearchIndex {
   constructor(docs: SearchDoc[], opts: { positions?: boolean } = {}) {
     if (opts.positions) this.docs = docs;
     docs.forEach((doc, i) => {
-      const tf = new Map<string, number>();
-      const add = (text: string | undefined, boost: number) => {
-        for (const t of tokenize(text ?? "")) tf.set(t, (tf.get(t) ?? 0) + boost);
-      };
-      add(doc.title, BOOST.title);
-      add(doc.keywords?.join(" "), BOOST.keywords);
-      add(doc.headings?.join(" "), BOOST.headings);
-      add(doc.description, BOOST.description);
-      add(doc.body, BOOST.body);
+      this.titles.push([...new Set(tokenize(doc.title))]);
       let len = 0;
-      for (const [term, f] of tf) {
+      for (const [term, f] of counted(doc)) {
         len += f;
         let list = this.postings.get(term);
         if (!list) this.postings.set(term, (list = []));
@@ -230,6 +256,22 @@ export class SearchIndex {
     return seq;
   }
 
+  /**
+   * An index of the pages `accept` takes and no others, whose hits are this one's places. How a word counts goes by how many pages
+   * hold it, so an order of this one's tells of pages that aren't in it: for someone who has no clone to have read those in.
+   */
+  only(accept: (index: number) => boolean): Pick<SearchIndex, "match"> {
+    if (!this.docs) throw new Error("SearchIndex: one of some pages needs an index built with positions");
+    const at = this.docs.flatMap((_, i) => (accept(i) ? [i] : []));
+    const own = new SearchIndex(at.map((i) => this.docs![i]!), { positions: true });
+    return {
+      match: (q, accept) => {
+        const found = own.match(q, (i) => accept(at[i]!));
+        return { ...found, hits: found.hits.map((h) => ({ ...h, index: at[h.index]! })) };
+      },
+    };
+  }
+
   get size(): number {
     return this.lengths.length;
   }
@@ -237,6 +279,11 @@ export class SearchIndex {
   /** Whether it keeps each page's words in order, as people's phrases need. */
   get hasPositions(): boolean {
     return this.docs !== null;
+  }
+
+  /** Whether a page that `accept` takes has `term`. */
+  has(term: string, accept: (index: number) => boolean): boolean {
+    return this.postings.get(term)?.some((p) => accept(p.doc)) ?? false;
   }
 
   /** Top hits for a query; `accept` filters candidates before ranking (ACL, filters). */
@@ -260,24 +307,68 @@ export class SearchIndex {
   }
 
   /**
+   * The accepted pages whose words are most like `doc`'s, a page not written yet, best first. The score is
+   * the cosine of the two pages' words, each weighed by its use on the page and its rarity among the pages,
+   * times ½ to 2½: the more of each one's title the other says, the higher. Everything is counted over the
+   * accepted pages alone, so one the caller can't see changes no score.
+   */
+  similar(doc: SearchDoc, accept: (index: number) => boolean): Hit[] {
+    const ok = this.lengths.map((_, i) => accept(i));
+    const n = ok.filter(Boolean).length;
+    const mine = counted(doc);
+    const title = new Set(tokenize(doc.title));
+    const rarity = (df: number) => Math.log(1 + (n - df + 0.5) / (df + 0.5));
+    const weight = (tf: number, idf: number) => (1 + Math.log(tf)) * idf;
+    const idfs = new Map<string, number>();
+    const pages = ok.map(() => ({ dot: 0, norm: 0, titled: 0 }));
+    for (const [term, list] of this.postings) {
+      const seen = list.filter((p) => ok[p.doc]);
+      if (!seen.length) continue;
+      const idf = rarity(seen.length);
+      idfs.set(term, idf);
+      const own = mine.has(term) ? weight(mine.get(term)!, idf) : 0;
+      for (const { doc: i, tf } of seen) {
+        const w = weight(tf, idf);
+        const page = pages[i]!;
+        page.norm += w * w;
+        page.dot += own * w;
+        if (title.has(term)) page.titled += idf;
+      }
+    }
+    const idf = (t: string) => idfs.get(t) ?? rarity(0);
+    const total = (terms: Iterable<string>) => [...terms].reduce((sum, t) => sum + idf(t), 0);
+    const norm = Math.sqrt([...mine].reduce((sum, [t, tf]) => sum + weight(tf, idf(t)) ** 2, 0));
+    const titleTotal = total(title) || 1;
+    return pages
+      .flatMap(({ dot, norm: theirs, titled }, index) => {
+        if (!dot) return [];
+        const said = total(this.titles[index]!.filter((t) => mine.has(t))) / (total(this.titles[index]!) || 1);
+        return [{ index, score: Math.round((1000 * dot * (0.5 + said + titled / titleTotal)) / (norm * Math.sqrt(theirs))) / 1000 }];
+      })
+      .sort((a, b) => b.score - a.score || a.index - b.index);
+  }
+
+  /**
    * People's search: every accepted page that matches, best first, scored as `search()` scores,
    * but each word by its best form on the page: as typed (× 1), completed (× 0.8, the last word
    * only) or corrected (× 0.6, a word of five or more that matches no accepted page as typed).
    * Completions and corrections are drawn only from terms an accepted page holds, so a page the
-   * caller can't see never picks one, or crowds one out. A phrase's words must stand together in
-   * one field of the page; phrases need an index built with `positions`.
+   * caller can't see never picks one, or crowds one out. A name in capitals that matches in none of
+   * these ways is looked for as its words. A phrase's words must stand together in one field of the
+   * page; phrases need an index built with `positions`.
    */
   match(q: ParsedQuery, accept: (index: number) => boolean): PeopleMatch {
     if (q.phrases.length && !this.docs) throw new Error("SearchIndex: phrases need an index built with positions");
     const n = this.lengths.length;
-    const seen = (term: string) => this.postings.get(term)?.some((p) => accept(p.doc)) ?? false;
+    const seen = (term: string) => this.has(term, accept);
     // A phrase can stand only on a page holding all its words: no other page is scored or read.
     const holding = q.phrases.length ? this.holdingAll(q.phrases.flat()) : null;
     const scores = new Map<number, number>();
     const terms = new Set<string>();
     let completed: PeopleMatch["completed"];
     let corrected = 0;
-    for (const word of q.words) {
+    const words = [...q.words];
+    for (const word of words) {
       const forms = new Map<string, number>();
       // As typed, only if a page the caller may see holds it: a word only a hidden page holds is
       // marked (in what's shown) no more than one nobody wrote. Ranking is the same either way.
@@ -290,6 +381,9 @@ export class SearchIndex {
         if (fixes.length) corrected++;
         for (const t of fixes) forms.set(t, TYPO_WEIGHT);
       }
+      // Its words join the query's, each once, the last still being typed if the name is.
+      const name = forms.size ? undefined : q.names.get(word.raw);
+      if (name) words.push(...parseQuery(`${name}${word.complete ? "" : " "}`).words.filter((w) => !words.some((other) => other.term === w.term)));
       // The word's best form on each page (with one form, straight into the scores).
       const best = forms.size > 1 ? new Map<number, number>() : scores;
       for (const [term, weight] of forms) {

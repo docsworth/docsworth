@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, readdirSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { writeAtomically } from "./atomic-write.js";
 import { audiencesOf, COMMENTS_BRANCH, COMMENTS_READ_MAX, type CommentsFile, parseComments, serializeComments } from "./comments.js";
+import { FOLLOWED_DIR, FOLLOWED_READ_MAX, type FollowedFile, parseFollowed, serializeFollowed } from "./followed.js";
 import { readRegular } from "./regular-file.js";
 import { ID_RE, SLUG_RE } from "./schema.js";
 import { cloneRemote, contains, fetchRef, filesAt, readBlobs, type RecordsHooks, recordsStamp, resolveBranch, trackingRef } from "./verifications.js";
@@ -25,6 +26,13 @@ const ALL_MAX = 32 * 1024 * 1024;
 export const LOCAL_DIR = ".knowledge/comments";
 const NAME_MAX = 255;
 
+/** Git reading comments is waited for this long (ms), then they're said not to be read: a page's own text never waits on them for more. */
+const GIT_WAIT_MS = 10_000;
+/** After it was, `known` doesn't ask git for this long (ms): or each page with comments would wait again, and be known by it. */
+const ASK_AGAIN_MS = 60_000;
+/** `known` reads files of up to this in all at a time: about 4 KB on each of 1,000 pages. */
+const TOGETHER_MAX = 4 * 1024 * 1024;
+
 /** A page's comments: a file, none yet, or why they can't be read. */
 export type CommentsRead = { file: CommentsFile | null } | { unread: string };
 
@@ -43,6 +51,8 @@ export class LocalCommentsRefusal extends Error {}
 const TOO_LARGE = "this page's comments file is too large to read";
 const NOT_HERE = "this server's clone is a partial one, without this page's comments";
 const NOT_READ = "this page's comments file can't be read; a newer Docsworth may have written it";
+/** What's said of a file that's there: the other reasons say that no one knows of any. */
+const THERE: readonly string[] = [TOO_LARGE, NOT_HERE, NOT_READ];
 
 interface Clone {
   commonDir: string;
@@ -61,15 +71,22 @@ export interface StoreOptions {
   hooks?: RecordsHooks;
   /** The most bytes of files read at once, for every page's comments, or a test's. */
   atOnce?: number;
+  /** Whoever asks has the clone itself (`docsworth stale`): `known` may tell a page with comments it can't read from one with none. */
+  open?: boolean;
+  /** GIT_WAIT_MS, or a test's. */
+  gitWait?: number;
 }
 
 export class CommentStore {
   private clone: Clone | null = null;
   /** The branch's files at `commit`, and each page's parsed, with the blob it was: a new commit reads only what changed. By page too, since one file under two pages' names is only one's. */
-  private listed: { commit: string; files: Map<string, { sha: string; size: number | null }> } | null = null;
+  private listed: { commit: string; files: Map<string, { sha: string; size: number | null }>; together?: boolean; failed?: number } | null = null;
   private parsed = new Map<string, { sha: string; file: CommentsFile | null }>();
   /** What this server wrote, by page: the file, the commit, and which write it was. */
   private readonly written = new Map<string, { file: CommentsFile; commit: string; order: number; missing?: string }>();
+  /** The same of who followed a page (followed.ts), which is kept beside its comments and fetched with them. */
+  private followedAt: { commit: string; files: Map<string, { sha: string; size: number | null }>; parsed: Map<string, FollowedFile | null> } | null = null;
+  private readonly writtenFollowed = new Map<string, { file: FollowedFile; commit: string; order: number }>();
   private writes = 0;
   private queue: Promise<void> = Promise.resolve();
   private fetching: Promise<void> | null = null;
@@ -116,7 +133,7 @@ export class CommentStore {
       const f = files.get(id);
       if (f && f.size !== null && f.size <= COMMENTS_READ_MAX && !this.parsed.has(id)) wanted.set(id, f.sha);
     }
-    const bytes = readBlobs(this.root, [...new Set(wanted.values())], COMMENTS_READ_MAX);
+    const bytes = readBlobs(this.root, [...new Set(wanted.values())], COMMENTS_READ_MAX, this.opts.gitWait ?? GIT_WAIT_MS);
     if (!bytes) return false;
     for (const [id, sha] of wanted) {
       const b = bytes.get(sha);
@@ -159,6 +176,51 @@ export class CommentStore {
     if (f.size > COMMENTS_READ_MAX) return { unread: TOO_LARGE };
     const file = this.parse(files, [id]) ? this.parsed.get(id)?.file : null;
     return file ? { file } : { unread: NOT_READ };
+  }
+
+  /**
+   * Reads the next of the branch's files not read yet, up to TOGETHER_MAX, in the branch's own order; true once every
+   * one that can be read is. Never by what page is asked about: that page's answer, or the time it took, would say that it
+   * has comments, of whatever audience.
+   */
+  private gather(files: Map<string, { sha: string; size: number | null }>): boolean {
+    const at = this.listed!;
+    if (at.together) return true;
+    if (at.failed !== undefined && Date.now() - at.failed <= ASK_AGAIN_MS) return false;
+    // One this clone hasn't got (a partial one's), or more than is kept in memory: none is read, and nothing said of any.
+    const able = [...files].filter(([, f]) => f.size === null || f.size <= COMMENTS_READ_MAX);
+    if (able.some(([, f]) => f.size === null) || able.reduce((n, [, f]) => n + f.size!, 0) > (this.opts.atOnce ?? ALL_MAX)) return false;
+    const left = able.filter(([id]) => !this.parsed.has(id));
+    let size = 0;
+    const next = left.filter(([, f]) => this.opts.open || (size += f.size!) <= TOGETHER_MAX).map(([id]) => id);
+    const read = this.parse(files, next) && next.every((id) => this.parsed.has(id));
+    at.failed = read ? undefined : Date.now();
+    return (at.together = read && next.length === left.length);
+  }
+
+  /**
+   * Page `id`'s file, for what's said of a page's problems beside the page itself: null where there's none
+   * that's known of, `unread` where that can't be told. It never throws, and never fetches: the
+   * clone's own fetch brings the comments with the pages.
+   *
+   * On GitHub it's `unread` for every page, with comments or without, until all of them are read (`gather`), and
+   * where git can't read them. After that only for a page whose own file no Docsworth like this one writes.
+   */
+  known(id: string, githubRepo: string | null): CommentsFile | null | "unread" {
+    try {
+      const commit = githubRepo === null ? null : this.cloneNow(githubRepo)?.commit;
+      if (commit) {
+        // What this server wrote, on every page and not on this one: seeing whether the branch has it yet is a call of git.
+        for (const page of [...this.written.keys()]) this.own(page, commit);
+        const files = this.filesOf(commit);
+        if (!files) return "unread";
+        if (!this.gather(files) && (!this.opts.open || (files.has(id) && this.listed!.failed !== undefined))) return "unread";
+      }
+      const read = this.read(id, githubRepo);
+      return "file" in read ? read.file : THERE.includes(read.unread) ? "unread" : null;
+    } catch {
+      return "unread";
+    }
   }
 
   /** Every page's comments that can be read, of the pages `has` admits, by page id; `short`: there were more than are read at once, or some that can't be. */
@@ -212,6 +274,39 @@ export class CommentStore {
     this.written.set(id, { file, commit, order: ++this.writes });
   }
 
+  /** Who followed page `id`, as the clone last fetched it or this server wrote it since; null for no one, and where it can't be read. It never throws. */
+  followed(id: string, githubRepo: string | null): FollowedFile | null {
+    try {
+      if (githubRepo === null) return this.followedLocal(id);
+      const commit = this.cloneNow(githubRepo)?.commit ?? null;
+      const own = this.writtenFollowed.get(id);
+      if (own && !(commit && contains(this.root, own.commit, commit))) return own.file;
+      this.writtenFollowed.delete(id);
+      if (!commit) return null;
+      if (this.followedAt?.commit !== commit) {
+        const at = filesAt(this.root, commit, FOLLOWED_DIR);
+        if (!at) return null;
+        this.followedAt = { commit, files: new Map([...at].map(([name, f]) => [name.replace(/\.json$/, ""), f])), parsed: new Map() };
+      }
+      const { files, parsed } = this.followedAt;
+      const f = files.get(id);
+      if (!f || f.size === null || f.size > FOLLOWED_READ_MAX) return null;
+      if (!parsed.has(id)) {
+        const bytes = readBlobs(this.root, [f.sha], FOLLOWED_READ_MAX, this.opts.gitWait ?? GIT_WAIT_MS)?.get(f.sha);
+        if (!bytes) return null;
+        parsed.set(id, parseFollowed(bytes, id));
+      }
+      return parsed.get(id) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** `remember`, for who followed page `id`. */
+  rememberFollowed(id: string, file: FollowedFile, commit: string): void {
+    this.writtenFollowed.set(id, { file, commit, order: ++this.writes });
+  }
+
   /**
    * Fetch the branch in the background, unless one is running or began under a minute ago. By a
    * pattern, with what's gone dropped: a branch that isn't there yet is then a fetch that worked,
@@ -229,6 +324,7 @@ export class CommentStore {
       if (ok) {
         this.lastOk = started;
         for (const [id, w] of this.written) if (w.order <= before) this.written.delete(id);
+        for (const [id, w] of this.writtenFollowed) if (w.order <= before) this.writtenFollowed.delete(id);
       }
       this.fetching = null;
     });
@@ -283,12 +379,31 @@ export class CommentStore {
       return { unread: NOT_READ };
     }
   }
+  private followedLocal(id: string): FollowedFile | null {
+    const rel = `${LOCAL_DIR}/${FOLLOWED_DIR}`;
+    if (this.localDir() !== "own" || !this.lstat(rel)?.isDirectory()) return null;
+    const s = this.lstat(`${rel}/${id}.json`);
+    const r = s?.isFile() ? readRegular(join(this.root, `${rel}/${id}.json`), { expect: { dev: s.dev, ino: s.ino }, cap: FOLLOWED_READ_MAX }) : null;
+    return r?.bytes ? parseFollowed(r.bytes, id) : null;
+  }
+  /** Whether a file of who followed page `id` is in the folder, though it can't be read: it isn't written over. */
+  followedUnread(id: string): boolean {
+    return this.localDir() === "own" && this.lstat(`${LOCAL_DIR}/${FOLLOWED_DIR}/${id}.json`) !== null && this.followedLocal(id) === null;
+  }
+  /** Write who followed page `id` in the folder, as `writeLocal` does its comments. */
+  writeFollowedLocal(id: string, file: FollowedFile): void {
+    this.putLocal(id, serializeFollowed(file), FOLLOWED_DIR);
+  }
   /**
    * Write page `id`'s comments in the folder: its caller holds the folder's lock. The directory
    * ignores itself (a `.gitignore` of `*`, written first), so a checkout's status shows nothing and
    * no file of the folder's own changes.
    */
   writeLocal(id: string, file: CommentsFile): void {
+    this.putLocal(id, serializeComments(file));
+  }
+  /** `text` as page `id`'s file, in the comments' directory or in `under` there. */
+  private putLocal(id: string, text: string, under?: string): void {
     const name = `${id}.json`;
     if (!ID_RE.test(id) || Buffer.byteLength(name) > NAME_MAX) throw new LocalCommentsRefusal(`\`${id}\` is too long for a file name, so comments on it can't be kept`);
     if (this.localDir() === "absent") mkdirSync(join(this.root, LOCAL_DIR));
@@ -299,6 +414,10 @@ export class CommentStore {
       writeAtomically(join(this.root, rel), Buffer.from(text, "utf8"), there ? there.mode : null, !there);
     };
     if (!this.lstat(`${LOCAL_DIR}/.gitignore`)) put(`${LOCAL_DIR}/.gitignore`, "*\n");
-    put(`${LOCAL_DIR}/${name}`, serializeComments(file));
+    if (under === undefined) return put(`${LOCAL_DIR}/${name}`, text);
+    const dir = this.lstat(`${LOCAL_DIR}/${under}`);
+    if (!dir) mkdirSync(join(this.root, LOCAL_DIR, under));
+    else if (!dir.isDirectory()) throw new LocalCommentsRefusal(`\`${LOCAL_DIR}/${under}\` isn't a directory of the folder's own, so Docsworth won't write there`);
+    put(`${LOCAL_DIR}/${under}/${name}`, text);
   }
 }

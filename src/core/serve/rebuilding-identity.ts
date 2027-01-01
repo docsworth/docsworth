@@ -30,8 +30,17 @@ export class RebuildingIdentity implements IdentitySource {
     return this.current.github;
   }
 
-  get(): Promise<Identity> {
-    return this.ask((p) => p.get());
+  /** `within`: as `IdentityProvider.get` takes it. */
+  get(within?: number): Promise<Identity> {
+    return this.ask((p) => p.get(within));
+  }
+
+  known(): Identity | null {
+    return this.current.known?.() ?? null;
+  }
+
+  close(): void {
+    this.current.close?.();
   }
 
   fresh(): Promise<Identity> {
@@ -47,10 +56,16 @@ export class RebuildingIdentity implements IdentitySource {
       if (!(err instanceof TokenRejected) || this.clock() - this.lastBuild < REBUILD_EVERY_MS) throw err;
       this.lastBuild = this.clock();
       const next = this.build(); // may throw: no token to be had, say
-      const who = await next.fresh();
+      const who = await next.fresh().catch((why: unknown) => {
+        next.close?.(); // it isn't kept, so it mustn't go on asking GitHub
+        throw why;
+      });
       // Another account is refused before it's kept: the old provider stays, and keeps refusing.
-      if (this.account !== null && who.login?.toLowerCase() !== this.account)
+      if (this.account !== null && who.login?.toLowerCase() !== this.account) {
+        next.close?.();
         throw new IdentityError(`gh now gives a token for ${who.login ? `@${who.login}` : "no account"}, not @${this.account}, the account this repo started as: sign gh in as @${this.account} again`);
+      }
+      this.current.close?.();
       this.current = next; // kept only once it answered
       return who;
     }

@@ -9,12 +9,13 @@ import { renderDocument } from "../markdown.js";
 import { pressed, shortcutAria, shortcutLabel } from "../shortcuts.js";
 import { matches, TOUCH } from "../touch.js";
 import { type Words, wordsAt } from "../../../../src/core/comment-words.js";
-import type { Capabilities, CommentThread, CommentWrite, PageComment, PageComments } from "../types.js";
+import type { Capabilities, CommentThread, CommentWrite, Followed, PageComment, PageComments } from "../types.js";
 import { isWriting, Link, type Navigate } from "./basics.js";
 import { WriteError } from "./start-again.js";
-import { ChooseWords, goTo, SelectionButton, useClickedWords, useDrawnText, useHighlights, usePlaces, useShortcut } from "./comment-words.js";
-import { writeBlocked } from "./forms.js";
+import { ChooseWords, goTo, SelectionButton, stepWords, useClickedWords, useDrawnText, useHighlights, usePlaces, useShortcut } from "./comment-words.js";
+import { canReportProblem, writeBlocked } from "./forms.js";
 import { useMentionBox } from "./mention-box.js";
+import type { Problems } from "./problems.js";
 import { versionHref } from "./rail.js";
 
 // A page's comments, under it in the web app (ui_comments, ui_comment). The server decides who sees
@@ -33,7 +34,7 @@ function when(iso: string): string {
   const d = new Date(iso);
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
-const Time = ({ at }: { at: string }) => (
+export const Time = ({ at }: { at: string }) => (
   <time class="dw-num" dateTime={at}>
     {when(at)}
   </time>
@@ -50,11 +51,12 @@ interface Chosen extends Words {
   choice: number;
 }
 
-/** What a box holds that isn't sent: its text, what an edit's began `from`, and the words of the page it's `on`. */
+/** What a box holds that isn't sent: its text, what an edit's began `from`, the words of the page it's `on`, and whether it reports a `problem`. */
 interface Unsent {
   text?: string | null;
   from?: Began;
   on?: Chosen | null;
+  problem?: boolean;
 }
 
 /**
@@ -72,13 +74,13 @@ const typed = {
     const session = client.sessionId;
     return session !== null && kept.session === session ? kept : { lost: kept.text || !kept.on ? "typed" : "chosen" };
   },
-  get(client: DocsworthClient, key: string): { text: string | null; from?: Began; on: Chosen | null; lost?: "typed" | "chosen" } {
+  get(client: DocsworthClient, key: string): { text: string | null; from?: Began; on: Chosen | null; problem: boolean; lost?: "typed" | "chosen" } {
     try {
       const kept = typed.read(client, key);
       if (kept?.lost) tabDrafts()?.setItem(draftKey(`comment:${key}`), JSON.stringify({ lost: kept.lost }));
-      return { text: kept?.text ?? null, from: kept?.from, on: kept?.on ?? null, lost: kept?.lost };
+      return { text: kept?.text ?? null, from: kept?.from, on: kept?.on ?? null, problem: kept?.problem === true, lost: kept?.lost };
     } catch {
-      return { text: null, on: null };
+      return { text: null, on: null, problem: false };
     }
   },
   /** `change` to what's kept for `key`: the rest of it stays. */
@@ -121,7 +123,7 @@ function CommentText({ text, path, links, navigate }: { text: string; path: stri
  * Once a change has drawn, focus goes to `to` if what had it went away with the change (a button
  * whose thread moved, a box that closed): a keyboard goes on from there, not from the page's top.
  */
-const refocus = (to: () => HTMLElement | null | undefined) =>
+export const refocus = (to: () => HTMLElement | null | undefined) =>
   setTimeout(() => {
     const on = document.activeElement;
     if (!on || on === document.body) to()?.focus({ preventScroll: true });
@@ -134,11 +136,11 @@ const ENDED = "This tab's session with the server has ended, so this can't be se
  * A box for a comment's text. `keep` is where this tab keeps what's typed; whatever's refused stays in
  * it. `onSend` calls `sent` as soon as it's written, before anything is drawn from it: a thread it
  * moves is drawn anew, and would find the text kept as if it hadn't gone. What's typed is kept with the
- * words it's `on`, as shown `above` it: a send under way may have cleared them. It `waits` while those
+ * words it's `on`, as shown `above` it, and as the `problem` it reports: a send under way may have cleared them. It `waits` while those
  * aren't settled, and each change of `aim` puts the focus in it. `people`: who it suggests after an `@`;
  * null in local mode, whose folder has one person.
  */
-function CommentBox(props: { client: DocsworthClient; people: readonly string[] | null; label: string; keep: string; initial?: string; from?: Began; send: string; focus?: boolean; aim?: number; on?: Chosen | null; above?: ComponentChildren; waits?: boolean; onSend: (text: string, sent: () => void) => Promise<unknown>; onCancel?: () => void; children?: ComponentChildren }) {
+function CommentBox(props: { client: DocsworthClient; people: readonly string[] | null; label: string; keep: string; initial?: string; from?: Began; send: string; focus?: boolean; aim?: number; on?: Chosen | null; problem?: boolean; above?: ComponentChildren; waits?: boolean; onSend: (text: string, sent: () => void) => Promise<unknown>; onCancel?: () => void; children?: ComponentChildren }) {
   const { client, initial = "" } = props;
   const [kept] = useState(() => typed.get(client, props.keep));
   const [text, setText] = useState(kept.text ?? initial);
@@ -203,7 +205,7 @@ function CommentBox(props: { client: DocsworthClient; people: readonly string[] 
           readOnly={busy}
           onInput={(e) => {
             setText(e.currentTarget.value);
-            typed.set(client, props.keep, { text: e.currentTarget.value === initial ? null : e.currentTarget.value, from: props.from, on: props.on });
+            typed.set(client, props.keep, { text: e.currentTarget.value === initial ? null : e.currentTarget.value, from: props.from, on: props.on, problem: props.problem });
             suggest.onInput();
           }}
           onBlur={suggest.onBlur}
@@ -289,7 +291,8 @@ function Quote({ words, go }: { words: string; go?: () => void }) {
   );
 }
 
-function Comment({ c, seen, s, children }: { c: PageComment; seen: string; s: Shared; children?: ComponentChildren }) {
+/** `problem`: the thread it's the first of, where that reports one. */
+function Comment({ c, seen, s, problem, children }: { c: PageComment; seen: string; s: Shared; problem?: CommentThread; children?: ComponentChildren }) {
   const [asked, setMode] = useState<"read" | "edit" | "delete">("read");
   const mode = asked === "delete" && c.deleted ? "read" : asked; // someone else did
   const [busy, setBusy] = useState(false);
@@ -329,7 +332,13 @@ function Comment({ c, seen, s, children }: { c: PageComment; seen: string; s: Sh
   return (
     <div class="dw-comment" data-comment={c.id} data-mark={c.mine ? undefined : c.mark} tabIndex={-1}>
       <p class="dw-comment-head">
+        {problem && (
+          <>
+            <span class={problem.open ? "dw-badge warn" : "dw-badge"}>Problem</span>{" "}
+          </>
+        )}
         <b>{c.by}</b> <Time at={c.at} />
+        {problem?.agent && " · written by an agent"}
         {c.edited && (
           <>
             {" "}
@@ -463,7 +472,7 @@ function Thread({ t, s }: { t: CommentThread; s: Shared }) {
             )}
           </p>
         ))}
-      <Comment c={t} seen={t.seen} s={s}>
+      <Comment c={t} seen={t.seen} s={s} problem={t.problem && t}>
         {s.can && (
           <>
             {!replying && (
@@ -471,9 +480,11 @@ function Thread({ t, s }: { t: CommentThread; s: Shared }) {
                 Reply
               </button>
             )}
-            <button type="button" class="dw-linklike" disabled={busy} onClick={() => void settle()}>
-              {t.open ? "Resolve" : "Reopen"}
-            </button>
+            {!t.locked && (
+              <button type="button" class="dw-linklike" disabled={busy} onClick={() => void settle()}>
+                {t.open ? "Resolve" : "Reopen"}
+              </button>
+            )}
           </>
         )}
       </Comment>
@@ -571,9 +582,10 @@ const plural = (n: number, one: string, more: string) => (n === 1 ? one : more);
  * Page `id`'s comments. `onOpen` is told how many threads are open, of those shown. `page` is the page above
  * them, a new object each time it's asked for, and `drawn` it as it's drawn, a new one each time: for
  * comments on its words. `to`: a comment to go to, `key` new each time it's asked for. `onSeen` is told the
- * marks of comments as they come on screen.
+ * marks of comments as they come on screen. `report`: a problem to report, with the page or with a `step` of it as
+ * it's drawn, `key` new each time. `onProblems` is told of the open reports shown, null where there's none.
  */
-export function Comments(props: { client: DocsworthClient; caps: Capabilities | null; id: string; navigate: Navigate; onOpen?: (open: number) => void; page?: { version?: string }; drawn?: { root: HTMLElement } | null; to?: { comment: string; key: number } | null; onSeen?: (marks: string[]) => void }) {
+export function Comments(props: { client: DocsworthClient; caps: Capabilities | null; id: string; navigate: Navigate; onOpen?: (open: number) => void; page?: { version?: string }; drawn?: { root: HTMLElement } | null; to?: { comment: string; key: number } | null; onSeen?: (marks: string[]) => void; report?: { step: Element | null; key: number } | null; /** Who followed the page, as each answer has it. */ onFollowed?: (f: Followed | null) => void; /** Asks for it all again, at each new number. */ again?: number; onProblems?: (problems: Problems | null) => void }) {
   const { client, caps, id, navigate, onOpen, page, drawn = null, to = null } = props;
   const version = page?.version;
   const [data, setData] = useState<Drawn | null>(null);
@@ -651,21 +663,28 @@ export function Comments(props: { client: DocsworthClient; caps: Capabilities | 
   // now, whatever has become of it since: where they aren't, nothing's sent till the person says what
   // to do. They never become a comment on the whole page by themselves.
   const [on, setOn] = useState<Chosen | null>(() => typed.get(client, id).on);
-  const onNow = useRef(on);
+  // Whether it reports a problem with the page, kept as they are. An older server knows of no such thing, and doesn't list the tool.
+  const canReport = canReportProblem(caps);
+  const [marked, setMarked] = useState(() => typed.get(client, id).problem);
+  const problem = marked && canReport;
+  /** Each goes up as it's chosen: what's chosen while a comment is on its way isn't cleared with it, and the other is. */
+  const chosen = useRef({ words: 0, problem: 0 });
   const [aim, setAim] = useState(0);
   const [choosing, setChoosing] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
-  const show = (words: Chosen | null) => {
-    onNow.current = words;
-    setOn(words);
+  const mark = (problem: boolean) => {
+    typed.set(client, id, { problem });
+    chosen.current.problem++;
+    setMarked(problem);
   };
   // Kept for this session alone, as what's typed is, so it's kept alive for them too.
   useEffect(() => (on ? keepAlive(() => client.ping()) : undefined), [on !== null]);
   const choose = (words: Words | null) => {
     getSelection()?.removeAllRanges(); // Firefox keeps it when the box takes focus, and the button with it
-    const chosen = words && { ...words, choice: Math.random() };
-    typed.set(client, id, { on: chosen });
-    show(chosen);
+    const next = words && { ...words, choice: Math.random() };
+    typed.set(client, id, { on: next });
+    chosen.current.words++;
+    setOn(next);
     setChoosing(false);
     setAim((n) => n + 1);
   };
@@ -677,13 +696,40 @@ export function Comments(props: { client: DocsworthClient; caps: Capabilities | 
     setChoosing(true);
     section.current?.querySelector<HTMLElement>(".dw-choose-words input")?.focus(); // open already
   });
+  // "Report a problem", or "Didn't work" beside a step: the box, marked, on that step's words where it can be. One
+  // for the page leaves text already written where it is.
+  const { report } = props;
+  useLayoutEffect(() => {
+    if (!report || !canReport) return;
+    mark(true);
+    if (report.step) choose(canChoose ? stepWords(drawn.root, report.step) : null);
+    else if (typed.get(client, id).text) setAim((n) => n + 1);
+    else choose(null);
+  }, [report?.key]);
+  const problems = data?.threads.filter((t) => t.open && t.problem) ?? [];
+  // As they're drawn, not after: Resolve beside Verify looks then for where the keyboard goes on from.
+  useLayoutEffect(() => {
+    if (data) props.onProblems?.(problems.length ? { open: problems, resolve: blocked ? undefined : (t) => write({ action: "resolve", comment: t.id, seen: t.seen }) } : null);
+  }, [data, blocked]);
+  useLayoutEffect(() => {
+    if (data) props.onFollowed?.(data.followed ?? null);
+  }, [data]);
+  // Asked again once they've said that they followed it: an answer on its way from before that is let go (`turn`). As that's drawn,
+  // not after: on a slow machine one came in between, and took it off the page until the next.
+  useLayoutEffect(() => {
+    if (props.again) void load().catch(failed);
+  }, [props.again]);
   const send = (body: string, sent: () => void) => {
     const words = on;
+    const was = { ...chosen.current };
     const at = here && text ? { version, ...wordsAt(text.page.text, here.start, here.end) } : undefined;
-    return write({ action: "add", text: body, ...(at ? { on: at } : {}) }, () => {
+    return write({ action: "add", text: body, ...(at ? { on: at } : {}), ...(problem ? { problem } : {}) }, () => {
       sent();
       typed.sent(client, id, { on: words });
-      if (onNow.current === words) show(null); // not others, chosen since, nor the same again
+      if (chosen.current.words === was.words) setOn(null);
+      if (chosen.current.problem !== was.problem) return;
+      typed.set(client, id, { problem: false }); // kept beside anything newer, it would make that one a report too
+      setMarked(false);
     });
   };
   const shared: Shared = {
@@ -748,11 +794,12 @@ export function Comments(props: { client: DocsworthClient; caps: Capabilities | 
           <CommentBox
             client={client}
             people={people}
-            label={on ? "Comment on these words…" : "Comment on this page…"}
+            label={problem ? "What did you try, and what happened?" : on ? "Comment on these words…" : "Comment on this page…"}
             keep={id}
-            send="Comment"
+            send={problem ? "Report it" : "Comment"}
             aim={aim}
             on={on}
+            problem={problem}
             waits={on !== null && !here}
             above={
               on && (
@@ -771,8 +818,14 @@ export function Comments(props: { client: DocsworthClient; caps: Capabilities | 
             }
             onSend={(body, sent) => send(body, sent).then(() => void back())}
           >
+            {canReport && (
+              <label class="dw-comment-problem">
+                <input type="checkbox" checked={problem} onChange={(e) => mark(e.currentTarget.checked)} /> This reports a problem with the page
+              </label>
+            )}
             <p class="dw-hint">
-              {local ? "Comments are kept in this folder, outside its git history." : `Anyone who can read ${caps?.repo ?? "the repository"} on GitHub can read comments.`} Docsworth doesn't send them to agents.
+              {local ? "Comments are kept in this folder, outside its git history." : `Anyone who can read ${caps?.repo ?? "the repository"} on GitHub can read comments${caps?.takes_guests ? ", and so can guests of a team server on the pages they see" : ""}.`}{" "}
+              {problem ? "Agents that read the page are told that a problem is reported, not what you write." : "Docsworth doesn't send them to agents."}
             </p>
           </CommentBox>
           {canChoose &&

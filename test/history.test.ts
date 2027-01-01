@@ -392,7 +392,32 @@ describe("goneFiles: what one page names that's gone, from what its reader is sh
     r.w({ "knowledge/a.md": raw });
     r.commit("2026-10-01");
     const shown = `# A\n\n[restricted page]\n\n${line}\n`;
-    expect(await goneFiles(GIT, r.root, "knowledge/a.md", raw, shown)).toEqual({ checked: true, files: [], undated: true });
+    // Dated by its own place, so nothing is left undated either: that would say a hidden line has these words.
+    expect(await goneFiles(GIT, r.root, "knowledge/a.md", raw, shown)).toEqual({ checked: true, files: [], undated: false });
+  });
+
+  it("dates a line by its own place, whatever a hidden one says: the same words in a hidden link change nothing", async () => {
+    const r = repo("kb");
+    r.write({ "src/keys.ts": "k" });
+    const line = "Uses `src/keys.ts`.";
+    // Two pages that read the same to who can't see the link, one of them with the shown line's words inside it, and a lone CR.
+    const text = (hidden: string, opening = "") => `# A\n\n${opening}[Rotate with\n${hidden}\nand wait](security/rotate.md).\n\n${line}\n`;
+    const pages = { "knowledge/a.md": line, "knowledge/b.md": "Uses something else.", "knowledge/c.md": "Uses\rthis." };
+    const put = (opening?: string) => r.w(Object.fromEntries(Object.entries(pages).map(([path, hidden]) => [path, page({ id: "a" }, text(hidden, opening))])));
+    put();
+    r.commit("2026-08-01");
+    r.git(["rm", "-q", "src/keys.ts"]);
+    const gone = r.commit("2026-09-01");
+    put("First.\n\n");
+    r.commit("2026-10-01");
+    const shown = `# A\n\nFirst.\n\n[restricted page].\n\n${line}\n`;
+    for (const [path, hidden] of Object.entries(pages))
+      expect(await goneFiles(GIT, r.root, path, page({ id: "a" }, text(hidden, "First.\n\n")), shown), path).toEqual({ checked: true, files: [{ path: "src/keys.ts", removed: "2026-09-01", commit: gone.slice(0, 7) }], undated: false });
+    // Beside each other in one paragraph, which of the two is shown can't be told: neither dates it.
+    const beside = page({ id: "a" }, `# A\n\n[Rotate with\n${line}\nand wait](security/rotate.md)\n${line}\n`);
+    r.w({ "knowledge/a.md": beside });
+    r.commit("2026-10-02");
+    expect(await goneFiles(GIT, r.root, "knowledge/a.md", beside, `# A\n\n[restricted page]\n${line}\n`)).toEqual({ checked: true, files: [], undated: true });
   });
 
   it("dates no line in a page with a lone CR, a line end to commonmark.js and not to blame", async () => {
@@ -407,6 +432,37 @@ describe("goneFiles: what one page names that's gone, from what its reader is sh
     r.w({ "knowledge/a.md": raw });
     r.commit("2025-01-01");
     expect(await goneFiles(GIT, r.root, "knowledge/a.md", raw, body)).toEqual({ checked: true, files: [], undated: true });
+  });
+
+  it("dates a command in a code block by its line, and asks what was removed once for each HEAD, only for a page that needs it", async () => {
+    const r = repo("kb");
+    r.write({ "src/keys.sh": "k", "src/pay.sh": "p" });
+    const block = (...lines: string[]) => `# A\n\n\`\`\`sh\n${lines.join("\n")}\n\`\`\`\n`;
+    r.w({ "knowledge/a.md": page({ id: "a" }, block("sh src/keys.sh")), "knowledge/b.md": page({ id: "b" }, "# B\n\nUses `src/never.sh`.\n") });
+    r.commit("2026-08-01");
+    r.git(["rm", "-q", "src/keys.sh", "src/pay.sh"]);
+    const gone = r.commit("2026-09-01");
+    // Written after the files went: a line above the command, which redaction changes, and one below that names the other.
+    const body = block("open security/rotate.md", "sh src/keys.sh", "sh src/pay.sh");
+    const raw = page({ id: "a" }, body);
+    r.w({ "knowledge/a.md": raw });
+    r.commit("2026-10-01");
+    const git = recording();
+    const asked = () => git.calls.filter((c) => c.includes("--name-only")).length;
+    await goneFiles(git, r.root, "knowledge/b.md", page({ id: "b" }, "# B\n\nUses `src/never.sh`.\n"), "# B\n\nUses `src/never.sh`.\n");
+    expect(asked()).toBe(0);
+    const found = { checked: true, files: [{ path: "src/keys.sh", removed: "2026-09-01", commit: gone.slice(0, 7) }], undated: false };
+    expect(await goneFiles(git, r.root, "knowledge/a.md", raw, body)).toEqual(found);
+    expect(await goneFiles(git, r.root, "knowledge/a.md", raw, body.replace("security/rotate.md", "[restricted page]"))).toEqual(found);
+    expect(asked()).toBe(1);
+    // A new HEAD, which took away another: asked again.
+    r.w({ "knowledge/c.md": page({ id: "c" }, block("sh src/late.sh")) });
+    r.write({ "src/late.sh": "l" });
+    r.commit("2026-10-02");
+    r.git(["rm", "-q", "src/late.sh"]);
+    const late = r.commit("2026-10-03");
+    expect(await goneFiles(git, r.root, "knowledge/c.md", page({ id: "c" }, block("sh src/late.sh")), block("sh src/late.sh"))).toMatchObject({ files: [{ path: "src/late.sh", commit: late.slice(0, 7) }] });
+    expect(asked()).toBe(2);
   });
 
   it("says why it couldn't check: outside git, or a page git doesn't have", async () => {

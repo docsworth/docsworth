@@ -1,16 +1,16 @@
 # Docsworth CI for a knowledge repo. Copy to .github/workflows/knowledge.yml
 # (`docsworth init --ci` does this).
 #  - Pull requests, and pushes to the default branch: lint frontmatter, ownership and links.
+#    All of them, not only those that change a page: a page can link a file anywhere in the
+#    repository, and deleting that file breaks the link.
 # It runs the published CLI through npx, which has no Docsworth pro, so it runs no pro
 # command: compiling runbooks into skills (`docsworth compile`) is pro's.
 name: knowledge
 
 on:
   pull_request:
-    paths: ["__KNOWLEDGE_ROOT__/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"]
   push:
     branches: [main]
-    paths: ["__KNOWLEDGE_ROOT__/**", "CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"]
 
 permissions:
   contents: read

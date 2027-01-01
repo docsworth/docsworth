@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -62,7 +62,7 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
     const page = parsePage(r.path, gh.file(r.path, r.branch)!);
     expect(isPage(page) && page).toMatchObject({ id: r.id, title: DRAFT.title, type: "runbook", status: "draft", owner_team: "platform", last_verified: "2026-11-02", review_every: "90d", acl: "internal" });
     expect(gh.pulls[0]).toMatchObject({ head: r.branch, base: "main", title: "Draft: Drain a Kafka partition", draft: true });
-    expect(gh.pulls[0]?.body).toMatch(/From the INC-412 thread[\s\S]*on behalf of @alice/);
+    expect(gh.pulls[0]?.body).toMatch(/From the INC-412 thread[\s\S]*Written by an agent for @alice/);
     expect(gh.pulls[0]?.body).toContain("\n**Reason given:**\n\nFrom the INC-412 thread.\n");
     // Who makes it citable, and where: verifying a draft is the step its owners can't see from the PR.
     expect(gh.pulls[0]?.body).toContain(
@@ -121,6 +121,19 @@ describe("draft_page: a new page as a draft PR (R8)", () => {
       expect(r.id).toBe("rb-payments-drain-a-kafka-partition-2");
       expect(r.path).toBe("knowledge/runbooks/payments-drain-a-kafka-partition-2.md");
     });
+  });
+
+  it("reads `dir` from the repository's top where it begins with the knowledge root, as `read` gives a page's path", async () => {
+    expect((await service("alice").draftPage({ ...DRAFT, dir: "knowledge/runbooks/kafka/" })).path).toBe("knowledge/runbooks/kafka/drain-a-kafka-partition.md");
+    // The root itself, where CODEOWNERS' own rule for it decides.
+    const e = await rejection(service("alice").draftPage({ ...DRAFT, owner_team: "nobody", dir: "knowledge" }));
+    expect(e?.message).toContain(" there (knowledge/) ");
+    // Whatever folders are there: one in the root with the root's own name is given in full.
+    mkdirSync(join(acme.root, "knowledge/knowledge/runbooks"), { recursive: true });
+    writeFileSync(join(acme.root, "knowledge/knowledge/runbooks/x.md"), page("rb-x"));
+    const at = async (dir: string) => (await rejection(service("alice").draftPage({ ...DRAFT, owner_team: "nobody", dir })))?.message;
+    expect(await at("knowledge/runbooks")).toContain(" there (knowledge/runbooks/) ");
+    expect(await at("knowledge/knowledge/runbooks")).toContain(" there (knowledge/knowledge/runbooks/) ");
   });
 
   it("notes where the content came from, as an autolink", async () => {
@@ -398,7 +411,7 @@ describe("draft_page `supersedes`: the pages the new one replaces", () => {
     expect(gh.pulls[0]?.body).toContain(
       "\n\n**Replaces:** `rb-deploy-legacy` (`knowledge/runbooks/deploy-legacy.md`, owned by `@acme/platform`), `rb-payments-webhook-backlog` (`knowledge/runbooks/payments-webhook-backlog.md`, owned by `@acme/payments`). Once this page is canonical, agents given one of these are told to read this page first. One that's still canonical can be cited too until its owners set `status: deprecated` on it.\n\n**Reason given:**",
     );
-    expect(said(r.branch!)).toBe("docs(rb-deploy-with-argo): draft\n\nFrom the INC-412 thread.\n\nReplaces: rb-deploy-legacy, rb-payments-webhook-backlog");
+    expect(said(r.branch!)).toBe("docs(rb-deploy-with-argo): draft\n\nFrom the INC-412 thread.\n\nReplaces: rb-deploy-legacy, rb-payments-webhook-backlog\n\nDocsworth-Agent: yes");
     // The pages it replaces are left as they are.
     expect(gh.file("knowledge/runbooks/deploy-legacy.md", r.branch)).toBe(gh.file("knowledge/runbooks/deploy-legacy.md"));
   });
@@ -408,7 +421,7 @@ describe("draft_page `supersedes`: the pages the new one replaces", () => {
     for (const [i, r] of [a, b].entries()) {
       expect(gh.file(r.path, r.branch)).not.toContain("supersedes");
       expect(gh.pulls[i]?.body).not.toContain("Replaces");
-      expect(said(r.branch!)).toMatch(/: draft\n\nFrom the INC-412 thread\.$/);
+      expect(said(r.branch!)).toMatch(/: draft\n\nFrom the INC-412 thread\.\n\nDocsworth-Agent: yes$/);
     }
   });
 
@@ -458,13 +471,13 @@ describe("draft_page `supersedes`: the pages the new one replaces", () => {
 
 describe("ui_capabilities and the write tools", () => {
   it("lists the write tools the policy allows, and says writes are off when it allows none", async () => {
-    expect(await service("alice").uiCapabilities()).toMatchObject({ mode: "github", writes: true, write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_move_folder", "ui_restore", "verify"] });
+    expect(await service("alice").uiCapabilities()).toMatchObject({ mode: "github", writes: true, write_tools: ["draft_page", "propose_edit", "report_problem", "ui_comment", "ui_followed", "ui_move_folder", "ui_restore", "verify"] });
     const cfg = join(acme.root, ".knowledge/config.yaml");
     const original = readFileSync(cfg, "utf8");
     writeFileSync(cfg, `${original}\npolicy:\n  tools:\n    draft_page: { teams: [] }\n`);
-    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["propose_edit", "ui_comment", "ui_move_folder", "ui_restore", "verify"] });
+    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["propose_edit", "report_problem", "ui_comment", "ui_followed", "ui_move_folder", "ui_restore", "verify"] });
     writeFileSync(cfg, `${original}\npolicy:\n  tools:\n    draft_page: { teams: [] }\n    propose_edit: { teams: [] }\n    verify: { teams: [] }\n`);
-    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["ui_comment"] }); // comments answer to a name of their own
+    expect(await service("alice").uiCapabilities()).toMatchObject({ writes: true, write_tools: ["report_problem", "ui_comment", "ui_followed"] }); // comments answer to a name of their own
     writeFileSync(cfg, `${original}\npolicy:\n  tools:\n    draft_page: { teams: [] }\n    propose_edit: { teams: [] }\n    verify: { teams: [] }\n    comment: { teams: [] }\n`);
     const none = await service("alice").uiCapabilities();
     expect(none).toMatchObject({ writes: false, write_tools: [], writes_off: "the policy allows you none of the write tools" });

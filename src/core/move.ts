@@ -104,7 +104,7 @@ const endsAsDirectory = (path: string) => path.endsWith("/") || DOT_SEGMENT.test
  * its segment (`a%2Fb/..` climbs out of `a%2Fb` only); then each segment is decoded, and what
  * that leaves is resolved again, as a server reads it.
  */
-function browserTarget(from: string, path: string): string | null {
+export function browserTarget(from: string, path: string): string | null {
   const raw = path
     .split("/")
     .map((s) => (DOT_SEGMENT.test(s) ? s.replace(/%2e/gi, ".") : s))

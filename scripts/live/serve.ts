@@ -4,7 +4,8 @@
 // was, then closes them and deletes their branches: scratch PRs are never merged.
 // draft_page's names are checked against real GitHub: a second draft of a title is numbered
 // past the first's open PR, and a page main has that the clone doesn't (removed from it before
-// serve starts) is read from main, so a draft of its name is numbered too.
+// serve starts) is read from main, so a draft of its name is numbered too. And a file a page describes
+// is named by its path alone: the commit found for it is held against git's own first-parent history.
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -95,6 +96,27 @@ try {
   // The title whose name is the hidden runbook's id: main has it, the clone doesn't.
   const stale = await drafted(hidden.id.slice(3).replace(/-/g, " "));
   check(`a draft named for a page main has and the clone doesn't (${hidden.id}) is numbered past it`, !stale.isError && stale.data.id === `${hidden.id}-2`, stale.isError ? JSON.stringify(stale.data.error) : stale.data.id);
+
+  // A file in another repository, public so any token reads it, with a history of merge commits: named
+  // on a new page as it is now, and on one verified weeks ago as it stood that day.
+  const file = { repo: "cli/cli", path: "README.md" };
+  const history = mkdtempSync(join(tmpdir(), "docsworth-live-history-"));
+  try {
+    execFileSync("git", ["clone", "-q", "--bare", "--filter=tree:0", `https://github.com/${file.repo}.git`, history], { stdio: "pipe" });
+    const stood = (...args: string[]) => execFileSync("git", ["-C", history, "rev-list", "--first-parent", "-1", ...args, "HEAD"], { encoding: "utf8" }).trim();
+    const describes = await call("draft_page", { type: "runbook", title: `${title} describes`, owner_team: "platform", body: "# A page about a file\n\nSafe to close.\n", reason: "live:serve check (closed by the script)", sources: [file] });
+    if (!describes.isError) opened.push({ number: describes.data.pr_number, branch: describes.data.branch });
+    check("draft_page names a file by its path, at its repository's newest commit", describes.data?.sources?.named?.[0]?.commit === stood(), JSON.stringify(describes.isError ? describes.data.error : describes.data.sources));
+    const day = (await call("ui_page", { id: "rb-deploy-prod" })).data.last_verified as string;
+    const then = stood(`--until=${day}T23:59:59Z`) || stood();
+    const edited = await call("propose_edit", { id: "rb-deploy-prod", frontmatter: { sources: { add: [file] } }, reason: "live:serve check (closed by the script)" });
+    if (!edited.isError) opened.push({ number: edited.data.pr_number, branch: edited.data.branch });
+    check(`propose_edit names it as it stood on the page's verified day (${day})`, edited.data?.sources?.named?.[0]?.commit === then, JSON.stringify(edited.isError ? edited.data.error : edited.data.sources));
+    const refused = await Promise.all(["docsworth/no-such-repository", "docsworth-pro/pro-that-is-not-there"].map((r) => call("propose_edit", { id: "rb-deploy-prod", frontmatter: { sources: { add: [{ repo: r, path: "README.md" }] } }, reason: "r" })));
+    check("a repository that isn't there is refused, and nothing is opened", refused.every((r) => r.isError && r.data.error.code === "invalid"), JSON.stringify(refused[0]!.data.error));
+  } finally {
+    rmSync(history, { recursive: true, force: true });
+  }
 
   const append = await call("propose_edit", { id: "rb-deploy-prod", append: "## Live serve check\n\nAdded by `npm run live:serve`. Safe to close.", reason: "live:serve check (closed by the script)" });
   if (!append.isError) opened.push({ number: append.data.pr_number, branch: append.data.branch });

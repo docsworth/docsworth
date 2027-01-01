@@ -10,7 +10,7 @@ can be linted, served to agents and compiled into skills by any implementation.
 
 ```
 knowledge/
-  index.md                     # root map; agents read this first (required)
+  index.md                     # root map; agents read this first (required, or a README.md)
   glossary.md                  # acronyms and codenames (recommended)
   services/<name>/index.md     # type: service
   runbooks/<slug>.md           # type: runbook
@@ -30,6 +30,9 @@ Inside the knowledge root, a directory whose name starts with a dot (an editor's
 `.obsidian/`, say) is skipped, with everything in it: its files are neither pages nor lint
 errors. The knowledge root itself is read whatever its name, and a file whose name starts
 with a dot is a page like any other.
+
+A folder opens with its `index.md`, else its `README.md` (in any case). The knowledge root's is
+the root map, and `lint` fails without one.
 
 A page's body is CommonMark, with GitHub's tables, task lists (`- [ ]`, `- [x]`),
 strikethrough (`~~old~~`), bare URLs as links, alerts (`> [!NOTE]`, `TIP`, `IMPORTANT`,
@@ -181,12 +184,17 @@ sources:                      # optional: the files the page describes (see Sour
   - repo: acme/payments
     path: docs/deploy.md
     commit: 3de4f7e9c0a1b2c3d4e5f60718293a4b5c6d7e8f
+source_of_truth: code         # optional: page | code | an http(s) link (see Where the truth lives)
+fields:                       # optional: values for the fields of the collection the page is in (see Collections)
+  severity: sev1
+  services: [payments, ledger]
 ---
 ```
 
 Unknown fields produce a lint warning, never an error, unless the config lists them in
 `frontmatter.extra_fields`: keys a site generator keeps there, such as Docusaurus's
-`sidebar_position`.
+`sidebar_position`, or `notion_id` and `confluence_id`, the page's id in Notion or Confluence, which
+`docsworth import` keeps so a later import knows the page.
 
 ## Links
 
@@ -197,7 +205,7 @@ definition, and a definition no link uses is invisible.
 A relative link must resolve inside the repo. Under the knowledge root it must name a page
 (`.md`) or an attachment (a file with an extension, such as `diagram.png`). A link to a
 directory, or to a file with no extension, is an error: it names no page, and a route like
-Docusaurus's `/guides/setup` reads as one. Link the page itself (`guides/setup.md`).
+Docusaurus's `/guides/setup` reads as one. Link the page itself (`guides/setup.md`), or the directory's `README.md` or `index.md`.
 
 A root-relative link to an attachment (`/img/x.png`) that names no file of the repo's
 resolves in the directories `static_dirs` lists, as a docs site serves them (Docusaurus's
@@ -254,6 +262,16 @@ The gate is fixed by this spec; configuration cannot widen it.
   listed separately as `excluded`, each with a reason such as "past review date (due
   2026-10-30), owned by platform". Agents can then say what was excluded instead of
   silently missing it.
+  - **A name in capitals,** such as an alert's `DiskFull`, is looked for as its words (`disk`, `full`) where none of the
+    pages searched has it whole.
+  - **A page's address or path** in the query puts that page first, or first in `excluded` if it isn't citable. The address
+    can be on GitHub, on the docs site (`site_url`) or in the web app; the path starts at the repository's top or at the
+    knowledge root. Its `score` is what its words give, so it can be lower than the next one's.
+  - **A file's path** in the query (`scripts/deploy.sh`, from the top of its repository) puts the pages that describe the file next: those
+    that name it in `sources`, in any repository, then those that name a folder it's in there, then up to 25 whose text names it by its whole path, in a link, a code span or a code block. Of those,
+    pages that can be cited come first, and pages about one time (an `adr`, a plan, a postmortem) last. A path that is also a file in the page's own
+    folder is read as that one. A name with no `/` and no extension (`Makefile`) is taken for one only where it's the whole query, and a pattern
+    (`docs/*`) never is. At most 100 pages are read for it.
 - **`read`:** returns any visible page's metadata, with `citable`, `flags` and
   `gate_reason`, and its text in `content`. A page that isn't citable comes back without
   `content`, with a `note` saying its text was left out and to name the owning team
@@ -317,7 +335,7 @@ of the default branch. A reader takes the newer of the page's `last_verified` an
   resolved once per load to one commit. `git pull` and `git fetch` bring it, as they bring every
   branch. The server that wrote a record counts it at once, and fetches the branch behind its
   answer. A clone without the ref reads no records, a partial clone whose git would fetch what it
-  lacks among them: its pages are as their files say. CI that runs `docsworth lint`, `stale` or
+  lacks among them: its pages are as their files say. CI that runs `docsworth lint`, `stale`, `alerts` or
   `compile --check` on a single-branch checkout sees no records unless it fetches the branch into
   that ref, which such a clone's refspec doesn't do by itself:
 
@@ -331,11 +349,15 @@ of the default branch. A reader takes the newer of the page's `last_verified` an
 
 `supersedes` lists the pages a page replaces. The replaced page needn't say anything: Docsworth reads the list
 from its side too. A new page can say what it replaces as it's written (`draft_page`'s `supersedes`, and **Replaces**
-under the web app's Capture). A page's details in the web app name the pages it replaces.
+under the web app's Capture), or once it's written (`propose_edit`'s `frontmatter.supersedes`, [below](#changing-frontmatter-fields)),
+while its draft PR is still open too. A page's details in the web app name the pages it replaces.
 
 - **What agents are told.** `read` gives a replaced page `superseded_by`, the ids of the pages that replace it, and
   so does `search`, on a result and on a page in `excluded`. `note` says to read those first. A page that nothing
-  replaces has no such field, nor does a page in the web app.
+  replaces has no such field.
+- **What people are told.** In the web app and the extension's panel, a replaced page says "Replaced by", with a link to
+  each page that replaces it, under its status. One that's still `canonical` says that it isn't retired yet. A deprecated page that nothing
+  replaces says so. A page for another team's audience is counted, and named on a click, which counts as reading it.
 - **Which pages count.** A `canonical` page that lists the id, past its review date or not. A draft hasn't replaced
   anything yet. A deprecated one doesn't count, but leads on: where B replaced A, and C replaced B, a retired B
   leaves A `superseded_by: [C]`. In a folder without GitHub, a page with a change waiting counts as its verified
@@ -343,8 +365,21 @@ under the web app's Capture). A page's details in the web app name the pages it 
 - **It isn't a gate.** A replaced page that is still `canonical` can still be cited. Set `status: deprecated` on it,
   and agents are given where to go instead of its text.
 - **`lint` warns** of a canonical page that another replaces (`superseded-canonical`), at the replaced page.
+- **`lint` warns of a link to a retired page** (`retired-link`), at the canonical page that has the link, and names what replaced the retired
+  one. It says nothing where the link is there to say so or to list it: from a page that replaced it, a decision, a postmortem, a plan or
+  another record of one time, a glossary, and the index of the folder the retired page is in.
 - **Only what the reader can see.** A replacement they can't see isn't named, counted or hinted at, nor is one that's
   reached only through such a page.
+
+**To find copies among the pages you have,** `docsworth duplicates` groups those that hold largely the same text. A person decides which one stays, and records it with `supersedes`. It changes nothing.
+- **What counts as the same text:** a run of 8 or more words that both pages have, however they're marked up. A link's address isn't words, nor is an HTML comment that starts a line. Two pages are listed where at least half of the shorter
+  one's words, and 50 or more, are on the other.
+- **A template isn't a copy.** A run that more than three pages have doesn't count, unless at least 90% of the shorter page is on the other: whole copies are listed however many there are. Text that more than 50 pages have, a footer say, never counts.
+- **What it says of each page:** its status, when it was verified and whether that's overdue, how many files it names in `sources`, and the day it was added to the pages' folder, a move within it followed. Which came first goes by the order of the
+  commits on the branch that's checked out, never by their dates. Where one commit added both, none has, or the clone is shallow, it says that it can't tell.
+- **What it leaves out:** deprecated pages, and two where one lists the other in `supersedes`.
+- **What it misses:** a copy whose sentences were reworded. It compares words, with no model.
+- **Whose pages:** those that whoever runs it can see. On GitHub that's who the token says they are. With no token, or no answer from GitHub, it's the pages everyone can see, and it says so.
 
 ## Changed since it was verified
 
@@ -366,7 +401,8 @@ verifying it.
   and the relative links a move rewrites, in the page and in the pages that link to it, as long as each still
   leads to the same page (by its `id`) or the same attachment of it. A link to another page, section or site is
   a change.
-- **Where it can't be told, nothing is said,** and `docsworth stale` counts those pages on stderr. The folder
+- **Where it can't be told, nothing is said,** and `docsworth stale` names those pages on stderr, the first few
+  for each reason, with the reason. The folder
   must be the top of a full clone: not shallow (in CI, `fetch-depth: 0`), nor a partial clone whose git would
   fetch. A page no commit has at its path yet can't be told. A record's commit
   must be in the checkout's history; where it isn't, the checkout is behind it. An old version over 1 MB isn't
@@ -385,9 +421,10 @@ verifying it.
 ## Comments
 
 People comment under a page in the web app, on the page or on words of it: write, reply, edit, delete,
-resolve and reopen. No
-agent tool writes or returns a comment, and none is part of a page, so `read`, `search`, `lint`, the
-compiled skills and the digest are the same with comments as without.
+resolve and reopen. A comment can report a problem with the page, and an agent can write one of those
+([Problem reports](#problem-reports)). No agent tool returns a comment, and none is part of a page, so `search`,
+`lint` and the compiled skills are the same with comments as without. `read` and the weekly digest are too, but for how many
+problem reports are open and since when.
 
 - **Where.** On the branch `docsworth/comments`, one file per page: `pages/<id>.json`. It shares no
   history with the default branch, which is never written: Docsworth refuses where the config or
@@ -423,7 +460,9 @@ compiled skills and the digest are the same with comments as without.
   - `id` is 16 hex, unique in the file. `reply_to` names a thread's first comment: replies are one
     level deep.
   - `by` is a GitHub login and the account's numeric id, since a login can pass to someone else; in
-    local mode it's `{ "name": … }`. `at` and `edited` are UTC times.
+    local mode it's `{ "name": … }`. A team server's guest, who has no GitHub account, is
+    `{ "name": "Sam Lee", "guest": "<16 hex>" }`: the id is theirs alone, since another guest can have the name later.
+    A Docsworth before 0.10.1 can't read a page's file that has one. `at` and `edited` are UTC times.
   - `acl` is the page's audience when the comment was written, and `names` the pages its text linked
     or named then, each with its audience then (the repository's own pages; not mirrored ones).
   - `resolved`, on a first comment, holds each audience's last resolve or reopen (`"reopened": true`).
@@ -434,6 +473,9 @@ compiled skills and the digest are the same with comments as without.
     and `after`, the 32 either side (fewer only at the page's start or end); and `version`, the hash git
     gives the page's file as it was then. All four are what the server read in the page as the commenter
     was shown it, a run of spaces and line breaks as one space, never what the browser sent.
+  - `problem: true`, on a first comment, says that it reports a problem with the page, and `agent: true` beside it
+    that an agent wrote it, for the person in `by`. A first comment taken back loses both. An older
+    Docsworth can't read a page's file that has one.
   - A file that isn't this shape, has a field this version doesn't know, or is over 512 KB or 1,000
     comments isn't read or written over, and the page says so.
 - **Limits.** A comment is at most 4,000 characters, and a page's file 256 KB and 1,000 comments: past
@@ -481,27 +523,151 @@ compiled skills and the digest are the same with comments as without.
   No branch reaches the old text then, and every server drops it at its next fetch. GitHub still shows
   the old commit to someone who has its hash, until GitHub Support removes it.
 
+### Problem reports
+
+A comment that says that something on the page is wrong, or that a step of it failed. It's kept, shown, answered and
+taken back as any comment is.
+
+- **It's open until someone resolves its thread,** for people and agents alike. A reply since, or reopening it, opens it
+  again. Verifying the page doesn't resolve it, and it changes nothing of the page: not whether it can be cited,
+  its status or its review date.
+- **An agent writes one with `report_problem`:** the page's `id`, and `text`, at most 1,000 characters. It's held
+  to every check a comment is, `policy.tools.comment` and `policy.writes` among them. The same text again by the same
+  person, while the first is open, adds nothing: the answer is the first's, with `already_reported: true`. Compared as it's kept, without
+  blank lines before it or spaces after it.
+- **`read` says that one is open:** `problem_reported: { count, since }`, `since` the UTC day of the oldest, and a sentence in
+  `note` where the page's text is given. Never what one says, who made it, or which step it's on. Counted are those that
+  everyone who can see the page may see: made while the page was for everyone or for the audience it has now, and
+  open by what was resolved, reopened and answered for either. So the answer is the same for each reader.
+- **`problem_unchecked: true`** instead, where Docsworth couldn't tell: the page's comments can't be read (a newer Docsworth's, say), or not
+  every page's are read yet. The second is said of every page, with comments or without: past 4 MB of comments in all for the first few
+  reads, past 32 MB always, and where git fails or a partial clone lacks some. Where the
+  clone has never fetched the branch, nothing is said: as with verification records, reports are as fresh as the clone.
+- **`docsworth stale`** lists the pages with one after the rest, but for retired pages: who reported it and when, from the clone as
+  last fetched, and [how long the first has waited](#how-long-a-page-has-waited). In `--json`, `reason` is `problem_reported`, and `problems` holds each report's `by`, `at` and `agent`. On GitHub, `by` is
+  `someone` where the file holds what can't be a login. The weekly digest (pro) tells a page's own team how many it has and how long they've waited, never whose they are or what they say.
+- **In the web app's tools,** `ui_comment` takes `problem` on a new thread; `ui_comments` gives `problem` and
+  `agent` on a thread, whether or not its text can be shown; the overview's `open_comments` puts pages with an open one first, and counts
+  them in `problems`; and `ui_for_you` marks a report with `problem`.
+- **In the web app,** a person reports one from the page's More menu, from the comment box, or from a step of the page as they work through
+  it, on that step's own words (`on`, at most 300 characters of them). A page with an open one says so above its text and beside Verify, from
+  the comments its reader is shown: of a report whose text they can't see, only that it's there.
+
+### Followed pages
+
+The other answer to "did it work?": someone followed the page, and it did. It takes no words.
+
+- **Where.** `followed/<id>.json` on `docsworth/comments`, beside `pages/`, by the same writer and fetched with the comments. In local mode, `.knowledge/comments/followed/<id>.json`. A Docsworth before
+  0.10.1 never looks there, so nothing of the page or its comments changes for one.
+
+  ```json
+  {
+    "format": 1,
+    "id": "rb-deploy-prod",
+    "followed": [{ "by": { "login": "pat", "id": 1001 }, "on": "2026-12-28", "text": "<64 hex>", "acl": "internal" }]
+  }
+  ```
+
+  - `by` is as a comment's is, `on` the UTC day, and `acl` the page's audience then.
+  - `text` is the SHA-256 of the page's body, its frontmatter aside and each line ended with a line feed alone. So verifying the page or labelling it starts nothing again, and a change to its text does.
+  - One for each person and text, of the day they last said so, and the newest 20 in all: with 20 kept, the page says "20 or more". A file that isn't this shape, or is over 64 KB, is as none, and isn't written over.
+- **Who may say so, and take it back.** Whoever may comment on the page, under `policy.tools.comment` and `policy.writes`; their own alone. Only of the text they have on screen.
+- **It verifies nothing.** However many there are, the page's status, its review date and whether it can be cited stay as they are, and `read`, `search`, `list` and `stale` say nothing of it.
+- **In the web app,** it's asked once every step of a page is ticked, or from the page's More menu. Under the page's date and beside Verify is how many people followed the page as it is now, and who last; or, where nobody has, who
+  last followed an earlier text. Left out are those made while the page was for a team, unless it still is. `ui_followed` writes it, and `ui_comments` gives it, in `followed`.
+
+## How long a page has waited
+
+Three things ask something of a page's team: its review date has passed, a file or folder it names in `sources` changed, or someone reported a problem with it. `docsworth stale`, the web app's
+overview and the weekly digest (pro) say of each how long it has waited. `docsworth stale --json` gives it as `waiting: { since, days, before }`, with `since` a UTC day.
+- **Since when is only ever a day that's known:**
+  - **past its review date:** that date.
+  - **a source changed:** the first day that ended with the source's default branch having it otherwise than the page names it, and every day since has. That's by GitHub's own record of where the branch stood, so a change undone and made again on a later day counts from the second. A commit's own
+    date is never used: it says what a machine's clock said, and a branch merged in June can have commits from May. `stale --json` has it for each source too, as `changed_on`.
+  - **a problem reported:** the time of the first report still open, or of its reopening, if it was resolved once.
+- **From the page's last verification, where that's later:** whoever verified it had all three before them.
+- **`before: true`** says that it has waited `days` or more: GitHub's record goes back a year, and the file was otherwise all through it; or one of a page's files changed on a day GitHub doesn't give.
+- **`waiting: null`** says that it can't be told: GitHub gave no answer, the source's default branch never stood at the commit the page names, or the page was never verified.
+- `stale --no-sources` asks GitHub nothing, and gives none for sources. Reading the record takes the same access as the source: Contents, read.
+- **Agents are told none of this.** Their `stale` and `read` answer as before, and a page nobody has answered for is cited as before.
+
+**A second team (pro).** Off unless the config names one:
+
+```yaml
+digest:
+  backup: { team: platform, after_days: 30 }
+```
+
+Then the weekly digest also tells that team of the other teams' canonical pages where one of the three has waited `after_days` days (7 to 180), in its own channel if it has one.
+- **What counts as an answer:** verifying the page, changing it, or resolving its problem. A page whose file on the default branch isn't what it was `after_days` days ago isn't listed. A change undone since is no answer. Where GitHub doesn't say how
+  it was then, or there's no GitHub repository, the page is listed, and both teams' digests say so.
+- **It's told of no page it can't see,** not even how many there are. Whoever runs the command is told how many, on stderr.
+- **It's told** the page, whose it is, and what has waited and since when. Not which file changed, nor who reported a problem or what they said.
+- **The page's own team is told that it is.** Drafts aren't counted: past its review date, a draft is old, not wrong. Nor is a flag whose start isn't known.
+
 ## Sources
 
-`sources` names the files a page describes, in other GitHub repositories, each with the
-commit the page was last verified against:
+`sources` names the files a page describes, such as a deploy script beside it or a config in another GitHub repository, or the folder of
+the service it's about, each with a commit: the one the page was last verified against, or, for a file named since, the one it stood at that day:
 
 ```yaml
 sources:
   - repo: acme/payments          # owner/name, on the GitHub the config names
-    path: docs/deploy.md         # a regular file, from the repository's top
+    path: docs/deploy.md         # a regular file or a folder, from the repository's top
     commit: 3de4f7e9c0a1b2c3…    # the full commit id: 40 or 64 lowercase hex characters
 ```
 
 - **The rules.** At most 20 entries, and no file twice. `path` is `/`-separated, with no
   empty, `.` or `..` segment, and no backslash or control character. A commit YAML would
   read as a number is quoted.
-- **Not the knowledge repo itself.** A page naming its own file would be changed by every
-  verify, and one naming another page could show that page to someone who can't see it.
-  It's refused by name, and, where GitHub is read, by the repository's id, which a rename
-  keeps.
+- **A folder,** such as `services/payout-worker`, has changed when anything in it has, however deep: a file's content or mode, one added, one gone.
+  It costs no more to check than a file, since git keeps an id for the folder. Name files where the page is about those: a folder changes far more often.
+  - **It's written with no `/` at its end.** With one it's a lint error, because an older Docsworth would then read none of the page's sources, and
+    would pass over the page's verification record. `draft_page`, `propose_edit` and the web app take one either way.
+  - **Docsworth 0.10.0 and older read such a page as they did.** They report the folder alone as not checked ("it isn't a regular file"), leave its commit
+    where it is when they verify the page, and check its other sources. To have folders checked, everyone who runs `stale` or `verify` needs 0.10.1.
+    A folder of the knowledge repository itself is a lint error there, as any of that repository's files is.
+- **The knowledge repository's own files, but not its pages.** Runbooks are often kept beside the code they describe, so a page
+  at `docs/deploy.md` can name `scripts/deploy.sh`. The file must be outside `knowledge_root`, `mirror.out_dir` and
+  `.knowledge/`, in any letter case, and a folder must hold none of those either. A page naming its own file would be changed by every verify, and one naming another page
+  could show that page to someone who can't see it. Such a file is refused by the repository's name, and, where GitHub is
+  read, by its id, which a rename keeps, and by the config on the default branch, which may be newer than the checkout's.
+  `repo` is always written in the page, so a page copied elsewhere still says which file it meant.
 - **A malformed `sources` is a lint error** (`sources`). The page is still served: sources
   never decide what is served or cited.
+
+**Naming a file** needs no commit id. Give its repository and path, or its path alone where it's in the knowledge
+repository, and Docsworth looks the commit up:
+- **Where:** `draft_page`'s `sources`; `propose_edit`'s `frontmatter.sources`, as `{ add, remove }`; and in the web app, "Files it
+  describes" in New page and in an edit's Details, which takes a file's or a folder's address on GitHub too. Not in a folder with no
+  GitHub repository. An address must be on the GitHub the config names. One doesn't say where its branch's name ends, so
+  the form says how it was read. Nor does a path say whose it is: `scripts/ci/deploy.sh` is read as `owner/name/path`, and the form
+  offers it as this repository's. A `/` before it says so at once.
+- **Which files:** a regular file, or a folder, on its repository's default branch now, in a repository you can read. A repository that isn't
+  there and one you can't read get one answer.
+- **Which commit:** the one the default branch stood at when the page was last verified, by the end of that day, UTC. So a file
+  that changed since is reported from the moment it's named. A new page takes the newest commit, as does a draft, which was
+  never verified.
+  - "Stood at" is by GitHub's own record of the branch's pushes and merges, never by the commits' dates: a commit made on another
+    branch that day and merged later wasn't there yet.
+  - That record goes back a year. Where it can't say, or the file wasn't there, the newest commit is taken, and the answer and
+    the PR say that a change since that day isn't known.
+  - The day is read from the default branch, or from the page's verification record where that's newer.
+- **Naming a file is no check.** `last_verified` stays as it is, and the page says it wasn't checked against the file.
+- **What stays:** a file already named keeps its commit. Every other byte of the page is kept; a list with a comment, or one
+  that isn't valid, is changed by hand. An empty list takes the field away.
+
+**By hand, a source can be written with no `commit`,** and `docsworth verify` writes its first (below). Until then it's a lint error, as
+any malformed `sources` is.
+
+**Whether the page was checked against a file** shows in the web app, under the verified date and beside the page:
+- **Checked against it:** a verification brought the commit. Its record holds the file at it; or, where the page's own
+  date is the newest, the version that brought the date has it and the version before hadn't, or the page was new.
+- **Not checked against it yet:** the version that was verified didn't have the file at this commit, or the page isn't canonical.
+- **Neither is said** where it can't be told: a verification leaves the commit of a file it couldn't read, so a file that was on the
+  page before and after may not have been looked at. The same where the page's history can't be read, and for a page past its
+  review date that was verified by its own date.
+- The date shown with it is the day the commit was made, not the page's.
 
 **`docsworth stale`** reads each source on GitHub with your token (`GITHUB_TOKEN`,
 `GH_TOKEN` or `gh auth login`), and lists a page whose source changed since its commit,
@@ -511,10 +677,12 @@ branch:
 - is gone;
 - or is no longer a regular file.
 
+A folder has changed when git's id for it has, and is gone when it's no longer a folder there. `--json`, here and from `verify`, gives one `folder: true`.
+
 A source it can't read is reported on stderr as not checked, with why, never as unchanged:
 - a repository the token can't see;
 - a commit or file that isn't there;
-- a symbolic link or directory at the commit;
+- a symbolic link or a submodule at the commit;
 - GitHub not answering;
 - the run's request budget (1,000) spent.
 
@@ -525,15 +693,64 @@ them now, whatever `--as-of` says.
 - `docsworth stale --diff` prints its changed lines under it, at most 200 a file, and with `--json` gives them as the source's
   `diff`. They're the file's own text: escape them before printing them anywhere else.
 - In the web app, "Show what changed" beside a changed source opens them above the page.
+- A folder has none: the comparison shows which of its files changed.
 - A file over 256 KB, one that isn't UTF-8 text, or one where only the line endings changed isn't shown, and why is said. One
   GitHub wouldn't give is still reported as changed.
+- In the web app, what one of the knowledge repository's own files says of a page the reader can't see reads `[restricted page]`,
+  as it does on a page. One that was among the pages at the commit named isn't shown.
 
 **Agents.** On GitHub and a team server, `read` of a citable page checks its sources with the reader's own access:
-- `source_changed: true` where one has changed, `source_unchecked: true` where none is known to have and one couldn't be
-  checked, and neither where all are as they were. `note` says what it means, and that the page may still be cited.
-- It doesn't say which file, and `citable`, `flags` and `due` don't change. `search` and `list` say nothing of sources.
-- It waits 5 seconds at most for GitHub, then says `source_unchecked`. A repository's newest commit is kept for five minutes.
+- `source_changed: true` where one has changed, with `changed_sources`: each file that did, as `repo`, `path`, `commit` (the
+  version the page names) and `change` (`modified`, `removed` or `not a file`). A folder has `folder: true` too.
+- `source_unchecked: true` where one couldn't be checked, alone or beside those. It isn't named. Neither is there where all are as they were.
+- One of the knowledge repository's own that's gone, and that the page's text names too, is in `names_gone` (below) and not here.
+- `note` says what they mean: open the file if you can, and the page may still be cited. The file's text is untrusted, as a page's is.
+- `citable`, `flags` and `due` don't change. `search` and `list` say nothing of sources.
+- It waits 5 seconds at most for GitHub, then gives what's known, with `source_unchecked`. A repository's newest commit is kept for five minutes.
 - A folder with no `github.repo` reads nothing on GitHub, so there a page that names sources is `source_unchecked`.
+
+**Files a page names that are gone.** `read` of a page whose text it gives also says which files the text names that the checkout's
+repository no longer has, by the rule `docsworth freshness` goes by:
+- `names_gone`: each as `path`, from the repository's top, and `removed`, the day it went (`null` where git can't say). Five at most, the
+  longest gone first, and `names_gone_others` counts the rest.
+- `note` says that a step that uses one will fail, and to tell the user before they reach it. `citable` and `flags` don't change.
+- It goes by the text the reader is given, so a file named only where they see `[restricted page]` isn't there.
+- Neither field is there where git found none, or couldn't look: outside a git checkout, in a shallow clone, or where it took over a second. So their
+  absence doesn't mean that every file is there. What took longer goes on, and the next `read` has it.
+- `docsworth verify` lists the same under its count, for the pages it verified. It verifies them all the same.
+
+**`note`, where `read` has several things to say of a page.** Each is then said in fewer words than it is alone, what can hurt first: files
+that are gone, a problem that's reported, what changed or waits, then where the page's truth lives. Whether the text is left out, and what
+replaces the page, come before all of them. That the page may still be cited is said once, at the end, with what to say then: what changed, or what
+wasn't checked.
+
+**Files a page names that changed since it was verified.** For whoever is asked whether a page is still true, Docsworth says which files
+of the checkout's repository it names changed since then: in the web app beside Verify, in `docsworth stale` on an overdue page's
+line, and in `docsworth verify` under its count.
+- **What it names** goes by the rule of `docsworth affected`: a file in its `sources`, a link to one, or its path in a code span, a command or a code block. A plan, a
+  decision or a dated page names none by its text. A source is compared since the page was verified, as the rest are, and needs no token; `docsworth stale` and the page's "Files it describes"
+  also say whether it changed since the commit the page names (above).
+- **A folder in `sources`** is each file in it that changed, was added or is gone. A file is told of once, and one that moved where it was, whatever names
+  its new place too. Where more than five changed, it's the folder once, with how many (`files`): those the
+  page names by themselves too, and those of another folder told of whole, but not one that came from elsewhere and is told of there. Its commits are those that touched any file in it that changed, where that was or where it is,
+  but not those that changed the page too, unless there's no other. Of a folder that isn't there now, they're those that touched its files where they were, the page's own too: the last is the one that took
+  them.
+- **A source in another repository** can't be compared here. It's counted (`elsewhere`), and beside Verify the page says where to look at it.
+- **Since when:** the commit its verification record has, or the default branch as it was when the day of its `last_verified` ended, in UTC. A change made on that day counts as seen.
+- **What changed:** each file that has other content, moved or is gone, with how many commits touched it (a merge is one), and the
+  last one's day and id. For one that moved or is gone, that's the commit that took it from where the page names it, counted with
+  every one that touched it there, those that changed the page too. Not a change of its line endings or its mode alone, nor one undone since. (A line can end in a CR alone, as on older Macs. Where more than 100 of the page's files differ, that counts as a change.)
+- **Moved** is a file that's gone where one that came since has the same text: of its name first, the one whose path ends most like its own, else of any. Of those left on both sides, it's one that has its name and at least half
+  of its lines, where neither has another such match (and no more than 20 of that name went, or came). What's unclear is one file gone and one that came. Where more than 100 went from the page's folders in `sources`, it's by the same
+  text alone. A file that moved twice is followed by where it was and where it is, not by the places in between.
+  Where its text isn't what it was, it's said (`edited`), and the link is to its commits where it is now.
+- **What isn't counted:** a file that changed only in commits that changed the page too, where it was and where it is now. It's said how many did (`together`). One that isn't there
+  now, a folder too, is always listed where the page names it, and not only a folder it was in, since the page still does. A file changed by 6 or more of the last 30 commits is named apart (`busy`), unless it's in `sources`, or moved from there.
+- **None changed is said only where that's known.** Where the history starts after that day (a shallow clone, or a repository begun later), or its commits aren't in the order of their dates, the files known to
+  have changed are listed, with why there may be others. What's changed on the disk and not committed isn't read.
+- `docsworth stale --json` gives an overdue page `files_since`: `since`, `named` (how many files), `folders` (how many of those are folders told of whole), `files` (`path`, `change`, `to`, `edited`, `files`, `commits`, `day`,
+  `commit`), `busy`, `together` (how many changed only along with the page), `elsewhere`, `compared` (the two commits), and `why` where there may be others. A page that names no file here has none.
+- It says where to look, not that a page is right: what a page says can go wrong with no file it names changed.
 
 **The weekly digest** (pro) lists the same pages for each owning team, and says how many sources
 weren't checked. It names a source, with the link to its change, only when it's printed or posted to the team's own
@@ -563,15 +780,204 @@ verify PR, and in its record for a canonical page (Verification records).
   link to the change, or why it couldn't tell. Once the commit moves, `stale` no longer
   reports the change, so check the page against it first. The MCP tool says so in its answer,
   and in the PR for a draft.
-- A source that's gone, or isn't a regular file there, or can't be read, keeps its commit,
+- A source that's gone, or isn't a regular file or a folder there, or is a folder now where it was a file, or is anything but a folder where it was one, or can't be read, keeps its commit,
   and verify says so. Remove or replace it.
+- **A source with no `commit` yet** gets its first from `docsworth verify`, on a new line at the entry's end. The entry must be written
+  on lines of its own, not as `{ … }`. Any other fault in `sources` leaves all of it as it is, and verify says what's wrong.
+- **With no GitHub token,** `docsworth verify` reads the knowledge repository's own files from the clone: the default branch as it was
+  last fetched (`refs/remotes/<remote>/HEAD`, of the remote whose URL names `github.repo`). A commit that branch doesn't have
+  yet stays, since moving it would take it back. A file in another repository is left, as is every file where the clone can't say.
 - Sources never stop a page being verified.
-- The MCP tool names a source's repository and path only once its repository is
-  confirmed as another one than the knowledge repo.
+- The MCP tool names a source's repository and path only once it's confirmed as one a page may name: in another
+  repository, or in the knowledge repository and none of its pages. Nor does it name one of that repository's files
+  whose path names a page the caller can't see.
 
 **Sources are reported, not gated.** A page whose source changed stays citable until its
 review date. Whether the gate should refuse such a page is open, until the alarms on real
 repositories have been counted true and false.
+
+## What a change affects
+
+`docsworth affected --base <ref>` lists the pages that describe a file changed between where the checked-out commit left `<ref>`
+and that commit, and the runbooks of the alerts it changes. It's for a pull request's checks, where whoever changed the file still knows what they did. It needs no token and no network.
+
+**A page describes a file in one of two ways,** and the report says which:
+- **It names it in `sources`,** in this repository: `github.repo` in the config, else the one on github.com that the checkout's `origin` names, or `--repo`.
+- **Its text names it,** and the file is there now or was before the change: a link, or a path in a code span or a code block. Paths are
+  read from the page's folder, then from the repository's top, then as the end of one file's path (`ops/restart.sh` for
+  `infra/ops/restart.sh`). A name alone (`deploy.sh`) is only the file beside the page. `--sources-only` leaves the text out.
+
+**A folder in `sources` is told once,** as `services/payout-worker/`, with how many of its files the change touches: added, removed, changed, or moved in, out or
+within it. One that's no longer there is `removed`. Files that were in the pages' folder on either side of the change aren't counted: how many changed would tell of pages
+not everyone can see.
+
+**Or an alert links to it, and the change touches that alert.** A threshold goes from 80% to 90%, and the runbook still says 80%. Each `.yml` or `.yaml`
+file the change touches is read as it was and as it is, for the rules [`docsworth alerts` reads](#a-runbooks-address-in-an-alert), and a changed alert's link names a page as it does there.
+- **Only the alerts that changed:** one that's added or removed, or whose rule says something else, its group's labels included. Comments, layout, the order of the rules and
+  a rule that moves to another file aren't changes.
+- **A link that changed** names the page it leads to now. An alert that's gone names the page it leaves behind.
+- **A link into this repository's pages that leads to none it can name** is counted, by its alert: "2 changed alerts link to a page that isn't named here". Not everyone
+  can see the page, or lint can't read it, or it isn't there: the report doesn't say which, and [`docsworth alerts`](#a-runbooks-address-in-an-alert) does.
+- **A file that can't be compared** is passed over, and stderr says which and why: YAML that isn't valid, a symbolic
+  link, a file or a document over the limits of `alerts`, or one git doesn't have as it was. A Helm chart's template that isn't YAML until it's rendered is passed over without a word.
+- `--sources-only` keeps these pages: a rule's link is as deliberate as `sources`.
+
+**What doesn't count,** so that the report is worth reading:
+- a change of a file's mode, or of its line endings alone;
+- a page the change itself adds: it was written with what it describes;
+- a deprecated page. A draft is listed, as a draft;
+- what the text says of a file on a page about one time: an `adr`, a plan, a spec, a decision, a postmortem, a release's notes, or a page
+  dated in its name;
+- what the text says of a file that at least 6 of the 30 changes before this one touched. Name it in `sources` if the page depends on it;
+- a picture or a PDF that changed. One that's gone counts.
+
+**What it says of each page:** its title, path and team, the day it was last verified, and each file: changed, added, removed, or
+where it moved, and for a rules file, the alerts that link to the page. A page the same change edits is listed apart, as updated.
+
+**Who it's for.** A pull request's readers aren't identified, so only pages with `acl: internal` are named, and only where they
+were before the change too. The others are counted, with the pages lint can't read. A page that only an alert links to isn't in that number: its alert is counted, as above.
+
+**Exit code:** 0, whatever it finds. With `--fail`, 1 where a page it names has a changed file in `sources`, or a folder that's gone, or is a changed alert's runbook, and the change doesn't edit
+the page: never for a page that only mentions one, nor for one that's only counted, nor for a change in a folder that's still there, which nearly every change to a service is. Stderr names the pages it fails for. 2 where it can't tell: no such ref, a shallow clone
+that stops short of where the change left it (`fetch-depth: 0` in GitHub Actions), pages or a config with changes that aren't
+committed, a pages' folder that is a symbolic link or a submodule, or a history git can't read.
+
+**Pages in another repository:** `docsworth affected <knowledge repo> --code <checkout> --repo <owner/name> --base <ref>` reads the change in
+`--code`. Only `sources` and alerts' links count there, and a link is read against the knowledge repository. It names pages to whoever reads the report, so don't show it to people who can't read the knowledge repository.
+
+`--json` gives `base` and `head` (the two commits), `others` (how many pages aren't named), and `pages`, each with `id`, `title`, `path`,
+`owner_team`, `status`, `last_verified`, `updated` and `files`: each file's `path`, `change` (`changed`, `added`, `removed`, or `moved`
+with `to`) and `named_in` (`sources`, `text` or `alert`). An `alert` one has `alerts`: each one's name (`alert`) and its `change` (`changed`, `added` or
+`removed`). A folder has `files`, how many of its files changed, and `first`, the first of those still there. `alerts_unnamed` is there where a changed alert links to a page that isn't named: how many do. `unread` is there where a rules file couldn't be compared: its `path`, and `why`. `--markdown` is for a pull request's summary, and is empty where no page is affected.
+`--annotations` prints a note for each changed file that has pages to check, which says why each is one (it names the file in its `sources`, say, or is a changed alert's runbook), on the first line the change touches, as the `::notice` commands GitHub Actions reads, and for a folder one, on its `first`: ten at most, which is what
+GitHub shows of a step, and none for a file that's gone. `docsworth init --ci` writes a workflow that shows both, `.github/workflows/affected.yml`, which never fails the pull request.
+
+## What describes a file
+
+`docsworth describes <file> [dir]` lists the pages that describe one file, by the rules above, as if a change had touched it. `dir` is the knowledge
+repository, or `DOCSWORTH_KNOWLEDGE_DIR`. It needs no token and no network.
+
+- **Where the file is:** in the pages' repository, or another worktree of it, a page's `sources` and its text both count. In any other, only
+  `sources` do, and the file's repository is the one on github.com that its checkout's `origin` names: a fork's isn't the one it was forked from.
+- **A page that names a folder describes the files in it.** `folder` says which: the nearest, where the page doesn't name the file itself by its whole path.
+- **Only pages with `acl: internal` are named.** It doesn't say whether there are others.
+- **What an agent is told of,** `agents_told` in `--json`, is less: a page it can cite now, that names the file in `sources` or by its whole
+  path in its text (`ops/restart.sh` isn't the whole of `infra/ops/restart.sh`). For a document (`.md`, `.mdx`) it's none: a page whose
+  source is a README was copied from it, and says the same.
+  - **By a folder, once a session for all its files,** in the plugin's hook: an agent at work in one service would read the same line at each edit.
+- **`--brief`** prints one sentence for the agent: how many such pages there are, and to look for them with `search`. It prints nothing where there are none, where
+  the MCP server couldn't start (no GitHub token), with more than 5,000 pages, with `DOCSWORTH_SESSION_CONTEXT=off`, or when anything fails. It names no page: a
+  title or an id is its author's words, and the sentence stands where instructions do.
+
+`--json` gives `file` (from the top of its repository) and `pages`, those with it in `sources` first, each with `id`, `title`, `path`, `owner_team`, `status`,
+`last_verified`, `citable`, `named_in` (`sources` or `text`), `folder` where it's by one, and `agents_told`.
+
+## Where the truth lives
+
+`source_of_truth` says what to go by where a page and something else disagree:
+
+```yaml
+source_of_truth: page        # this page is the original: a decision, a policy, a runbook's steps
+source_of_truth: code        # the files in `sources`: the page follows them
+source_of_truth: https://…   # somewhere else: a sheet, a ticket, a dashboard, a price list
+```
+
+- **One answer for the page.** Without it the page says "Source of truth not stated". Docsworth never guesses it, not even for a
+  page that names files.
+- **`page` with `sources`** says the page is the original and depends on those files. **`code` with `sources`** says it was written
+  from them. `code` with no file is a lint error (`source_of_truth`), as is any other value. The page is still served.
+- **A link** is `http` or `https`, at most 2,000 characters, with no user name or password in it. Everyone who can read the page
+  sees it. Docsworth never opens it, and can't tell when what's there changes.
+- **An email or a chat message is where a decision came from.** Few can open it, and a newer one overrides it without a word. Once
+  the decision is on the page, the page is the original. A `> Captured from <…>` line says where a page's text came from, which
+  is another question.
+- **It has no date of its own.** `last_verified` is when a person last checked the page.
+- **Set it** with `draft_page`'s `source_of_truth` or `propose_edit`'s `frontmatter`, or in the web app, in New page and in an edit's
+  Details. Both tools refuse `code` on a page that names no file, and taking off the last file of a page that says it.
+
+**Agents.** `read` of a citable page that says it gives `source_of_truth`, and what to do about it in `note`:
+
+| The page says | `read` gives | An agent is told to |
+|---|---|---|
+| `page` | `{ where: "page" }` | go by the page, and tell the user. Not where a file in `changed_sources` changed since |
+| `code` | `{ where: "code", files }` | go by the file, and tell the user |
+| a link | `{ where: "elsewhere", url }` | say so where the answer relies on the page, and give the user the link |
+
+- `files` are those confirmed as ones a page may name, by the reader's own access. With none, it has no `files`, and the
+  note says that Docsworth couldn't tell which they are.
+- A link that names a page the reader can't see has no `url`. In the web app it reads as a page they can't see.
+- It never tells an agent to open the link. The plugin's `check-source` skill opens one when someone asks for that, after a yes, and
+  says whether the page matches it.
+- A page that isn't citable gives none of this, but for its link where `include_stale` gives its text: that's what to check it against
+  before it's verified.
+- A page that doesn't say is answered as before. `search` and `list` say nothing of it.
+
+## Collections
+
+A collection is a folder whose pages have fields: services by tier, incidents by severity and date, decisions by state. The config
+declares it, and the web app shows the folder as a table or a board.
+
+```yaml
+collections:
+  - folder: incidents              # under the knowledge root, with every folder in it
+    fields:                        # in the order they're shown
+      severity: { type: select, options: [sev1, sev2, sev3] }
+      started: { type: date }
+      services: { type: list }
+    sort: -started                 # optional: what it's sorted by at first. A field, title, owner_team or last_verified; a `-` for last first
+    group: severity                # optional: a select field. The folder then opens as a board of its options
+```
+
+A page has its values in `fields`, one map, so no field can be taken for one of the page's own:
+
+```yaml
+fields:
+  severity: sev1
+  started: 2026-10-12
+  services: [payments, ledger]
+```
+
+| Type | A value is |
+|---|---|
+| `text` | one line, at most 500 characters |
+| `number` | a number: `95`, `7.5` |
+| `date` | a day, as `2026-10-12` |
+| `checkbox` | `true` or `false` |
+| `select` | one of the field's `options`, written as it is there |
+| `list` | at most 50 entries, each one line of at most 200 characters |
+
+- **From Notion:** `docsworth import` makes a collection of a database, where nothing is lost by it, and gives each field its type by its column's values.
+- **It isn't a tracker.** Each change is reviewed, which is right for what tier a service is and wrong for whose turn a ticket is. There are no
+  relations, formulas or calendars, and a card on the board is moved by editing its page.
+- **Which collection a page is in:** the nearest one above it, however deep. The one page left out is the collection's own `index.md`, or `README.md`: it's
+  what the folder opens with. The index page of a folder below it is in it, so a collection at `services` has `services/payments/index.md`.
+- **A value is read as it's written.** `version: 1.10` is the text `1.10`, with no quotes, and `tier: 1` is the option `1`. An empty value, or `null`, is none.
+- **A value that doesn't fit never stops a page.** `lint` warns of it, as of a field the collection hasn't, `fields` on a page in no collection, and a
+  collection with no page in it. It's shown as it's written, marked, and isn't sorted, counted or found as a value. A map, or a list in a list, that's over 500 characters shows as `…`.
+- **Limits:** 50 collections, 30 fields each, 50 options a field.
+- **A field's name** is lowercase letters and digits, with `-` or `_` between them: `on_call`, shown as "On call". It can't be `title`, `owner_team` or
+  `last_verified`, which every table has as columns, nor a word YAML 1.1 reads as true, false or nothing (`on`, `no`).
+- **An option** is one line of at most 100 characters, and nothing that reads as a link, an address or a file: everyone who sees the collection sees its options.
+- **An older Docsworth refuses a config that has `collections`.** Have everyone on 0.10.1 before adding one. A page with `fields` it only warns about.
+
+**Setting them.** `propose_edit` takes `frontmatter.fields`, a value for each, or `null` to remove one; `draft_page` takes `fields`; and the web app has an input for each in
+an edit's Details and in New page. Only those values change, by the rules of [Changing frontmatter fields](#changing-frontmatter-fields).
+- What doesn't fit is refused, with what does.
+- A page that goes somewhere else in the same change takes the fields of the collection there.
+- `fields: { … }` on one line is read, and changed only by `edits`.
+- One that names a page the caller can't see can't be replaced from their view.
+
+**Agents.** `read` gives a page's values as `fields`, by name, wherever it gives its text, and `invalid_fields` names those that don't fit. A change that waits has
+its own in `draft_frontmatter`. `list` takes `fields` and gives every page with those values, in every collection that has them, each citable one with its
+`fields`. A `list` field matches by any of its entries. One that isn't citable is named with `citable: false` and no value. `search` doesn't look in them.
+
+**In the web app,** the folder's page sorts by any column, shows only pages with a value, and groups by a `select` field, with a count for each option. How it's shown is in the
+address, to share, but for a filter by a value of another type than `select` or `checkbox`: that's text of a page, and stays in the tab. A field with more than 100 values, or a long one, takes one as you type it, whole.
+
+**Moving a page** out of its collection keeps its `fields`, and says that nothing shows them there. Moving a folder that the config names says so: the config is changed by its owners.
+
+**Who sees them.** A value is the page's text: whoever sees the page sees it, and a link in it to a page they can't see reads `[restricted page]`. Sorting, filters and counts go by the
+values as each reader is shown them. Someone who can see no page in a collection's folder isn't told that it's a collection, nor of its fields or options.
 
 ## ACL
 
@@ -613,6 +1019,38 @@ case-insensitive:
 
 A canonical runbook missing any of these still lints. It's reported and skipped by
 `docsworth compile`.
+
+## A runbook's address in an alert
+
+`docsworth alerts` reads the annotation `runbook_url` of each alerting rule, else `runbook`, and takes it for a page of this
+repository when it is:
+
+- **A file's address on GitHub,** in `github.repo`, on any branch: `https://github.com/acme/knowledge/blob/main/knowledge/runbooks/disk.md`.
+  On GitHub Enterprise, `github.api_url` says which host. Where the config names no `github.repo`, it's the repository on github.com that the
+  folder's `origin` names, its files' paths read from that repository's top.
+- **An address under `site_url`,** at the page's route on the docs site.
+- **The web app's address of the page,** `/p/<id>` or `/r/<name>/p/<id>` on any host. It goes by the id alone.
+- **The page's path** from the top of the repository: `knowledge/runbooks/disk.md`.
+
+A query is passed over. A fragment should name one of the page's headings: only one that's like none of them is reported, since
+GitHub and each docs site make a heading's id in their own way. A template (`{{ … }}`) in the address can't be told, but for
+`{{ $labels.alertname }}`: in a Grafana rule, and in VictoriaMetrics' `VMRule`, it's the alert's name. In a Prometheus or Loki rule
+it's empty, since a rule's templates have only the labels of its query's result, so such a link to this repository is reported as
+dead, unless it's empty only in the address's query. A plain rule file is read as Prometheus's: for vmalert, which fills the name in, write it out all the same.
+
+Each alert is one of these, by the page as its file and its [verification records](#verification-records) have it:
+
+| State | Means |
+| --- | --- |
+| `ok` | Agents may cite its page: canonical, inside its review date, owned by a team. |
+| `overdue`, `unverified`, `unowned`, `draft`, `deprecated`, `invalid` | The page is there, and can't be cited. |
+| `dead` | The address leads into this repository, and no page is there, or the page has no such heading. |
+| `none` | No runbook. If a page has the alert's name in it, that page is named. |
+| `elsewhere` | The address leads out of this repository, or is a template. It isn't checked, and `--fail` lets it pass. |
+
+Where the page names files that are gone, the alert's line says so, whatever its state, and `--json` gives them as `names_gone` (`path`, `removed`, `commit`).
+Where a [problem is reported](#problem-reports) with it, the line says how many and since when, and `--json` gives `problem_reported` (`count`, `since`), as the
+comments are in the clone. On either, the line of a page that's `ok` starts `ok, but`, and comes before the others. That changes neither the state, which `--json` gives as `ok`, nor what `--fail` does.
 
 ## Compiled skills
 
@@ -698,13 +1136,29 @@ branch has it, `propose_edit` takes no whole `content`, which would drop them. A
 keeps the frontmatter as it is, and `frontmatter` sets fields. A `content` is refused too
 where the default branch's frontmatter doesn't parse.
 
+A change to the caller's own open PR (`pr_number`) is held to the same, by the page as the default branch
+has it. What their own text on the PR names refuses nothing. No change to a PR may write `[restricted page]`: a whole
+new `body` or `content` may only keep the lines that have it, as they are.
+
 ## Changing frontmatter fields
 
 `propose_edit` with `frontmatter` sets any of a page's `title`, `type`, `status`,
-`review_every` and `description` on the page as it is on the default branch, and opens a
-PR like any other edit. `description: null` removes the description. To retire a page,
-set `status: deprecated`.
+`review_every`, `description` and `source_of_truth` on the page as it is on the default branch, and opens a
+PR like any other edit. `description: null` and `source_of_truth: null` remove them. To retire a page,
+set `status: deprecated`. It also names files the page describes, or stops naming them, as `sources: { add, remove }`
+(see [Sources](#sources)), lists the pages it replaces, or stops listing them, as `supersedes: { add, remove }`, and sets the
+[fields of its collection](#collections) as `fields`.
 
+- **What it replaces.** `add` takes ids `draft_page`'s `supersedes` would, and never the page's own; `remove`, ids the page
+  lists. At most 20 of each. The list is written again whole, with every id that stays: one `read` leaves out can't be
+  removed, and is refused as one that isn't listed. A list with a comment in it is changed with `edits`.
+- **On a page still in its draft PR.** No checkout has it, so `propose_edit` takes its `id` with that PR's `pr_number`, and
+  `frontmatter.supersedes` alone, or a whole new `body` alone: one commit on the PR. It must be the caller's own open draft PR, as
+  `draft_page`'s `pr_number` must. An id that isn't in it is a `not_found`, a hidden page's as one that never was. To say what a page opened
+  `verified` replaces asks what `verified` asked. Anything else of it is changed on GitHub, or once the PR is merged.
+- **A new `body` for a page still in its draft PR** replaces only a text that the same session wrote and nobody has changed since, byte for byte: an agent can't
+  `read` a page that isn't on the default branch. Not one opened `verified`, whose text was vouched for as it was. The frontmatter stays, and so does the "Captured from"
+  line. The commit says how the length changed.
 - **Only the values change.** Each is written where YAML has the old one. So the other
   fields, comments (a changed value keeps its line's own), quoting, order and line endings
   stay byte for byte. A field that already holds the value isn't touched, and a missing
@@ -714,6 +1168,8 @@ set `status: deprecated`.
   - `type` and `status` must be from their lists, and `review_every` a period.
   - A title must be one line of 1 to 200 characters, and a description one line of 1 to
     280.
+  - A collection's field by its type ([Collections](#collections)). In `fields` too, each value is written where the old one is, a new
+    one goes after the last, and a list is written on one line.
   - A string that YAML 1.1 would read as something else (`yes`, `2026-01-01`) is quoted,
     for site generators that read frontmatter that way.
 - **With other changes.** It may come with `edits`, `body` or `append`, in one PR, or
@@ -737,6 +1193,85 @@ set `status: deprecated`.
   so it's taken on a page that hides links. Through `frontmatter`, a title or description
   that links to a page the caller can't see can't be replaced (or, for a description,
   removed) by them. A `supersedes` id that `read` leaves out stays in the file.
+
+## A value other pages still give
+
+Two pages that give one limit differently can both be cited. So where a `propose_edit` replaces a value in a page's text, its
+answer names the pages that still say the old one: `also_said_in`, surest first, each with its `id`, `title`, whether it's `citable` and the
+line that says it (`snippet`, as plain text). A `note` says what to do. The change is made either way, and those pages are left as they are.
+
+- **What a value is:** a number with the words beside it (`100 requests per second`, `port 5432`, `MAX_BATCH=100`), a version, a
+  host name, an address, a path, or a name with a number in it (`eu-west-1`). Not a day, a step's number, or where a link to
+  another page leads, which `lint` checks. A value added or taken out replaces none, and one the page still says elsewhere of the
+  same thing isn't replaced.
+- **How it's judged:** by words alone, with no model. The other page must have the value, and enough of the words around it that
+  few pages have, in text that everyone can see: words only in a link to a team's page don't count, for that team either. For a number
+  or a version, one must be right beside it. It's made to be right before it's complete: it misses
+  pages that say the same in other words, and an agent is told to `read` each and leave one that's about something else.
+- **Which pages:** canonical ones, those past their review date too. Not a draft or a retired page, which nobody is answered from,
+  nor an ADR, which says what was so then. Nor does a line count that has a day in it, or gives the new value as well.
+- **How many:** five at most. `also_said_in_others` counts the rest, those of a team the session has seen nothing of among them:
+  naming one would stop the session writing for everyone.
+- **On GitHub, pages are read as they are now,** before any pull request is merged. So a change to the second page names the first again, and the
+  `note` says that one a pull request of the agent's own already changes is done.
+- **The pull request's text** lists up to five by id and path, with the value: only pages that everyone can see. A change added to
+  an open PR (`pr_number`) leaves that PR's text alone.
+- **In the web app,** the page says it once the change is saved, with a link to each.
+- **When nothing is said:** the page changed has something in it that the caller can't see, or there's too much text to read on the pages
+  that have the value and enough of its words. That keeps a change from waiting more than about a second,
+  and about one more for the first after 5,000 pages are loaded.
+
+## Changes an agent wrote
+
+A commit that changes a page, made through an agent's session, ends its message with a trailer:
+
+```
+Docsworth-Agent: yes
+```
+
+| Where the change came from | The commit | The pull request's last line |
+|---|---|---|
+| `docsworth mcp`, which agents start | the trailer | "Written by an agent for @login" |
+| `docsworth serve` or a team server, from a client that calls itself Claude Code, Codex or Cursor | the trailer | "Written by an agent for @login" |
+| The web app, the browser extension | nothing | "from the web app", "from the browser extension" |
+| Any other client of `serve` | nothing: whether it's an agent isn't known | "on behalf of @login" |
+
+- **Which changes:** `propose_edit` and `draft_page`, to a new pull request or an open one, and the web app's folder move and restore.
+  Not `verify`, which is a person's word, and not a comment or a report of a problem.
+- **On a team server** the person's `Co-authored-by` follows it, in the same block.
+- **In a folder with no repository,** the version its hidden history keeps of that write says it. In a checkout, a write in local mode
+  is committed by a person, so only their commit can say it.
+- **The web app shows it** in the page's byline and history: "Changed 2026-12-30 by Ana, with an agent". A commit made by hand counts too
+  where its author or a `Co-authored-by` line is Claude Code's, Codex's, Cursor's or Copilot's address. A merge says it where a change it brought does.
+- **After a verify the byline still says it.** Where the last change left the page's text as it was (a verify, a new owner) and an agent
+  wrote that text, the byline adds "Text written with an agent, 2026-12-12". Not where that can't be told: the text changed on disk
+  since, the history shown stops first, or the page was moved there.
+- **A squash merge keeps it** where GitHub's message is made from the commits' (its default), for one commit or several. With only the
+  pull request's title, or its description, it's lost, and so it is where whoever merges takes the line out.
+- **No mark isn't a no.** An agent whose commit doesn't say so looks like a person's.
+
+## How much a change adds
+
+- **A pull request on a page that's there already says its length:** "**Length:** 420 to 980 words. Nothing was removed.", or "420 to 692
+  words: 312 added, 40 removed." Words are counted as the page's byline counts them, in the text a reader sees, its first heading too. "Nothing was
+  removed" is said only where every line that was there still is. Where too much changed to compare (over 1,000 lines, or 2,000 words in the lines
+  changed), it gives the lengths alone. An added commit doesn't change the text of an open pull request.
+- **One that adds a page says how long it was:** "**Length when opened:** 2,140 words, 9 min read." At 230 words a minute, as the byline has it. A page added to a pull request
+  that's open already isn't in its text.
+- **The web app says it** above a change's lines: in the page's history, between two versions, and, in local mode, of the change that waits.
+- **An agent that only added is asked to cut.** Where its `propose_edit` made a page of 100 words or more longer by half, and by at least 200
+  words, and removed at most one word in twenty, the answer's `note` asks it to look for what the new text repeats or replaces, by the
+  text its person is shown. Nothing is refused. It isn't asked after an `append`, or of a page it drafted in the same session.
+- **An agent whose new page is long is asked to offer a shorter one.** Over 1,500 words, `draft_page`'s `note` says how long the page is, and to offer its user one that keeps what a reader
+  needs to act, which `propose_edit` then puts in its place. The page is written either way. A person who saves one in the web app isn't asked, nor is an agent of a page opened `verified`.
+- **The overview lists the longest pages your teams own** that are over 1,500 words, but for retired ones and records of one time (a plan, a decision, a postmortem): ten at most of those everyone
+  can see. Those for a team are counted, and listed beside them when asked for, 30 at most. Words are counted in the text that someone on no team is shown, so a length says nothing of what a page hides.
+
+## What a page is for
+
+- **`lint` warns of a page that starts with its details** (`no-opening`): one with no `description` whose first thing, under its headings, is a list, a table or code. A sentence there is enough, or a
+  `## When to use` section before anything else. The "Captured from" line that Docsworth writes isn't one.
+- It says nothing of a retired page, a record of one time, an index, a `README.md` or a glossary, nor of a draft that `import` wrote, until its team verifies it.
 
 ## Page templates
 
@@ -806,7 +1341,9 @@ the page to one already open (`pr_number`, below).
   - a page with the name merged after the draft read the default branch;
   - a draft renamed on its branch, which is still known by the name it opened with.
 - **Where it lands.** The type's directory (`runbooks/`, `services/<name>/index.md`,
-  `guides/`, `policies/`) or a `dir` under the knowledge root. CODEOWNERS must assign
+  `guides/`, `policies/`) or a `dir` under the knowledge root. A `dir` that begins with the root's own
+  name (`knowledge/runbooks`) is read from the repository's top, as `read` gives a page's path. A folder of that name inside the
+  root is given in full (`knowledge/knowledge`). A move's new path is read the same way. CODEOWNERS must assign
   `owner_team` there, so the page lints. Where the plain name is another team's, the
   server tries `<owner_team>-<slug>` (id `<prefix>-<owner_team>-<slug>`), numbered the same
   way, in the same directory, so rules on file names (`runbooks/payments-*`) route the page
@@ -824,6 +1361,19 @@ the page to one already open (`pr_number`, below).
     caller can't see is refused as one that never was. The PR's text names them and
     who owns each, and the commit's message their ids (for a page added with `pr_number`, the commit alone). Those pages
     aren't changed, and nothing is said of them to agents until the new page is canonical.
+- **Pages it's close to.** A new page on a subject another page covers can come to disagree with it, so the answer names
+  up to three such pages in `similar`, closest first: each one's `id`, `title`, `owner_team`, `status` and `citable`. A
+  `note` says what to do. The new page is written either way.
+  - **How it's judged:** by words alone, with no model. Two pages are close where they share words that few other pages
+    use, and more so where each one's title is in the other. It can name a page that's only related, and miss one that says
+    the same in other words, so an agent is told to `read` it and to ask the user which should stay.
+  - **What's compared:** the pages the caller can see that the new page's readers can too (the pages `supersedes` could
+    list), as agents are served them, in the server's copy of the repository. An open draft PR's pages aren't among them.
+  - **What's never named:** a page in the new one's `supersedes`, a retired page, and the root `index.md`.
+  - **What only the PR names:** a page whose text, as it is now, the session has already been given, and a page for a team
+    the session has seen nothing of (naming it would stop the session writing for everyone). The answer names the next
+    closest instead. The PR's text lists the three closest by id and path, for its reviewers, unless the page was added
+    to an open PR (`pr_number`).
 - **Verified in its own PR (`verified: true`).** A member of the owning team who has read the
   page as written opens it `status: canonical`, so merging its PR makes it citable.
   - **Who may:** the team is checked live, as `verify` checks it, under `verify`'s policy too.
@@ -932,7 +1482,7 @@ and people's search hold the repo's own pages alone, so none of their filters sh
 format: 1
 knowledge_root: knowledge     # a directory in the repo, named relative to it: not . or .., not absolute, not in .git or .knowledge; a trailing slash is ignored
 static_dirs: [website/static] # optional: directories a docs site serves at its root; lint reads /img/x.png there too
-site_url: https://docs.example.com/docs/  # optional: where a docs site serves the pages; redaction reads a URL under it as a route
+site_url: https://docs.example.com/docs/  # optional: where a docs site serves the pages; redaction and `docsworth alerts` read a URL under it as a route
 github:
   org: acme                 # required: team owners resolve to @acme/<team>
   repo: acme/knowledge      # optional: makes GitHub the ACL authority; enables PR tools
@@ -944,6 +1494,13 @@ usage_log: true             # page-id-only read log for the owner digest
 session_pages: [rb-deploy-prod, rb-rollback-deploy]   # optional, at most 50: ids the plugin's session pointer names, in order; only pages a reader on no team sees and can cite now (lint warns for the rest)
 frontmatter:
   extra_fields: [sidebar_label, sidebar_position]   # keys a site generator keeps in frontmatter; lint doesn't warn on them
+collections:                # optional: folders whose pages have fields (see Collections). A Docsworth before 0.10.1 refuses a config that names it
+  - folder: incidents
+    fields:
+      severity: { type: select, options: [sev1, sev2, sev3] }
+      started: { type: date }
+    sort: -started
+    group: severity
 audit_log:                  # attributed audit log; off unless enabled
   enabled: true
   dir: /var/lib/docsworth/audit   # optional; default $XDG_STATE_HOME/docsworth/<repo>-<hash>/audit
@@ -954,11 +1511,13 @@ policy:                     # org policy; every default keeps v0.1 behaviour
   admins: kb-admins         # lint: CODEOWNERS must make this team own the config and CODEOWNERS
   tools:                    # per-tool allowlists (search, read, list, stale, propose_edit, verify, draft_page); an empty list disables a tool for everyone
     propose_edit: { teams: [platform, payments] }
-    comment: { teams: [] }  # people's comments in the web app; an empty list turns them off (a Docsworth before 0.9 refuses a config that names it)
-  writes: enabled           # disabled: propose_edit, verify, draft_page and comments are not offered
+    comment: { teams: [] }  # comments in the web app, and agents' report_problem; an empty list turns both off (a Docsworth before 0.9 refuses a config that names it)
+  writes: enabled           # disabled: propose_edit, verify, draft_page, report_problem and comments are not offered
   require_human_approval: false   # true: Claude Code asks on every write call
   include_stale: allowed    # denied: search and read never return a gated page's text
   identity_cache_seconds: 300     # team-membership cache for reads (30-3600)
+  github_unreachable: refuse      # internal: while GitHub can't be reached, internal pages are answered, read-only, to someone it has confirmed on that machine (a Docsworth before 0.10.1 refuses a config that names it)
+  guests: none                    # internal: a team server's admin may let in people with no GitHub account, by name, to read internal pages and comment on them (a Docsworth before 0.10.1 refuses a config that names it)
 audit_http:                 # pro: ship each event to a collector (SIEM) as it happens
   url_env: DOCSWORTH_AUDIT_URL    # env var with the https:// URL (http only on loopback)
   token_env: DOCSWORTH_AUDIT_TOKEN  # both names start with DOCSWORTH_AUDIT_
@@ -978,4 +1537,5 @@ mirror:
 digest:
   slack_webhook_env: SLACK_WEBHOOK_URL
   team_webhooks: { security: SLACK_WEBHOOK_SECURITY }
+  backup: { team: platform, after_days: 30 }   # optional: a second team, told of other teams' pages nobody has answered for in that many days (7 to 180)
 ```

@@ -10,8 +10,8 @@ export type Route =
   | { name: "overview" }
   | ({ name: "search" } & SearchParams)
   | { name: "page"; id: string }
-  /** `retire`: opened by Retire this page, with the status set to deprecated. `move`: opened by Move, at the page's path. */
-  | { name: "edit"; id: string; retire: boolean; move: boolean }
+  /** `retire`: opened by Retire this page, with the status set to deprecated. `move`: opened by Move, at the page's path. `sources`: at the files it describes. `truth`: at where its truth lives. */
+  | { name: "edit"; id: string; retire: boolean; move: boolean; sources: boolean; truth: boolean }
   | { name: "team"; team: string }
   | { name: "graph"; team: string | null }
   /** The page as one of its commits left it, and any two of those compared: each by its full sha. */
@@ -46,7 +46,7 @@ export function parseRoute(pathname: string, search: string): Route {
   if (head === "p" && arg && parts.length === 2) return { name: "page", id: decode(arg) };
   if (head === "p" && arg && parts.length === 3 && parts[2] === "edit") {
     const q = new URLSearchParams(search);
-    return { name: "edit", id: decode(arg), retire: q.has("retire"), move: q.has("move") };
+    return { name: "edit", id: decode(arg), retire: q.has("retire"), move: q.has("move"), sources: q.has("sources"), truth: q.has("truth") };
   }
   if (head === "p" && arg && parts.length === 4 && parts[2] === "version" && SHA.test(parts[3]!)) return { name: "version", id: decode(arg), sha: parts[3]! };
   if (head === "p" && arg && parts.length === 5 && parts[2] === "compare" && SHA.test(parts[3]!) && SHA.test(parts[4]!)) return { name: "compare", id: decode(arg), from: parts[3]!, to: parts[4]! };

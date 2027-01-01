@@ -146,6 +146,41 @@ describe("the panel on a server of several repos (R25)", () => {
   });
 });
 
+describe("the panel while GitHub can't be reached", () => {
+  it("says so on each view, and offers to read the view again once an answer comes without the mark", async () => {
+    // The real server's answers, marked as one that lost GitHub marks them (core's github-down tests).
+    let down = true;
+    const marked: typeof fetch = async (url, init) => {
+      const res = await fetch(url, init);
+      const text = await res.text();
+      const body = text ? JSON.parse(text) : null;
+      if (down && body?.result?.structuredContent) body.result.structuredContent = { github_unreachable: { since: "2026-12-30T12:00:00.000Z", note: "n" }, ...body.result.structuredContent };
+      const session = res.headers.get("mcp-session-id");
+      return new Response(body && JSON.stringify(body), { status: res.status, headers: { "content-type": "application/json", ...(session ? { "mcp-session-id": session } : {}) } });
+    };
+    const client = new DocsworthClient({ url: origin, token: TOKEN, name: "docsworth-extension", fetch: marked });
+    clients.push(client);
+    const asked = vi.spyOn(client, "call");
+    const { root } = panel({ client });
+    const bar = () => root.querySelector(".dw-outage")?.textContent ?? "";
+    await vi.waitFor(() => expect(bar()).toMatch(/^GitHub can't be reached \(since .+\)\. Until it answers, you see only the pages everyone may read/));
+    const box = root.querySelector<HTMLInputElement>("input[type=search]")!;
+    box.value = "rollback";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0)); // the box re-renders with what was typed
+    box.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => expect(asked.mock.calls.filter(([t]) => t === "search")).toHaveLength(1));
+    expect(bar()).not.toBe("");
+    down = false;
+    await client.call("ui_capabilities");
+    await vi.waitFor(() => expect(root.textContent).toContain("GitHub answers again."));
+    expect(bar()).toBe("");
+    [...root.querySelectorAll("button")].find((b) => b.textContent === "Read it again")!.click();
+    await vi.waitFor(() => expect(asked.mock.calls.filter(([t]) => t === "search")).toHaveLength(2));
+    expect(root.textContent).not.toContain("GitHub answers again.");
+  });
+});
+
 const capture = (over: Partial<Pending> = {}): Pending => ({ window: 1, source: "gmail", title: "Re: Payments worker stuck after the deploy", text: "Restarting the consumer group fixed it.", url: "https://mail.google.com/mail/u/0/#inbox/FMfcgzQZ", at: Date.now(), ...over });
 /** A connector that never asks serve: the CLI's serve would show a real dialog. */
 const idleConnector = (onView: (v: ConnectView) => void) =>
@@ -319,8 +354,9 @@ describe("the side panel against a real serve", () => {
     await vi.waitFor(() => expect(root.textContent).toContain("From Gmail"));
     expect(input(root, "Title").value).toBe("Re: Payments worker stuck after the deploy");
     expect(input(root, "Body").value).toBe("Restarting the consumer group fixed it.");
-    expect(input(root, "Source").value).toBe(""); // a mailbox's address means nothing to anyone else
-    expect(input(root, "Why it's needed").value).toBe("Written down from an email thread");
+    expect(input(root, "Captured from").value).toBe(""); // a mailbox's address means nothing to anyone else
+    // A folder keeps no reason, so none is asked for.
+    expect([...root.querySelectorAll("label")].map((l) => l.textContent)).not.toContainEqual(expect.stringContaining("Why"));
     await vi.waitFor(() => expect(tools).toContain("search"), { timeout: 8000 });
     // Local mode's note: a draft is saved in the folder, not a PR.
     expect(root.textContent).toContain("It's saved in the folder as a draft, so agents won't cite it until someone on its owning team verifies it.");
@@ -329,13 +365,40 @@ describe("the side panel against a real serve", () => {
     assertNoHiddenPage(root);
   });
 
+  it("asks for the fields a team's own folder has, and doesn't go by those of the one around it", async () => {
+    const { client } = recording();
+    const asked: unknown[] = [];
+    const call = client.call.bind(client);
+    const everyones = { folder: "incidents", fields: [{ name: "severity", type: "text" }] };
+    const theirs = { folder: "incidents/keys", fields: [{ name: "rotated", type: "date" }] };
+    client.call = (async (tool: string, args?: Record<string, unknown>) => {
+      if (tool !== "ui_capabilities") return call(tool, args);
+      asked.push(args?.with_acl);
+      return { ...((await call(tool)) as object), teams: ["devex"], on_teams: ["security"], collections: args?.with_acl === "security" ? [everyones, theirs] : [everyones] };
+    }) as typeof client.call;
+    const { root, push } = panel({ client });
+    await push([capture()]);
+    await vi.waitFor(() => expect(root.textContent).toContain("From Gmail"));
+    const say = (label: string, value: string) => {
+      const field = input(root, label);
+      field.value = value;
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    const names = () => [...root.querySelectorAll('[name^="fields."]')].map((e) => e.getAttribute("name"));
+    say("Directory", "incidents/keys");
+    await vi.waitFor(() => expect(names()).toEqual(["fields.severity"]));
+    say("Audience", "security");
+    await vi.waitFor(() => expect(names()).toEqual(["fields.rotated"]));
+    expect(asked).toEqual([undefined, "security"]);
+  });
+
   it("puts a page's address in as the source of a selection", async () => {
     const { client } = recording();
     const { root, push } = panel({ client });
     await push([capture({ source: "selection", title: "", text: "Rotate the TLS certificates every 60 days.\nMore.", url: "https://wiki.example.com/tls" })]);
     await vi.waitFor(() => expect(root.textContent).toContain("From a page"));
     expect(input(root, "Title").value).toBe("Rotate the TLS certificates every 60 days.");
-    expect(input(root, "Source").value).toBe("https://wiki.example.com/tls");
+    expect(input(root, "Captured from").value).toBe("https://wiki.example.com/tls");
   });
 
   it("keeps a draft on screen when another capture arrives, behind a notice", async () => {
@@ -482,6 +545,31 @@ describe("the side panel against a real serve", () => {
     await vi.waitFor(() => expect(root.textContent).toContain(`docsworth serve --allow-extension ${EXT_ID}`));
   });
 
+  it("says what replaced a retired page, and asks for another team's on a click", async () => {
+    const { client } = recording();
+    const asked: unknown[] = [];
+    const call = client.call.bind(client);
+    client.call = (async (tool: string, args?: Record<string, unknown>) => {
+      const answer = await call<object>(tool, args);
+      if (tool === "ui_page") asked.push(args);
+      return tool === "ui_page" && !args?.all ? { ...answer, replaced_by: { pages: [], others: 1 } } : answer;
+    }) as typeof client.call;
+    const { root } = panel({ client });
+    await vi.waitFor(() => expect(root.textContent).toContain("local mode"));
+    const box = root.querySelector<HTMLInputElement>("input[type=search]")!;
+    box.value = "jenkins deploy";
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    box.closest("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    const found = () => root.querySelector<HTMLAnchorElement>('a[href="/p/rb-deploy-legacy"]');
+    await vi.waitFor(() => expect(found()).not.toBeNull(), { timeout: 8000 });
+    found()!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Another page replaces this one."), { timeout: 8000 });
+    [...root.querySelectorAll<HTMLButtonElement>(".dw-note button")].find((b) => b.textContent === "Show it")!.click();
+    await vi.waitFor(() => expect(root.textContent).toContain("Replaced by Deploy to production."), { timeout: 8000 });
+    expect(asked).toEqual([{ id: "rb-deploy-legacy" }, { id: "rb-deploy-legacy", all: true }]);
+  });
+
   it("routes the shared components' links", () => {
     expect(viewFor("/p/rb-deploy-prod")).toEqual({ name: "page", id: "rb-deploy-prod" });
     expect(viewFor("/t/platform")).toEqual({ name: "team", team: "platform" });
@@ -591,7 +679,7 @@ function writing() {
   const call = client.call.bind(client);
   const writes: [string, Record<string, unknown>][] = [];
   client.call = (async (tool: string, args?: Record<string, unknown>) => {
-    if (tool === "ui_capabilities") return { ...(await call<Record<string, unknown>>(tool, args)), writes: true, write_tools: ["draft_page", "propose_edit"] };
+    if (tool === "ui_capabilities") return { ...(await call<Record<string, unknown>>(tool, args)), mode: "github", login: "alice", writes: true, write_tools: ["draft_page", "propose_edit"] };
     if (tool === "draft_page" || tool === "propose_edit") {
       writes.push([tool, args ?? {}]);
       return { pr_url: "https://github.com/acme/kb/pull/9", pr_number: 9, branch: "docsworth/x", id: "guide-x", path: "knowledge/guides/x.md" };
@@ -615,7 +703,7 @@ describe("saving a page or a selection from the panel", () => {
     expect(env.capture).toHaveBeenCalledWith("page");
     expect(input(root, "Title").value).toBe("Deploying to production");
     expect(input(root, "Body").value).toBe("## Deploy\n\n```sh\nmake deploy\n```");
-    expect(input(root, "Source").value).toBe("https://docs.example.com/deploy");
+    expect(input(root, "Captured from").value).toBe("https://docs.example.com/deploy");
     expect((root.querySelector("select") as HTMLSelectElement).value).toBe("guide");
     button(root, "Save the selection")!.click();
     await vi.waitFor(() => expect(env.capture).toHaveBeenCalledWith("selection"));
@@ -657,7 +745,7 @@ describe("saving a page or a selection from the panel", () => {
   it("adds a capture to a page it may already be in, with where it came from, as a PR", async () => {
     const { client, writes } = writing();
     const { root, env, push } = panel({ client });
-    await vi.waitFor(() => expect(root.textContent).toContain("local mode"));
+    await vi.waitFor(() => expect(root.textContent).toContain("@alice"));
     const [key] = await push([page()]);
     await vi.waitFor(() => expect(root.querySelector("[data-add-to]")).not.toBeNull(), { timeout: 8000 });
     const target = root.querySelector<HTMLButtonElement>("[data-add-to]")!;
@@ -684,13 +772,20 @@ describe("saving a page or a selection from the panel", () => {
   it("drafts a new page from a capture with its source, as a PR", async () => {
     const { client, writes } = writing();
     const { root, push } = panel({ client });
-    await vi.waitFor(() => expect(root.textContent).toContain("local mode"));
+    await vi.waitFor(() => expect(root.textContent).toContain("@alice"));
     await push([page()]);
     await vi.waitFor(() => expect((root.querySelector("form.dw-form button[type=submit]") as HTMLButtonElement | null)?.disabled).toBe(false));
     root.querySelector("form.dw-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await vi.waitFor(() => expect(writes).toHaveLength(1));
     expect(writes[0]![0]).toBe("draft_page");
     expect(writes[0]![1]).toMatchObject({ type: "guide", title: "Deploying to production", body: "## Deploy\n\n```sh\nmake deploy\n```", source_url: "https://docs.example.com/deploy", reason: "Saved from a page" });
+  });
+
+  it("says a draft's reason for the PR: an email thread it was written down from", async () => {
+    const { root, push } = panel({ client: writing().client });
+    await vi.waitFor(() => expect(root.textContent).toContain("@alice"));
+    await push([capture()]);
+    await vi.waitFor(() => expect(input(root, "Why it's needed").value).toBe("Written down from an email thread"));
   });
 });
 

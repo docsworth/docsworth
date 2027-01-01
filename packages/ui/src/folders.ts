@@ -10,6 +10,9 @@ export function foldersOf(path: string, knowledgeRoot: string): string[] {
   return [".", ...parts.map((_, i) => parts.slice(0, i + 1).join("/"))];
 }
 
+/** The root and each folder down to `folder`, itself the last, as `foldersOf` gives a page's. */
+export const foldersTo = (folder: string): string[] => (folder === "." ? ["."] : [".", ...folder.split("/").map((_, i, parts) => parts.slice(0, i + 1).join("/"))]);
+
 /** A folder's page in the app. A query, not a path: the server answers only a path with no dot in it with the app. */
 export const folderHref = (folder: string) => (folder === "." ? "/folder" : `/folder?${new URLSearchParams({ path: folder })}`);
 

@@ -29,12 +29,12 @@ Docsworth makes two promises, and a way to break either is a vulnerability:
    exactly like an unknown one. A mirrored page is held to the same rule.
 2. **No write reaches a default branch.** `propose_edit` and `draft_page` only ever open
    pull requests from `docsworth/` branches; `verify` writes a verification record on
-   `docsworth/verifications` (or, for a draft, opens a pull request), and a comment in the web
-   app is written on `docsworth/comments`.
+   `docsworth/verifications` (or, for a draft, opens a pull request), and a comment, or an agent's
+   report of a problem with a page, is written on `docsworth/comments`.
 
 Also in scope:
 
-- a comment reaching an agent through `docsworth mcp`, or a person who can't see its page
+- a comment's text reaching an agent through `docsworth mcp`, or a person who can't see its page
 - a credential (GitHub, Confluence, Notion, SIEM, Slack, Anthropic) appearing in a log,
   error, report or audit event
 - an audit event that records page content, a hidden page's id, or (unless
@@ -70,11 +70,11 @@ Also in scope:
   `npm audit --omit=dev --audit-level=high`, a build and `npm pack --dry-run` on every
   PR and push to `main`. Every action is pinned by commit SHA, here and in the workflow
   `docsworth init --ci` writes into customers' repos; a test checks both.
-- **SBOM.** Each CI run produces a CycloneDX SBOM of the production dependencies.
-- **Planned, not yet in place:** signed releases with npm provenance, published from
-  CI, and the SBOM attached to each release. They wait on the package name and the
-  separate packaging of the proprietary tier.
+- **Provenance.** Each release of the CLI is published to npm from CI with provenance, which
+  says which commit and workflow built it. `npm audit signatures` checks it.
+- **SBOM.** Each CI run produces a CycloneDX SBOM of the production dependencies, and each
+  release has its own attached on GitHub.
 
-The CLI has four production dependencies (`@modelcontextprotocol/sdk`, `zod`, `yaml` and
-`commander`) and holds no secrets of its own. Docsworth pro adds its own (`turndown` for
+The CLI has six production dependencies (`@modelcontextprotocol/sdk`, `zod`, `yaml`,
+`commander`, `commonmark` and `diff`) and holds no secrets of its own. Docsworth pro adds its own (`turndown` for
 Confluence pages, and `@anthropic-ai/sdk` for the benchmark).

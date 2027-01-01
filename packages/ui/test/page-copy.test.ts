@@ -74,6 +74,8 @@ describe("what a copy starts with", () => {
 
   it("leaves the place to the server for a page at the root, and for a service in a folder of its own", () => {
     const at = (path: string, type: UiReadResponse["type"] = "guide") => copyOf(page({ path, type }), "knowledge/").dir;
+    // A folder there with the root's own name in full, or the server would read it from the repository's top.
+    expect([at("knowledge/knowledge/x.md"), at("knowledge/knowledge/a/x.md")]).toEqual(["knowledge/knowledge", "knowledge/knowledge/a"]);
     expect(at("knowledge/index.md")).toBeUndefined();
     expect(at("knowledge/services/payments/index.md", "service")).toBeUndefined();
     // Not a service, not its index, or not in the services folder: a page in a folder like any other.

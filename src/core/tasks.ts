@@ -1,6 +1,7 @@
 // A page's open tasks: the unticked boxes the page view draws, read off the same tree
 // (`parseGfm`), so one in a code block isn't a task and one in a collapsed section is.
 
+import { parseDate } from "./duration.js";
 import { isOpenTask } from "./gfm-blocks.js";
 import { parseGfm } from "./gfm.js";
 import { headingText, shownText } from "./search.js";
@@ -14,6 +15,20 @@ export interface OpenTask {
   text: string;
   /** The heading it's under, by place in `headings`; -1 before the first. */
   heading: number;
+  /** The day it says it's for, YYYY-MM-DD, where it says one (`dueIn`). */
+  due?: string;
+}
+
+/**
+ * The day a task's text says it's for: `by 2026-11-12` or `due 2026-11-12`, and no other way of writing one, since a guess would
+ * call a task late that isn't. Of several, the last: it may have been put off.
+ */
+function dueIn(text: string): string | undefined {
+  return [...text.matchAll(/\b(?:by|due) (\d{4}-\d{2}-\d{2})(?![\w-])/gi)]
+    .map((m) => m[1]!)
+    .filter(parseDate)
+    .sort()
+    .at(-1);
 }
 
 /** `text` in at most `max` UTF-16 units, an ellipsis at the end of a cut one, no surrogate pair split. */
@@ -47,7 +62,9 @@ function tasksIn(markdown: string): PageTasks {
     const paragraph = e.node.parent!.walker();
     let text = "";
     for (let p = paragraph.next(); p; p = paragraph.next()) if (p.entering) text += shownText(p.node, paragraph);
-    tasks.push({ text: cut(text.replace(/\s+/g, " ").trim(), MAX_TASK_TEXT), heading: headings.length - 1 });
+    text = text.replace(/\s+/g, " ").trim();
+    const due = dueIn(text);
+    tasks.push({ text: cut(text, MAX_TASK_TEXT), heading: headings.length - 1, ...(due ? { due } : {}) });
   }
   return { headings, levels, tasks };
 }

@@ -1,7 +1,9 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { LOCAL_IDENTITY } from "../src/core/identity.js";
 import { KnowledgeService, type ToolError } from "../src/core/service.js";
-import { copyAcme, fixedIdentity, NOW } from "./helpers.js";
+import { copyAcme, fixedIdentity, NOW, page } from "./helpers.js";
 
 // ui_copy_links: a copy's text, its links written for the folder it lands in rather than its
 // source's. It's given the text and the path, and reads no page.
@@ -27,12 +29,21 @@ const BODY = [
 describe("ui_copy_links", () => {
   it("writes each relative link for the copy's folder, to what it named from the source's, and nothing else", async () => {
     const { body } = await svc().uiCopyLinks({ path: FROM, type: "guide", dir: "guides/eu", body: BODY });
+    // And as `read` gives a path, from the repository's top.
+    expect((await svc().uiCopyLinks({ path: FROM, type: "guide", dir: "knowledge/guides/eu", body: BODY })).body).toBe(body);
     expect(body).toBe(
       BODY.replace("./rollback.md#steps", "../../runbooks/rollback.md#steps")
         .replace("(deploy-production.md)", "(../../runbooks/deploy-production.md)")
         .replace("images/chart.png", "../../runbooks/images/chart.png")
         .replace("../services/payments/index.md", "../../services/payments/index.md"),
     );
+  });
+
+  it("goes to a folder in the root with the root's own name only where it's given in full, whatever is there", async () => {
+    mkdirSync(join(acme.root, "knowledge/knowledge"));
+    writeFileSync(join(acme.root, "knowledge/knowledge/x.md"), page({ id: "gd-x", title: "X", owner_team: "devex" }));
+    const link = async (dir: string) => /\((.*)\)/.exec((await svc().uiCopyLinks({ path: FROM, type: "guide", dir, body: "[r](rollback.md)" })).body)![1];
+    expect([await link("knowledge/eu"), await link("knowledge/knowledge/eu")]).toEqual(["../runbooks/rollback.md", "../../runbooks/rollback.md"]);
   });
 
   it("goes by where draft_page puts each type, with and without a directory", async () => {

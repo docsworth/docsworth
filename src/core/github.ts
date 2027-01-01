@@ -41,6 +41,8 @@ const ATTEMPTS = 3;
 const BACKOFF_MS = [500, 1500];
 const MAX_WAIT_S = 10;
 const TIMEOUT_MS = 30_000;
+/** How long a refusal's reason is waited for, once its status has come: the status is the answer. */
+const REASON_WAIT_MS = 2000;
 
 /** An entry of a tree to make: a path set to a blob, or to text sent with it, or removed (`sha: null`). */
 export type TreeEntry = { path: string; mode?: "100644" | "100755" } & ({ sha: string | null } | { content: string });
@@ -152,22 +154,36 @@ async function readCapped(res: Response, max: number): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** An answer that says no, or that the request is wrong: not a 5xx, which says nothing of either. */
+const refused = (res: Response) => !res.ok && res.status < 500;
+const NO_REASON = "its reason didn't arrive";
+
+/** A refusal's body, or null where it hasn't ended in REASON_WAIT_MS: whoever asked must hear the refusal, not wait on its words. */
+async function reasonOf(body: Promise<string>): Promise<string | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((done) => void (timer = setTimeout(done, REASON_WAIT_MS, null)));
+  return Promise.race([body, late]).finally(() => clearTimeout(timer));
+}
+
 export class GitHubClient {
   private readonly fetch: FetchLike;
   private readonly baseUrl: string;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly now: () => number;
   private readonly timeoutMs: number;
+  /** When this client gives up on GitHub, whatever is left to try, and the time it was given; null for no such end (`within`). */
+  private readonly end: { at: number; ms: number } | null;
 
   constructor(
     private readonly token: string,
-    opts: { fetch?: FetchLike; baseUrl?: string; sleep?: (ms: number) => Promise<void>; now?: () => number; timeoutMs?: number } = {},
+    opts: { fetch?: FetchLike; baseUrl?: string; sleep?: (ms: number) => Promise<void>; now?: () => number; timeoutMs?: number; end?: { at: number; ms: number } | null } = {},
   ) {
     this.fetch = opts.fetch ?? ((url, init) => fetch(url, init));
     this.baseUrl = (opts.baseUrl ?? "https://api.github.com").replace(/\/$/, "");
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.now = opts.now ?? Date.now;
     this.timeoutMs = opts.timeoutMs ?? TIMEOUT_MS;
+    this.end = opts.end ?? null;
     // Also reached from DOCSWORTH_GITHUB_API_URL, which no config schema sees.
     const why = insecureUrl(this.baseUrl);
     if (why) throw new Error(`the GitHub API URL (${urlForError(this.baseUrl)}) ${why}`);
@@ -187,9 +203,12 @@ export class GitHubClient {
     const read = method === "GET" || method === "HEAD";
     // Serialized once, outside the retry: a body that can't be (a fault here) throws as is.
     const payload = body === undefined ? undefined : JSON.stringify(body);
+    const left = () => (this.end ? Math.max(0, this.end.at - this.now()) : Infinity);
     for (let attempt = 1; ; attempt++) {
-      let res: Response;
-      let text: string;
+      const lastFor = Math.min(this.timeoutMs, left());
+      let res: Response | undefined;
+      /** Null for a refusal whose reason didn't come. */
+      let text: string | null;
       try {
         res = await this.fetch(`${this.baseUrl}${path}`, {
           method,
@@ -201,26 +220,30 @@ export class GitHubClient {
             ...(body === undefined ? {} : { "content-type": "application/json" }),
           },
           body: payload,
-          signal: AbortSignal.timeout(this.timeoutMs),
+          signal: AbortSignal.timeout(lastFor),
         });
-        text = opts.maxBytes === undefined ? await res.text() : await readCapped(res, opts.maxBytes);
+        const answer = opts.maxBytes === undefined ? res.text() : readCapped(res, opts.maxBytes);
+        text = refused(res) ? await reasonOf(answer) : await answer;
       } catch (cause) {
         // No answer: the connection failed (fetch's TypeError, or undici's "terminated" when
         // it drops while the body is read), or nothing came within the timeout. Anything
         // else is a fault here, not GitHub's, and isn't retried.
         const timedOut = cause instanceof Error && (cause.name === "TimeoutError" || cause.name === "AbortError");
         if (!timedOut && !(cause instanceof TypeError)) throw cause;
-        const err = new GitHubError(0, method, path, timedOut ? `no answer within ${this.timeoutMs / 1000} s` : `network error (${(cause as Error).message})`, null, this.now());
-        if (read && attempt < ATTEMPTS) {
+        // However its body ends: read as no answer, a 404 would look like an outage, in which internal
+        // pages may be answered (`policy.github_unreachable`).
+        if (res && refused(res)) throw new GitHubError(res.status, method, path, NO_REASON, res.headers, this.now());
+        const err = new GitHubError(0, method, path, timedOut ? `no answer within ${(this.end && lastFor < this.timeoutMs ? this.end.ms : this.timeoutMs) / 1000} s` : `network error (${(cause as Error).message})`, null, this.now());
+        if (read && attempt < ATTEMPTS && BACKOFF_MS[attempt - 1]! < left()) {
           await this.sleep(BACKOFF_MS[attempt - 1]!);
           continue;
         }
         throw err;
       }
       if (!res.ok) {
-        let message = text.slice(0, 300);
+        let message = text?.slice(0, 300) ?? NO_REASON;
         try {
-          message = (JSON.parse(text) as { message?: string }).message ?? message;
+          message = (JSON.parse(text ?? "") as { message?: string }).message ?? message;
         } catch {
           /* non-JSON error body */
         }
@@ -228,7 +251,7 @@ export class GitHubClient {
         // A 5xx is retried on the backoff. A rate limit only when GitHub says it lifts
         // within 10 s: without a time, retrying soon prolongs it (GitHub asks for a minute).
         const wait = err.rateLimited ? (err.retryAfter !== null && err.retryAfter <= MAX_WAIT_S ? err.retryAfter * 1000 : null) : res.status >= 500 ? BACKOFF_MS[attempt - 1]! : null;
-        if (read && wait !== null && attempt < ATTEMPTS) {
+        if (read && wait !== null && attempt < ATTEMPTS && wait < left()) {
           await this.sleep(wait);
           continue;
         }
@@ -243,7 +266,12 @@ export class GitHubClient {
    * the sources check counts them against its budget.
    */
   wrapped(wrap: (fetch: FetchLike) => FetchLike): GitHubClient {
-    return new GitHubClient(this.token, { fetch: wrap(this.fetch), baseUrl: this.baseUrl, sleep: this.sleep, now: this.now, timeoutMs: this.timeoutMs });
+    return new GitHubClient(this.token, { fetch: wrap(this.fetch), baseUrl: this.baseUrl, sleep: this.sleep, now: this.now, timeoutMs: this.timeoutMs, end: this.end });
+  }
+
+  /** The same client, giving up on GitHub `ms` from now, over all it's asked and every retry. */
+  within(ms: number): GitHubClient {
+    return new GitHubClient(this.token, { fetch: this.fetch, baseUrl: this.baseUrl, sleep: this.sleep, now: this.now, timeoutMs: this.timeoutMs, end: { at: this.now() + ms, ms } });
   }
 
   private async get<T>(path: string): Promise<T> {
@@ -358,9 +386,48 @@ export class GitHubClient {
   getFile(repo: string, path: string, ref: string): Promise<ContentFile> {
     return this.get(`/repos/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(ref)}`);
   }
-  /** A commit object: its root tree and its message. */
-  getCommit(repo: string, sha: string): Promise<{ sha: string; tree: { sha: string }; message: string }> {
+  /** A commit object: its root tree, its message and when it was committed. */
+  getCommit(repo: string, sha: string): Promise<{ sha: string; tree: { sha: string }; message: string; committer?: { date?: string } }> {
     return this.get(`/repos/${repo}/git/commits/${encodeURIComponent(sha)}`);
+  }
+  /**
+   * The pushes, merges and other moves of `branch` in the last year, the newest first, by GitHub's own clock: a page of
+   * them, or the one `next` names.
+   */
+  async listMoves(repo: string, branch: string, next: string | null = null): Promise<{ moves: { before: string; after: string; timestamp: string }[]; next: string | null }> {
+    const { data, headers } = await this.request<{ before: string; after: string; timestamp: string }[]>("GET", next ?? `/repos/${repo}/activity?ref=${encodeURIComponent(`refs/heads/${branch}`)}&time_period=year&per_page=100`);
+    const link = /<([^>]+)>;\s*rel="next"/.exec(headers.get("link") ?? "");
+    return { moves: data, next: link ? link[1]!.replace(this.baseUrl, "") : null };
+  }
+  /** Whether `commit` is in `tip`'s history. The second page, of one commit: the first has every file that differs. */
+  async isIn(repo: string, commit: string, tip: string): Promise<boolean> {
+    const { status } = await this.get<{ status: string }>(`/repos/${repo}/compare/${encodeURIComponent(commit)}...${encodeURIComponent(tip)}?per_page=1&page=2`);
+    return status === "ahead" || status === "identical";
+  }
+  /**
+   * What each of `commits` has at `path`, a file or a folder: null where it has nothing there, undefined for a commit GitHub no longer
+   * has. One request for them all, by GraphQL, which a read of each commit's trees would take hundreds for. It only reads.
+   */
+  async entriesAt(repo: string, commits: readonly string[], path: string): Promise<(Omit<GitTreeEntry, "path"> | null | undefined)[]> {
+    if (!commits.every((c) => /^[0-9a-f]{40,64}$/.test(c))) throw new Error("entriesAt takes full commit ids");
+    const [owner, name] = repo.split("/");
+    // On GitHub Enterprise Server the REST API is at /api/v3, and this beside it.
+    const at = this.baseUrl.endsWith("/v3") ? "/../graphql" : "/graphql";
+    const query = `query($owner:String!,$name:String!,$path:String!){repository(owner:$owner,name:$name){${commits.map((c, i) => `c${i}:object(oid:"${c}"){...on Commit{file(path:$path){oid mode type}}}`).join(" ")}}}`;
+    interface Answer {
+      data?: { repository?: Record<string, { file?: { oid: string; mode: number; type: string } | null } | null> | null };
+      errors?: { type?: string; path?: (string | number)[]; message?: string }[];
+    }
+    const { data: answer, headers } = await this.request<Answer>("POST", at, { query, variables: { owner, name, path } });
+    // A path that isn't there is an error of its own, beside the rest of the answer.
+    const wrong = answer.errors?.find((e) => e.type !== "NOT_FOUND" || e.path?.at(-1) !== "file");
+    const found = answer.data?.repository;
+    if (wrong || !found) throw new GitHubError(wrong?.type === "RATE_LIMITED" ? 429 : 404, "POST", at, wrong?.message ?? "no such repository", headers, this.now());
+    return commits.map((_, i) => {
+      const commit = found[`c${i}`];
+      if (!commit) return undefined;
+      return commit.file ? { sha: commit.file.oid, type: commit.file.type, mode: commit.file.mode.toString(8).padStart(6, "0") } : null;
+    });
   }
   /**
    * One tree: one level, or every level with `recursive` (GitHub recurses when the parameter is
