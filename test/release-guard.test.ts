@@ -145,7 +145,26 @@ describe("release workflow", () => {
     expect((suites.steps[0] as { with?: Record<string, unknown> }).with?.["fetch-depth"]).toBe(0);
   });
 
-  it("publishes only that tarball, and runs no install or project code with the token", () => {
+  // npm trusted publishing: npm takes the sign-in from GitHub, for this workflow in this
+  // environment, so there's no token to keep or to copy. npm 10 can't do it, and npm 11 says
+  // why it was refused only in its verbose log.
+  it("signs in to npm through GitHub's OIDC: no stored token, a Node whose npm can, and a log that says why not", () => {
+    expect(publish.permissions["id-token"]).toBe("write");
+    expect(publish.environment).toBe("release");
+    const text = JSON.stringify(wf);
+    expect(text).not.toMatch(/\bsecrets\s*[.[]/);
+    expect(text).not.toMatch(/NODE_AUTH_TOKEN|_authToken|NPM_TOKEN/);
+    const node = publish.steps.find((s) => s.uses?.startsWith("actions/setup-node@"))!.with!;
+    // An exact version, as this job holds the release rights. 24.5.0 is the first to bring npm 11.5.1.
+    expect(node["node-version"]).toMatch(/^24\.\d+\.\d+$/);
+    expect(Number(String(node["node-version"]).split(".")[1])).toBeGreaterThanOrEqual(5);
+    // It writes an .npmrc that names a token.
+    expect(node).not.toHaveProperty("registry-url");
+    const line = publish.steps[at(publish, /npm publish "\$tarball"/)]!.run!.split("\n").find((l) => l.includes("npm publish"))!;
+    expect(line).toMatch(/ --registry https:\/\/registry\.npmjs\.org\/ .*--loglevel verbose$/);
+  });
+
+  it("publishes only that tarball, and runs no install or project code with the release rights", () => {
     const runs = publish.steps.map((s) => s.run ?? "").join("\n");
     expect(runs).not.toMatch(/npm (ci|install|run)|npx|tsx/);
     const check = at(publish, /\[ -f "\$TARBALL" \]/);
@@ -153,7 +172,7 @@ describe("release workflow", () => {
     expect(check).toBeGreaterThanOrEqual(0);
     expect(check).toBeLessThan(npm);
     expect(publish.steps[npm]!.run).toContain('npm publish "$tarball" --ignore-scripts --provenance --access public');
-    // Review of PR 12: npm reads a project's .npmrc, which could send the token elsewhere.
+    // Review of PR 12: npm reads a project's .npmrc, which could send its sign-in elsewhere.
     const steps = publish.steps[npm]!.run!.split("\n");
     const refuse = steps.findIndex((l) => l.startsWith("[ ! -e .npmrc ] ||"));
     const away = steps.indexOf('cd "$RUNNER_TEMP"');

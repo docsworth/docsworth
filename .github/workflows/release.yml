@@ -7,17 +7,17 @@
 # that isn't on main or can't be ours, then it installs, packs exactly one tarball,
 # checks that tarball's own manifest, and installs it as a customer would. `test`, once
 # `verify` has passed, runs `npm test`'s suites as CI does, each on a runner of its own.
-# `publish`, once both have, holds the release rights and the npm token, runs no install
-# or project code, and publishes that exact tarball. Then it lists the release on the MCP
-# registry, signed in through GitHub's OIDC. Each of its steps can run again: a tarball
+# `publish`, once both have, holds the release rights, runs no install or project code, and
+# publishes that exact tarball. Then it lists the release on the MCP registry. It signs in
+# to both through GitHub's OIDC: no token is stored. Each of its steps can run again: a tarball
 # already on npm is checked, not published twice, an existing release is updated, and a
 # version the registry lists already isn't published to it again.
 #
 # A tag runs the workflow file of the commit it points at, so a check in this file can't
 # stop a tag on a branch whose workflow was edited. What can, and the owner sets up
 # before the first release:
-#   - the npm package's org, and a publish-only token for the package, stored as the
-#     NPM_TOKEN secret of the `release` environment (Settings → Environments)
+#   - the npm package's trusted publisher: this repository, this file's name and the
+#     `release` environment, allowed to run `npm publish` (docs/releasing.md)
 #   - required reviewers on that environment, so a person approves every publish
 #   - a tag ruleset, so only the owner can create `v*` tags
 name: release
@@ -143,16 +143,17 @@ jobs:
     environment: release
     permissions:
       contents: write # the GitHub release
-      id-token: write # npm provenance, and the MCP registry's sign-in
+      id-token: write # npm's sign-in and provenance, and the MCP registry's sign-in
     steps:
       # No git credential left on disk: nothing here pushes, and mcp-publisher runs later.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # npm's trusted publishing needs npm 11.5.1 and Node 22.14 or later: this Node brings
+      # npm 11.21. No registry-url: it would write an .npmrc that names a token.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: "22.12"
-          registry-url: "https://registry.npmjs.org"
+          node-version: "24.24.0"
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: release
@@ -175,22 +176,24 @@ jobs:
             // publishConfig would override where and as what npm publishes it.
             const extra = Object.keys(m.publishConfig ?? {}).filter((k) => !["access", "provenance"].includes(k));
             if (extra.length) fail(`the tarball'"'"'s publishConfig sets ${extra.join(", ")}`);'
-      # --ignore-scripts: no lifecycle script runs beside the token. On a re-run (the
+      # npm trades GitHub's OIDC token for a short-lived one of its own, for this package
+      # (trusted publishing). --loglevel verbose: where it can't, only that log says why, in
+      # its `oidc` lines; the error alone says to log in.
+      # --ignore-scripts: no lifecycle script runs beside it. On a re-run (the
       # GitHub release failed after npm took the tarball), a version already on npm is
       # left alone if it's this very tarball, and refused if it's another.
-      # npm reads a project's .npmrc, which could send the token elsewhere: the tag's
-      # commit may have none, and npm runs outside the checkout, with only setup-node's
-      # user config (the registry and the token).
+      # npm reads a project's .npmrc, which could send the sign-in elsewhere: the tag's
+      # commit may have none, and npm runs outside the checkout, with no config of its own.
       - name: Publish the tested tarball to npm, with provenance, unless it's there already
         run: |
-          [ ! -e .npmrc ] || { echo "the tag's commit has a .npmrc: refused, so no config of its reaches the token"; exit 1; }
+          [ ! -e .npmrc ] || { echo "the tag's commit has a .npmrc: refused, so no config of its reaches the sign-in"; exit 1; }
           tarball="$PWD/$TARBALL"
           cd "$RUNNER_TEMP"
           spec=$(tar -xOzf "$tarball" package/package.json | node -e 'const m = JSON.parse(require("fs").readFileSync(0, "utf8")); process.stdout.write(`${m.name}@${m.version}`)')
           ours="sha512-$(openssl dgst -sha512 -binary "$tarball" | base64 -w0)"
           theirs=$(npm view "$spec" dist.integrity --registry https://registry.npmjs.org/ 2>/dev/null || true)
           if [ -z "$theirs" ]; then
-            npm publish "$tarball" --ignore-scripts --provenance --access public --registry https://registry.npmjs.org/ --tag latest
+            npm publish "$tarball" --ignore-scripts --provenance --access public --registry https://registry.npmjs.org/ --tag latest --loglevel verbose
           elif [ "$theirs" = "$ours" ]; then
             echo "$spec is on npm already, from this tarball"
           else
@@ -198,7 +201,6 @@ jobs:
           fi
         env:
           TARBALL: ${{ needs.verify.outputs.tarball }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: GitHub release with the tarball and SBOM, or its assets updated on a re-run
         run: |
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
