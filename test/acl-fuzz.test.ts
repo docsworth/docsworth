@@ -205,8 +205,11 @@ describe("every tool, on random repos", () => {
         }
         check("ui_overview()", await s.uiOverview());
         check("ui_graph()", await s.uiGraph());
+        const asked = new Set<string>(); // each search once: made again for another hidden page, all 655 were answered the same
         for (const p of hidden) {
           for (const query of [p.title, p.id, p.description ?? p.title, "kestrel otter lynx fuzz page"]) {
+            if (asked.has(query)) continue;
+            asked.add(query);
             check(`search(${query})`, await s.search({ query }));
             check(`search(${query}, include_stale)`, await s.search({ query, include_stale: true }));
             // People's search too, and the word being typed (its completions and corrections), and

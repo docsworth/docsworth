@@ -361,12 +361,12 @@ describe("the web editor's details through the real write path", () => {
     const pr = await proposePage(page.content, page.content, { sources: { add: [file] } }, (change) => svc.proposeEdit({ id: "rb-deploy-prod", ...change, reason: "It runs it." }));
     const after = gh.file(DEPLOY, branchOf(pr))!;
     expect(after).toContain(`\nsources:\n  - repo: acme/infra\n    path: docs/deploy.sh\n    commit: ${then}\n---\n`);
-    // Merged: what ui_sources answers, as the page's line reads it. No git here to say more than that it describes it.
+    // Merged: what ui_sources answers, as the page's line reads it. No git here to say whether it was checked against it, but that it changed is known.
     writeFileSync(join(acme.root, DEPLOY), after);
     gh.push("main", DEPLOY, after);
     const shown = (await alice().uiSources({ id: "rb-deploy-prod" })) as PageSources;
     expect(namedIn(shown)).toEqual([expect.objectContaining({ ...file, state: "changed", checked: null, day: "2026-10-10" })]);
-    expect(sourceLine(namedIn(shown))).toEqual(["Describes ", { path: "docs/deploy.sh" }, ""]);
+    expect(sourceLine(namedIn(shown))).toEqual(["Describes ", { path: "docs/deploy.sh" }, ", which changed since the version this page names"]);
   });
 
   it("sends a text change and a field change as one propose_edit, and the PR holds both", async () => {

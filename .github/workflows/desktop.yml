@@ -3,16 +3,22 @@
 name: desktop
 
 on:
-  # Only for a change that can reach the app: a Mac's minutes cost many times Linux's.
+  # Only for a change that can reach the app: a Mac's minutes cost ten times Linux's. Of the web app it shows, and
+  # the service that answers it (src/core/service.ts), which most changes touch, only what the app itself reads is here:
+  # in 65 runs, none failed (December 2026). A release's pull request
+  # on the public repository changes the rest too, so it runs these on both Macs, for free, before anything ships.
   pull_request:
     paths:
       - ".github/workflows/desktop.yml"
       - "packages/desktop/**"
       - "examples/acme/**"
-      - "packages/ui/**"
-      - "packages/web/**"
+      - "packages/ui/scripts/draw-icon.mjs"
+      - "packages/ui/src/link.ts"
+      - "packages/ui/src/logo.svg"
+      - "packages/ui/src/logo-small.svg"
+      - "packages/ui/src/shortcuts.ts"
+      - "packages/web/src/page-state.ts"
       - "src/core/serve/**"
-      - "src/core/service.ts"
       - "src/core/service/**"
       - "src/core/team/**"
       - "src/cli.ts"

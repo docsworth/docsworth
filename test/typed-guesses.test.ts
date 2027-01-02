@@ -7,6 +7,7 @@ import { loadConfig } from "../src/core/config.js";
 import { resetDraftPrPages } from "../src/core/draft-taken.js";
 import { GitHubClient } from "../src/core/github.js";
 import { IdentityProvider } from "../src/core/identity.js";
+import { pagesStamp } from "../src/core/repo.js";
 import { forgetPrFiles, KnowledgeService, type ReadPage, RepoLoader } from "../src/core/service.js";
 import { TOOLS } from "../src/core/tool-registry.js";
 import { FakeGitHub } from "./fake-github.js";
@@ -118,6 +119,26 @@ const plain = (v: unknown) =>
     .replace(/[0-9a-f]{12,64}|(?<="commit": ")[0-9a-f]{7}(?=")/g, "H")
     .replace(/\d{8}T\d{6}-[0-9a-f]{6}/g, "H");
 
+/** Each folder as it was loaded, by its pages' stamp, and by what the load was asked to keep. */
+const loads = new Map<string, () => object>();
+/**
+ * A loader that has `root` loaded already: no row changes what's in it, and reading it for each call was half of this
+ * file's time. What a load gathers as it's asked (titles, tasks, who may see what) starts empty, as in one just made, and
+ * so do its comments, which are the loader's. Its pages and their index are the same ones, and so is what's worked out
+ * from the pages alone and kept by them, as in a server that answers many.
+ */
+function loaderOf(root: string, opts: { positions?: boolean } = {}): RepoLoader {
+  const loader = new RepoLoader(root, { ...opts, now: () => NOW });
+  const key = `${root}|${Boolean(opts.positions)}|${pagesStamp(root, loadConfig(root))}`;
+  if (!loads.has(key)) {
+    const made = { ...loader.current() } as Record<string, unknown>;
+    const gathers = Object.entries(made).filter(([, v]) => v instanceof WeakMap || (v instanceof Map && !v.size)).map(([k, v]) => [k, v instanceof Map ? Map : WeakMap] as const);
+    loads.set(key, () => ({ ...made, ...Object.fromEntries(gathers.map(([k, Of]) => [k, new Of()])) }));
+  }
+  (loader as unknown as { loaded: object }).loaded = loads.get(key)!();
+  return loader;
+}
+
 interface Said {
   answer: string;
   asked: string;
@@ -131,8 +152,8 @@ async function answers(root: string, steps: Steps, { http = false, as = "alice" 
   const client = new GitHubClient(as === "guest" ? "alice" : as, { fetch: gh.fetch, sleep: async () => {} });
   const s =
     as === "guest"
-      ? new KnowledgeService(root, { get: async () => GUEST, fresh: async () => GUEST, github: client }, () => NOW, new RepoLoader(root, { positions: true, now: () => NOW }))
-      : new KnowledgeService(root, new IdentityProvider(loadConfig(root), client), () => NOW);
+      ? new KnowledgeService(root, { get: async () => GUEST, fresh: async () => GUEST, github: client }, () => NOW, loaderOf(root, { positions: true }))
+      : new KnowledgeService(root, new IdentityProvider(loadConfig(root), client), () => NOW, loaderOf(root));
   if (http) overHttp(s);
   const noted = new Proxy(s, { get: (_, name) => (called.add(String(name)), ((v: unknown) => (typeof v === "function" ? v.bind(s) : v))(Reflect.get(s, name, s))) });
   const said: Said[] = [];

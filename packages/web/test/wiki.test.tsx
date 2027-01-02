@@ -544,15 +544,16 @@ describe("a page", () => {
       ui_capabilities: async () => ({ ...(await real.call<Record<string, unknown>>("ui_capabilities")), mode: "github", login: "sam" }),
       ui_page: async (args) => ({ ...(await real.call<Record<string, unknown>>("ui_page", args)), source_count: 3 }),
       ui_page_prs: () => ({ id: "rb-rollback-deploy", checked: true, prs: [], truncated: false }),
-      ui_sources: () => ({ checked: true, problem: false, sources: [{ ...source, path: "docs/same.md", state: "unchanged" }, { ...source, change: "modified" }, { ...source, path: "docs/gone.md", change: "removed" }, { ...source, path: "docs/two.md", change: "modified" }, { ...source, path: "services/worker", folder: true, change: "modified" }] }),
+      ui_sources: () => ({ checked: true, problem: false, sources: [{ ...source, path: "docs/same.md", state: "unchanged" }, { ...source, change: "modified" }, { ...source, path: "docs/gone.md", change: "removed" }, { ...source, path: "docs/two.md", change: "modified" }, { ...source, path: "services/worker", folder: true, change: "modified" }, { ...source, path: "ours.sh", change: "modified", compare_url: "" }] }),
       ui_source_change: (args) => (asked.push(args), answer),
     });
     const root = await open("/p/rb-rollback-deploy", "Roll back a deploy", client);
     const buttons = () => [...(rail(root, "Files it describes")?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
     // Only a file that was modified has lines to show; one that's gone says so, and a folder has GitHub's comparison.
-    await vi.waitFor(() => expect(buttons().map((b) => b.getAttribute("aria-label"))).toEqual(["Show what changed in docs/rollback.md", "Show what changed in docs/two.md"]));
+    await vi.waitFor(() => expect(buttons().map((b) => b.getAttribute("aria-label"))).toEqual(["Show what changed in docs/rollback.md", "Show what changed in docs/two.md", "Show what changed in ours.sh"]));
     expect(rail(root, "Files it describes")!.textContent).toContain("It's gone from the default branch.");
-    expect([...rail(root, "Files it describes")!.querySelectorAll("li")].at(-1)!.textContent).toBe("services/worker/ in acme/payments changed sincecompare on GitHub");
+    // The last has no address on GitHub, as in local mode: its lines, and no link.
+    expect([...rail(root, "Files it describes")!.querySelectorAll("li")].slice(-2).map((li) => li.textContent)).toEqual(["services/worker/ in acme/payments changed sincecompare on GitHub", "ours.sh in acme/payments changed sinceShow what changed"]);
     // Two things to press, told apart: run together, they read as one link.
     expect(rail(root, "Files it describes")!.textContent).toContain("Show what changed · compare on GitHub");
     expect(asked).toEqual([]);
@@ -563,14 +564,14 @@ describe("a page", () => {
     expect(panel()!.querySelector("header")!.textContent).toBe("docs/rollback.mdin acme/payments, changed since 3de4f7eClose");
     expect([...panel()!.querySelectorAll(".dw-diff span")].map((s) => s.textContent)).toEqual(["  # Roll back\n", "  \n", "- Run the blue one.\n", "+ Run <b onmouseover=alert(1)>green</b>.\n"]);
     expect(panel()!.querySelector("b")).toBeNull();
-    expect(buttons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+    expect(buttons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["true", "false", "false"]);
 
     // A change from the page's history takes its place, and the other way about.
     await vi.waitFor(() => expect(rail(root, "History")?.querySelector(".dw-history button")).toBeTruthy());
     rail(root, "History")!.querySelector<HTMLButtonElement>(".dw-history button")!.click();
     await vi.waitFor(() => expect(root.querySelectorAll(".dw-reading .dw-change")).toHaveLength(1));
     await vi.waitFor(() => expect(panel()!.getAttribute("aria-label")).toBe("Change"));
-    expect(buttons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "false"]);
+    expect(buttons().map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "false", "false"]);
 
     // What can't be shown says why, with GitHub's link; a file by now unchanged, or not checked, says that.
     for (const [next, says, link] of [

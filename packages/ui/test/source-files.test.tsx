@@ -158,6 +158,7 @@ describe("SourceLine: what the page was checked against", () => {
     expect(line(of(false))).toBe("Describes docs/deploy.sh, not checked against it yet");
     expect(line(of(false, changed))).toBe("Describes docs/deploy.sh, not checked against it yet");
     expect(line(of(null))).toBe("Describes docs/deploy.sh");
+    expect(line(of(null, changed))).toBe("Describes docs/deploy.sh, which changed since the version this page names"); // as in local mode
     expect(line(of(undefined))).toBe("Describes docs/deploy.sh"); // an older server
     expect(line(of(true, { folder: true }, "services/worker"))).toBe("Checked against services/worker/ as it was on 2026-10-14");
   });
@@ -169,6 +170,8 @@ describe("SourceLine: what the page was checked against", () => {
     expect(line(...n(true, 1, changed), ...n(false, 1))).toBe("Checked against 1 file, changed since; describes 1 more, not checked against it yet");
     expect(line(...n(false, 2))).toBe("Describes 2 files, not checked against them yet");
     expect(line(...n(null, 2))).toBe("Describes 2 files");
+    expect(line(...n(null, 2), ...n(null, 1, changed))).toBe("Describes 3 files, 1 changed since the version this page names");
+    expect(line(...n(true, 1), ...n(null, 1, changed))).toBe("Checked against 1 file; describes 1 more, changed since the version this page names");
     expect(line(...n(null, 1), of(null, { folder: true }, "services/worker"))).toBe("Describes 2 files and folders");
     expect(line(...n(true, 1), ...n(false, 2), ...n(null, 1))).toBe("Checked against 1 file; describes 2 more, not checked against them yet; describes 1 more");
     expect(line(...n(false, 1), ...n(null, 2))).toBe("Describes 1 file, not checked against it yet; describes 2 more");

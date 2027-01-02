@@ -6,32 +6,61 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: # everything, whatever changed
 
 permissions:
   contents: read
 
+# A newer push to a pull request ends the run of the one before. Each commit on main keeps its own.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
+  # What the others run. On main that's nothing, where the pull request's run passed on the same change.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # the run that passed on this change, if one did
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      # Actions are pinned by commit SHA; the comment names the release.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # what main was before this push
+      - id: plan
+        run: node scripts/ci-plan.mjs | tee plan.txt
+        shell: bash # which fails where the script does
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+      # Its name says which change this run tested, for main to find.
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-${{ steps.plan.outputs.change }}
+          path: plan.txt
+          retention-days: 7
+          overwrite: true # by a second attempt
+
   # `npm test`'s suites, each on a runner of its own: one after another they took 18 to 30
   # minutes, and a slow runner ran out of time. Core's is in three parts, by file: in two, the
   # slowest file moved from one to the other as files were added. The web suites (`test:web`) are
   # four: as one job they took 16 minutes, twice as long as any other. test/ci-workflow.test.ts
-  # holds this list to `npm test`.
+  # holds the whole list to `npm test`.
   test:
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false # one suite's failure doesn't stop the others
       matrix:
-        suite:
-          - test:core -- --shard=1/3
-          - test:core -- --shard=2/3
-          - test:core -- --shard=3/3
-          - test:ui
-          - test:app -- --shard=1/2
-          - test:app -- --shard=2/2
-          - test:extension
+        suite: ${{ fromJSON(needs.plan.outputs.jobs) }}
     steps:
-      # Actions are pinned by commit SHA; the comment names the release.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the whole history: some tests read commits before HEAD
@@ -48,6 +77,8 @@ jobs:
           DOCSWORTH_NO_GH_CLI: "1"
 
   package:
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

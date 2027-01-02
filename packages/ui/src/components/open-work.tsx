@@ -86,7 +86,7 @@ export function Waited({ waiting: w }: { waiting: Waiting | null }) {
  */
 export function SourcesChanged({ list, navigate }: { list: Kept<SourceChanges>; navigate: Navigate }) {
   const { data, error, busy, args, ask } = list;
-  // A folder with no GitHub repository names none, and one with no token has said so above.
+  // A folder whose files can't be read names none, and one with no token has said so above.
   if (missing(error) || (!data && !error) || (data && !data.checked)) return null;
   if (data?.checked && !data.pages.length && !data.others && !data.unchecked && !error) return null;
   return (
@@ -104,7 +104,12 @@ export function SourcesChanged({ list, navigate }: { list: Kept<SourceChanges>; 
                       {p.title}
                     </Link>{" "}
                     <span class="dw-muted">
-                      · {p.owner_team} · {p.changed === 1 ? "1 file changed" : `${p.changed} files changed`}, <Waited waiting={p.waiting} />
+                      · {p.owner_team} · {p.changed === 1 ? "1 file changed" : `${p.changed} files changed`}
+                      {p.waiting !== undefined && (
+                        <>
+                          , <Waited waiting={p.waiting} />
+                        </>
+                      )}
                     </span>
                   </li>
                 ))}

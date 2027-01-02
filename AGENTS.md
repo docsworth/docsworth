@@ -10,6 +10,7 @@ and it must never write to a default branch.
 | What | Command | Healthy output |
 |---|---|---|
 | Verify | `npm test` | core (`test:core`): `tsc --noEmit` silent, then every test file and test passed, none failed or skipped; then the web app (`test:web`): the typecheck and tests of `packages/ui`, `packages/web` (the view tests drive the real `serve` CLI, and the edit-flow tests core's write path with a fake GitHub), and `packages/extension` (its panel tests drive the real `serve` CLI too, and `chrome.e2e.test.ts` drives a real Chrome, connecting through Connect and serve's dialog (answered by the test, never shown): `CHROME_PATH` or the usual install paths, skipped with a warning without one, a failure in CI); exit 0. Core's suite builds, packs and installs the real tarball (`test/package.test.ts`) |
+| What CI runs | `node scripts/ci-plan.mjs` · `npm run test:repo` | On GitHub, the first prints why and then the jobs for the change: everything, but for what the change can't reach, and nothing on main where the pull request's run passed on the same change. Here it says `everything`. A new kind of file needs everything until `reach` in that script knows it. `test:repo` is core's tests of the repository's own files, which run where the rest of core's needn't: a new test that reads a file outside `src/` and `test/` goes in it |
 | Polish fuzz (long) | `npx tsx scripts/fuzz-polish.ts --iterations 60000 --seed 1 --depth 6 --edits 3` | `60000 pairs, seed 1, depth 6, edits 3, ~9 s: 0 miss(es)`, exit 0. A miss prints the shrunk pair: a change commonmark.js renders that the polish guard didn't report |
 | ACL fuzz (long) | `npx tsx scripts/fuzz-acl.ts --iterations 4000 --seed 1 --seeds 30 --show 0` | `paths: 120000 texts, seeds 1–30, ~30 s: 35894 reach a hidden page, 0 leak(s) after redaction; 152 of 55646 reaching only visible pages redacted`, then `routes: 120000 texts, … ~45 s: 37812 reach a hidden page, 0 leak(s) after redaction; 118 of 51402 reaching only visible pages redacted` (on a docs site), exit 0. A leak prints the text and how it still reaches the page; past 0.5% over-redaction a line says so, and either exits 1 |
 | Placeholder fuzz (long) | `npx tsx packages/ui/scripts/fuzz-placeholder.ts --iterations 50000 --seed 1` | `50000 pages, seed 1, ~6 s: 0 link(s) show the placeholder; 25853 render a box`, exit 0. A finding prints the page: a link the web app renders whose text is or holds `[restricted page]`. Its positive control (outer-first in `parseGfm`) finds 103 |
@@ -70,6 +71,10 @@ seen it pass.
   `storage.session`); the Gmail content script may send one message, refused unless it's
   exactly a Gmail thread's context from Gmail's top frame (`src/contract.ts`). The token never
   goes to `storage.local`, which content scripts can read.
+- **The logo** is `packages/ui/src/logo.svg`, and `logo-small.svg` for 32 px and less. Everything shows those two: the web app and the extension
+  by CSS (`.dw-brand`, `.dw-logo`) and as the tab's icon, and each PNG (the extension's, a phone's, the Mac app's) is filled from them by
+  `packages/ui/scripts/draw-icon.mjs`, which stops at anything but a square and plain filled paths. After a change to either,
+  `node packages/extension/scripts/icons.mjs --repo .` draws the plugin's icon and the README's again; `icons.test.ts` fails until then.
 - **Docsworth pro** (`@docsworth-pro/pro`: mirror connectors, digest, reports, the SIEM
   audit sink, the benchmark) is a separate, proprietary package, not in this repo. The CLI
   finds it by package name at run time (`src/cli.ts`), offers it only `src/core/host.ts`,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { userInfo } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command, InvalidArgumentError, Option } from "commander";
@@ -10,6 +10,7 @@ import { Confluence, confluenceCredentials } from "./core/confluence.js";
 import { readSpace, SPACE_KEY } from "./core/confluence-space.js";
 import { confluencePagesIn, type ConfluenceResult, importConfluence, ImportError, importNotion, type ImportResult } from "./core/import.js";
 import { alertReport, FILE_MAX, formatAlerts, hasSeverity, isBad, readRules, STDIN, withGone, withProblems } from "./core/alerts.js";
+import { makeDemo } from "./core/demo.js";
 import { agentSentence, describes, formatDescribes } from "./core/describes.js";
 import { affected, annotateAffected, failing, firstLines, formatAffected, markdownAffected, notRead } from "./core/affected.js";
 import { offlinePins } from "./core/clone-source.js";
@@ -51,7 +52,7 @@ import { PeopleStore } from "./core/team/people.js";
 import { type TeamRepoParts, teamRepo, teamServer } from "./core/team/serve.js";
 import { CommentLimit } from "./core/team/writes.js";
 import { takeOver } from "./core/service/take-over.js";
-import { appAround, findOnPath, serviceEnv, SOCKET_ON_STDIN } from "./core/service/unit.js";
+import { appAround, findOnPath, NEVER, serviceEnv, SOCKET_ON_STDIN } from "./core/service/unit.js";
 import { memoryDirFor, offerNotes, readMemoryNotes } from "./core/memory-notes.js";
 import { KnowledgeService } from "./core/service.js";
 import { sessionContextAt } from "./core/session-context.js";
@@ -63,7 +64,7 @@ import { listChanged, listDrafts, listStale, type StaleEntry, untoldLines, withS
 import { logToStderr, printable, printableJson } from "./core/printable.js";
 import { type PinPlan, sourcesOf, VerifyError, verifyPages } from "./core/verify-pages.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/version.js";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
 // Pro loads lazily through `pro()` below; the CLI knows it only by core's contract.
 import { isUserError } from "./core/errors.js";
@@ -999,66 +1000,96 @@ program
   .option("--no-open", "don't open the web app in your browser (on macOS, run in a terminal, serve opens it connected)")
   .action(async (dir: string | undefined, opts: { port: number; allowExtension: string[]; rotateToken?: boolean; printToken?: boolean; open: boolean }) => {
     const root = resolve(dir ?? (process.env.DOCSWORTH_KNOWLEDGE_DIR || "."));
-    const config = loadConfig(root);
-    // In this user's state directory, outside the repo: it can't be committed.
-    const tokenDir = stateDir(root);
     if (opts.printToken) {
-      console.log(loadToken(tokenDir, { rotate: opts.rotateToken }));
+      loadConfig(root);
+      console.log(loadToken(stateDir(root), { rotate: opts.rotateToken }));
       return;
     }
-    const identity = IdentityProvider.fromEnv(config, process.env, {}, root, { offline: true });
-    // Fail closed, as `mcp` does: in GitHub mode, prove the identity before listening, with the same exception.
-    const who = await identity.get(START_WITHIN_MS);
-    const audit = await openAuditLog(root, config);
-    await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } });
-    const token = loadToken(tokenDir, { rotate: opts.rotateToken });
-    // The built web app sits next to the built CLI (dist/web); from source there is none.
-    const web = join(dirname(fileURLToPath(import.meta.url)), "web");
-    const webRoot = existsSync(join(web, "index.html")) ? web : null;
-    const serving = await startServer({
-      root,
-      identity,
-      who,
-      audit,
-      includeQueries: config.audit_log.include_queries,
-      now,
-      port: opts.port,
-      token,
-      extensions: new Set(opts.allowExtension),
-      webRoot,
-      proCommands: await proForServe(),
-      // The extension pairs through a native dialog, on macOS; elsewhere it pastes the link.
-      pairing: { ask: pairingAsk(process.platform), label: sanitizeLabel(config.github.repo ?? config.github.org) },
-      log: logToStderr,
-    }).catch((err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") throw new ConfigError(`port ${opts.port} is in use (by the Docsworth service, if it's installed: \`docsworth open\` opens it); pick another with --port`);
-      throw err;
-    });
-    let opener: { kill(): void } | null = null;
-    const stop = async () => {
-      opener?.kill();
-      await serving.close();
-      await audit
-        ?.emit({ kind: "server_stop", actor: actorOf(identity.known() ?? who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } })
-        .catch((err: unknown) => process.stderr.write(`docsworth: couldn't record server_stop: ${(err as Error).message}\n`));
-      await audit?.flush();
-      process.exit(0);
-    };
-    for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => void stop());
-    // After the handlers: a program that waits for this line may stop it at once, which has to be a clean stop.
-    // The URL carries the token in its fragment, which the browser never sends to a server.
-    process.stderr.write(`docsworth: serving ${root} (${servedAs(who, config)}) at ${serving.url}\n`);
-    // After them too, so Ctrl-C always stops cleanly; not awaited, so a slow browser holds nothing up.
-    opener = maybeOpen({
-      open: opts.open,
-      isTTY: process.stderr.isTTY === true,
-      platform: process.platform,
-      hasApp: webRoot !== null,
-      env: process.env,
-      link: () => serving.connectLink(),
-      log: logToStderr,
+    await serveRepo(root, opts, (stop) => {
+      for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, stop);
     });
   });
+
+program
+  .command("demo")
+  .description("look around an example wiki in the web app, with no GitHub and nothing to set up: a copy of its own, removed when you stop it")
+  .option("--port <n>", "port on 127.0.0.1 (default: any that's free)", (v) => portOption(v), 0)
+  .option("--no-open", "don't open the web app in your browser (on macOS, run in a terminal, it opens connected)")
+  .action(async (opts: { port: number; open: boolean }) => {
+    // Kept, not `once`: npx passes on the Ctrl-C that the terminal gave this process too, and a second one mustn't cut the first short.
+    let stop: () => void = () => process.exit(0);
+    for (const s of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(s, () => stop());
+    // Everything the demo is, and keeps, goes in this folder, and only it is removed, however this process ends.
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "docsworth-demo-")));
+    process.on("exit", () => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+    const demo = makeDemo(dir, now());
+    for (const name of NEVER) delete process.env[name]; // no GitHub account has a part in it
+    Object.assign(process.env, demo.env);
+    await serveRepo(demo.root, opts, (s) => void (stop = s), [
+      "this is an example, in a folder of its own: Ctrl-C stops it and removes the folder",
+      `look at "${demo.first}" first: the script it describes changed after the page was verified`,
+    ]);
+  });
+
+/**
+ * Serves the one repo at `root`, for `serve` and `demo`. `onStop` is given what stops it, which ends the process, before the line
+ * that says it serves: a program that waits for that line may stop it at once, which has to be a clean stop. `say`: lines to follow it.
+ */
+async function serveRepo(root: string, opts: { port: number; allowExtension?: string[]; rotateToken?: boolean; open: boolean }, onStop: (stop: () => void) => void, say: string[] = []): Promise<void> {
+  const config = loadConfig(root);
+  const identity = IdentityProvider.fromEnv(config, process.env, {}, root, { offline: true });
+  // Fail closed, as `mcp` does: in GitHub mode, prove the identity before listening, with the same exception.
+  const who = await identity.get(START_WITHIN_MS);
+  const audit = await openAuditLog(root, config);
+  await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } });
+  // In this user's state directory, outside the repo: it can't be committed.
+  const token = loadToken(stateDir(root), { rotate: opts.rotateToken });
+  const webRoot = webRootHere();
+  const serving = await startServer({
+    root,
+    identity,
+    who,
+    audit,
+    includeQueries: config.audit_log.include_queries,
+    now,
+    port: opts.port,
+    token,
+    extensions: new Set(opts.allowExtension ?? []),
+    webRoot,
+    proCommands: await proForServe(),
+    // The extension pairs through a native dialog, on macOS; elsewhere it pastes the link.
+    pairing: { ask: pairingAsk(process.platform), label: sanitizeLabel(config.github.repo ?? config.github.org) },
+    log: logToStderr,
+  }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") throw new ConfigError(`port ${opts.port} is in use (by the Docsworth service, if it's installed: \`docsworth open\` opens it); pick another with --port`);
+    throw err;
+  });
+  let opener: { kill(): void } | null = null;
+  const stop = async () => {
+    opener?.kill();
+    await serving.close();
+    await audit
+      ?.emit({ kind: "server_stop", actor: actorOf(identity.known() ?? who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } })
+      .catch((err: unknown) => process.stderr.write(`docsworth: couldn't record server_stop: ${(err as Error).message}\n`));
+    await audit?.flush();
+    process.exit(0);
+  };
+  let stopping: Promise<void> | undefined;
+  onStop(() => void (stopping ??= stop()));
+  // The URL carries the token in its fragment, which the browser never sends to a server.
+  process.stderr.write(`docsworth: serving ${root} (${servedAs(who, config)}) at ${serving.url}\n`);
+  for (const line of say) logToStderr(line);
+  // After them too, so Ctrl-C always stops cleanly; not awaited, so a slow browser holds nothing up.
+  opener = maybeOpen({
+    open: opts.open,
+    isTTY: process.stderr.isTTY === true,
+    platform: process.platform,
+    hasApp: webRoot !== null,
+    env: process.env,
+    link: () => serving.connectLink(),
+    log: logToStderr,
+  });
+}
 
 /** The built web app, next to the built CLI (dist/web); from source there is none. */
 function webRootHere(): string | null {

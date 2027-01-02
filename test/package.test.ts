@@ -1,11 +1,13 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { HOST_API } from "../src/core/host.js";
 import { PACKAGE_NAME, PUBLISHED_PACKAGE } from "../src/core/version.js";
@@ -110,6 +112,67 @@ describe("the packed CLI, installed from its tarball", () => {
       child.kill("SIGTERM");
     }
   }, 60_000);
+
+  describe("`demo`, with no token", () => {
+    /** It, started in a HOME that holds a git config alone, with what it prints and what's in its temporary folder and that HOME. */
+    const start = (name: string, ...args: string[]) => {
+      const [home, tmp] = [join(work, `${name}-home`), join(work, `${name}-tmp`)];
+      for (const dir of [home, tmp]) mkdirSync(dir);
+      writeFileSync(join(home, ".gitconfig"), "[user]\n\tname = Theirs\n"); // whom local mode would go by
+      const child = spawn(join(bin(), "docsworth"), ["demo", "--no-open", ...args], { env: { PATH: ENV.PATH, HOME: home, TMPDIR: tmp }, stdio: ["ignore", "pipe", "pipe"] });
+      const said = { out: "", err: "" };
+      child.stdout.on("data", (d: Buffer) => void (said.out += d));
+      child.stderr.on("data", (d: Buffer) => void (said.err += d));
+      const ended = new Promise<number | null>((done) => child.on("close", done));
+      return { child, said, ended, left: () => [readdirSync(tmp), readdirSync(home)] };
+    };
+    const NOTHING = [[], [".gitconfig"]];
+
+    it("shows the page whose file changed, with its lines, and leaves nothing behind", async () => {
+      const { child, said, ended, left } = start("demo");
+      let again: NodeJS.Timeout | undefined;
+      try {
+        const url = await vi.waitFor(() => new URL(/ at (http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{43})\n[^]*look at "Roll back a deploy" first/.exec(said.err)![1]!), 30_000);
+        expect(said.err).not.toContain("Theirs");
+        const client = new Client({ name: "demo", version: "1" });
+        await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", url), { requestInit: { headers: { authorization: `Bearer ${url.hash.slice(3)}` } } }));
+        const call = async (name: string, args: object) => (await client.callTool({ name, arguments: { ...args } })).structuredContent;
+        expect(await call("ui_source_changes", {})).toMatchObject({ pages: [{ id: "rb-rollback-deploy", title: "Roll back a deploy" }] });
+        expect(await call("ui_source_change", { id: "rb-rollback-deploy", source: 0 })).toMatchObject({ path: "deploy/rollback.sh", before: expect.not.stringContaining("jobs pause"), after: expect.stringContaining('shipyard jobs pause "$service"') });
+        // One folder holds all of it, its token and the person's teams too. The tab stays open.
+        expect(left()).toEqual([[expect.stringMatching(/^docsworth-demo-/)], [".gitconfig"]]);
+      } finally {
+        // Over and over until it's gone, since npx and the terminal both give it: one that comes while it stops mustn't end it there.
+        child.kill("SIGINT");
+        again = setInterval(() => child.kill("SIGINT"), 1);
+      }
+      expect(await ended.finally(() => clearInterval(again))).toBe(0);
+      expect(left()).toEqual(NOTHING);
+      expect(said.out).toBe("");
+    }, 60_000);
+
+    it.each(["SIGTERM", "SIGHUP"] as const)("leaves nothing behind when %s stops it as it starts", async (signal) => {
+      const { child, said, ended, left } = start(signal);
+      await vi.waitFor(() => expect(left()[0]).toHaveLength(1), { timeout: 30_000, interval: 5 });
+      child.kill(signal);
+      expect(await ended, said.err).toBe(0);
+      expect(left()).toEqual(NOTHING);
+    }, 60_000);
+
+    it("leaves nothing behind when it can't start", async () => {
+      const taken = createServer().listen(0, "127.0.0.1");
+      try {
+        await once(taken, "listening");
+        const { port } = taken.address() as AddressInfo;
+        const { said, ended, left } = start("taken", "--port", String(port));
+        expect(await ended).toBe(2);
+        expect(said.err).toContain(`port ${port} is in use`);
+        expect(left()).toEqual(NOTHING);
+      } finally {
+        taken.close();
+      }
+    }, 60_000);
+  });
 
   it("carries the license notices of every package the web app bundles", () => {
     // What Rolldown's module lists for this build, the page's and its worker's, hold (2026-12-23), lazy chunks included:

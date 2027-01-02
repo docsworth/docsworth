@@ -2,8 +2,9 @@
 //
 //   npm run build && npx tsx packages/web/scripts/readme-shots.ts [--out docs/images]
 //
-// It's the real app, built, in a real Chrome, over the example's pages with its dates moved to the day below, a folder of
-// incidents and a diagram added, and the tests' stand-in for GitHub. So the pictures need no account and show nobody's pages.
+// It's the real app, built, in a real Chrome, over the example's pages with its dates moved to the day below and what
+// `docsworth demo` adds to them (src/core/demo.ts), and the tests' stand-in for GitHub. So the pictures need no account and
+// show nobody's pages.
 // A step whose text isn't on the page fails, naming it, and the pictures are written only once all of them are taken.
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -13,6 +14,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { loadConfig } from "../../../src/core/config.js";
+import { asOfToday, COLLECTION, DIAGRAM, following, incidentPages, ROLLBACK, ROLLBACK_NOW, ROLLOUT, withIncidents } from "../../../src/core/demo.js";
 import { withoutGitRedirects } from "../../../src/core/git.js";
 import { GitHubClient } from "../../../src/core/github.js";
 import { IdentityProvider } from "../../../src/core/identity.js";
@@ -20,27 +22,12 @@ import { startServer } from "../../../src/core/serve/server.js";
 import { Chrome, findChrome, until } from "../../extension/test/cdp.js";
 import { FakeGitHub } from "../../../test/fake-github.js";
 import { FakeSourceRepos } from "../../../test/fake-source-repos.js";
-import { NOW as EXAMPLE_DAY } from "../../../test/helpers.js";
 
 const REPO = fileURLToPath(new URL("../../..", import.meta.url));
 const TODAY = new Date("2027-01-01T17:00:00Z");
 const [WIDTH, HEIGHT, MARGIN] = [1280, 800, 8]; // the browser's own margin round the app is left out of the picture
 
 // ---- The files two runbooks follow, in another repository. The second changed after its runbook was verified.
-
-const ROLLOUT = "strategy:\n  canary:\n    steps:\n      - setWeight: 5\n      - setWeight: 25\n      - setWeight: 100\n";
-const ROLLBACK = `#!/usr/bin/env bash
-# Return a service to an earlier version. Skips the canary.
-set -euo pipefail
-service="$1"; sha="$2"
-
-shipyard rollback "$service" --env prod --to "$sha"
-shipyard status "$service" --wait
-`;
-const ROLLBACK_NOW = ROLLBACK.replace("shipyard rollback", '# Jobs kept writing to the new schema during the last rollback.\nshipyard jobs pause "$service"\nshipyard rollback').replace(
-  "--wait\n",
-  '--wait\nshipyard jobs resume "$service"\n',
-);
 
 const sources = new FakeSourceRepos();
 sources.add("acme/shipyard", { id: 9001 });
@@ -50,26 +37,6 @@ const verified = shipyard(ROLLBACK, "2026-12-01T15:00:00Z");
 shipyard(ROLLBACK_NOW, "2026-12-19T15:00:00Z");
 
 // ---- The pages.
-
-const DIAGRAM = "```mermaid\nflowchart LR\n  A[Merge to main] --> B[Staging, 30 min]\n  B --> C[Canary 5%]\n  C --> D[25%]\n  D --> E[100%]\n  C -. errors .-> F[Abort]\n  D -. errors .-> F\n```\n\n";
-const INCIDENTS: [id: string, title: string, severity: string, state: string, started: string, services: string, what: string][] = [
-  ["webhook-delays", "Webhooks delayed 40 minutes", "sev2", "open", "2026-12-30", "payments", "Merchants got webhooks up to 40 minutes late after the dispatcher lost its queue."],
-  ["ledger-recon", "Ledger reconciliation mismatch", "sev2", "fixing", "2026-12-27", "ledger, payments", "The nightly reconciliation found 112 settlements with no journal line."],
-  ["checkout-latency", "Checkout latency above 2 s", "sev3", "fixing", "2026-12-22", "checkout", "p99 latency on checkout rose after a cache flush at peak."],
-  ["eu-card-declines", "EU card payments declined", "sev1", "closed", "2026-12-15", "payments", "EU cards were declined for 18 minutes when the fallback provider's certificate expired."],
-  ["bad-deploy", "Bad deploy reached 100%", "sev2", "closed", "2026-12-08", "checkout, payments", "A deploy passed its canary and failed at full traffic. It was rolled back in 9 minutes."],
-  ["cdn-stale-assets", "Old assets served after release", "sev3", "closed", "2026-11-29", "web", "The CDN kept the previous release's scripts for an hour."],
-];
-const COLLECTION = `collections:
-  - folder: incidents
-    fields:
-      severity: { type: select, options: [sev1, sev2, sev3] }
-      state: { type: select, options: [open, fixing, closed] }
-      started: { type: date }
-      services: { type: list }
-    sort: -started
-    group: state
-`;
 
 /** The knowledge repository at `root`, with a few weeks of history. */
 function makeKnowledge(root: string): void {
@@ -86,28 +53,24 @@ function makeKnowledge(root: string): void {
     git(["commit", "-qm", subject], { GIT_AUTHOR_NAME: who, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: who, GIT_COMMITTER_EMAIL: email, GIT_AUTHOR_DATE: at, GIT_COMMITTER_DATE: at });
   };
 
-  // As many days since each page was verified as the example has on the day it's pinned to.
-  const later = Math.floor((TODAY.getTime() - EXAMPLE_DAY.getTime()) / 864e5) * 864e5;
+  // As many days since each page was verified as the example has on the day it's written for.
   for (const f of readdirSync(join(root, "knowledge"), { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".md"))) {
     const path = join(root, "knowledge", f);
-    writeFileSync(path, readFileSync(path, "utf8").replace(/^last_verified: (\S+)$/m, (_, day) => `last_verified: ${new Date(Date.parse(day) + later).toISOString().slice(0, 10)}`));
+    writeFileSync(path, asOfToday(readFileSync(path, "utf8"), TODAY));
   }
   edit(".knowledge/config.yaml", "# repo: acme/knowledge", "repo: acme/knowledge");
   edit(".knowledge/config.yaml", "mirror:\n", `${COLLECTION}mirror:\n`);
-  edit("CODEOWNERS", "/knowledge/security/", "/knowledge/incidents/           @acme/sre\n/knowledge/security/");
+  const rewrite = (path: string, as: (text: string) => string) => writeFileSync(join(root, path), as(readFileSync(join(root, path), "utf8")));
+  rewrite("CODEOWNERS", withIncidents);
   mkdirSync(join(root, "knowledge/incidents"));
-  for (const [id, title, severity, state, started, services, what] of INCIDENTS) {
-    const fields = `fields:\n  severity: ${severity}\n  state: ${state}\n  started: ${started}\n  services: [${services}]\n`;
-    const head = `title: ${title}\nid: inc-${id}\ntype: guide\nstatus: canonical\nowner_team: sre\nlast_verified: 2026-12-31\nreview_every: 180d\ndescription: ${what}\n${fields}`;
-    writeFileSync(join(root, `knowledge/incidents/${id}.md`), `---\n${head}---\n# ${title}\n\n${what}\n`);
-  }
+  for (const [path, text] of incidentPages(TODAY)) writeFileSync(join(root, path), text);
 
   // Each of the two runbooks names its file, then is verified against it, in a commit of its own.
   const [deploy, rollback] = ["knowledge/runbooks/deploy-production.md", "knowledge/runbooks/rollback-deploy.md"];
   edit(deploy, "## When to use", `${DIAGRAM}## When to use`);
   for (const [path, file, day] of [[deploy, "deploy/rollout.yaml", "2026-12-14"], [rollback, "deploy/rollback.sh", "2026-12-09"]] as const) {
     edit(path, `last_verified: ${day}`, "last_verified: 2026-11-21");
-    edit(path, "description:", `source_of_truth: code\nsources:\n  - repo: acme/shipyard\n    path: ${file}\n    commit: ${named}\ndescription:`);
+    rewrite(path, (text) => following(text, { repo: "acme/shipyard", path: file, commit: named }));
   }
   git(["init", "-q", "-b", "main"]);
   commit("Priya", "2026-11-21", "Acme's knowledge");

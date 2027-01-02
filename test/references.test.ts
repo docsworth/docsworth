@@ -17,7 +17,7 @@ import { KnowledgeService, RepoLoader } from "../src/core/service.js";
 import { body, labelsLeft, leaks, rng, titlesLeft } from "./acl-oracle.js";
 import { FUZZ_IDENTITIES, fuzzRepo, routeRepo } from "./acl-fuzz-fixture.js";
 import { gitAt } from "./git-fixture.js";
-import { ACME, acmeOnGitHub, bestInTurns, copyAcme, DEFAULT_CONFIG, INDEX, makeRepo, NOW, numbered, page } from "./helpers.js";
+import { ACME, acmeOnGitHub, bestInTurns, copyAcme, DEFAULT_CONFIG, INDEX, makeRepo, NOW, numbered, page, threadMs } from "./helpers.js";
 import { mirrorPage, serveMirror, writeMirror } from "./mirror-helpers.js";
 
 // Link redaction, case by case: each way of writing a reference to a page the caller
@@ -2799,15 +2799,44 @@ describe("the sweep's own reading", () => {
   });
 });
 
+/** The least each plain text has taken each `run`, over every test here that timed it, and how many runs since that last fell by a tenth. */
+const plainTimes = new Map<(text: string) => unknown, Map<string, { ms: number; settled: number }>>();
+
 /**
- * The best of up to three runs of `run` on the hostile text and on the prose, taken in turns, on this thread's clock where Node has one (`bestInTurns`).
- * A hostile text that's a line over and over is read with each line its own too, up to 128 KB, and counts as the slower: the same line again is read once.
+ * Holds `run` on the hostile text to `floor` ms, or else to `ratio` times what `run` takes on plain text of its size,
+ * on this thread's clock where Node has one (`bestInTurns`). A hostile text that's a line over and over is read with each
+ * line its own too, up to 128 KB, and counts as the slower: the same line again is read once.
+ *
+ * Load only ever adds to a time. So one run of the hostile text within the bound says all that the best of three would,
+ * and the plain text, timed again in each test, is held at the least it has taken in them all, once two runs in a row
+ * lower that by less than a tenth: code not yet warm took 64 KB of it 399 ms in its third run, and 87 once warm. Only
+ * past that are both timed in turns, best of three against best of three, and that decides. (Each test timed
+ * both three times, whatever the first run said: 149 of this file's 156 s here, 228 of 235 on CI.)
  */
-function times(run: (text: string) => unknown, hostile: string, benign: string): [number, number] {
+function expectWithin(what: string, run: (text: string) => unknown, hostile: string, benign: string, ratio: number, floor = 0): void {
   const lines = hostile.split("\n");
-  const own = hostile.length <= 128 * 1024 && new Set(lines).size < lines.length / 2 ? lines.map((l, i) => `${l} ${i}`).join("\n").slice(0, hostile.length) : null;
-  const [prose, ...all] = bestInTurns(run, [numbered(benign), hostile, ...(own === null ? [] : [own])]) as number[];
-  return [Math.max(...all), prose!];
+  const own = hostile.length <= 128 * 1024 && new Set(lines).size < lines.length / 2 ? [lines.map((l, i) => `${l} ${i}`).join("\n").slice(0, hostile.length)] : [];
+  const time = (text: string) => {
+    const t0 = threadMs();
+    run(text);
+    return threadMs() - t0;
+  };
+  const once = Math.max(...[hostile, ...own].map(time));
+  if (once < floor) return;
+  const prose = numbered(benign);
+  const known = plainTimes.get(run) ?? new Map<string, { ms: number; settled: number }>();
+  plainTimes.set(run, known);
+  const plain = known.get(prose) ?? { ms: Infinity, settled: 0 };
+  known.set(prose, plain);
+  do {
+    const ms = time(prose);
+    plain.settled = ms < 0.9 * plain.ms ? 0 : plain.settled + 1;
+    plain.ms = Math.min(plain.ms, ms);
+  } while (plain.settled < 2);
+  if (once < ratio * plain.ms) return;
+  const [beside, ...all] = bestInTurns(run, [prose, hostile, ...own]) as number[];
+  const slowest = Math.max(...all);
+  expect(slowest, `${what}: ${Math.round(slowest)} ms against ${Math.round(beside!)} ms`).toBeLessThan(Math.max(floor, ratio * beside!));
 }
 
 describe("link redaction: input size", () => {
@@ -2914,9 +2943,7 @@ describe("link redaction: input size", () => {
     // A check for superlinear time, not for constant factors: with the reach cap lifted
     // and nothing memoized these take minutes. Below 250 ms the ratio isn't asserted, because
     // timer noise on a loaded CI runner moves a few milliseconds by multiples.
-    const [hostile, benign] = times(redact, text, fill(`Some prose about deploys, with a [link](${"deploy-production.md"}) & 50% more.\n`));
-    if (hostile < 250) return;
-    expect(hostile, `${what}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 10 * benign));
+    expectWithin(what, redact, text, fill(`Some prose about deploys, with a [link](${"deploy-production.md"}) & 50% more.\n`), 10, 250);
   });
 
   // Review of the GFM tables change: each line was asked whether it's a delimiter row by a pattern
@@ -2938,9 +2965,7 @@ describe("link redaction: input size", () => {
     ["inline links whose destinations never close, after a table", `<a href="x">y\n\n| a |\n|---|\n${fill("[x](a")}`],
     ["inline links whose pointy destinations never close, after a table", `<a href="x">y\n\n| a |\n|---|\n${fill("[x](<")}`],
   ])("%s, at 64 KB: under 250 ms, or within 10× of prose", (what, text) => {
-    const [hostile, benign] = times(redact, text, fill(`Some prose about deploys, with a [link](${"deploy-production.md"}) & 50% more.\n`));
-    if (hostile < 250) return;
-    expect(hostile, `${what}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 10 * benign));
+    expectWithin(what, redact, text, fill(`Some prose about deploys, with a [link](${"deploy-production.md"}) & 50% more.\n`), 10, 250);
   }, 120_000);
 
   // Review, round 6: anchors only a browser reads, past a tag after a table, each read as a browser
@@ -2948,17 +2973,14 @@ describe("link redaction: input size", () => {
   // 2.2 s at 16 KB (prose 20 ms), and at 64 KB it ran out of memory.
   it("anchors only a browser reads, past a tag alone after a table, at 16 KB: under 250 ms, or within 10× of prose", () => {
     const size = (u: string) => u.repeat(Math.ceil(N / 4 / u.length)).slice(0, N / 4);
-    const [hostile, benign] = times(redact, `| a |\n|---|\n<span>\n${size("<a q<r ")}`, size("Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n"));
-    if (hostile < 250) return;
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(10 * benign);
+    expectWithin("hostile", redact, `| a |\n|---|\n<span>\n${size("<a q<r ")}`, size("Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n"), 10, 250);
   }, 120_000);
 
   // And each `</a` after a table looked for its `>`, read to the end where none follows: a fast scan,
   // so 0.2 s at 64 KB, but quadratic all the same. At 1 MB against prose of that size, as below.
   it("`</a`s with no `>`, after a table, at 1 MB: within 4.5× of prose", () => {
     const text = `<a href="x">y\n\n| a |\n|---|\n${"</a ".repeat(4 * N)}`;
-    const [hostile, benign] = times(redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)));
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
+    expectWithin("hostile", redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)), 4.5);
   }, 300_000);
 
   // At 64 KB a quadratic pass can still finish under 250 ms (a definition's label looked up
@@ -2971,9 +2993,7 @@ describe("link redaction: input size", () => {
     ["definitions after a bracket", "[x]:a "],
   ])("%s, at 256 KB: under 1.5 s, or within 10× of prose", (what, unit) => {
     const size = (u: string) => u.repeat(Math.ceil((4 * N) / u.length)).slice(0, 4 * N);
-    const [hostile, benign] = times(redact, size(unit), size(`Some prose about deploys, with a [link](${"deploy-production.md"}) & 50% more.\n`));
-    if (hostile < 1500) return;
-    expect(hostile, `${what}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(10 * benign);
+    expectWithin(what, redact, size(unit), size(`Some prose about deploys, with a [link](${"deploy-production.md"}) & 50% more.\n`), 10, 1500);
   });
 
   // Review, round 4: a bogus comment an HTML block opens looked for its `>` from each line again
@@ -2985,8 +3005,7 @@ describe("link redaction: input size", () => {
     ["processing instructions on every line of an HTML block", "", "<?\n"],
   ])("%s, at 1 MB: within 4.5× of prose", (what, opener, unit) => {
     const text = `<a href="https://example.com/x">y</a> [z](https://example.com/w)\n\n<div>\n${opener}${unit.repeat(Math.ceil((16 * N) / unit.length))}`;
-    const [hostile, benign] = times(redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)));
-    expect(hostile, `${what}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
+    expectWithin(what, redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)), 4.5);
   }, 120_000);
 
   // Review, round 6: each anchor walked the containers its block and its end's share, level by
@@ -2996,8 +3015,7 @@ describe("link redaction: input size", () => {
   it("anchors in an HTML block in block quotes nested deep, each to a link two lines down, at 320 KB: within 20× of prose", () => {
     const quotes = ">".repeat(N);
     const text = `${quotes} <div>${"<a href=x>".repeat(N / 5)}\n${quotes}\n${quotes} see [y](z)\n![<b c='"'>](w)`;
-    const [hostile, benign] = times(redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil(text.length / 74)));
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(20 * benign);
+    expectWithin("hostile", redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil(text.length / 74)), 20);
   }, 120_000);
 
   // Code review, round 6: each reference's paragraph was looked up among all of them. At
@@ -3009,56 +3027,46 @@ describe("link redaction: input size", () => {
     let text = "";
     for (let i = 0; text.length < 16 * N; i++) text += `> [l${i}]: ../security/rotate-db-credentials.md\n\n[l${i}]\n\n`;
     const prose = "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74));
-    const [hostile, benign] = times(redact, text, prose);
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
-  }, 60_000);
+    expectWithin("hostile", redact, text, prose, 4.5);
+  }, 120_000);
 
   // Codex, on this branch: each line holding a link the pass in place can't take marked its
   // whole block again, so one paragraph of them was quadratic (3.6 s at 848 KB, main 0.35 s).
   it("links a code span holds the `[` of, on every line of one paragraph, at 1 MB: within 4.5× of prose", () => {
     const unit = "[Secret `[` x](../security/rotate-db-credentials.md)\n";
-    const [hostile, benign] = times(redact, unit.repeat(Math.ceil((16 * N) / unit.length)), "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)));
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
-  }, 60_000);
+    expectWithin("hostile", redact, unit.repeat(Math.ceil((16 * N) / unit.length)), "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)), 4.5);
+  }, 120_000);
 
   // Codex, round 9: each anchor before a link read the blank lines before it again.
   it("anchors, then blank lines, a link and a `</a>`, at 256 KB: under 1.5 s, or within 10× of prose", () => {
     const text = `${"<a href=https://example.com>\n".repeat(Math.ceil((2 * N) / 29))}${"\n".repeat(2 * N)}[x](https://example.com)\n</a>`;
-    const [hostile, benign] = times(redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((4 * N) / 74)));
-    if (hostile < 1500) return;
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(10 * benign);
+    expectWithin("hostile", redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((4 * N) / 74)), 10, 1500);
   });
 
   // Codex, round 8: on a page with an anchor and a definition, each bracketed span was read as
   // a reference's label, however long (2.9 s at 131 KB, main 65 ms).
   it("brackets nested deep, on a page with an anchor and a definition, at 128 KB: under 250 ms, or within 10× of prose", () => {
     const text = `<a href=https://example.com>x</a>\n\n${"[".repeat(N)}${"]".repeat(N)}\n\n[v]: https://example.com`;
-    const [hostile, benign] = times(redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((2 * N) / 74)));
-    if (hostile < 250) return;
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(10 * benign);
+    expectWithin("hostile", redact, text, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((2 * N) / 74)), 10, 250);
   });
 
   // Codex, round 6: each URL a tag holds asked for its anchor's extent again, each time
   // passing every anchor in the code before its `</a>` (40 s at 496 KB, main 0.19 s).
   it("an anchor with many URLs, many anchors in code before its `</a>`, at 256 KB: under 1.5 s, or within 10× of prose", () => {
-    const [hostile, benign] = times(redact, `<a href=https://example.com ping="${"https://example.com/p ".repeat(8000)}">\n\`\`\`\n${"<a href=y>\n".repeat(8000)}\`\`\`\n</a>`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((4 * N) / 74)));
-    if (hostile < 1500) return;
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(10 * benign);
+    expectWithin("hostile", redact, `<a href=https://example.com ping="${"https://example.com/p ".repeat(8000)}">\n\`\`\`\n${"<a href=y>\n".repeat(8000)}\`\`\`\n</a>`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((4 * N) / 74)), 10, 1500);
   });
 
   // Codex, round 5: probing each anchor's extent looked through every anchor after it.
   it("anchors in one HTML block and one `</a>` at the end, at 1 MB: within 4.5× of prose", () => {
-    const [hostile, benign] = times(redact, `<div>\n${"<a href=https://example.com>Public\n".repeat(Math.ceil((16 * N) / 35))}</a>`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)));
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
-  }, 60_000);
+    expectWithin("hostile", redact, `<div>\n${"<a href=https://example.com>Public\n".repeat(Math.ceil((16 * N) / 35))}</a>`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)), 4.5);
+  }, 120_000);
 
   // Codex, round 4: in one HTML block, each anchor looked through every comment before it, and
   // every anchor after it (12.1 s at 832 KB, main 0.19 s).
   it("comments and anchors alternating in one HTML block, at 1 MB: within 4.5× of prose", () => {
     const unit = '<!----><!----><!----><!----><a href="https://example.com/x">x\n</a>\n';
-    const [hostile, benign] = times(redact, `<div>\n${unit.repeat(Math.ceil((16 * N) / unit.length))}`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)));
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(4.5 * benign);
-  }, 60_000);
+    expectWithin("hostile", redact, `<div>\n${unit.repeat(Math.ceil((16 * N) / unit.length))}`, "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((16 * N) / 74)), 4.5);
+  }, 120_000);
 
   // A page is read in as many ways as what it holds anywhere multiplies to, and each way decoded the whole page again:
   // one line of these made 64 KB of prose take 5 times as long, and a real page of 88 KB took 3 times what its two
@@ -3080,13 +3088,13 @@ describe("link redaction: input size", () => {
   // apart: 15.9 s at 480 KB (main 0.47 s). They're merged first, as the name sweep's are.
   it("anchors under a base, each running to the end, at 128 KB: under 250 ms, or within 10× of prose", () => {
     const find = (v: string) => [...v.matchAll(/pages\/900/g)].map((m): [number, number] => [m.index, m.index + 9]);
-    const [hostile, benign] = times(
+    expectWithin(
+      "hostile",
       (text) => linesWhere(text, find),
       `<base href="https://acme.atlassian.net/wiki/spaces/SEC/pages/">\n${'<a href="900">\n'.repeat(Math.ceil((2 * N) / 15))}`,
       "Some prose about deploys, with a [link](deploy-production.md) & 50% more.\n".repeat(Math.ceil((2 * N) / 74)),
+      10, 250,
     );
-    if (hostile < 250) return;
-    expect(hostile, `${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(10 * benign);
   });
 
   // Each place a host can start is parsed only up to where an authority ends and DNS allows.
@@ -3129,8 +3137,7 @@ describe("page loading: input size", () => {
     const prose = "See [the runbook](deploy-production.md) first.\n".repeat(N / 46);
     // And titles that never close: one in parentheses ran to the end of the page (228 ms).
     for (const unit of ["[a", "![", "[a](", "[x]: ", "[a](b (", `[a](b '[a](b "`, "[a](<"]) {
-      const [hostile, benign] = times(extractLinks, unit.repeat(N / unit.length), prose);
-      expect(hostile, `${JSON.stringify(unit)}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 10 * benign));
+      expectWithin(JSON.stringify(unit), extractLinks, unit.repeat(N / unit.length), prose, 10, 250);
     }
   });
 
