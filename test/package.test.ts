@@ -130,7 +130,6 @@ describe("the packed CLI, installed from its tarball", () => {
 
     it("shows the page whose file changed, with its lines, and leaves nothing behind", async () => {
       const { child, said, ended, left } = start("demo");
-      let again: NodeJS.Timeout | undefined;
       try {
         const url = await vi.waitFor(() => new URL(/ at (http:\/\/127\.0\.0\.1:\d+\/#t=[A-Za-z0-9_-]{43})\n[^]*look at "Roll back a deploy" first/.exec(said.err)![1]!), 30_000);
         expect(said.err).not.toContain("Theirs");
@@ -144,9 +143,10 @@ describe("the packed CLI, installed from its tarball", () => {
       } finally {
         // Over and over until it's gone, since npx and the terminal both give it: one that comes while it stops mustn't end it there.
         child.kill("SIGINT");
-        again = setInterval(() => child.kill("SIGINT"), 1);
+        const again = setInterval(() => child.kill("SIGINT"), 1);
+        await ended.finally(() => clearInterval(again)); // here, so that a test that fails waits for it too
       }
-      expect(await ended.finally(() => clearInterval(again))).toBe(0);
+      expect(await ended).toBe(0);
       expect(left()).toEqual(NOTHING);
       expect(said.out).toBe("");
     }, 60_000);

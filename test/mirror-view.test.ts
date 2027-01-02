@@ -1339,12 +1339,13 @@ describe("redactHiddenLinks: input size", () => {
     const N = 64 * 1024;
     const fill = (u: string) => u.repeat(Math.ceil(N / u.length)).slice(0, N);
     const redact = (text: string) => redactMirror(mirrorPage("ENG", "555", "probe", text), [SEC_PAGE], RESTRICTED);
-    const prose = numbered(fill(`Before a deploy see [the checklist](${ENG_OTHER.url}) first.\n`));
     // And spaces before a definition: two adjacent space runs backtracked (2.3 s).
     // And titles that never close after a link to a hidden page: each was read to the end.
     for (const unit of ["(]", "](", "](<", '](x "', " \t", "> ", "](/pages/900 '", "](/pages/900 ("]) {
-      const [hostile, benign] = bestInTurns(redact, [fill(unit), prose]);
-      expect(hostile, `${JSON.stringify(unit)}: ${Math.round(hostile)} ms against ${Math.round(benign)} ms`).toBeLessThan(Math.max(250, 10 * benign));
+      // Against the same marks in short paragraphs, where no read can grow with the page. Prose does none of their work,
+      // so the limit was its floor, and a slow runner took `(]`, 100 ms here, past it (276 ms, the 0.10.2 release).
+      const [hostile, short] = bestInTurns(redact, [fill(unit), fill(`${fill(unit).slice(0, 60)}\n\n`)]);
+      expect(hostile, `${JSON.stringify(unit)}: ${Math.round(hostile)} ms against ${Math.round(short)} ms in short paragraphs`).toBeLessThan(Math.max(250, 5 * short));
     }
   });
 });
