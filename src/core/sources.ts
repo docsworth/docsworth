@@ -41,7 +41,8 @@ export interface SourceOptions {
   /**
    * Team mode: whether the person may read a repository (true, or why not), asked before
    * anything of it is read, the memo and the cache included: the server's token can read more
-   * than the person, and a cache another person warmed would otherwise answer for them.
+   * than the person, and a cache another person warmed would otherwise answer for them. In local
+   * mode, whether it's the folder's own, the only one that's read (`localSources`).
    */
   canRead?: (repo: string) => Promise<true | string>;
   /** Told of each source as its outcome is known, with its place on its page, for a caller that won't wait for them all. */
@@ -59,16 +60,20 @@ const CACHE_KEPT = 5000;
 /**
  * Successful reads kept across runs, for one caller only: what a token can read is that token's.
  * A commit or a tree is kept until there are too many; a repository and its default branch's
- * head for HEAD_TTL_MS. A read that fails isn't kept.
+ * head for HEAD_TTL_MS, or `ttl`. A read that fails isn't kept.
  */
 export class SourceCache {
   private readonly kept = new Map<string, { at: number; read: Promise<unknown> }>();
-  constructor(private readonly now: () => number = () => Date.now()) {}
+  /** `ttl`: how long a repository and its head are kept, 0 for not at all: asking a checkout for its own costs nothing. */
+  constructor(
+    private readonly now: () => number = () => Date.now(),
+    private readonly ttl = HEAD_TTL_MS,
+  ) {}
 
   get(key: string, expires: boolean): Promise<unknown> | undefined {
     const k = this.kept.get(key);
     if (!k) return undefined;
-    if (expires && this.now() - k.at >= HEAD_TTL_MS) {
+    if (expires && this.now() - k.at >= this.ttl) {
       this.kept.delete(key);
       return undefined;
     }
@@ -86,6 +91,7 @@ export class SourceCache {
 
 export type SourceOutcome =
   | { state: "unchanged" }
+  /** `compare_url`: empty in local mode, where no commit is known to be on GitHub. */
   | { state: "changed"; change: "modified" | "removed" | "not a file"; head: string; compare_url: string; file_url: string | null }
   | { state: "unchecked"; reason: string };
 
@@ -161,6 +167,7 @@ export const SOURCE_REASONS = {
   budget: (n: number) => `the request budget for this run (${n}) is spent`,
   knowledge: `it's ${AMONG_PAGES}`,
   hidden: "its path names a page you can't see",
+  elsewhere: "it's in another repository, and those are read only where your pages are on GitHub",
   config: "the knowledge repository's config on GitHub couldn't be read, so where its pages are isn't known",
   unconfirmed: "a source whose repository couldn't be confirmed",
   gone: "the file is gone from the default branch: remove or replace this source",
@@ -497,7 +504,9 @@ const unless = (reason: string) => (err: unknown) => {
   throw err;
 };
 
-const urlOf = (info: RepoInfo, head: string, path: string, kind: "file" | "folder") => `${info.html_url}/${kind === "file" ? "blob" : "tree"}/${head}/${path.split("/").map(encodeURIComponent).join("/")}`;
+/** Two dots: the direct diff between the two commits, which stays right after a force-push. Empty for a repository with no address. */
+const compareUrl = (info: RepoInfo, from: string, to: string) => info.html_url && `${info.html_url}/compare/${from}..${to}`;
+const urlOf = (info: RepoInfo, head: string, path: string, kind: "file" | "folder") => info.html_url && `${info.html_url}/${kind === "file" ? "blob" : "tree"}/${head}/${path.split("/").map(encodeURIComponent).join("/")}`;
 
 async function checkOne(reader: Reader, s: Source, knowledgeRepo: string | undefined): Promise<Pick<SourceReport, "outcome" | "confirmed" | "own" | "folder" | "day">> {
   let [confirmed, own] = [false, false];
@@ -534,14 +543,13 @@ async function compare(reader: Reader, s: Source, info: RepoInfo): Promise<Sourc
   const now = await reader.entryAt(s.repo, head, s.path);
   const is = now && kindOf(now);
   const folder = kind === "folder" ? FOLDER : {};
-  // Two dots: the direct diff between the two commits, which stays right after a force-push.
-  const links = { head, compare_url: `${info.html_url}/compare/${s.commit}..${head}` };
+  const links = { head, compare_url: compareUrl(info, s.commit, head) };
   // Whatever took a folder's place, the folder is gone.
   if (!now || (kind === "folder" && is !== kind)) return { state: "changed", change: "removed", ...links, file_url: null, ...folder };
   if (is !== kind) return { state: "changed", change: "not a file", ...links, file_url: null };
   // A file's mode change alone (100644 to 100755) is the same content. A folder's id has its files' modes in it, so there it counts.
   if (now.sha === pinned.sha) return { state: "unchanged", ...folder };
-  return { state: "changed", change: "modified", ...links, file_url: urlOf(info, head, s.path, kind), ...folder };
+  return { state: "changed", change: "modified", ...links, file_url: urlOf(info, head, s.path, kind) || null, ...folder };
 }
 
 /** `Promise.all`, but a fault in one is thrown only once the others are done, so `each` has told of them all. */
@@ -554,7 +562,7 @@ async function everyOne<T>(all: Promise<T>[]): Promise<T[]> {
  * Each page that names sources, or whose `sources` is malformed, with an outcome per source.
  * Callers pass the pages to report on (already filtered: not deprecated, the team asked for).
  */
-export async function checkSources(pages: Page[], gh: GitHubClient, opts: SourceOptions = {}): Promise<PageSourceReport[]> {
+export async function checkSources(pages: Page[], gh: GitHubClient | SourceReads, opts: SourceOptions = {}): Promise<PageSourceReport[]> {
   const reader = new Reader(gh, opts, opts.cache);
   const named = pages.filter((p) => p.sources?.length || p.sourcesProblem);
   const reports: PageSourceReport[] = await Promise.all(
@@ -658,7 +666,7 @@ async function pinChange(reader: Reader, s: Source, info: RepoInfo, head: string
     if (!kindOf(pinned)) return { state: "unchecked", reason: SOURCE_REASONS.notFile };
     // A mode change alone is the same content, as for stale.
     if (pinned.sha === now.sha) return { state: "unchanged" };
-    return { state: "changed", compare_url: `${info.html_url}/compare/${s.commit}..${head}` };
+    return { state: "changed", compare_url: compareUrl(info, s.commit, head) };
   } catch (err) {
     return { state: "unchecked", reason: unchecked(err, SOURCE_REASONS.commit).reason };
   }
@@ -733,7 +741,7 @@ export async function shownSources(files: readonly SourceFile[], gh: GitHubClien
 }
 
 /** `pinResolver` for one page's sources. */
-export function resolvePins(sources: Source[], gh: GitHubClient, opts: SourceOptions = {}): Promise<{ pins: Pin[]; left: PinLeft[] }> {
+export function resolvePins(sources: Source[], gh: GitHubClient | SourceReads, opts: SourceOptions = {}): Promise<{ pins: Pin[]; left: PinLeft[] }> {
   return pinResolver(gh, opts)(sources);
 }
 

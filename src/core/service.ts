@@ -40,6 +40,7 @@ import { BlobTooLargeError, decodeContent, type GitHubClient, GitHubError, type 
 import { checkFolder, type FolderMove, MAX_MOVE_FILES, type MoveProblem, type MovesOf, MoveStopped, ownerLines, planFolderMove } from "./move-folder.js";
 import { checkDestination, linkingPages, linksTo, planMoves, rewriteLinks, type Rewrite, writeSegment } from "./move.js";
 import { linkReader, originOf } from "./link-reader.js";
+import { localSources } from "./clone-source.js";
 import { isRecord, mayName, namedInFull } from "./naming.js";
 import { EXTERNAL, linkPath, pageLinks } from "./links.js";
 import { relatedPages } from "./related.js";
@@ -50,7 +51,7 @@ import { ACL_INTERNAL, CODE_NAMES_NO_FILE, isAt, MAX_SUPERSEDES, PAGE_TYPES, typ
 import { frontmatterSpan, splitFrontmatter, writtenFields } from "./frontmatter.js";
 import { hiddenWords, shownIn } from "./own-words.js";
 import { type Hit, marksFor, marksIn, namesAsWords, pageSections, parseQuery, type PeopleMatch, plainText, SearchIndex, snippet, snippetAround } from "./search.js";
-import { changedOf, type ChangedSource, checkSources, codeSpan, type NamedSource, nameSources, type NotNamed, type Pin, type PinChange, type PinLeft, resolvePins, shownSources, SOURCE_REASONS, SourceCache, type SourceOptions, type SourceReport, sourcesClient, type SourceText, sourceWait } from "./sources.js";
+import { changedOf, type ChangedSource, checkSources, codeSpan, type NamedSource, nameSources, type NotNamed, type Pin, type PinChange, type PinLeft, resolvePins, shownSources, SOURCE_REASONS, SourceCache, type SourceOptions, type SourceReads, type SourceReport, sourcesClient, type SourceText, sourceWait } from "./sources.js";
 import { waiting } from "./waiting.js";
 import { type LengthChange, lengthChange, onlyGrew, saidLength, shownWords } from "./length.js";
 import { LONG_PAGE, saidWords } from "./words.js";
@@ -584,10 +585,55 @@ export const WATCH_SWEEP_MS = 5000;
  * when the config moved the knowledge root, and a client that stops `docsworth mcp` two seconds
  * after closing its input lost the audit log's server_stop. A worker's close holds only the
  * worker.
+ *
+ * macOS and Windows watch a folder and all under it themselves. Elsewhere Node does it by watching
+ * each file, and never looks again at a path it has met: a page once replaced, as Docsworth saves
+ * one and git writes one, was never reported again, its removal included (Node 20 and 22,
+ * 2027-01-02). So there each folder is watched, which reports all that happens in it, and when one
+ * may have come or gone they're all looked for again, the folders `walkMarkdown` goes into. The new
+ * watches start before the old ones close, so nothing between is missed. What was put in a folder
+ * before its watch began is covered by one more report.
  */
 const WATCHER = `
-const { parentPort, workerData } = require("node:worker_threads");
-require("node:fs").watch(workerData, { recursive: true }, () => parentPort.postMessage(null));
+const { parentPort, workerData: root } = require("node:worker_threads");
+const { readdirSync, watch } = require("node:fs");
+const { basename, join } = require("node:path");
+const report = () => parentPort.postMessage(null);
+let watches = [];
+let known = null;
+let due = null;
+function look() {
+  due = null;
+  const before = watches;
+  const was = known;
+  watches = [];
+  known = new Set();
+  const visit = (dir) => {
+    let entries;
+    try {
+      watches.push(watch(dir, (event, name) => {
+        report();
+        if (event !== "rename") return;
+        // A folder of that name may be gone, and another there by the next look. Each is told of by the
+        // one above it, and the root by itself (a folder once moved says its own name as it was before).
+        known.delete(join(dir, name ?? ""));
+        if (name === basename(dir)) known.delete(dir);
+        due ??= setTimeout(look, 20);
+      }));
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      if (dir !== root && (e.code === "ENOENT" || e.code === "ENOTDIR")) return; // gone since it was listed
+      throw e; // the root gone, or no watch to be had: the loader tries again later
+    }
+    known.add(dir);
+    for (const e of entries) if (e.isDirectory() && !e.name.startsWith(".")) visit(join(dir, e.name));
+  };
+  visit(root);
+  for (const w of before) w.close();
+  if (was && [...known].some((dir) => !was.has(dir))) report();
+}
+if (process.platform === "darwin" || process.platform === "win32") watch(root, { recursive: true }, report);
+else look();
 `;
 
 /** How many recently changed pages the overview lists. */
@@ -625,10 +671,10 @@ const ABSENT = { absent: true } as const;
 /** Reads of sources kept across sessions, per GitHub user: what a token can read is that token's. */
 const SOURCE_CACHES = new Map<string, SourceCache>();
 const SOURCE_CACHES_KEPT = 32;
-function sourceCacheFor(key: string): SourceCache {
+function sourceCacheFor(key: string, ttl?: number): SourceCache {
   let cache = SOURCE_CACHES.get(key);
   if (!cache) {
-    SOURCE_CACHES.set(key, (cache = new SourceCache()));
+    SOURCE_CACHES.set(key, (cache = new SourceCache(undefined, ttl)));
     while (SOURCE_CACHES.size > SOURCE_CACHES_KEPT) SOURCE_CACHES.delete(SOURCE_CACHES.keys().next().value!);
   }
   return cache;
@@ -4766,6 +4812,7 @@ export class KnowledgeService {
    * page has waited, the longest first. No file is named, which each page's own view does (`uiSources`). Without `all`, internal
    * pages whose titles name no team's page only, as every list on the overview; `others` counts the rest. `unchecked`:
    * how many of all their pages' sources GitHub gave no answer for. A page whose sources were changed during the look is left out.
+   * In local mode `waiting` is left out: it goes by GitHub's record of the branch, never by a commit's own date.
    */
   async uiSourceChanges(args: { all?: boolean; limit?: number } = {}) {
     const who = await this.identity.get();
@@ -4777,14 +4824,14 @@ export class KnowledgeService {
     if (!read) return { checked: false, why: NO_SOURCES_READ };
     // One look for them all, within one budget. A path that any page naming it has hidden from the caller is read for none.
     const hides = (path: string) => pages.some((p) => p.sources?.some((s) => s.path === path) && this.pageText(p, who, path) !== path);
-    const reports = new Map((await checkSources(pages, read.gh, { ...read.opts, budget: UI_CHANGES_BUDGET, hides, when: true })).map((r) => [r.path, r]));
+    const reports = new Map((await checkSources(pages, read.gh, { ...read.opts, budget: UI_CHANGES_BUDGET, hides, when: who.mode === "github" })).map((r) => [r.path, r]));
     this.permit("ui_source_changes", who);
     const now = theirs().filter((p) => pages.some((was) => was.path === p.path && pinsOf(was) === pinsOf(p)));
     const quiet = (p: Page) => args.all || this.sameAudience(p, ACL_INTERNAL, who);
     const rows = now.flatMap((page) => {
       const r = reports.get(page.path)!;
       const changed = changedOf(r).length;
-      return changed ? [{ page, changed, waiting: sourceWait(r, page, this.now()) ?? null }] : [];
+      return changed ? [{ page, changed, waiting: who.mode === "github" ? (sourceWait(r, page, this.now()) ?? null) : undefined }] : [];
     });
     rows.sort((a, b) => (b.waiting?.days ?? -1) - (a.waiting?.days ?? -1) || a.page.path.localeCompare(b.page.path));
     const listed = rows.filter((r) => quiet(r.page));
@@ -4792,7 +4839,7 @@ export class KnowledgeService {
     this.taintShown(shown.map((r) => r.page), who);
     return {
       checked: true,
-      pages: shown.map(({ page, changed, waiting }) => ({ ...this.summary(page, who), changed, waiting })),
+      pages: shown.map(({ page, changed, waiting }) => ({ ...this.summary(page, who), changed, ...(waiting === undefined ? {} : { waiting }) })),
       total: listed.length,
       others: rows.length - listed.length,
       unchecked: now.reduce((n, p) => n + (p.sourcesProblem ? 1 : reports.get(p.path)!.sources.filter((s) => s.outcome.state === "unchecked").length), 0),
@@ -4860,8 +4907,16 @@ export class KnowledgeService {
     };
   }
 
-  /** How `who` reads `page`'s sources: their own client, within the web app's budget, with what's kept for them; null where there's no way to. */
-  private sourcesAs(who: Identity, page: Page): { gh: GitHubClient; opts: SourceOptions } | null {
+  /**
+   * How `who` reads `page`'s sources: their own client, within the web app's budget, with what's kept for them; in local mode, the
+   * checkout's own files, from git; null where there's no way to.
+   */
+  private sourcesAs(who: Identity, page: Page): { gh: GitHubClient | SourceReads; opts: SourceOptions } | null {
+    if (who.mode === "local") {
+      const local = localSources(this.root, this.current().config, this.loaded?.origin()?.repo);
+      // The commits and trees it read are kept, so the overview's list reads each once. Its last commit never is.
+      return local && { gh: local.gh, opts: { cache: sourceCacheFor(`\0${resolve(this.root)}`, 0), ...this.sourceRules(page, who), ...local.opts } };
+    }
     const gh = this.identity.github;
     const knowledgeRepo = this.current().config.github.repo;
     if (who.mode !== "github" || !gh || !knowledgeRepo || !who.login) return null;
@@ -7025,14 +7080,20 @@ export class KnowledgeService {
   private async verifyInFolder(who: Identity, lander: FolderLander, page: Page, version: string | undefined) {
     if (!version) throw new ToolError("invalid", "in local mode, verify needs `version`: the page's version as you read it (`ui_page`)");
     const today = formatDate(utcToday(this.now()));
-    // Sources, as the CLI pins them: where a token reads them, else left, saying why.
-    let plan: { pins: Pin[]; left: PinLeft[] } = { pins: [], left: [] };
-    if (page.sources?.length) {
+    // Sources: the folder's own from its checkout, as they're shown; others as the CLI pins them: where a token reads them, else left, saying why.
+    const plan: { pins: Pin[]; left: PinLeft[] } = { pins: [], left: [] };
+    const planned = (more: typeof plan) => void (plan.pins.push(...more.pins), plan.left.push(...more.left));
+    const local = page.sources?.length ? this.sourcesAs(who, page) : null;
+    const isOwn = (s: Source) => local !== null && s.repo.toLowerCase() === local.opts.knowledgeRepo?.toLowerCase();
+    const [own, others] = [true, false].map((is) => (page.sources ?? []).filter((s) => isOwn(s) === is)) as [Source[], Source[]];
+    if (own.length) planned(await resolvePins(own, local!.gh, local!.opts));
+    if (others.length) {
       const client = await sourcesClient(this.current().config, process.env, this.root);
-      plan =
+      planned(
         "gh" in client
-          ? await resolvePins(page.sources, client.gh)
-          : { pins: [], left: page.sources.map((s) => ({ repo: s.repo, path: s.path, from: s.commit, reason: `not read: ${client.why}`, confirmed: false })) };
+          ? await resolvePins(others, client.gh)
+          : { pins: [], left: others.map((s) => ({ repo: s.repo, path: s.path, from: s.commit, reason: `not read: ${client.why}`, confirmed: false })) },
+      );
     }
     const done: { out?: Rewritten; unchanged?: boolean } = {};
     const landing = this.land(lander, {

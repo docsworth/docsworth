@@ -184,15 +184,15 @@ stop a tag whose workflow was edited. These can:
 **The trusted publisher** is on npm, in the package's Settings: GitHub Actions, organization
 `docsworth`, repository `docsworth`, workflow filename `release.yml`, environment `release`,
 with direct `npm publish` allowed (npm allows only `npm stage publish` unless told). npm doesn't
-check any of it when it's saved, and it can't be edited, only deleted and made again. A new one
-lapses unless it publishes within two days, so make it on the day of a release. Once it has
-published, set the package's publishing access to "Require two-factor authentication and disallow
+check any of it when it's saved. A new one lapses unless it publishes within two days, so make
+it on the day of a release. Once it has published, set the package's publishing access to "Require two-factor authentication and disallow
 tokens", and revoke any token that could publish it.
 
 If npm refuses the sign-in, `publish` fails with `ENEEDAUTH` and nothing is published. The
 `npm verbose oidc` lines above it say why. If the sign-in worked and npm refused the publish
 itself, check that the publisher allows direct `npm publish`. Put it right on npm, then "Re-run
-failed jobs": the tag stays as it is.
+failed jobs": the tag stays as it is. Re-run them, here or after a failed test, as the account
+that pushed the tag: whoever starts a run can't approve its publish.
 
 The MCP registry needs nothing set up: it trusts GitHub's OIDC token for its repository's
 owner, whatever the repository, workflow or environment. So a workflow in any repository of

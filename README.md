@@ -10,6 +10,8 @@ Docsworth keeps runbooks, decisions and service docs as markdown in a git repo o
 a web app. Claude Code and other agents read the same pages through an MCP server. Every page has exactly one owning
 team, a review date and, if you name them, the files it describes: when one of those changes, the page says so.
 
+**See it in a minute,** on an example wiki, with no GitHub and nothing to set up: `npx @docsworth/cli@latest demo`
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/page-dark.webp">
   <img alt="A runbook in the web app, with its diagram, its owner, the day it was verified and the file it was checked against" src="docs/images/page-light.webp">
@@ -117,7 +119,16 @@ docsworth lint .                   # 3 pages, 0 errors, once GitHub has the team
 included; in a repo without one yet, add `--org <your-org>`. Add `--ci` for a workflow that
 lints every PR and every push to the default branch, and one that lists the pages a PR's change affects.
 
-**Just trying it?** Any folder will do, with no GitHub at all: `docsworth init --local --team
+**Just trying it?** Look around an example wiki first, with no GitHub and nothing to set up:
+
+```bash
+npx @docsworth/cli@latest demo
+```
+
+It opens the web app on a copy of its own, and removes the copy when you stop it (Ctrl-C). Open "Roll back a deploy" from the
+overview: the script it describes changed after the page was verified, so the page says so and shows the lines. It needs git.
+
+To start a wiki of your own, any folder will do, with no GitHub at all: `docsworth init --local --team
 platform` there, then `docsworth lint .`.
 
 - **GitHub mode needs an organization.** Pages are owned by teams, and only a GitHub
@@ -401,6 +412,7 @@ Data Center isn't supported.
 
 | Command | What it does |
 | --- | --- |
+| `docsworth demo` | The web app on an example wiki, to look around: no GitHub and nothing to set up. A copy of its own, in your system's temporary folder, removed when you stop it. `--port`, `--no-open`. Needs git. |
 | `docsworth init [dir]` | Scaffold config, CODEOWNERS, `knowledge/index.md`, a glossary and a writing guide. `--knowledge-root docs` makes an existing folder the knowledge root, and writes no page into one that has pages. In GitHub mode, refuses an org that isn't a GitHub organization. Never overwrites. |
 | `docsworth lint [dir]` | Frontmatter, CODEOWNERS ownership, links and duplicate ids. In GitHub mode, also asks GitHub whether each CODEOWNERS team exists, is visible and can write to the repo, since GitHub ignores one that can't (`--offline` skips it). Exit 1 on errors; overdue pages only warn. |
 | `docsworth adopt [dir] [--team t] [--dates-from repo…]` | Existing pages get the frontmatter they lack, as drafts, and route links become `.md` links; lists what it can't settle. `--dates-from` dates pages copied from other repos by their content's history there, and names each one's file there in `sources` (`--no-sources` doesn't). Working tree only; `--dry-run`. |
@@ -548,7 +560,7 @@ and installs the service with the Node and CLI it carries. It joins a team's ser
 link too, and needs nothing else on the Mac for that.
 
 Download the newest `Docsworth-<version>.dmg` from the [releases](https://github.com/docsworth/docsworth/releases)
-(not every release has one: 0.10.1 doesn't, so take 0.10.0's), open it, and drag Docsworth to Applications. It's signed by RA Labs and checked by Apple. At its second start it asks
+(not every release has one: the newest is 0.10.0's), open it, and drag Docsworth to Applications. It's signed by RA Labs and checked by Apple. At its second start it asks
 whether it may look for a new version once a day; **Docsworth > Check for Updates…** looks now.
 
 Or build it from this repository, with Xcode installed:
@@ -745,8 +757,8 @@ release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-no
 [0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
 [0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md),
 [0.8.0](docs/release-notes/v0.8.0.md), [0.9.0](docs/release-notes/v0.9.0.md),
-[0.9.1](docs/release-notes/v0.9.1.md), [0.10.0](docs/release-notes/v0.10.0.md) and
-[0.10.1](docs/release-notes/v0.10.1.md).
+[0.9.1](docs/release-notes/v0.9.1.md), [0.10.0](docs/release-notes/v0.10.0.md),
+[0.10.1](docs/release-notes/v0.10.1.md) and [0.10.2](docs/release-notes/v0.10.2.md).
 
 ## License
 

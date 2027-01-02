@@ -1,6 +1,6 @@
 {
   "name": "@docsworth/cli",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "description": "Git-native knowledge layer for coding agents: team-owned pages, review SLAs, a citation gate, and an MCP server agents read for free.",
   "mcpName": "io.github.docsworth/docsworth",
   "type": "module",
@@ -31,6 +31,8 @@
     "!dist/pro",
     "plugin",
     "templates",
+    "examples/acme/CODEOWNERS",
+    "examples/acme/knowledge",
     "docs/format-spec.md"
   ],
   "workspaces": [
@@ -49,6 +51,7 @@
     "typecheck": "tsc --noEmit",
     "test": "npm run test:core && npm run test:web",
     "test:core": "npm run typecheck && vitest run",
+    "test:repo": "npm run test:core -- test/ci-workflow.test.ts test/comments.test.ts test/commonmark.test.ts test/invisible-characters.test.ts test/package.test.ts test/package-name.test.ts test/readme-commands.test.ts test/sbom.test.ts test/serve-dialog.test.ts test/serve-pairing.test.ts test/templates.test.ts test/test-state.test.ts",
     "test:web": "npm run test:ui && npm run test:app && npm run test:extension",
     "test:ui": "npm test -w @docsworth/ui",
     "test:app": "npm test -w @docsworth/web --",

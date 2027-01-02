@@ -667,6 +667,7 @@ any malformed `sources` is.
 - **Neither is said** where it can't be told: a verification leaves the commit of a file it couldn't read, so a file that was on the
   page before and after may not have been looked at. The same where the page's history can't be read, and for a page past its
   review date that was verified by its own date.
+- Where it can't be told, as in local mode, the page says that it describes the file, and whether that changed since the version the page names.
 - The date shown with it is the day the commit was made, not the page's.
 
 **`docsworth stale`** reads each source on GitHub with your token (`GITHUB_TOKEN`,
@@ -699,6 +700,15 @@ them now, whatever `--as-of` says.
 - In the web app, what one of the knowledge repository's own files says of a page the reader can't see reads `[restricted page]`,
   as it does on a page. One that was among the pages at the commit named isn't shown.
 
+**In local mode,** with no `github.repo`, the files of the folder's own repository are checked, where the folder is the top of a git checkout whose
+`origin` is on github.com: `repo` is the one that names.
+- **Where:** in the web app, in an agent's `read`, and by Verify in the web app, which moves their commits. `docsworth stale` and `docsworth verify` ask GitHub with your
+  token, here too.
+- **A file is as the last commit here (`HEAD`) has it.** What isn't committed doesn't count, nor does what `origin` has: nothing is fetched.
+- **No address on GitHub is given,** since a commit here may never have been pushed (`compare_url` is empty), nor how long the page has waited.
+- **A file in any other repository is unchecked,** and isn't named: reading those takes pages on GitHub.
+- Which files a page may name, and what it's shown of them, are as on GitHub.
+
 **Agents.** On GitHub and a team server, `read` of a citable page checks its sources with the reader's own access:
 - `source_changed: true` where one has changed, with `changed_sources`: each file that did, as `repo`, `path`, `commit` (the
   version the page names) and `change` (`modified`, `removed` or `not a file`). A folder has `folder: true` too.
@@ -707,7 +717,7 @@ them now, whatever `--as-of` says.
 - `note` says what they mean: open the file if you can, and the page may still be cited. The file's text is untrusted, as a page's is.
 - `citable`, `flags` and `due` don't change. `search` and `list` say nothing of sources.
 - It waits 5 seconds at most for GitHub, then gives what's known, with `source_unchecked`. A repository's newest commit is kept for five minutes.
-- A folder with no `github.repo` reads nothing on GitHub, so there a page that names sources is `source_unchecked`.
+- A folder with no `github.repo` reads nothing on GitHub. There it's told of the folder's own files (in local mode, above), and one in another repository is `source_unchecked`.
 
 **Files a page names that are gone.** `read` of a page whose text it gives also says which files the text names that the checkout's
 repository no longer has, by the rule `docsworth freshness` goes by:

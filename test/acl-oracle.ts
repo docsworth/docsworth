@@ -107,6 +107,26 @@ function browserPath(dest: string, fromPath: string): string | null {
   return at.pathname.slice(1).split("/").map((seg) => percentDecode(seg)).join("/");
 }
 
+const HOSTS = new Map<string, string | null>();
+/**
+ * The host a browser's URL parser reads in `https://` and `text`, which starts with no slash and holds no space, or null where there's none.
+ * It reads one up to the first `/`, `\`, `?` or `#`, and nothing after that can change it or make it fail: so each such
+ * start is parsed once. (Parsing them all was a sixth of the routes' time.)
+ */
+function hostAt(text: string): string | null {
+  const start = /^[^/\\?#]*/.exec(text)![0];
+  let host = HOSTS.get(start);
+  if (host === undefined) {
+    try {
+      host = new URL(`https://${start}`).hostname.replace(/\.$/, "");
+    } catch {
+      host = null;
+    }
+    HOSTS.set(start, host);
+  }
+  return host;
+}
+
 /** The URL prefixes of the knowledge repo, when it's on GitHub. */
 export function repoUrls(repo: Repo): string[] {
   const name = repo.config.github.repo?.toLowerCase();
@@ -209,11 +229,7 @@ export function leaks(text: string, fromPath: string, repo: Repo, who: Identity)
       const places = new Set([...whole.matchAll(start)].map((m) => m.index));
       for (const m of whole.matchAll(/(?:^|[/=?&:@(\\])(?=[^/=?&:@(\\])/g)) {
         const at = m.index + m[0].length;
-        try {
-          if (new URL(`https://${whole.slice(at)}`).hostname.replace(/\.$/, "") === site.host!.replace(/:\d+$/, "")) places.add(at);
-        } catch {
-          /* no host there */
-        }
+        if (hostAt(whole.slice(at)) === site.host!.replace(/:\d+$/, "")) places.add(at);
       }
       for (const at of places) {
         const token = whole.slice(at);

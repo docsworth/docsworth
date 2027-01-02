@@ -199,17 +199,17 @@ function Sources({ call, page, edit, navigate, onOpen, open }: { call: Call<Page
               {s.state === "changed" && (
                 <div>
                   {s.change === "modified" && !s.folder && (
-                    <>
-                      <button type="button" class="dw-linklike" aria-pressed={open === i} aria-label={`Show what changed in ${s.path}`} onClick={() => onOpen(i)}>
-                        Show what changed
-                      </button>
-                      <span class="dw-muted"> · </span>
-                    </>
+                    <button type="button" class="dw-linklike" aria-pressed={open === i} aria-label={`Show what changed in ${s.path}`} onClick={() => onOpen(i)}>
+                      Show what changed
+                    </button>
                   )}
                   {/^https:\/\//.test(s.compare_url) && (
-                    <a href={s.compare_url} target="_blank" rel="noopener noreferrer" title="Every file that changed in that repository since">
-                      compare on GitHub
-                    </a>
+                    <>
+                      {s.change === "modified" && !s.folder && <span class="dw-muted"> · </span>}
+                      <a href={s.compare_url} target="_blank" rel="noopener noreferrer" title="Every file that changed in that repository since">
+                        compare on GitHub
+                      </a>
+                    </>
                   )}
                 </div>
               )}
@@ -547,7 +547,7 @@ export function PageRail(props: {
     <aside class="dw-rail" aria-label="About this page">
       <Contents headings={props.headings} active={props.active} navigate={navigate} />
       <Details page={page} repo={all ? (caps?.repo ?? null) : null} navigate={navigate} />
-      {/* A folder with no GitHub repository can't name one: said only of a page that does already. */}
+      {/* In a folder with no GitHub repository, one is named by hand: said only of a page that does already. */}
       {all && (github || (page.source_count ?? 0) > 0 || page.sources_problem) && (
         <Sources call={props.sources} page={page} edit={github && writeBlocked(caps, "propose_edit") === null} navigate={navigate} onOpen={props.onOpenSource} open={props.openSource} />
       )}

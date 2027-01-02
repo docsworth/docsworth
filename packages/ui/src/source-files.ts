@@ -107,7 +107,7 @@ export type Said = string | { path: string };
 
 /**
  * What the page was checked against, of the files it names: only what's known. A file named since it was
- * verified wasn't checked, and of one that can't be told, nothing more is said than that the page describes it.
+ * verified wasn't checked, and of one that can't be told, only that the page describes it, and whether it changed since the commit it's named at.
  */
 export function sourceLine(sources: readonly Named[]): Said[] {
   const [one] = sources;
@@ -116,7 +116,7 @@ export function sourceLine(sources: readonly Named[]): Said[] {
   const files = (n: number) => (sources.some((s) => s.folder) ? `${n} ${n === 1 ? "file or folder" : "files and folders"}` : `${n} ${n === 1 ? "file" : "files"}`);
   if (sources.length === 1) {
     if (one.checked) return ["Checked against ", { path: pathShown(one) }, `${one.day ? ` as it was on ${one.day}` : ""}${one.state === "changed" ? since("") : ""}`];
-    return ["Describes ", { path: pathShown(one) }, one.checked === false ? ", not checked against it yet" : ""];
+    return ["Describes ", { path: pathShown(one) }, one.checked === false ? ", not checked against it yet" : one.state === "changed" ? ", which changed since the version this page names" : ""];
   }
   const [checked, not, unknown] = [true, false, null].map((is) => sources.filter((s) => (s.checked ?? null) === is)) as [Named[], Named[], Named[]];
   const changed = checked.filter((s) => s.state === "changed").length;
@@ -124,7 +124,8 @@ export function sourceLine(sources: readonly Named[]): Said[] {
   if (checked.length) parts.push(`checked against ${files(checked.length)}${changed ? since(checked.length === 1 ? "" : `${changed} `) : ""}`);
   const more = (n: number) => (checked.length ? `${n} more` : files(n));
   if (not.length) parts.push(`describes ${more(not.length)}, not checked against ${not.length === 1 ? "it" : "them"} yet`);
-  if (unknown.length) parts.push(`describes ${not.length && !checked.length ? `${unknown.length} more` : more(unknown.length)}`);
+  const later = unknown.filter((s) => s.state === "changed").length;
+  if (unknown.length) parts.push(`describes ${not.length && !checked.length ? `${unknown.length} more` : more(unknown.length)}${later ? `, ${unknown.length === 1 ? "" : `${later} `}changed since the version this page names` : ""}`);
   const line = parts.join("; ");
   return [`${line[0]!.toUpperCase()}${line.slice(1)}`];
 }

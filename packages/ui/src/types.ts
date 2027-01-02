@@ -216,9 +216,9 @@ export interface Waiting {
   before?: true;
 }
 
-/** The person's teams' pages that a file they name in `sources` changed on (`ui_source_changes`), the longest waiting first. `waiting` is null where GitHub doesn't say since when. */
+/** The person's teams' pages that a file they name in `sources` changed on (`ui_source_changes`), the longest waiting first. `waiting` is null where GitHub doesn't say since when, and absent in local mode, where nothing does. */
 export type SourceChanges =
-  | { checked: true; pages: (PageSummary & { changed: number; waiting: Waiting | null })[]; total: number; others: number; unchecked: number }
+  | { checked: true; pages: (PageSummary & { changed: number; waiting?: Waiting | null })[]; total: number; others: number; unchecked: number }
   | { checked: false; why: string };
 
 export interface Overview {
@@ -619,6 +619,7 @@ export interface FileSince {
 /** `ui_since_verified`: `since` is null where there's nothing to say. `why`: others may have changed too, so no files isn't "none changed". `elsewhere`: how many of its sources are in other repositories, and weren't looked at. */
 export type ChangedSinceVerified = { since: null } | { since: string; named: number; folders?: number; files: FileSince[]; busy: string[]; together: number; elsewhere?: number; why?: string };
 
+/** `compare_url` is empty in local mode, where the file is read from the checkout. */
 export type SourceState = (
   | { repo: string; path: string; commit: string; state: "unchanged" }
   | { repo: string; path: string; commit: string; state: "changed"; change: "modified" | "removed" | "not a file"; compare_url: string; file_url: string | null }

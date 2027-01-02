@@ -132,6 +132,12 @@ describe("the pages whose files changed, on the overview", () => {
     expect(asked("ui_source_changes")).toEqual([{ limit: 20 }, { limit: 20, all: true }]);
   });
 
+  it("say nothing of how long where the server doesn't, as in local mode", async () => {
+    const { waiting: _, ...page } = row("index", "Home", 1, null);
+    const { el } = await tab("/", "Pages whose files changed", { ui_source_changes: () => ({ ...first, pages: [page], total: 1, others: 0, unchecked: 0 }) });
+    expect(rows(section(el, "dw-sources-changed"), "li")).toEqual(["Home · platform · 1 file changed"]);
+  });
+
   it("say so when GitHub couldn't be asked for them, and take no room where there's nothing to say", async () => {
     const { el } = await tab("/", "Pages whose files changed", {
       ui_source_changes: () => {

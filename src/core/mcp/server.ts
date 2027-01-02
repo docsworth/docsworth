@@ -458,7 +458,7 @@ export function createMcpServer(
       "ui_source_changes",
       {
         title: "Pages whose source changed",
-        description: "For the Docsworth web app: the pages the caller's teams own that a file or folder they name in `sources` has changed on since the commit they name, the one that has waited longest first, each with how many changed and since when, by GitHub's record of the branch; `waiting` is null where GitHub doesn't say. No file is named: `ui_sources` does that, for one page. Without `all`, internal pages that name no team's page only, with how many pages that leaves out. `unchecked` counts the sources GitHub gave no answer for.",
+        description: "For the Docsworth web app: the pages the caller's teams own that a file or folder they name in `sources` has changed on since the commit they name, the one that has waited longest first, each with how many changed and since when, by GitHub's record of the branch; `waiting` is null where GitHub doesn't say, and isn't there in a folder with no GitHub repository. No file is named: `ui_sources` does that, for one page. Without `all`, internal pages that name no team's page only, with how many pages that leaves out. `unchecked` counts the sources GitHub gave no answer for.",
         inputSchema: listArgs,
         annotations: view,
       },
@@ -690,7 +690,7 @@ export function createMcpServer(
       "ui_sources",
       {
         title: "Sources",
-        description: "For the Docsworth web app: whether each file a page's `sources` names changed since its pin, read with the caller's own GitHub token.",
+        description: "For the Docsworth web app: whether each file a page's `sources` names changed since its pin, read with the caller's own GitHub token, or in a folder with no GitHub repository from its own checkout.",
         inputSchema: { id: idArg },
         annotations: { readOnlyHint: true, openWorldHint: true },
       },
@@ -700,7 +700,7 @@ export function createMcpServer(
       "ui_source_change",
       {
         title: "What changed in a source",
-        description: "For the Docsworth web app: one file of a page's `sources` as it was at its pin and as it is now, read with the caller's own GitHub token, or why it can't be shown.",
+        description: "For the Docsworth web app: one file of a page's `sources` as it was at its pin and as it is now, read as `ui_sources` reads it, or why it can't be shown.",
         inputSchema: { id: idArg, source: z.number().int().min(0).max(MAX_SOURCES - 1).describe("Its place in the list `ui_sources` gave, from 0") },
         annotations: { readOnlyHint: true, openWorldHint: true },
       },

@@ -46,6 +46,9 @@ const buildOnce = () =>
     if (r.status !== 0) throw new Error(`the extension didn't build:\n${r.stdout}${r.stderr}`);
   })());
 
+/** Whether the page at `url` has loaded: a new tab is `complete` at first too, as an empty page with none of the extension's APIs. */
+const loadedAt = (url: string) => `location.href === ${JSON.stringify(url)} && document.readyState === "complete"`;
+
 describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
   let chrome: Chrome;
   let serve: Serving;
@@ -140,7 +143,7 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     const { targetId } = await chrome.send("Target.createTarget", { url: `chrome-extension://${extId}/${file}` });
     if (file === "options.html") optionsTarget = targetId;
     const session = await chrome.attach(targetId);
-    await until(`${file} loaded`, async () => ((await chrome.eval<string>(session, "document.readyState").catch(() => "")) === "complete" ? true : undefined));
+    await until(`${file} loaded`, async () => ((await chrome.eval<boolean>(session, loadedAt(`chrome-extension://${extId}/${file}`)).catch(() => false)) ? true : undefined));
     return session;
   }
 
@@ -496,7 +499,7 @@ describe.skipIf(!CHROME)("the extension on a team's server (R30)", () => {
   async function openPage(file: string) {
     const { targetId } = await chrome.send("Target.createTarget", { url: `chrome-extension://${extId}/${file}` });
     const session = await chrome.attach(targetId);
-    await until(`${file} loaded`, async () => ((await chrome.eval<string>(session, "document.readyState").catch(() => "")) === "complete" ? true : undefined));
+    await until(`${file} loaded`, async () => ((await chrome.eval<boolean>(session, loadedAt(`chrome-extension://${extId}/${file}`)).catch(() => false)) ? true : undefined));
     return session;
   }
   const text = (session: string) => chrome.eval<string>(session, "document.body.innerText").catch(() => "");
@@ -518,7 +521,8 @@ describe.skipIf(!CHROME)("the extension on a team's server (R30)", () => {
       options,
       `chrome.permissions.request = (p) => (console.log("docsworth-test-asked " + JSON.stringify({ origins: p.origins, gesture: navigator.userActivation.isActive })), Promise.resolve(true)), true`,
     );
-    await until("the invite button", async () => ((await text(options)).includes("Use an invite link") ? true : undefined));
+    // With the Connect box, which comes above it once the page has looked for a kept token: a click measured before that missed.
+    await until("the invite button, in its place", async () => ((await chrome.eval<boolean>(options, "['Connect', 'Use an invite link'].every((l) => [...document.querySelectorAll('button')].some((b) => b.textContent === l))")) ? true : undefined));
     await click(options, "Use an invite link");
     await until("the invite field", async () => ((await chrome.eval<boolean>(options, "!!document.querySelector('input[placeholder^=\"https://docs.example.com\"]')")) ? true : undefined));
     const before = team.tokens();
