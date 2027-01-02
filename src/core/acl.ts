@@ -17,7 +17,7 @@ export interface Identity {
   /**
    * On a team server, the caller's teams that nothing but comments names now: a page's old audience,
    * once it's opened to more people. Read by the comment tools alone (`commentReader`), so what an
-   * agent is answered never depends on a comment.
+   * agent is answered never depends on them.
    */
   commentTeams?: ReadonlySet<string>;
   /** Team slugs (lowercase) in the configured org. */
@@ -25,6 +25,18 @@ export interface Identity {
   repoAccess: boolean;
   /** Push access to the knowledge repo: required to open PRs from a branch. */
   canWrite: boolean;
+  /**
+   * GitHub can't be reached, and the team chose to have internal pages answered meanwhile
+   * (`policy.github_unreachable`): the caller is taken for a reader on no team, since this time. Only
+   * `IdentityProvider.get` gives one, never `fresh`, so no write has it.
+   */
+  unconfirmed?: { since: string };
+  /**
+   * On a team server, someone with no GitHub account, let in by its admin by name (team/people.ts): `login` is
+   * null, and they're on no team and can't write. They have no clone, so no rule may lean on their having one,
+   * and only the tools marked for them answer (`ToolSpec.guest`).
+   */
+  guest?: { id: string; name: string };
 }
 
 export function canSee(page: Pick<Page, "acl">, who: Identity): boolean {
@@ -36,6 +48,15 @@ export function canSee(page: Pick<Page, "acl">, who: Identity): boolean {
 /** The ONLY way tools obtain pages. Everything downstream works on this filtered list. */
 export function visiblePages(repo: Repo, who: Identity): Page[] {
   return repo.pages.filter((p) => canSee(p, who));
+}
+
+/**
+ * `repo` as though the pages `who` can't see weren't there, nor the files that aren't valid pages: what's asked of it
+ * can't be answered by whether one is. For what a guest types, who has no clone to have known from.
+ */
+export function onlyVisible(repo: Repo, who: Identity): Repo {
+  const seen = (pages: ReadonlyMap<string, Page>) => new Map([...pages].filter(([, p]) => canSee(p, who)));
+  return { ...repo, pages: visiblePages(repo, who), invalid: [], byId: seen(repo.byId), byPath: seen(repo.byPath) };
 }
 
 /** The mirrored pages `who` may see: the same rule as pages, on each space's `acl`. */

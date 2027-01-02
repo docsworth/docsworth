@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stringify } from "yaml";
-import { CODEOWNERS_LOCATIONS } from "./codeowners.js";
-import { CONFIG_PATH, ConfigSchema, loadConfig } from "./config.js";
-import { countPages, siteIn } from "./docs-site.js";
+import { type Codeowners, describeOwnershipProblem, loadCodeowners, matchRule, resolveTeamOwner } from "./codeowners.js";
+import { type Config, CONFIG_PATH, ConfigSchema, loadConfig } from "./config.js";
+import { pagesUnder, siteIn } from "./docs-site.js";
 import { formatDate, utcToday } from "./duration.js";
 import { UserError } from "./errors.js";
+import { yamlScalar } from "./frontmatter.js";
+import { defaultBranch, gitAt } from "./git.js";
 import type { FetchLike } from "./github.js";
 import { LocalFileError, localFilePath, localIdentity } from "./local-identity.js";
 import { GITHUB_API, insecureUrl, isGithubApi, urlForError } from "./url.js";
@@ -168,21 +170,16 @@ export async function checkGithubOrg(org: string, opts: { token: string | null; 
 export function githubApiFor(root: string, opts: { fromRemote: boolean; env?: NodeJS.ProcessEnv }): string | null {
   const env = opts.env ?? process.env;
   if (env.DOCSWORTH_GITHUB_API_URL) return env.DOCSWORTH_GITHUB_API_URL;
-  let configured: string | undefined;
-  try {
-    configured = existsSync(join(root, CONFIG_PATH)) ? loadConfig(root).github.api_url : undefined;
-  } catch {
-    configured = undefined;
-  }
-  if (configured && !isGithubApi(configured)) return null;
-  return (configured || opts.fromRemote) ? GITHUB_API : null;
+  const api = configured(root)?.github.api_url;
+  if (api && !isGithubApi(api)) return null;
+  return (api || opts.fromRemote) ? GITHUB_API : null;
 }
 
-/** knowledge_root from a config already there, if it reads; undefined without one. */
-function configuredRoot(root: string): string | undefined {
+/** The config already there, if it reads; undefined without one. */
+export function configured(root: string): Config | undefined {
   if (!existsSync(join(root, CONFIG_PATH))) return undefined;
   try {
-    return loadConfig(root).knowledge_root;
+    return loadConfig(root);
   } catch {
     return undefined; // init skips the file; lint will say what's wrong with it
   }
@@ -205,18 +202,18 @@ export function knowledgeRootCheck(name: string): { root: string } | { problem: 
  * it asks for one, before writing anything.
  */
 function knowledgeRootFor(root: string, asked: string | undefined): string {
-  const configured = configuredRoot(root);
+  const there = configured(root)?.knowledge_root;
   if (asked !== undefined) {
     const checked = knowledgeRootCheck(asked);
     if ("problem" in checked) throw new InitError(`--knowledge-root \`${asked}\` isn't usable: ${checked.problem}`);
-    if (configured !== undefined && configured !== checked.root)
-      throw new InitError(`--knowledge-root is ${checked.root}, but ${CONFIG_PATH} already says knowledge_root: ${configured}; init changes no file it didn't write: edit the config by hand`);
+    if (there !== undefined && there !== checked.root)
+      throw new InitError(`--knowledge-root is ${checked.root}, but ${CONFIG_PATH} already says knowledge_root: ${there}; init changes no file it didn't write: edit the config by hand`);
     return checked.root;
   }
-  if (configured !== undefined || existsSync(join(root, CONFIG_PATH))) return configured ?? "knowledge";
+  if (there !== undefined || existsSync(join(root, CONFIG_PATH))) return there ?? "knowledge";
   const site = siteIn(root);
   const docs = site && relative(root, site.docs).split(sep).join("/");
-  if (site && docs && docs !== "knowledge" && ConfigSchema.shape.knowledge_root.safeParse(docs).success && countPages(site.docs) > 0)
+  if (site && docs && docs !== "knowledge" && ConfigSchema.shape.knowledge_root.safeParse(docs).success && pagesUnder(site.docs).length > 0)
     throw new InitError(`${site.config} builds a site from the pages in ${docs}/: pass --knowledge-root ${docs} to make them the knowledge base, or --knowledge-root knowledge to start one beside them`);
   return "knowledge";
 }
@@ -225,10 +222,47 @@ function page(fm: Record<string, string>, body: string): string {
   return `---\n${Object.entries(fm).map(([k, v]) => `${k}: ${v}`).join("\n")}\n---\n${body}`;
 }
 
+/**
+ * What CODEOWNERS lacks for each of `pages` to have one team, if anything: the pages without one, and the line that decides each.
+ * `line`, which gives the whole folder to one team, is offered only where no rule covers a page there, and as the first
+ * line: put last, it would take from its team every page that has one, now or later.
+ */
+function ownersHint(co: Codeowners, pages: string[], org: string, line: string): string[] {
+  const need = "every knowledge page needs exactly one owning team";
+  if (!pages.some((p) => matchRule(co, p))) return [`add \`${line}\` to ${co.path} as its first line; ${need}, and the last line that matches a page decides which`];
+  const without = [...pages].sort().flatMap((path) => {
+    const own = resolveTeamOwner(co, path, org);
+    return own.ok ? [] : [{ path, why: describeOwnershipProblem(own.problem, org) }];
+  });
+  if (!without.length) return [];
+  const byWhy = new Map<string, string[]>();
+  for (const { path, why } of without.slice(0, 3)) byWhy.set(why, [...(byWhy.get(why) ?? []), path]);
+  const named = [...byWhy].map(([why, paths]) => `${paths.join(", ")} (${why})`).join(", ");
+  return [`${need}, and ${without.length} of ${pages.length} ${without.length === 1 ? "has" : "have"} none: ${named}${without.length > 3 ? `, and ${without.length - 3} more` : ""}`];
+}
+
 /** `.knowledge/.gitignore`: local state that must never be committed. */
 export const LOCAL_STATE_GITIGNORE = "# Written by Docsworth at runtime; never commit these.\nusage.jsonl\nmirror/\ncache/\naudit/\ngit/\ngit.tmp-*/\nwrite.lock*\n";
 
-const WORKFLOW = ".github/workflows/knowledge.yml";
+/** What `--ci` writes, from templates/github: lint, and the pages a pull request's change affects. */
+const WORKFLOWS = ["knowledge.yml", "affected.yml"];
+/**
+ * The branch whose pushes the lint workflow runs on: the default one, where git says which. That's origin's, as this clone was
+ * told it, or the only branch of a repository with no remote (one of a remote's may be all that was cloned). Else `main`, and
+ * `told` is false where that may be wrong. A name GitHub would read as a pattern (`a+b`) isn't taken.
+ */
+function pushBranch(root: string): { branch: string; told: boolean } {
+  const lines = (...args: string[]) => gitAt(root, args).stdout.split("\n").filter(Boolean);
+  const refs = lines("for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin").map((r) => r.replace(/^refs\/(?:heads|remotes\/origin)\//, ""));
+  const branches = refs.length ? refs : lines("symbolic-ref", "--quiet", "--short", "HEAD"); // no commit yet
+  const origin = defaultBranch(root, "origin");
+  const branch = "branch" in origin ? origin.branch : branches.length === 1 && !lines("remote").length ? branches[0]! : null;
+  if (branch && /^[\w./-]+$/.test(branch)) return { branch, told: true };
+  return { branch: "main", told: !branch && (!branches.length || branches.includes("main")) };
+}
+
+/** The pages init writes into a knowledge root that has none. */
+const [MAP, GLOSSARY, GUIDE] = ["index.md", "glossary.md", "guides/writing-pages.md"] as const;
 
 export function initRepo(root: string, opts: InitOptions): InitResult {
   // Before anything is written: a workflow naming a package we don't own would run a
@@ -237,15 +271,12 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
   if (opts.ci && !ownedPackage(pkg))
     throw new InitError(`--ci would run \`${pkg}\`, which isn't a plain npm package and range we own (\`@scope/name@^1.2\`)`);
   const kr = knowledgeRootFor(root, opts.knowledgeRoot);
-  // The workflow runs on changes under `${kr}/**`, a pattern: a name with a pattern character
-  // would match some other folder, and lint would never run on this one.
-  if (opts.ci && !existsSync(join(root, WORKFLOW)) && /[*?+[\]!]/.test(kr))
-    throw new InitError(`the knowledge root \`${kr}\` has a character a workflow's paths filter reads as a pattern (* ? + [ ] !), so --ci can't write a workflow that runs when it changes; rename the folder, or init without --ci`);
   const firstRun = !existsSync(join(root, CONFIG_PATH));
   // One spelling, as the config's loader keeps it: GitHub reads a team's org in any case.
   const org = opts.org.toLowerCase();
   const today = formatDate(utcToday(opts.now));
-  const res: InitResult = { created: [], skipped: [], hints: [], existingPages: countPages(join(root, kr)), firstRun };
+  const existing = pagesUnder(join(root, kr));
+  const res: InitResult = { created: [], skipped: [], hints: [], existingPages: existing.length, firstRun };
   const write = (rel: string, content: string) => {
     const abs = join(root, rel);
     if (existsSync(abs)) return void res.skipped.push(rel);
@@ -269,6 +300,9 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
       "  due_soon_days: 14",
       "usage_log: true",
       "# session_pages: [page-id, ...]   # pages every Claude Code session is told to read by id when their subject comes up",
+      "# policy:",
+      "#   github_unreachable: internal   # while GitHub is down, answer the pages everyone may read, read-only (default: refuse)",
+      "#   guests: internal   # a team server's admin may let in people with no GitHub account, to read those same pages and comment (default: none)",
       "skills:",
       "  out_dir: skills",
       "",
@@ -279,11 +313,19 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
   // the usage log names pages people read, the mirror holds copies of the old wiki.
   write(".knowledge/.gitignore", LOCAL_STATE_GITIGNORE);
 
-  const existingCodeowners = CODEOWNERS_LOCATIONS.find((l) => existsSync(join(root, l)));
-  if (existingCodeowners) {
-    res.skipped.push(existingCodeowners);
-    if (!new RegExp(`^/?${kr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`, "m").test(readFileSync(join(root, existingCodeowners), "utf8")))
-      res.hints.push(`add \`/${kr}/ @${org}/${opts.team}\` to ${existingCodeowners}; every knowledge page needs exactly one owning team`);
+  const codeowners = loadCodeowners(root);
+  if (codeowners.path) {
+    res.skipped.push(codeowners.path);
+    const line = `/${kr}/ @${org}/${opts.team}`;
+    // Pages already there take the team CODEOWNERS gives them (adopt); the ones init writes say `team`.
+    if (existing.length) res.hints.push(...ownersHint(codeowners, existing.map((p) => `${kr}/${p}`), org, line));
+    else if (
+      ![MAP, GLOSSARY, GUIDE].every((p) => {
+        const own = resolveTeamOwner(codeowners, `${kr}/${p}`, org);
+        return own.ok && own.team === opts.team.toLowerCase();
+      })
+    )
+      res.hints.push(`add \`${line}\` to ${codeowners.path}; every knowledge page needs exactly one owning team, and the pages init writes are ${opts.team}'s`);
   } else {
     write("CODEOWNERS", `# Knowledge ownership: exactly one team per path (enforced by \`docsworth lint\`).\n/${kr}/ @${org}/${opts.team}\n`);
   }
@@ -294,18 +336,18 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
     if (firstRun) res.hints.push(`${kr}/ already holds ${res.existingPages} page${res.existingPages === 1 ? "" : "s"}, so init writes none there: run \`docsworth adopt\` to give them the frontmatter Docsworth needs`);
   } else {
     write(
-      `${kr}/index.md`,
+      `${kr}/${MAP}`,
       page(
         { title: "Engineering knowledge", id: "index", type: "guide", ...base, review_every: "90d", description: "Root map of this knowledge base. Agents read this first." },
         "# Engineering knowledge\n\nStart here. Each page has one owning team and a review date; agents only cite pages that are canonical and inside their review window.\n\n## Guides\n- [Writing and verifying pages](guides/writing-pages.md)\n\nSee also the [glossary](glossary.md).\n",
       ),
     );
     write(
-      `${kr}/glossary.md`,
+      `${kr}/${GLOSSARY}`,
       page({ title: "Glossary", id: "glossary", type: "guide", ...base, review_every: "180d", description: "Acronyms and codenames." }, "# Glossary\n\n- **Canonical**: a page agents may cite, once it is verified within its review period.\n"),
     );
     write(
-      `${kr}/guides/writing-pages.md`,
+      `${kr}/${GUIDE}`,
       page(
         { title: "Writing and verifying pages", id: "guide-writing-pages", type: "guide", ...base, review_every: "180d", description: "How to add, change and verify pages in this knowledge base." },
         [
@@ -327,10 +369,12 @@ export function initRepo(root: string, opts: InitOptions): InitResult {
   }
 
   if (opts.ci) {
-    const template = join(dirname(fileURLToPath(import.meta.url)), "../../templates/github/knowledge.yml");
-    // JSON's string is a YAML one: a `"` in the folder's name stays inside it.
-    const workflow = readFileSync(template, "utf8").replaceAll("__DOCSWORTH_PACKAGE__", pkg).replaceAll('"__KNOWLEDGE_ROOT__/**"', JSON.stringify(`${kr}/**`));
-    write(WORKFLOW, workflow);
+    const templates = join(dirname(fileURLToPath(import.meta.url)), "../../templates/github");
+    const { branch, told } = pushBranch(root);
+    for (const name of WORKFLOWS)
+      write(`.github/workflows/${name}`, readFileSync(join(templates, name), "utf8").replaceAll("__DOCSWORTH_PACKAGE__", pkg).replace("branches: [main]", () => `branches: [${yamlScalar(branch, true)}]`));
+    const lint = `.github/workflows/${WORKFLOWS[0]}`;
+    if (!told && res.created.includes(lint)) res.hints.push(`git doesn't say which branch is the default, so ${lint} lints pushes to \`main\`: change it there if that's not yours`);
   }
   return res;
 }

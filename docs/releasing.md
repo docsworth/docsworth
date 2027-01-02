@@ -38,9 +38,10 @@ GitHub release, and lists the release on the MCP registry.
   on one runner took the timing tests past their bounds (the 0.9.0 release's `verify` failed
   twice on a commit CI had passed). A suite that fails can be re-run alone with "Re-run failed
   jobs", and `publish` then waits for it.
-- **`publish`**, once both have passed, holds the release rights and the npm token, and runs
-  no install or project code. It re-checks that the tarball is the bytes `verify` checked, then runs
-  `npm publish --ignore-scripts --provenance`. Last, it lists the release on the MCP
+- **`publish`**, once both have passed, holds the release rights, and runs no install or
+  project code. It re-checks that the tarball is the bytes `verify` checked, then runs
+  `npm publish --ignore-scripts --provenance`, signed in through GitHub Actions' OIDC (npm's
+  [trusted publishing](https://docs.npmjs.com/trusted-publishers)), so no npm token is stored. Last, it lists the release on the MCP
   registry, signed in through GitHub Actions' OIDC (below).
 - **Both can run again** after a partial release. A version already on npm is left alone
   if it's this very tarball, and refused otherwise. An existing GitHub release has its
@@ -176,10 +177,22 @@ it misses a security fix, and only an app release brings the fix to people.
 A tag runs the workflow file of the commit it points at, so a check in that file can't
 stop a tag whose workflow was edited. These can:
 
-- the npm org `docsworth`, and a publish-only granular token for `@docsworth/cli`, stored
-  as the `NPM_TOKEN` secret of the `release` environment
+- the npm org `docsworth`, and a trusted publisher for `@docsworth/cli` (below)
 - required reviewers on the `release` environment, so a person approves every publish
 - a tag ruleset on `v*`, so only maintainers create release tags
+
+**The trusted publisher** is on npm, in the package's Settings: GitHub Actions, organization
+`docsworth`, repository `docsworth`, workflow filename `release.yml`, environment `release`,
+with direct `npm publish` allowed (npm allows only `npm stage publish` unless told). npm doesn't
+check any of it when it's saved, and it can't be edited, only deleted and made again. A new one
+lapses unless it publishes within two days, so make it on the day of a release. Once it has
+published, set the package's publishing access to "Require two-factor authentication and disallow
+tokens", and revoke any token that could publish it.
+
+If npm refuses the sign-in, `publish` fails with `ENEEDAUTH` and nothing is published. The
+`npm verbose oidc` lines above it say why. If the sign-in worked and npm refused the publish
+itself, check that the publisher allows direct `npm publish`. Put it right on npm, then "Re-run
+failed jobs": the tag stays as it is.
 
 The MCP registry needs nothing set up: it trusts GitHub's OIDC token for its repository's
 owner, whatever the repository, workflow or environment. So a workflow in any repository of

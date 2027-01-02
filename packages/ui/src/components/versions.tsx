@@ -4,12 +4,14 @@ import type { DocsworthClient } from "../client.js";
 import { type Target, titleLine, versionTarget } from "../headings.js";
 import type { Capabilities, HistoryCompared, HistoryEntry, HistoryList, HistorySide, HistoryVersion } from "../types.js";
 import { type Navigate, Link } from "./basics.js";
+import { whoMade } from "./byline.js";
 import { Loaded, useCall } from "./call.js";
 import { ChangeView } from "./diff.js";
 import type { CurrentPage } from "./nav.js";
 import { Prose } from "./pages.js";
 import { compareHref, pageHref, versionHref } from "./rail.js";
 import { RestoreForm } from "./restore.js";
+import { truthWords } from "./truth.js";
 
 // A page's old versions in the web app: one to read, and any two compared. Part of the change
 // view's chunk. A version comes redacted from the server (ui_history's `at` and `from`), and its
@@ -35,8 +37,6 @@ function useSettled(id: string, call: { data?: { path: string; acl: string }; er
   }, [call.data, call.error]);
 }
 
-const by = (c: HistoryEntry) => (c.author ? `${c.merged ? "merged by" : "by"} ${c.author}` : "");
-
 function BackToPage({ id, navigate }: { id: string; navigate: Navigate }) {
   return (
     <Link href={pageHref(id)} navigate={navigate}>
@@ -59,6 +59,7 @@ function ThenFacts({ version }: { version: Extract<HistorySide, { body: string }
     <p class="dw-then">
       Then: {f.status} {f.type}, owned by {f.owner_team}, last verified {f.last_verified}
       {f.acl !== "internal" && `, for the ${f.acl} team`}
+      {f.source_of_truth && `. Where its truth lived: ${truthWords(f.source_of_truth)}`}
     </p>
   );
 }
@@ -109,7 +110,7 @@ export function VersionView({ client, caps, id, sha, navigate, onSettled, target
         {call.data ? (
           <p>
             <strong>{at === 0 ? "The newest version in this page's history" : "An old version of this page"}</strong>, from{" "}
-            <span class="dw-num">{call.data.commit.date}</span> {by(call.data.commit)} <code>{sha.slice(0, 7)}</code>
+            <span class="dw-num">{call.data.commit.date}</span> {whoMade(call.data.commit, "by ")} <code>{sha.slice(0, 7)}</code>
           </p>
         ) : (
           <p>
@@ -146,7 +147,7 @@ function VersionMenu({ label, value, versions, onPick }: { label: string; value:
         {!versions.some((c) => c.sha === value) && <option value={value}>{value.slice(0, 7)}</option>}
         {versions.map((c) => (
           <option key={c.sha} value={c.sha}>
-            {[c.date, c.author, c.sha.slice(0, 7)].filter(Boolean).join(" \u00B7 ")}
+            {[c.date, whoMade(c), c.sha.slice(0, 7)].filter(Boolean).join(" \u00B7 ")}
           </option>
         ))}
       </select>

@@ -1,25 +1,65 @@
+<img src="docs/logo.png" width="96" height="96" alt="">
+
 # Docsworth
 
 [![docsworth/docsworth MCP server](https://glama.ai/mcp/servers/docsworth/docsworth/badges/score.svg)](https://glama.ai/mcp/servers/docsworth/docsworth)
 
-**Your coding agent knows the repo it's in. Docsworth gives it what that repo doesn't
-hold.**
+**A lightweight wiki for your team and its coding agents. It says when a page may be wrong.**
 
-Another team's runbook, a procedure that spans repositories, the ops knowledge kept outside
-the code: Docsworth keeps it as markdown pages in a git repo of your own. Every page has
-exactly one owning team in CODEOWNERS and a review date. Agents reach the pages through an
-MCP server that cites only pages a team has verified within their review window. Everything
-else comes back from `search` and `read` without its text, as *excluded: past review date,
-owned by platform*, unless an agent asks for it to update the page. So the agent names the
-team to ask, rather than following steps that may have gone stale.
+Docsworth keeps runbooks, decisions and service docs as markdown in a git repo of your own. People read and edit them in
+a web app. Claude Code and other agents read the same pages through an MCP server. Every page has exactly one owning
+team, a review date and, if you name them, the files it describes: when one of those changes, the page says so.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/page-dark.webp">
+  <img alt="A runbook in the web app, with its diagram, its owner, the day it was verified and the file it was checked against" src="docs/images/page-light.webp">
+</picture>
+
+*The web app on example data. This page was checked against `deploy/rollout.yaml`, in another repo, which hasn't
+changed since.*
+
+### Pages are checked against what they describe
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/source-dark.webp">
+  <img alt="The rollback runbook, marked as changed since, with the lines that changed in the script it follows" src="docs/images/source-light.webp">
+</picture>
+
+This runbook follows a script in another repo. Three lines were added to the script after the runbook was verified, so
+the page says "changed since" and shows them. An agent that reads the page is told too. It's a warning, not a verdict: the
+page can still be cited, and its team decides whether it's still right. Files in other repos are checked where your
+pages are on GitHub. See [Sources](docs/format-spec.md#sources).
+
+### Agents read it natively, and cite only what's verified
 
 ![Claude Code in the checkout service's repo, answering from another team's runbooks](docs/demo.gif)
 
-*Claude Code with the Docsworth plugin, in the repo of a service called checkout; the pages
-are this repo's [example](examples/acme). Asked how to roll back a deploy, it answers from
-platform's runbooks and cites them. Asked how to scale up the cluster, it finds platform's
-runbook past its review date, so it won't give the steps, and names platform as the team to
-ask. A real session, with only the idle time cut.*
+*Claude Code with the Docsworth plugin, in the repo of a service called checkout. Asked how to roll back a deploy, it
+answers from platform's runbooks and cites them. Asked how to scale up the cluster, it finds platform's runbook past its
+review date, so it won't give the steps, and names platform as the team to ask. A real session on the
+[example](examples/acme) pages, with only the idle time cut.*
+
+A page that's a draft, or past its review date, comes back from `search` and `read` without its text, with the reason and
+its team (*past review date, owned by platform*), unless an agent asks for it to update the page. So the agent names the
+team to ask, rather than following steps that may have gone stale.
+
+### People write in it like any wiki
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/editor-dark.webp">
+  <img alt="Editing a runbook: markdown with an insert menu on the left, a live preview on the right" src="docs/images/editor-light.webp">
+</picture>
+
+Type `/` for a table, a warning or a diagram, and see the page as you write. Saving opens a pull request for the team
+that owns it. Describe the fields a folder's pages have, such as an incident's severity and state, and the folder opens as
+a table or a board. See [Collections](docs/format-spec.md#collections).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/board-dark.webp">
+  <img alt="A folder of incidents as a board, grouped into open, fixing and closed" src="docs/images/board-light.webp">
+</picture>
+
+### What you get
 
 - **Customer-owned git.** Plain markdown in your GitHub repo; no lock-in, and it reviews
   like code.
@@ -28,10 +68,13 @@ ask. A real session, with only the idle time cut.*
 - **Citation gate.** Only `canonical` pages inside their SLA are citable. The gate is
   fixed and not configurable.
 - **Nothing writes the default branch.** Agents propose edits through pull requests. Owners verify a page in
-  one action: a record on its own branch, no PR. Nothing writes to the default branch.
+  one action: a record on its own branch, no PR.
 - **Comments for people.** Discuss a page, or words you select in it, in the web app: reply, resolve,
   edit, delete. Name someone with `@`, and see what's new for you on the overview. They're kept in your
   repo, on a branch of their own, and never sent to agents.
+- **"This step didn't work."** Say so from the page in the web app, in one line, on the step itself. An agent that finds a
+  page wrong, and doesn't know the fix, can report it too. Until someone resolves it, the page says so above its text, `read` tells
+  every agent that a problem is reported, and `docsworth stale` tells the team.
 - **Polish without drift.** Agents can restructure and reword a page as a `polish`
   PR. The server refuses one that changes a code block, inline code, a link, a number
   or a negation word, or that puts numbered steps in another order where it can match them. The check reads pages as CommonMark does, and is fuzzed against
@@ -51,7 +94,7 @@ Setting it up for a team? [We'll help, free](#using-it-with-a-team).
 npx @docsworth/cli@latest freshness
 ```
 
-It counts the pages no commit has changed in over a year, by folder, and the pages past a review date in their frontmatter. It also lists the pages that name a file in the repository that's gone since they were written, with when it went. It only reads.
+It counts the pages whose text no commit has changed in over a year, by folder, and the pages past a review date in their frontmatter. It also lists the pages that name a file in the repository that's gone since they were written, with when it went. It only reads.
 
 ## 5-minute quickstart
 
@@ -72,7 +115,7 @@ docsworth lint .                   # 3 pages, 0 errors, once GitHub has the team
 
 `init` reads your GitHub org and repo from the repo's remote, an SSH alias for github.com
 included; in a repo without one yet, add `--org <your-org>`. Add `--ci` for a workflow that
-lints every PR and every push to `main`.
+lints every PR and every push to the default branch, and one that lists the pages a PR's change affects.
 
 **Just trying it?** Any folder will do, with no GitHub at all: `docsworth init --local --team
 platform` there, then `docsworth lint .`.
@@ -131,6 +174,15 @@ shell doesn't reach Docsworth. If you've run `gh auth login`, there's nothing to
 Otherwise add `env_vars = ["GITHUB_TOKEN"]` under `[mcp_servers.docsworth]` in
 `~/.codex/config.toml`.
 
+**A hook in another agent.** The plugin tells Claude when it changes a file that a page describes. Another agent whose hooks
+can run a command on its edits, and give it what the command prints, can be told the same. Have the hook run this with the file's path:
+
+```bash
+docsworth describes --brief path/to/file /path/to/your-knowledge-repo
+```
+
+It prints one sentence, or nothing, and exits 0. It doesn't remember what it has said: the hook should ask once for a file.
+
 ## A knowledge repo per project
 
 The quickstart installs the plugin for every project you open. If each project has its own
@@ -186,8 +238,14 @@ beside it. A site elsewhere in the repo isn't looked for: name its folder yourse
 
 - a page's `id` is its own, else its file name, a Docusaurus number prefix removed, so the
   site's URLs stay where they are;
-- on an MkDocs site, a directory's `index.md` or `README.md` takes its directory's id:
-  MkDocs serves it there, whatever its id;
+- on an MkDocs site, and in a repo with no docs site, no URL comes from an id, so `adopt`
+  makes one where the file name can't be it. A directory's `index.md` or `README.md` takes its directory's (`index` at the top).
+  A name that's no id is made one (`GOOGLE_CHAT.md` is `google-chat`), and pages with the same
+  name take their folders' names too, as few as it takes: `login/plan.md` is `login-plan`.
+  `adopt` shows the first few of these, and `--dry-run --json` lists them all. Agents cite a
+  page by its id, so change one you don't like before you commit it;
+- its `type` comes from the closest folder whose name says one (`runbooks`, `adr`, `services`,
+  `policies`), the knowledge root's own name included, else `guide`;
 - its owner comes from CODEOWNERS, else `--team`;
 - a route link like `/guides/setup` becomes a relative link to the file,
   `../guides/setup.md`;
@@ -196,8 +254,15 @@ beside it. A site elsewhere in the repo isn't looked for: name its folder yourse
   `static_dirs` line to add, after which lint reads them there.
 
 A page or link it can't settle stays as it is, listed, and lint fails it until it's fixed
-by hand: a Docusaurus category index like `guides/index.md` (an id would move its URL), two
-pages with one file name, a link to nothing. `--dry-run` reports and writes nothing.
+by hand: on a Docusaurus site, a category index like `guides/index.md` (an id would move its
+URL) and two pages with one file name; anywhere, two pages nothing tells apart
+(`Net_Work.md` beside `net work.md`) and a link to nothing. `--dry-run` reports and writes
+nothing.
+
+`adopt` takes a repo for a Docusaurus site's by the site's config, a `_category_.json`, a
+page's `slug` or `sidebar_` key, or a page named after its folder (`guides/guides.md`). If the
+site is in another repo and nothing here says so, check the ids it made: there, an id is part
+of a page's URL.
 
 **Pages copied in from other repos.** A page's date (`last_verified`) is when its content
 last changed: its last commit here, else today. A file copied in from elsewhere has no
@@ -236,10 +301,101 @@ docsworth verify knowledge/guides  # canonical, verified today
 Both commands only change files. Commit them and open a pull request, which CODEOWNERS
 sends to the owning team. In a repository with no remote, both say to commit instead.
 
+**A page can name the file it describes,** a runbook its script say, and `docsworth stale` then says when that file changes.
+Written by hand, it needs no commit id:
+
+```yaml
+sources:
+  - repo: acme/ledger                # owner/name, for a file beside the page too
+    path: scripts/drain_queue.sh
+```
+
+`docsworth lint` wants a commit there, and `docsworth verify` writes it: the newest on that repository's default branch. For a
+file in the page's own repository that takes no GitHub token: it's the default branch as your clone last fetched it.
+A `path` can be a folder too, such as `services/ledger` (no `/` at its end): it changed when anything in it did.
+
 If the site stays up, set `site_url` (`https://docs.example.com/docs/`) in the config.
 Then a link to a page someone can't see reads `[restricted page]` by its full URL on the
 site, as it already does by its route. A link without an extension that names nothing
 reads `[restricted page]` too: a route can't be told from a hidden page's.
+
+## Moving from Notion
+
+`import` turns a Notion export into draft pages. In Notion, export a page or the workspace as
+**Markdown & CSV**, with subpages, and unzip it outside your knowledge folder:
+
+```bash
+docsworth import ~/Downloads/Export --dry-run   # what would come in, and what wouldn't
+docsworth import ~/Downloads/Export             # drafts under knowledge/notion/
+docsworth lint .
+```
+
+- **Pages** keep Notion's nesting, and links between them become relative `.md` links.
+- **Images and PDFs** go beside the page that shows them, photos without their metadata (which can say
+  where they were taken). Other files, those over 5 MiB, and a photo that needs its metadata to be shown
+  the right way up are left out and listed.
+- **A database** becomes a folder you can see as a table or a board: its columns are its pages' fields, declared in the
+  config's `collections`. A column of links or files, or of long text, stays as a list under each page's title.
+  Where the table says something its pages don't, or its rows have pages of their own, it stays a table on its page,
+  and `import` says why. Have everyone on 0.10.1 first, as an older Docsworth refuses a config with `collections`:
+  `--no-tables` keeps every table on its page. `Tags` and `Labels` become the page's labels (`applies_to`) too.
+- **Callouts** become quotes.
+- **What it lists:** files it left out, links that lead nowhere, and pages that still link to Notion.
+
+**Notion's permissions aren't in an export.** Everyone who can read the knowledge repo can read
+what you import, and where it takes guests, so can they. Leave out what they shouldn't see, or give one team a section of its own:
+`docsworth import ~/Downloads/HR --into hr --acl people --team people`.
+
+**Most of a workspace isn't knowledge.** Trackers and to-do lists export as a page per row. Pick the
+sections worth keeping, by a page's name or the end of its path, and leave out what's in them that isn't:
+
+```bash
+docsworth import ~/Downloads/Export --only "Team/Eng Wiki" --only "Product Wiki" --skip Tasks --skip Archive
+```
+
+A link to a page you didn't pick goes to it in Notion.
+
+**Look for passwords before you commit.** Setup pages often hold them, and git keeps what you commit for good. `import` lists each
+line of the pages it brings in that looks like it holds a password, a key or a token, by its file and number and never the value. The page comes in all the same. It can't
+tell them all, and reads no image or PDF, so look yourself too. `--dry-run` lists them first.
+
+You can import a workspace section by section. Each page keeps its Notion id (`notion_id`), so a later
+import skips the pages already in and links to them. `import` changes no page that's there, and only
+changes files: review them, then commit and open a pull request. As with `adopt`, agents cite none until
+its team verifies it.
+
+## Moving from Confluence
+
+`import` reads a Confluence Cloud space through its API, with an API token, and writes its pages as drafts:
+
+```bash
+export CONFLUENCE_BASE_URL=https://acme.atlassian.net
+export CONFLUENCE_EMAIL=you@example.com
+export CONFLUENCE_API_TOKEN=…                    # id.atlassian.com → Security → API tokens
+docsworth import confluence:ENG --dry-run        # what would come in, and what wouldn't
+docsworth import confluence:ENG                  # drafts under knowledge/confluence/
+```
+
+`ENG` is the space's key, the part after `/spaces/` in a page's address. The token is read from the environment
+only, and sent only to that site. Nothing in Confluence is changed.
+
+- **Pages** keep their place in the page tree, and their labels (`applies_to`). Links between them become relative `.md` links, to
+  the heading where the link named one. A link to any other page still goes to Confluence, by the page's number, and is listed.
+- **Images and PDFs** go beside the page that shows them, by the same rules as Notion's.
+- **Boxes, expands, tables, code, tasks, statuses, mentions and emoji** become what the web app shows. A macro with no text of its
+  own, such as a gallery, leaves a note on the page saying it isn't imported, and the report counts each.
+- **Restricted pages are left out,** and everything under them, and listed. So is a page whose restrictions can't be read. Where a link to
+  one has no words of its author's, it says "a page in Confluence". So does one to a page of another space, which fewer people may be able to open.
+- **Also left out, and listed:** archived pages, live docs, folders with no page in them, whiteboards, databases and blog posts.
+  Comments and history stay in Confluence.
+
+**Everyone who can read the knowledge repo can read what you import,** and every guest where it takes them, even where fewer people could open the space. Look
+at the pages before you share them, for passwords too: `import` lists the lines that look like they hold one, as for Notion. `--only`, `--skip`, `--into`, `--team` and `--acl` work as they do for
+Notion: `docsworth import confluence:HR --only "Handbook/Leave" --into hr --acl people --team people`.
+
+You can import a space section by section, or one space after another: each page keeps its Confluence id (`confluence_id`), so a
+later import skips the pages already in and links to them. Bring only one Confluence site into a repository: two sites can give different pages the same id. Confluence
+Data Center isn't supported.
 
 ## Commands
 
@@ -248,24 +404,36 @@ reads `[restricted page]` too: a route can't be told from a hidden page's.
 | `docsworth init [dir]` | Scaffold config, CODEOWNERS, `knowledge/index.md`, a glossary and a writing guide. `--knowledge-root docs` makes an existing folder the knowledge root, and writes no page into one that has pages. In GitHub mode, refuses an org that isn't a GitHub organization. Never overwrites. |
 | `docsworth lint [dir]` | Frontmatter, CODEOWNERS ownership, links and duplicate ids. In GitHub mode, also asks GitHub whether each CODEOWNERS team exists, is visible and can write to the repo, since GitHub ignores one that can't (`--offline` skips it). Exit 1 on errors; overdue pages only warn. |
 | `docsworth adopt [dir] [--team t] [--dates-from repo…]` | Existing pages get the frontmatter they lack, as drafts, and route links become `.md` links; lists what it can't settle. `--dates-from` dates pages copied from other repos by their content's history there, and names each one's file there in `sources` (`--no-sources` doesn't). Working tree only; `--dry-run`. |
-| `docsworth verify <paths…>` | The draft or canonical pages under the paths become canonical, verified today, and each of their `sources` is pinned to its repository's current commit, saying whether the file changed since its old pin, with a link to the change. Working tree only; `--dry-run`. |
+| `docsworth import confluence:<KEY> [dir] [--only p…] [--skip p…]` | A Confluence Cloud space becomes draft pages under `knowledge/confluence/`, with their images and links. Needs `CONFLUENCE_BASE_URL`, `CONFLUENCE_EMAIL` and `CONFLUENCE_API_TOKEN`. Leaves out restricted pages and lists them. Working tree only; `--dry-run`. |
+| `docsworth import <export> [dir] [--only p…] [--skip p…]` | An unzipped Notion export (Markdown & CSV) becomes draft pages under `knowledge/notion/`, with their images and links, a database as a folder with a table (`--no-tables` leaves it on its page); lists what it left out. `--only` and `--skip` pick sections. `--acl` lets only one team read them, since Notion's permissions aren't in an export. Working tree only; `--dry-run`. |
+| `docsworth verify <paths…>` | The draft or canonical pages under the paths become canonical, verified today, and each of their `sources` is pinned to its repository's current commit (its first, where it was written with none), saying whether the file changed since its old pin, with a link to the change. Lists the files the pages name that changed since they were last verified. Working tree only; `--dry-run`. |
 | `docsworth drafts [dir]` | The verify queue: draft pages, newest content first, with each one's owner and SLA state. A draft whose `sources` changed since it was copied is marked `re-sync`, with a link to the change. `--no-sources` skips GitHub. |
-| `docsworth stale [dir]` | Pages past their review SLA or without a team owner, then drafts past their review date (listed apart: a draft isn't verified yet), then pages whose `sources` (files in other repositories) changed since they were verified, each with a link to the change. `--diff` shows the lines that changed in each file; `--no-sources` skips GitHub. |
-| `docsworth freshness [dir] [--older-than 365d]` | No init needed: in any git repository's docs folder, how many pages no commit has changed in over a year, by folder, and how many are past a review date in their frontmatter (Docsworth's, or the tech-docs gem's `last_reviewed_on`). A page moved without edits keeps its date. Then the pages that name a file in the repository (a link, or a path in an inline code span) that's gone now, and existed since the line naming it was written, with the commit that removed it; plans and specs apart. Read-only; `--json`. |
-| `docsworth coverage [dir] [--html f]` | Percentage team-owned and percentage verified within SLA, by team; optional static dashboard (`--html`, pro). |
-| `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: overdue, due, changed since verified, pages whose `sources` changed (with a link to the change, in the team's own channel), most read by agents. Prints unless `--send`; `--no-sources` skips GitHub. |
-| `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
+| `docsworth stale [dir]` | Pages past their review SLA or without a team owner, with the files an overdue page names that changed since it was verified, then drafts past their review date (listed apart: a draft isn't verified yet), then pages whose `sources` (the files they describe) changed since they were verified, each with a link to the change, then pages with a problem reported (who and when). `--diff` shows the lines that changed in each file; `--no-sources` skips GitHub. |
+| `docsworth affected [dir] --base origin/main` | The pages that describe what this change touches: those that name a changed file in `sources` or in their text, and the runbooks of the alerts it changes. For a pull request's checks (`init --ci` adds a workflow that lists them in its summary and notes them on its files) or before opening one. Names only pages everyone can see, and counts the rest. `--fail` exits 1 where a page names a changed file in `sources`, or is a changed alert's runbook, and the change doesn't edit it; `--sources-only`, `--json`, `--markdown`, `--annotations`. For pages kept in another repository, `--code` and `--repo`. |
+| `docsworth unlock [dir]` | In a folder with no GitHub repository: removes the lock that a write left when its process stopped part-way, once that process is gone. |
+| `docsworth session-context [dir]` | What the Claude Code plugin tells each new session of this repository: how many pages, whose, and the pages you picked. |
+| `docsworth describes <file> [dir]` | The pages that describe a file, by the same rules: before you change it, or for a hook of your agent's. `--json`; `--brief` prints only the sentence an agent is told, or nothing. The file can be in another repository's checkout, known by its `origin`. Names only pages everyone can see. |
+| `docsworth duplicates [dir]` | Pages that hold largely the same text, in groups, with what's known of which is the original: which is verified, which names source files, which came first. You decide, and `supersedes` records it. It looks for copied text, so a copy someone reworded isn't found. It compares only pages you can see, and changes nothing. `--json`. |
+| `docsworth alerts <rules…> [--dir <repo>]` | Which alerts link to a runbook you can trust. Reads Prometheus, Loki, `PrometheusRule` and Grafana rule files (files, folders, or `-` for standard input), and says for each alert whether its `runbook_url` is a page here that's canonical and inside its review date, or is overdue, a draft, deprecated, gone, or not there at all. `--severity critical,page` checks those alone; `--fail` exits 1 for CI; `--json`. Offline: it opens no link. |
+| `docsworth freshness [dir] [--older-than 365d]` | No init needed: in any git repository's docs folder, how many pages no commit has changed in over a year, by folder, and how many are past a review date in their frontmatter (Docsworth's, or the tech-docs gem's `last_reviewed_on`). A page moved without edits, or whose frontmatter alone changed, keeps its date. Then the pages that name a file in the repository (a link, or a path in a code span or a code block, alone or in a command) that's gone now, and existed since the line naming it was written, with the commit that removed it; plans and specs apart. Read-only; `--json`. |
+| `docsworth coverage [dir] [--html f]` | Percentage team-owned and percentage verified within SLA, by team (a draft counts as not verified); optional static dashboard (`--html`, pro). |
+| `docsworth digest [dir] [--send]` | **Pro.** Weekly per-team digest: overdue, due, changed since verified, pages whose `sources` changed (with a link to the change, in the team's own channel), problems reported, most read by agents, and how long each has waited. `digest.backup` in the config names a second team, told where nobody has answered for so many days. Prints unless `--send`; `--no-sources` skips GitHub. |
+| `docsworth mcp [dir]` | The MCP server (stdio): `search`, `read`, `list`, `stale`, `propose_edit`, `verify`, `draft_page`, `report_problem`, `check_pr`. Without `dir`, it serves `DOCSWORTH_KNOWLEDGE_DIR`, else the current directory. |
 | `docsworth serve [dir]` | The web app at `127.0.0.1:4747` (overview, search, pages, teams, a link graph, capture), and the same server over HTTP for it and the browser extension, behind a token kept in your state directory (`--print-token`, `--rotate-token`, `--allow-extension <id>`). On macOS, started in a terminal, serve opens the web app in your browser already connected (`--no-open` skips it); a tab without the token asks you to paste the printed link. The extension connects with a click: from the web app's connection in the same browser, or, on macOS, through a dialog serve shows. |
 | `docsworth service install [dirs…]` | The login service: one server for every registered repo, started at login (launchd on macOS, a systemd user unit on Linux), each repo at `127.0.0.1:4747/r/<name>/`. `service add <dir>` and `remove <name>` change the repos, `status` says how each is (exit 1 when something needs attention), `restart` starts it again, `uninstall` removes it. |
 | `docsworth open [repo]` | Opens the web app connected to the login service: the repo named, the one you're in, or the list of repos. Off macOS it prints a link that works once, within a minute. |
 | `docsworth compile [dir] [--check]` | **Pro.** Canonical runbooks → `skills/<id>/SKILL.md`; `--check` exits 1 on drift. |
 | `docsworth mirror [dir]` | **Pro.** Read-only Confluence and Notion mirror into `.knowledge/mirror`, scored. |
+| `docsworth mirror-purge [dir]` | **Pro.** Deletes the mirror's local copies, or one source's (`--source confluence`). |
 | `docsworth promote <mirror-id> --owner-team t` | **Pro.** Draft PR copying a mirrored page into `knowledge/`. |
 | `docsworth audit [dir] [--bench d]` | **Pro.** Audit report: coverage, stale and overlapping pages, DIY accuracy score. |
+| `docsworth access-review [dir]` | **Pro.** Who can see, verify and approve what, per page and team, and per person with `--members`. |
+| `docsworth usage-report [dir] [--since 30d]` | **Pro.** From the audit log: what agents asked for, by tool and team, the pages most often left out, and the searches no page was read after: with `audit_log.include_queries: true`, what they were for. |
 | `docsworth bench run [dir]` | **Pro.** Citation benchmark: Claude on the raw wiki vs. the ungated layer vs. the gated layer. |
 
 Commands marked pro are Docsworth pro's (`@docsworth-pro/pro`); without it installed, each exits 2 and
-says so. `--as-of YYYY-MM-DD` evaluates SLAs on a fixed date, for reproducible reports.
+says so. `--as-of YYYY-MM-DD` evaluates SLAs on a fixed date, for reproducible reports. The pages are read as they are today, so
+for a day gone by, one verified since counts as not verified: run it on that day's commit for that day's own figures.
 
 ## How it works
 
@@ -274,6 +442,7 @@ knowledge/*.md ──lint (CI)──▶ CODEOWNERS: one team per page
       │
       ├─▶ docsworth mcp ──▶ ACL filter (your GitHub teams) ──▶ citation gate ──▶ agent
       │                          propose_edit ──▶ PR only · verify ──▶ docsworth/verifications
+      │                          report_problem ──▶ docsworth/comments
       ├─▶ docsworth serve ──▶ the web app: the same, and people's comments ──▶ docsworth/comments
       ├─▶ docsworth compile ──▶ skills/<id>/SKILL.md
 Confluence / Notion ──docsworth mirror──▶ .knowledge/mirror (scored, never citable) ──promote──▶ PR
@@ -353,6 +522,23 @@ In GitHub mode the service asks `gh` for each repo's token; it never reads `GITH
 tried again on its own. macOS keeps background services out of Documents, Desktop, Downloads
 and iCloud Drive, so keep the repos elsewhere.
 
+**A folder as a table.** Where a folder holds one kind of page (incidents, services, decisions), name its fields in
+`.knowledge/config.yaml` and it opens as a table or a board, to sort, filter and group:
+
+```yaml
+collections:
+  - folder: incidents
+    fields:
+      severity: { type: select, options: [sev1, sev2, sev3] }
+      started: { type: date }
+      services: { type: list }
+    sort: -started
+    group: severity
+```
+
+A page says its own under `fields:`, set in the app or by an agent, and reviewed like any change. Agents find pages
+by them with `list`. See [Collections](docs/format-spec.md#collections).
+
 ### The Mac app
 
 On a Mac with Apple silicon and macOS 15 or later, the web app can have an app of its own, with
@@ -361,8 +547,8 @@ above, already connected. With no service yet, it asks for a folder, shows the f
 and installs the service with the Node and CLI it carries. It joins a team's server by an invite
 link too, and needs nothing else on the Mac for that.
 
-Download the newest `Docsworth-<version>.dmg` from the [releases](https://github.com/docsworth/docsworth/releases),
-open it, and drag Docsworth to Applications. It's signed by RA Labs and checked by Apple. At its second start it asks
+Download the newest `Docsworth-<version>.dmg` from the [releases](https://github.com/docsworth/docsworth/releases)
+(not every release has one: 0.10.1 doesn't, so take 0.10.0's), open it, and drag Docsworth to Applications. It's signed by RA Labs and checked by Apple. At its second start it asks
 whether it may look for a new version once a day; **Docsworth > Check for Updates…** looks now.
 
 Or build it from this repository, with Xcode installed:
@@ -443,6 +629,20 @@ Agents stay as they are, each running `docsworth mcp` against its person's clone
    connected, in every tab and after a restart, until they choose **Disconnect this
    browser** in Settings, which revokes its token on the server. In Settings, **Make a link**
    connects another browser, or the extension: in its options, **Use an invite link**.
+
+**People without GitHub.** Someone in support or sales, or a contractor, can read and comment with no GitHub account, as a guest. They see the pages
+everyone who can read the repo may see (`acl: internal`), never a team's, and change none.
+
+1. In the knowledge repo, through a pull request, set `guests: internal` under `policy:` in `.knowledge/config.yaml`. Look through your internal pages first: each
+   guest will be able to read them. Have everyone on Docsworth 0.10.1 by then, since an older one refuses a config with this key. Then update the server's checkout.
+2. On the server's machine:
+
+   ```bash
+   docsworth service invite --guest "Sam Lee"
+   ```
+
+   prints a link for them, as for anyone. Their access ends after 90 days, or `--days`, and the same command again renews it. Nobody at GitHub will tell
+   the server when a guest leaves: `docsworth service revoke --guest "Sam Lee"` ends it at once. With several repos that take guests, `--repo <name>` says which.
 
 `docsworth service people` lists who has which clients, and `docsworth service revoke alice`
 ends every one of them at once (`revoke <token id>`, one client). Every PR is opened by the
@@ -545,7 +745,8 @@ release notes for [0.3.0](docs/release-notes/v0.3.0.md), [0.3.1](docs/release-no
 [0.4.0](docs/release-notes/v0.4.0.md), [0.5.0](docs/release-notes/v0.5.0.md),
 [0.6.0](docs/release-notes/v0.6.0.md), [0.7.0](docs/release-notes/v0.7.0.md),
 [0.8.0](docs/release-notes/v0.8.0.md), [0.9.0](docs/release-notes/v0.9.0.md),
-[0.9.1](docs/release-notes/v0.9.1.md) and [0.10.0](docs/release-notes/v0.10.0.md).
+[0.9.1](docs/release-notes/v0.9.1.md), [0.10.0](docs/release-notes/v0.10.0.md) and
+[0.10.1](docs/release-notes/v0.10.1.md).
 
 ## License
 

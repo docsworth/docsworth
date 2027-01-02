@@ -11,7 +11,7 @@ import { serviceStateDir } from "../src/core/service/paths.js";
 import { addRepo, setPort } from "../src/core/service/registry.js";
 import { TOKEN_FILE } from "../src/core/serve/token.js";
 import { SOCKET_ON_STDIN } from "../src/core/service/unit.js";
-import { acmeOnGitHub, copyAcme, exitOf } from "./helpers.js";
+import { acmeOnGitHub, copyAcme, exitOf, stoppedAt } from "./helpers.js";
 
 // The real `docsworth service run` and `docsworth open` (R6, R7, R12–R14): the registry and
 // token in temporary XDG directories, two copies of the example repo, and node running the CLI
@@ -116,6 +116,14 @@ describe("docsworth service run (CLI)", () => {
     expect(JSON.parse(choose.body).error.code).toBe("choose_repo");
 
     child.kill("SIGTERM");
+    expect(await exitOf(child)).toEqual({ code: 0, signal: null });
+  });
+
+  it("stops cleanly from the moment it says it's serving", async () => {
+    const e = env();
+    repos(e, { root: acme(), name: "one" });
+    const child = spawn(process.execPath, [...stoppedAt("docsworth: serving "), ...CLI, "service", "run", "--port", "0"], { env: e, stdio: "ignore" });
+    cleanups.push(() => void child.kill("SIGKILL"));
     expect(await exitOf(child)).toEqual({ code: 0, signal: null });
   });
 

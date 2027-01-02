@@ -387,6 +387,13 @@ const RELATIVE_PAGE = /(?<![\w/])\/(?:wiki\/)?(?:spaces\/[^\s/)\]]+\/pages\/\d+|
 const RELATIVE_TOKEN = /(?<![\w/])\/(?:wiki\/)?(?:spaces\/[^\s/)\]]+\/pages\/(?:edit(?:-v\d+)?\/)?\d+|pages\/viewpage\.action\?pageId=\d+)[^\s<>]*/gi;
 const BARE_NOTION_ID = /(?<![\w-])[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}(?![\w-])/gi;
 
+/** What a page whose URL holds no id is known by, wherever it's written: that URL's letters and digits from its host on (skeleton), where they're enough to name a page. */
+export function addressKey(h: MirrorPage): string | null {
+  if (!h.url || /^(?:confluence|notion):/.test(pageKey(h.url, false))) return null;
+  const key = skeleton((webKey(decodedUrl(h.url)) ?? normUrl(h.url)).replace(/^(?:web:|[a-z][a-z0-9+.-]*:\/\/)/, ""));
+  return key.length >= 12 ? key : null;
+}
+
 /**
  * `text` with every link to one of `hidden` (mirrored pages the reader can't see)
  * replaced by `placeholder`. For a repo page as much as a mirrored one: a visible page
@@ -571,11 +578,10 @@ export function redactHiddenLinks(text: string, hidden: readonly MirrorPage[], p
   const tiny = new Set([...tinyWritten].map(tinyKey));
   // A page whose URL holds no id (an old `/display/` one) is read by its URL, decoded too
   // (code review, round 2: `https:&#47;&#47;…` stayed).
-  // Its letters and digits from its host on (skeleton), each long enough to name a page.
-  const urlPages = hidden
-    .filter((h) => h.url && !/^(?:confluence|notion):/.test(pageKey(h.url, false)))
-    .map((h) => ({ h, key: skeleton((webKey(decodedUrl(h.url)) ?? normUrl(h.url)).replace(/^(?:web:|[a-z][a-z0-9+.-]*:\/\/)/, "")) }))
-    .filter(({ key }) => key.length >= 12);
+  const urlPages = hidden.flatMap((h) => {
+    const key = addressKey(h);
+    return key === null ? [] : [{ h, key }];
+  });
   const byUrl = urlPages.map(({ key }) => key);
   // A Confluence page by its space and title (`/display/SEC/Payroll+key+rotation`), on any
   // host or none: as written, case aside, `+` or a space between its words.
@@ -776,7 +782,7 @@ function tinyKey(id: string): string {
 }
 
 /** The page id a tiny link's id stands for (`tinyId` read back), padded with `A`s or not; undefined if none. */
-function tinyPage(tiny: string): string | undefined {
+export function tinyPage(tiny: string): string | undefined {
   const b64 = tiny.slice(0, tiny.length - tailOf(tiny, "A").length).replace(/-/g, "/").replace(/_/g, "+");
   if (!b64 || b64.length > 11) return undefined; // a page id is 8 bytes at most: 11 letters
   const bytes = Buffer.from(b64.padEnd(Math.ceil(b64.length / 4) * 4, "A"), "base64");

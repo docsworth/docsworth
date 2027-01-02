@@ -119,7 +119,6 @@ const onDisk = (was: string, now: string, path = STEPS) => {
   writeFileSync(file(path), before.replace(was, now));
 };
 async function save() {
-  type(field("reason"), "clearer");
   await until(() => expect(button(el, "Save")!.disabled).toBe(false));
   button(el, "Save")!.click();
 }
@@ -272,7 +271,7 @@ describe("a save that no longer fits the page", () => {
     await until(() => expect(button(el, "Save")!.disabled).toBe(false));
     button(el, "Save")!.click();
     await saved();
-    expect(sent).toEqual([{ id: "rb-drain", frontmatter: { description: "Take a node out, safely." }, reason: "clearer" }]);
+    expect(sent).toEqual([{ id: "rb-drain", frontmatter: { description: "Take a node out, safely." }, reason: expect.stringMatching(/\S/) }]);
   });
 
   it("says when there's nothing left to save", async () => {
@@ -379,8 +378,7 @@ describe("a draft of a page that changed since", () => {
   async function kept(change: () => void) {
     const view = await edit();
     put(view, "2. Drain it.", "2. Drain it, slowly.");
-    type(field("reason"), "slower");
-    await until(() => expect(sessionStorage.getItem(KEY)).toContain("slower"));
+    await until(() => expect(sessionStorage.getItem(KEY)).toContain("slowly"));
     change();
     await until(async () => expect(read(STEPS).endsWith((await served()).content)).toBe(true));
   }
@@ -392,7 +390,6 @@ describe("a draft of a page that changed since", () => {
     button(el, "Restore those changes")!.click();
     await until(() => expect(text(view)).toContain("2. Drain it, slowly."));
     expect(text(view)).toContain("Put it back, and check it.");
-    expect(field("reason").value).toBe("slower");
     await noteSays("Nothing is saved yet");
     button(el, "Save")!.click();
     await saved();

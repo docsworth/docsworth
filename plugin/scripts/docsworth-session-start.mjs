@@ -5,16 +5,19 @@
 // search. It says nothing, and exits 0, whenever it has nothing to say or can't say it:
 //   - DOCSWORTH_SESSION_CONTEXT=off;
 //   - no knowledge repo (`.knowledge/config.yaml` in DOCSWORTH_KNOWLEDGE_DIR, else the project);
-//   - no Docsworth CLI here without the network, or one too old to have the command;
+//   - no Docsworth CLI here without the network, or one too old to have the module;
 //   - anything fails.
-// It runs the CLI in this process, offline: no npx, no second node.
+// It runs the CLI's code in this process, offline: no npx, no second node.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { findCli, knowledgeDir, loadProgram } from "./docsworth-cli.mjs";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { findCli, knowledgeDir, stdinJson } from "./docsworth-cli.mjs";
 
-// The hook's timeout (hooks.json) is a backstop: don't keep the session waiting on a hang.
-setTimeout(() => process.exit(0), 4000).unref();
+// The hook's timeout (hooks.json, 15 s) is a backstop: don't keep the session waiting on a hang. It takes well under
+// a second, but several on a computer busy with builds, and a session that starts without the pointer is never told.
+// At 4 s here and 5 s there, 14 of 45 sessions did (dogfood round 7).
+setTimeout(() => process.exit(0), 14_000).unref();
 
 async function main() {
   if (process.env.DOCSWORTH_SESSION_CONTEXT === "off") return;
@@ -29,32 +32,17 @@ async function main() {
   if (!cli?.inProcess) return;
   // Run from the home directory, never from the project (which may be the knowledge repo
   // itself): on Windows a program the CLI starts by name (`gh`) is looked for in the working
-  // directory first, and a project can hold one. The command is given the repo's full path.
+  // directory first, and a project can hold one. The module is given the repo's full path.
   process.chdir(homedir());
-  const program = await loadProgram(cli.inProcess);
-  const commands = program?.commands ?? [];
-  // Commander exits the process on a parse error; this way it throws, and is caught below.
-  program.exitOverride();
-  for (const c of commands) c.exitOverride();
-  // A CLI from before the command (0.6.0 and older) isn't run at all.
-  if (!commands.some((c) => c.name() === "session-context")) return;
-  await program.parseAsync(["session-context", "--hook", dir], { from: "user" });
+  // This module alone, not the command: all of the CLI is twice the files, and on a busy computer loading them was most of the wait.
+  // A CLI from before it (0.6.0 and older) has no such file, and nothing is said.
+  const { sessionContextAt } = await import(pathToFileURL(join(dirname(cli.inProcess), "core", "session-context.js")).href);
+  const pointer = sessionContextAt(dir, new Date());
+  if (!("text" in pointer)) return;
+  process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: pointer.text } })}\n`);
 }
 
-/** The hook's input (`cwd`, `source`, ...), or {} when there's none or it isn't JSON. */
-async function stdinJson() {
-  if (process.stdin.isTTY) return {};
-  let text = "";
-  for await (const chunk of process.stdin) text += chunk;
-  try {
-    const value = JSON.parse(text);
-    return value && typeof value === "object" ? value : {};
-  } catch {
-    return {};
-  }
-}
-
-// Exit once what was printed is written (a pipe on macOS writes later), not when the CLI's
+// Exit once what was printed is written (a pipe on macOS writes later), not when the module's
 // handles close: a session's start shouldn't wait on them.
 main()
   .catch(() => {})

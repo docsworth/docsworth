@@ -1,4 +1,5 @@
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Identity } from "../src/core/acl.js";
@@ -255,6 +256,7 @@ describe("every id tool: a hidden id reads like one that isn't there", () => {
     ["ui_links_out", (s) => s.uiLinksOut({ id: "pol-secrets" })],
     ["ui_related", (s) => s.uiRelated({ id: "pol-secrets" })],
     ["ui_gone", (s) => s.uiGone({ id: "pol-secrets" })],
+    ["ui_since_verified", (s) => s.uiSinceVerified({ id: "pol-secrets" })],
     ["ui_sources", (s) => s.uiSources({ id: "pol-secrets" })],
     ["ui_source_change", (s) => s.uiSourceChange({ id: "pol-secrets", source: 0 })],
     ["ui_graph around", (s) => s.uiGraph({ around: "pol-secrets" })],
@@ -354,6 +356,79 @@ describe("ui_overview: recently changed", () => {
 
   it("says why there's nothing outside git", async () => {
     expect(await local().uiOverview({})).toMatchObject({ recent: [], recent_why: "the served folder isn't a git checkout with commits" });
+  });
+});
+
+describe("ui_overview: the longest pages your teams own", () => {
+  // Sam is on security. Each page's words are its title's and `n` more.
+  const long = (id: string, n: number, fm: Record<string, unknown> = {}, extra = "") => page({ id, title: `Page ${id}`, owner_team: "security", ...fm }, `# Page\n\n${Array.from({ length: n - 1 }, (_, i) => `w${i}`).join(" ")}\n${extra}`);
+  const PAGES = {
+    "knowledge/security/edge.md": long("sec-edge", 1501),
+    "knowledge/security/under.md": long("sec-under", 1500),
+    "knowledge/security/longest.md": long("sec-longest", 2600, { status: "draft" }),
+    // More text, and fewer words: it's words that count.
+    "knowledge/security/urls.md": long("sec-urls", 1700, {}, `\n[a](https://acme.example/${"x".repeat(20_000)})\n`),
+    "knowledge/security/ours.md": long("sec-ours", 3000, { acl: "security" }),
+    "knowledge/security/theirs.md": long("sec-theirs", 3000, { acl: "platform" }),
+    "knowledge/security/old.md": long("sec-old", 3000, { status: "deprecated" }),
+    "knowledge/security/2026-10-02-outage.md": long("sec-outage", 3000),
+    "knowledge/runbooks/not-ours.md": long("rb-not-ours", 3000, { owner_team: "platform" }),
+  };
+  const ids = (o: { long: { id: string; words: number }[] }) => o.long.map((p) => [p.id, p.words]);
+
+  it("lists those over 1,500 words, longest first: no retired page, record, other team's page, or one for a team, which is counted", async () => {
+    write(acme.root, PAGES);
+    const o = await as("sam").uiOverview({});
+    expect(ids(o)).toEqual([["sec-longest", 2600], ["sec-urls", 1701], ["sec-edge", 1501]]);
+    expect(o.long[0]).toMatchObject({ title: "Page sec-longest", owner_team: "security", status: "draft" });
+    // The one for platform's eyes is security's, but Sam can't see it: neither listed nor counted.
+    expect(o.long_others).toBe(1);
+    const asked = await as("sam").uiOverview({ long_all: true });
+    expect(ids(asked)[0]).toEqual(["sec-ours", 3000]);
+    expect(asked.long_others).toBe(0);
+    expect(JSON.stringify([o, asked])).not.toContain("sec-theirs");
+    expect(await local().uiOverview({})).toMatchObject({ long: [], long_others: 0 });
+  });
+
+  it("leaves the landing page free to draft and edit; long_all doesn't", async () => {
+    write(acme.root, PAGES);
+    const s = as("sam");
+    await s.uiOverview({ list_limit: 20 });
+    expect(await rejection(s.draftPage(DRAFT))).toBeUndefined();
+    const t = as("sam");
+    await t.uiOverview({ list_limit: 20, long_all: true });
+    expect(await rejection(t.draftPage(DRAFT))).toMatchObject(REFUSED);
+  });
+
+  it("counts the text someone on no team is shown, so a length doesn't say how much a page hides", async () => {
+    const hides = (n: number) => long("sec-edge", 1600, {}, `\n[${Array.from({ length: n }, (_, i) => `h${i}`).join(" ")}](hidden.md)\n`);
+    const words = async (n: number) => {
+      write(acme.root, { "knowledge/security/hidden.md": page({ id: "pay-hidden", title: "Hidden", owner_team: "payments", acl: "payments" }), "knowledge/security/edge.md": hides(n) });
+      return ids(await as("sam").uiOverview({}));
+    };
+    expect(await words(1)).toEqual(await words(400));
+  });
+
+  it("lists ten, and finds the longest among more pages than it reads", async () => {
+    write(acme.root, Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`knowledge/security/p${i}.md`, long(`sec-p${i}`, 1600 + i * 10)])));
+    const s = as("sam");
+    const o = await s.uiOverview({ list_limit: 20 });
+    expect(ids(o)).toEqual(Array.from({ length: 10 }, (_, i) => [`sec-p${39 - i}`, 1990 - i * 10]));
+    // Of the 40, the 30 with the most text were read.
+    expect((s as unknown as { loaded: { lengths: Map<unknown, number> } }).loaded.lengths.size).toBe(30);
+  });
+
+  it("shows on asking each one it counted, though everyone's are all longer, and still shows those", async () => {
+    write(acme.root, { ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`knowledge/security/p${i}.md`, long(`sec-p${i}`, 3000 + i)])), "knowledge/security/ours.md": long("sec-ours", 1600, { acl: "security" }) });
+    const o = await as("sam").uiOverview({ list_limit: 20 });
+    expect([o.long.length, o.long_others]).toEqual([10, 1]);
+    const asked = await as("sam").uiOverview({ list_limit: 20, long_all: true });
+    expect([ids(asked), asked.long_others]).toEqual([[...ids(o), ["sec-ours", 1600]], 0]);
+  });
+
+  it("finds a long page in Japanese, whose characters are each a word, among more English ones than it reads", async () => {
+    write(acme.root, { ...Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`knowledge/security/p${i}.md`, long(`sec-p${i}`, 1600)])), "knowledge/security/ja.md": page({ id: "sec-ja", title: "Ja", owner_team: "security" }, `${"\u624b\u9806\u3092".repeat(1700)}\n`) });
+    expect(ids(await as("sam").uiOverview({}))[0]).toEqual(["sec-ja", 5100]);
   });
 });
 
@@ -477,6 +552,27 @@ describe("ui_gone", () => {
     expect(taintOf(sam)).toEqual(["security"]);
   });
 
+  it("reports a command's script from the page as its reader sees it, and none from a line redaction took", async () => {
+    write(acme.root, {
+      "knowledge/onboarding/titled.md": page(
+        { id: "rb-titled", title: "Titled", owner_team: "platform" },
+        "# Titled\n\n```sh\nsh src/payments/charge.sh\n```\n\n[Rotate with\n`src/payments/keys.sh`](../security/rotate-db-credentials.md):\n\n```sh\ncat knowledge/security/src/payments/dump.sh knowledge/security/rotate-db-credentials.md\n```\n",
+      ),
+    });
+    const g = gitAt(acme.root);
+    g.write({ "src/payments/charge.sh": "c", "src/payments/keys.sh": "k", "knowledge/security/src/payments/dump.sh": "d" });
+    g.commit("2026-09-01");
+    g.remove("src/payments/charge.sh", "src/payments/keys.sh", "knowledge/security/src/payments/dump.sh");
+    g.commit("2026-10-01");
+    const files = async (s: KnowledgeService) => {
+      const got = await s.uiGone({ id: "rb-titled" });
+      return got.checked && got.files.map((f) => f.path).sort();
+    };
+    expect((await local().uiPage({ id: "rb-titled" })).content).not.toMatch(/dump\.sh|keys\.sh/);
+    expect(await files(local())).toEqual(["src/payments/charge.sh"]);
+    expect(await files(as("sam"))).toEqual(["knowledge/security/src/payments/dump.sh", "src/payments/charge.sh", "src/payments/keys.sh"]);
+  });
+
   it("dates a reference by its line in the page's file, as freshness does", async () => {
     const line = "Uses `src/payments/charge.ts`.";
     const titled = (body: string) => ({ "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", owner_team: "platform" }, body) });
@@ -492,7 +588,9 @@ describe("ui_gone", () => {
     expect(await local().uiGone({ id: "rb-titled" })).toEqual({ checked: true, files: [{ path: "src/payments/charge.ts", removed: "2026-10-01", commit: gone.slice(0, 7) }], undated: false });
   });
 
-  it("says why it couldn't check outside git", async () => {
+  it("says why it couldn't check outside git, where nothing is said of what changed since", async () => {
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", owner_team: "platform" }, "# Titled\n\nUses `knowledge/x.sh`.\n"), "knowledge/x.sh": "c" });
+    expect(await local().uiSinceVerified({ id: "rb-titled" })).toEqual({ since: null });
     expect(await local().uiGone({ id: "rb-deploy-prod" })).toEqual({ checked: false, why: "the served folder isn't a git checkout with commits" });
   });
 });
@@ -522,14 +620,15 @@ describe("ui_sources", () => {
     expect(await local().uiSources({ id: "rb-deploy-prod" })).toEqual({ checked: true, sources: [], problem: false });
   });
 
-  it("says each file's state, naming a repository and path only once it's confirmed as another repository", async () => {
+  it("says each file's state, naming a repository and path only once it's confirmed as one a page may name", async () => {
     const { old } = withSources();
     const r = await as("sam").uiSources({ id: "rb-titled" });
     expect(r.checked).toBe(true);
     expect(r.sources).toEqual([
-      { repo: "acme/payments", path: "docs/a.md", commit: old.slice(0, 7), state: "unchanged" },
-      expect.objectContaining({ repo: "acme/payments", path: "docs/b.md", state: "changed", change: "modified" }),
-      { state: "unchecked", reason: "this is the knowledge repository itself" },
+      // No git here to say whether anyone checked the page against it: neither yes nor no.
+      { repo: "acme/payments", path: "docs/a.md", commit: old.slice(0, 7), state: "unchanged", checked: null, day: "2025-01-01" },
+      expect.objectContaining({ repo: "acme/payments", path: "docs/b.md", state: "changed", change: "modified", checked: null }),
+      { state: "unchecked", reason: "it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" },
     ]);
     expect(JSON.stringify(r)).not.toMatch(/knowledge\/security|old-name|"title"/);
   });
@@ -572,7 +671,7 @@ describe("ui_sources", () => {
     expect(await as("sam").uiSourceChange({ id: "rb-titled", source: 1 })).toEqual({ ...listed[1], before: "B", after: "B2" });
     expect(fake.requests.slice(n).filter((q) => q.includes("/git/blobs/"))).toHaveLength(2);
     // Unchanged by the time it's asked: said, with no text.
-    expect(await as("sam").uiSourceChange({ id: "rb-titled", source: 0 })).toEqual({ repo: "acme/payments", path: "docs/a.md", commit: old.slice(0, 7), state: "unchanged" });
+    expect(await as("sam").uiSourceChange({ id: "rb-titled", source: 0 })).toEqual({ repo: "acme/payments", path: "docs/a.md", commit: old.slice(0, 7), state: "unchanged", checked: null, day: "2025-01-01" });
   });
 
   it("ui_source_change says why where a file can't be shown", async () => {
@@ -586,7 +685,7 @@ describe("ui_sources", () => {
   it("ui_source_change names no source ui_sources won't, reads nothing of it, and refuses a place the page has none at alike", async () => {
     const { fake } = withSources();
     const r = await as("sam").uiSourceChange({ id: "rb-titled", source: 2 });
-    expect(r).toEqual({ state: "unchecked", reason: "this is the knowledge repository itself" });
+    expect(r).toEqual({ state: "unchecked", reason: "it's in the knowledge repository's pages folder, or in its .knowledge: a page can name only that repository's other files" });
     expect(fake.requests.some((q) => /\/repos\/acme\/(old-name|knowledge)\/git\//.test(q))).toBe(false);
     const none = { code: "invalid", message: "the page names no such source now: load it again" };
     expect(await rejection(as("sam").uiSourceChange({ id: "rb-titled", source: 3 }))).toMatchObject(none);
@@ -690,11 +789,188 @@ describe("ui_history and mirrored pages", () => {
   });
 });
 
+describe("ui_since_verified", () => {
+  const FILES = { "src/charge.ts": "c", "src/keys.ts": "k", "src/plain.ts": "p", "tools/dump.sh": "d\nof it all\n" };
+  const titled = (body: string) => ({ "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", owner_team: "platform", last_verified: "2026-09-01" }, `# Titled\n\n${body}\n`) });
+
+  it("tells of the files the page names as its reader sees it, and neither names nor counts one a hidden link does", async () => {
+    const g = gitAt(acme.root);
+    g.write({ ...FILES, ...titled("Uses `src/charge.ts` and `src/plain.ts`. See [the `src/keys.ts` runbook](../security/rotate-db-credentials.md).") });
+    g.commit("2026-09-01");
+    g.write({ "src/charge.ts": "c2", "src/keys.ts": "k2" });
+    const commit = g.commit("2026-10-01");
+    const changed = (path: string) => ({ path, change: "changed", commits: 1, day: "2026-10-01", commit, url: `https://github.com/acme/knowledge/commit/${commit}` });
+    expect(await local().uiSinceVerified({ id: "rb-titled" })).toEqual({ since: "2026-09-01", named: 2, busy: [], together: 0, files: [changed("src/charge.ts")] });
+    // sam sees the link, and so its file: a security page named it, so the tab is tainted.
+    const sam = as("sam");
+    expect(await sam.uiSinceVerified({ id: "rb-titled" })).toMatchObject({ named: 3, files: [changed("src/charge.ts"), changed("src/keys.ts")] });
+    expect(taintOf(sam)).toEqual(["security"]);
+  });
+
+  /** A page only security sees, among pages everyone does. */
+  const HIDDEN = "knowledge/onboarding/keys";
+  it.each([
+    ["by a hidden page's path", "", `${HIDDEN}.md.d/dump.sh`],
+    ["among a hidden page's attachments", "", `${HIDDEN}.assets/dump.sh`],
+    ["in a folder of hidden pages, where the page's words find it too", "", "knowledge/security/scripts/tools/dump.sh"],
+    ["among a hidden page's attachments, in a folder of the checkout", "kb", `${HIDDEN}.assets/dump.sh`],
+  ])("says of a file moved out of its reader's sight just what it would had it been deleted, whatever is done to it there: %s", async (_where, dir, to) => {
+    const TEXT = FILES["tools/dump.sh"];
+    /** The pages at `dir` of a checkout, once the script went `to` there, or nowhere, and what's said to someone on no team after each of three commits. */
+    const history = async (to: string | null) => {
+      const top = realpathSync(mkdtempSync(join(tmpdir(), "docsworth-since-")));
+      others.push(() => rmSync(top, { recursive: true, force: true }));
+      const root = join(top, dir);
+      cpSync(acme.root, root, { recursive: true });
+      const g = gitAt(top);
+      g.write(Object.fromEntries(Object.entries({ ...FILES, ...titled("Run `tools/dump.sh`."), [`${HIDDEN}.md`]: page({ id: "keys", title: "Keys", owner_team: "platform", acl: "security" }) }).map(([path, text]) => [join(dir, path), text])));
+      g.commit("2026-09-01");
+      g.remove(join(dir, "tools/dump.sh"));
+      const said: unknown[] = [];
+      for (const [n, text] of [TEXT, `${TEXT}more\n`, "nothing alike\n"].entries()) {
+        g.write({ "other.txt": `${n}`, ...(to ? { [join(dir, to)]: text } : {}) });
+        g.commit(`2026-10-0${n + 1}`);
+        const { files, ...rest } = (await local(root).uiSinceVerified({ id: "rb-titled" })) as unknown as { files: { commit: string; url: string }[] };
+        said.push({ ...rest, files: files.map(({ commit: _commit, url: _url, ...f }) => f) });
+      }
+      return { root, g, said };
+    };
+    const deleted = { since: "2026-09-01", named: 1, busy: [], together: 0, files: [{ path: join(dir, "tools/dump.sh"), change: "removed", commits: 1, day: "2026-10-01" }] };
+    expect((await history(null)).said).toEqual([deleted, deleted, deleted]);
+    const { root, g, said } = await history(to);
+    expect(said).toEqual([deleted, deleted, deleted]);
+    // sam sees the pages there: told where it is, unless the page's own words find it. That's the security team's, and so is the tab.
+    g.write({ [join(dir, to)]: TEXT });
+    g.commit("2026-10-05");
+    const sam = as("sam", root);
+    const { files } = (await sam.uiSinceVerified({ id: "rb-titled" })) as unknown as { files: { to?: string }[] };
+    if (to.endsWith("/tools/dump.sh")) expect(files).toEqual([]);
+    else expect([files.map((f) => f.to), taintOf(sam)]).toEqual([[join(dir, to)], ["security"]]);
+  }, 120_000);
+
+  it("tells of a file outside the pages' folder by its text alone: it's beside no page of it, whatever its path is like", async () => {
+    const top = realpathSync(mkdtempSync(join(tmpdir(), "docsworth-since-")));
+    others.push(() => rmSync(top, { recursive: true, force: true }));
+    const root = join(top, "kb");
+    cpSync(acme.root, root, { recursive: true });
+    const g = gitAt(top);
+    // Each is where a hidden page's attachment, or a folder of hidden pages, would be if it were in `kb/`.
+    const [attached, inFolder] = ["knowledge/onboarding/keys.assets/run.sh", "knowledge/security/bin/run.sh"];
+    // And one whose path has the hidden page's own in it, which redaction would take from any text.
+    const byText = "tools/knowledge/onboarding/keys.md.d/parts/one.sh";
+    g.write({
+      ...Object.fromEntries(Object.entries({ ...titled(`Run \`${attached}\`.\n\nThen \`${inFolder}\`.`), "knowledge/onboarding/keys.md": page({ id: "keys", title: "Keys", owner_team: "platform", acl: "security" }), "knowledge/onboarding/other.md": page({ id: "rb-other", title: "Other", owner_team: "platform", last_verified: "2026-09-01" }, "Run `parts/one.sh`.\n") }).map(([path, text]) => [join("kb", path), text])),
+      [attached]: "1\n",
+      [inFolder]: "1\n",
+      [byText]: "1\n",
+    });
+    g.commit("2026-09-01");
+    g.write({ [attached]: "2\n", [inFolder]: "2\n", [byText]: "2\n" });
+    g.commit("2026-10-01");
+    const [sam, someone] = [as("sam", root), as("alice", root)];
+    for (const s of [sam, someone]) {
+      expect(await s.uiSinceVerified({ id: "rb-titled" })).toMatchObject({ named: 2, files: [{ path: attached }, { path: inFolder }] });
+      expect(taintOf(s)).toEqual([]);
+    }
+    expect(await someone.uiSinceVerified({ id: "rb-other" })).toEqual({ since: null });
+    expect(await sam.uiSinceVerified({ id: "rb-other" })).toMatchObject({ named: 1, files: [{ path: byText }] });
+    expect(taintOf(sam)).toEqual(["security"]);
+  });
+
+  it("asks again whom a file is hidden from, where the pages changed while git was read", async () => {
+    const g = gitAt(acme.root);
+    const keys = (acl: string) => ({ "knowledge/onboarding/keys.md": page({ id: "keys", title: "Keys", owner_team: "platform", acl }) });
+    const byText = "tools/knowledge/onboarding/keys.md.d/parts/one.sh";
+    g.write({ ...titled("Run `parts/one.sh`."), ...keys("internal"), [byText]: "1\n" });
+    g.commit("2026-09-01");
+    g.write({ [byText]: "2\n" });
+    g.commit("2026-10-01");
+    const s = local();
+    expect(await s.uiSinceVerified({ id: "rb-titled" })).toMatchObject({ files: [{ path: byText }] });
+    const p = pausing();
+    (s as unknown as { git: GitRunner }).git = p.git;
+    const pending = s.uiSinceVerified({ id: "rb-titled" });
+    await p.started;
+    write(acme.root, keys("security"));
+    s.invalidate();
+    p.open();
+    expect(await pending).toEqual({ since: null });
+  });
+
+  it("taints with the team that alone may know of a file in a folder of its sources, though nothing in it changed", async () => {
+    const g = gitAt(acme.root);
+    const inIt = "tools/knowledge/onboarding/keys.md.d/run.sh"; // by the path of a page that only security sees
+    g.write({
+      "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", owner_team: "platform", last_verified: "2026-09-01", sources: [{ repo: "acme/knowledge", path: "tools", commit: "a".repeat(40) }] }, "# Titled\n\nNothing named.\n"),
+      "knowledge/onboarding/keys.md": page({ id: "keys", title: "Keys", owner_team: "platform", acl: "security" }),
+      "tools/a.sh": "1\n",
+      [inIt]: "1\n",
+    });
+    g.commit("2026-09-01");
+    g.write({ "other.txt": "1" });
+    g.commit("2026-10-01");
+    const same = { since: "2026-09-01", named: 1, folders: 1, files: [], busy: [], together: 0 };
+    const [sam, someone] = [as("sam"), as("alice")];
+    expect(await sam.uiSinceVerified({ id: "rb-titled" })).toEqual(same);
+    expect(await someone.uiSinceVerified({ id: "rb-titled" })).toEqual(same);
+    expect([taintOf(sam), taintOf(someone)]).toEqual([["security"], []]);
+  });
+
+  it.each<[what: string, body: string, before: Record<string, string>, after: Record<string, string | null>, sams: object, others: object | null]>([
+    ["one that moved there, where the page's words find it: `named` alone rests on it", "Run `tools/dump.sh`.", { "tools/dump.sh": "d\n" }, { "tools/dump.sh": null, "knowledge/security/bin/tools/dump.sh": "d\n" }, { named: 1, files: [] }, { named: 1, files: [{ change: "removed" }] }],
+    ["one that changed with the page: `together` alone does", "Run `bin/run.sh`.", { "knowledge/security/bin/run.sh": "1\n" }, { "knowledge/security/bin/run.sh": "2\n", "knowledge/onboarding/titled.md": "" }, { named: 1, files: [], together: 1 }, null],
+    ["one that makes a path mean two files: that nothing is said does", "Run `bin/run.sh`.", { "src/bin/run.sh": "1\n", "knowledge/security/bin/run.sh": "1\n" }, { "src/bin/run.sh": "2\n" }, { since: null }, { named: 1, files: [{ path: "src/bin/run.sh" }] }],
+  ])("taints with the team whose file an answer rests on, told of or not: %s", async (_what, body, before, after, sams, theirs) => {
+    const g = gitAt(acme.root);
+    g.write({ ...titled(body), ...before });
+    g.commit("2026-09-01");
+    for (const [path, text] of Object.entries(after)) text === null ? g.remove(path) : g.write({ [path]: text || titled(`${body}\n\nMore.`)[path as never] });
+    g.commit("2026-10-01");
+    const [sam, someone] = [as("sam"), as("alice")];
+    expect(await sam.uiSinceVerified({ id: "rb-titled" })).toMatchObject(sams);
+    expect(taintOf(sam)).toEqual(["security"]);
+    expect(await someone.uiSinceVerified({ id: "rb-titled" })).toMatchObject(theirs ?? { since: null });
+    expect(taintOf(someone)).toEqual([]);
+    // No answer says which files it looked at.
+    expect(Object.keys(await sam.uiSinceVerified({ id: "rb-titled" }))).not.toContain("seen");
+  });
+
+  it("links to the change on GitHub, where the pages are there", async () => {
+    const g = gitAt(acme.root);
+    g.write({ ...FILES, "src/a b.ts": "1", "src/went.ts": "one\ntwo\n", ...titled("[One](<../../src/a b.ts>), `src/charge.ts`, `src/keys.ts` and `src/went.ts`.") });
+    g.commit("2026-09-01");
+    g.write({ "src/a b.ts": "2", "src/charge.ts": "c2", "src/keys.ts": "k2" }); // the last, once it's gone, took it
+    g.remove("src/went.ts");
+    g.write({ "my lib/went.ts": "one\ntwo\n" });
+    const once = g.commit("2026-10-01");
+    g.write({ "src/a b.ts": "3", "my lib/went.ts": "one\ntwo\nthree\n" });
+    g.remove("src/keys.ts");
+    const head = g.commit("2026-10-02");
+    const got = (await local().uiSinceVerified({ id: "rb-titled" })) as unknown as { files: { path: string; url: string }[] };
+    expect(got.files.map((f) => [f.path, f.url])).toEqual([
+      ["src/a b.ts", `https://github.com/acme/knowledge/commits/${head}/src/a%20b.ts?since=2026-09-01`],
+      ["src/keys.ts", `https://github.com/acme/knowledge/commit/${head}`],
+      ["src/charge.ts", `https://github.com/acme/knowledge/commit/${once}`],
+      // Its commits where it is: the one that moved it doesn't show what was done after.
+      ["src/went.ts", `https://github.com/acme/knowledge/commits/${head}/my%20lib/went.ts?since=2026-09-01`],
+    ]);
+    const cfg = join(acme.root, ".knowledge/config.yaml");
+    // On their own GitHub, where the config says it is.
+    writeFileSync(cfg, readFileSync(cfg, "utf8").replace(/^( *)repo: .*$/m, "$&\n$1api_url: https://ghe.example.com/api/v3"));
+    expect((await local().uiSinceVerified({ id: "rb-titled" }) as unknown as typeof got).files[2]!.url).toBe(`https://ghe.example.com/acme/knowledge/commit/${once}`);
+    writeFileSync(cfg, readFileSync(cfg, "utf8").replace(/^ *repo: .*$/m, ""));
+    expect((await local().uiSinceVerified({ id: "rb-titled" }) as unknown as typeof got).files.map((f) => f.url)).toEqual([undefined, undefined, undefined, undefined]);
+  });
+});
+
 describe("ui_gone and ui_history answer under the policy in force when they answer", () => {
   it.each([
     ["ui_gone", (s: KnowledgeService) => s.uiGone({ id: "rb-titled" })],
+    ["ui_since_verified", (s: KnowledgeService) => s.uiSinceVerified({ id: "rb-titled" })],
     ["ui_history", (s: KnowledgeService) => s.uiHistory({ id: "rb-titled" })],
   ])("%s: a policy that refuses read while git is read refuses the call", async (_name, call) => {
+    // It names a file: of one that names none, git is asked nothing of what changed since.
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex" }, "Run `scripts/x.sh`.\n") });
     gitAt(acme.root).commit("2026-09-01");
     const s = local();
     const p = pausing();
@@ -781,8 +1057,11 @@ describe("ui_pages and ui_overview choose their pages after their last await", (
 describe("ui_gone and ui_history answer from one look", () => {
   it.each([
     ["ui_gone", (s: KnowledgeService) => s.uiGone({ id: "rb-titled" })],
+    ["ui_since_verified", (s: KnowledgeService) => s.uiSinceVerified({ id: "rb-titled" })],
     ["ui_history", (s: KnowledgeService) => s.uiHistory({ id: "rb-titled" })],
   ])("%s: a page hidden while git is read is not found", async (_name, call) => {
+    // It names a file: of one that names none, git is asked nothing of what changed since.
+    write(acme.root, { "knowledge/onboarding/titled.md": page({ id: "rb-titled", title: "Titled", type: "guide", owner_team: "devex" }, "Run `scripts/x.sh`.\n") });
     gitAt(acme.root).commit("2026-09-01");
     const s = local();
     const p = pausing();

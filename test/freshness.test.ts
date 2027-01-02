@@ -1,13 +1,13 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { adoptionLines, formatFreshness, freshness, FreshnessError, type FreshnessOptions, type FreshnessReport, honoursNoLazyFetch, isPartialClone, parseGitVersion } from "../src/core/freshness.js";
+import { adoptionLines, candidatesIn, formatFreshness, freshness, FreshnessError, type FreshnessOptions, type FreshnessReport, honoursNoLazyFetch, isPartialClone, PAGE_READ_MAX, parseGitVersion } from "../src/core/freshness.js";
 import { gitBytesAt } from "../src/core/git.js";
-import { NOW } from "./helpers.js";
+import { bestInTurns, NOW } from "./helpers.js";
 
 // Every test builds a real repository whose commits carry the dates it names, and NOW is
 // 2026-11-02: with the default 365d, a page last changed before 2025-11-02 is unchanged.
@@ -191,6 +191,75 @@ describe("freshness: a page's date", () => {
   });
 });
 
+describe("freshness: a change to frontmatter alone (an on-call team's first run, 2026-12-30)", () => {
+  const FM = "---\ntitle: Größe\nstatus: draft\n---\n";
+
+  it("dates no page: adopting a folder, then verifying it, leaves it as old as its text", () => {
+    const r = gitRepo();
+    const pages = (fm: string, text = "# Page\n") => Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`docs/p${i}.md`, fm + text]));
+    r.write(pages(""));
+    r.commit("2024-01-01");
+    r.write(pages(FM));
+    r.commit("2026-10-01", "Adopt Docsworth");
+    r.write(pages(FM.replace("draft", "canonical")));
+    r.commit("2026-10-02", "Verify");
+    const got = report(r.root);
+    expect(got).toMatchObject({ pages: 12, unchanged: 12, bulk: [] });
+    expect(new Set(Object.values(datesOf(got)))).toEqual(new Set(["2024-01-01"]));
+    expect(formatFreshness(run(r.root), [])).toContain("A page moved without edits, or whose frontmatter alone changed, keeps its date.");
+    // One whose text changed with its frontmatter is as new as that.
+    r.write({ "docs/p0.md": `${FM}# Page, again\n` });
+    r.commit("2026-10-03");
+    expect(datesOf(report(r.root))).toMatchObject({ "docs/p0.md": "2026-10-03", "docs/p1.md": "2024-01-01" });
+  });
+
+  it("looks past as many as there are, to the newest change of its text by date", () => {
+    const r = gitRepo();
+    r.write({ "page.md": "# One\n" });
+    r.commit("2024-01-01");
+    r.write({ "page.md": "# Two\n" });
+    r.commit("2024-06-01");
+    for (let i = 1; i <= 9; i++) {
+      r.write({ "page.md": `---\nlast_verified: 2025-0${i}-01\n---\n\n# Two\n` });
+      r.commit(`2025-0${i}-01`);
+    }
+    expect(datesOf(report(r.root))).toEqual({ "page.md": "2024-06-01" });
+    // Frontmatter taken off again is the same text, and a page that only ever had one is as old as it is.
+    r.write({ "page.md": "# Two\n", "new.md": FM });
+    r.commit("2026-01-01");
+    r.write({ "new.md": FM.replace("draft", "canonical") });
+    r.commit("2026-02-01");
+    expect(datesOf(report(r.root))).toEqual({ "page.md": "2024-06-01", "new.md": "2026-01-01" });
+  });
+
+  it.each<[string, string, string]>([
+    ["text between two rules", "---\nBe careful here.\n---\n# Page\n", "---\nBe careful there.\n---\n# Page\n"],
+    ["a line's end", "---\na: 1\n---\n# Page\n", "---\na: 2\n---\n# Page \n"],
+    ["a byte that isn't UTF-8", "---\na: 1\n---\n\xe9\n", "---\na: 2\n---\n\xe8\n"],
+  ])("still counts one that's more than frontmatter: %s", (_, before, after) => {
+    const r = gitRepo();
+    writeFileSync(join(r.root, "page.md"), before, "latin1");
+    r.commit("2024-01-01");
+    writeFileSync(join(r.root, "page.md"), after, "latin1");
+    r.commit("2026-01-01");
+    expect(datesOf(report(r.root))).toEqual({ "page.md": "2026-01-01" });
+  });
+
+  it("counts one it can't compare: a page over the size it reads, and a version a partial clone lacks", () => {
+    const r = gitRepo();
+    r.write({ "big.md": "x".repeat(PAGE_READ_MAX), "page.md": "# Page\n" });
+    r.commit("2024-01-01");
+    r.write({ "big.md": FM + "x".repeat(PAGE_READ_MAX), "page.md": `${FM}# Page\n` });
+    r.commit("2026-01-01");
+    expect(datesOf(report(r.root))).toEqual({ "big.md": "2026-01-01", "page.md": "2024-01-01" });
+    if (!honoursNoLazyFetch(parseGitVersion(execFileSync("git", ["--version"], { encoding: "utf8" }))!)) return;
+    r.git(["config", "uploadpack.allowFilter", "true"]);
+    const clone = join(tempDir(), "partial");
+    execFileSync("git", ["clone", "-q", "--filter=blob:none", `file://${r.root}`, clone], { env: { ...process.env, ...FIXTURE_ENV } });
+    expect(datesOf(report(clone))["page.md"]).toBe("2026-01-01");
+  });
+});
+
 describe("freshness: moves", () => {
   it("keeps a page's date through a pure move: within the folder, into it from elsewhere, and from .md to .mdx", () => {
     const r = gitRepo();
@@ -230,6 +299,15 @@ describe("freshness: moves", () => {
     });
   });
 
+  it("dates a rename from an extension that only starts like a page's at that commit: it wasn't a page before", () => {
+    const r = gitRepo();
+    r.write({ "a.mdown": "a", "b.md.tmpl": "b", "c.map": "c" });
+    r.commit("2024-03-01");
+    for (const f of ["a.mdown", "b.md.tmpl", "c.map"]) r.git(["mv", f, `${f[0]}.md`]);
+    r.commit("2026-05-01");
+    expect(datesOf(report(r.root))).toEqual({ "a.md": "2026-05-01", "b.md": "2026-05-01", "c.md": "2026-05-01" });
+  });
+
   it("doesn't count a mode change as a change", () => {
     const r = gitRepo();
     r.write({ "script.md": "run me" });
@@ -267,7 +345,23 @@ describe("freshness: what a page is", () => {
     r.commit("2024-03-01");
     const got = run(join(r.root, "docs"));
     expect(got.report).toMatchObject({ pages: 0, unchanged: 0, folders: [], files: [], bulk: [] });
-    expect(formatFreshness(got, adoptionLines(got, got.repo))).toBe("0 pages under docs.");
+    expect(formatFreshness(got, adoptionLines(got, got.repo))).toBe("0 pages under docs, README.md aside.");
+  });
+
+  it("says beside the count which files it leaves out: by name if one, else how many", () => {
+    const r = gitRepo();
+    const first = (dir: string) => formatFreshness(run(join(r.root, dir)), []).split("\n")[0]!.split(":")[0];
+    r.write({ "docs/a.md": "a", "docs/.github/README.md": "r", "docs/img/readme.txt": "t", "LICENSE.md": "l" });
+    r.commit("2024-03-01");
+    // None: one under a dot folder isn't a page whatever it's called, nor is one above the folder asked for.
+    expect(first("docs")).toBe("1 page under docs");
+    r.write({ "docs/ops/README.md": "r" });
+    r.commit("2024-03-02");
+    expect(first("docs")).toBe("1 page under docs, ops/README.md aside");
+    r.write({ "docs/CHANGELOG.md": "c" });
+    r.commit("2024-03-03");
+    expect(first("docs")).toBe("1 page under docs, 2 files like CHANGELOG.md aside");
+    expect(first("")).toBe(`1 page in ${basename(r.root)}, 3 files like LICENSE.md aside`);
   });
 });
 
@@ -615,9 +709,9 @@ describe("freshness: the CLI", () => {
     const beside = cli([join(r.root, "docs")], dirname(r.root));
     expect(out).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f\u202e]/);
     const lines = out.split("\n");
-    expect(lines[0]).toBe("13 pages under docs: 3 (23%) unchanged by any commit in over 365 days (last changed before 2025-11-02).");
+    expect(lines[0]).toBe("13 pages under docs: 3 (23%) whose text no commit has changed in over 365 days (last changed before 2025-11-02).");
     expect(lines).toContain("Oldest: a\\x1b[31m.md, unchanged since 2024-01-01.");
-    expect(lines.find((l) => l.startsWith("Bulk change: "))).toMatch(/^Bulk change: [0-9a-f]{7} \(2026-03-01, "Reformat \\x1b\]0;pwned\\x07 \\u202eesrever"\) is the last change to 10 of these pages\.$/);
+    expect(lines.find((l) => l.startsWith("Bulk change: "))).toMatch(/^Bulk change: [0-9a-f]{7} \(2026-03-01, "Reformat \\x1b\]0;pwned\\x07 \\u202eesrever"\) is the last change to the text of 10 of these pages\.$/);
     // In the repository itself, init needs no path; beside it, the repository's name.
     expect(lines).toContain("  docsworth init --knowledge-root docs --team <your-team>");
     expect(beside.split("\n")).toContain(`  docsworth init ${basename(r.root)} --knowledge-root docs --team <your-team>`);
@@ -697,17 +791,20 @@ describe("freshness: files a page names that are gone", () => {
     expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "page.md", plan: false, files: [{ path: "svc/app/y.py", removed: "2025-02-01", commit: short(r) }] }] });
   });
 
-  it("reads only inline code spans and links: not fenced or indented code, URLs, anchors, pages, placeholders, home paths or links above the top", () => {
+  it("reads only links and code: not URLs, anchors, pages, placeholders, home paths or links above the top", () => {
     const r = gitRepo();
     r.write({
       "src/gone.py": "g",
+      "src/other.md": "o",
+      "src/Dockerfile": "d",
+      "docs/beside.py": "b",
       "other.md": "o",
       "docs/page.md": [
         "```",
-        "src/gone.py",
+        "curl 'https://example.org/run?file=src/gone.py&then=src/gone.py' https://example.org/src/gone.py /src/gone.py ~/src/gone.py $HOME/src/gone.py ${ROOT}/src/gone.py git@example.org:src/gone.py",
+        // A page, a name alone, and one with no extension.
+        "cat src/other.md beside.py src/Dockerfile",
         "```",
-        "",
-        "    src/gone.py",
         "",
         "[u](https://example.org/src/gone.py) [h](#src/gone.py) [m](../other.md) [up](../../src/gone.py)",
         "`path/to/file.py` `~/src/gone.py` `$HOME/src/gone.py` `/src/gone.py` and src/gone.py in plain text.",
@@ -715,7 +812,7 @@ describe("freshness: files a page names that are gone", () => {
       ].join("\n"),
     });
     r.commit("2024-01-01");
-    remove(r, "src/gone.py", "other.md");
+    remove(r, "src/gone.py", "src/other.md", "src/Dockerfile", "docs/beside.py", "other.md");
     r.commit("2025-01-01");
     expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
   });
@@ -831,7 +928,7 @@ describe("freshness: files a page names that are gone", () => {
 
   it("dates a signed removal without running the repository's gpg.program", () => {
     const r = gitRepo();
-    r.write({ "src/a.py": "a", "page.md": "`src/a.py`\n" });
+    r.write({ "src/a.py": "a", "page.md": "`src/a.py`\n", "page2.md": "```\npython src/a.py\n```\n" });
     r.commit("2024-01-01");
     remove(r, "src/a.py");
     r.git(["add", "-A"]);
@@ -855,7 +952,7 @@ describe("freshness: files a page names that are gone", () => {
     writeFileSync(verifier, `#!/bin/sh\necho ran > '${marker}'\n`, { mode: 0o755 });
     r.git(["config", "gpg.program", verifier]);
     r.git(["config", "log.showSignature", "true"]);
-    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] }]);
+    expect(gone(r.root).pages).toEqual(["page.md", "page2.md"].map((path) => ({ path, plan: false, files: [{ path: "src/a.py", removed: "2025-01-01", commit: short(r) }] })));
     expect(existsSync(marker)).toBe(false);
   });
 
@@ -1090,6 +1187,183 @@ describe("freshness: files a page names that are gone", () => {
     const out = gitBytesAt(r.root, ["cat-file", "--batch"], { GIT_NO_LAZY_FETCH: "1" }, Buffer.from(`${oid}\n`));
     expect(out.status).toBe(0);
     expect(out.stdout.toString("utf8")).toBe(`${oid} blob 5\nhello\n`);
+  });
+});
+
+describe("freshness: a runbook's command that runs a script that's gone", () => {
+  const gone = (dir: string, opts: Partial<FreshnessOptions> = {}) => freshness(dir, { now: NOW, ...opts }).report.gone;
+  const short = (r: ReturnType<typeof gitRepo>, rev = "HEAD") => r.git(["rev-parse", "--short=7", rev]).trim();
+  /** A repository whose pages were written on 2024-01-01, and one that lost `paths` on 2025-01-01, with that commit. */
+  function without(pages: Record<string, string>, ...paths: string[]) {
+    const r = gitRepo();
+    r.write({ ...Object.fromEntries(paths.map((p) => [p, "x"])), "ops/still.sh": "s", ...pages });
+    r.commit("2024-01-01");
+    r.git(["rm", "-q", ...paths]);
+    r.commit("2025-01-01", "Drop them");
+    return { r, sha: short(r) };
+  }
+  const found = (paths: string[], sha: string | null, removed: string | null = "2025-01-01") => paths.map((path) => ({ path, removed, commit: sha }));
+
+  it.each<[string, string]>([
+    ["a fence", "```sh\nsh ops/rollback.sh --to $SHA\n```\n"],
+    ["an indented block", "Then:\n\n    sh ops/rollback.sh --to $SHA\n"],
+    ["a prompt's line", "```console\n$ ops/rollback.sh\n```\n"],
+    ["a comment that ends as a sentence", "```sh\n# As in ops/rollback.sh.\n```\n"],
+    ["a step's block, in a quote", "> 1. Back out:\n>\n>    ~~~\n>    $ ./ops/rollback.sh\n>    ~~~\n"],
+    ["a flag's value, quoted, with a line", "```\nrun --script=\"ops/rollback.sh:12\"; true\n```\n"],
+    ["a path that turns back on itself", "```\nsh ops/../ops/rollback.sh\n```\n"],
+    ["its unique ending, after a cd", "```\ncd services/pay && ops/rollback.sh\n```\n"],
+    ["a command in a sentence", "Then run `ops/rollback.sh payments-api`, and wait.\n"],
+    ["a command in a sentence, over two lines", "Then run `sh\nops/rollback.sh --to $SHA`, and wait.\n"],
+    ["a flag's value in a sentence", "- Then `run --script=./ops/rollback.sh:12; true`.\n"],
+  ])("reports it from %s", (what, text) => {
+    const path = what.startsWith("its unique") ? "services/pay/ops/rollback.sh" : "ops/rollback.sh";
+    const { r, sha } = without({ "docs/page.md": `# Back out\n\n${text}` }, path);
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "docs/page.md", plan: false, files: found([path], sha) }] });
+  });
+
+  it("reports a script that was renamed, whatever the user's config says of renames", () => {
+    const r = gitRepo();
+    r.git(["config", "diff.renames", "copies"]);
+    r.write({ "ops/rollback.sh": "one\ntwo\nthree\n", "docs/page.md": "```\nsh ops/rollback.sh\n```\n" });
+    r.commit("2024-01-01");
+    r.git(["mv", "ops/rollback.sh", "ops/back-out.sh"]);
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/page.md", plan: false, files: found(["ops/rollback.sh"], short(r)) }]);
+  });
+
+  it("says nothing of a script that's there, one that moved where its ending finds it, or a path that never was", () => {
+    const { r } = without({ "docs/page.md": "```\nsh ops/still.sh\nsh pay/run.sh\ncp config/app.example.yaml config/my-app.yaml\n```\n" }, "services/pay/run.sh");
+    r.write({ "jobs/pay/run.sh": "x" });
+    r.commit("2025-02-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("dates a command by its own line: one written after the script went isn't reported, one written before is, whatever changed around it", () => {
+    const r = gitRepo();
+    r.write({ "ops/a.sh": "a", "ops/b.sh": "b", "page.md": "1. Back out:\n\n   ```sh\n   one\n   sh ops/a.sh\n   three\n   ```\n" });
+    r.commit("2024-01-01");
+    r.git(["rm", "-q", "ops/a.sh", "ops/b.sh"]);
+    r.commit("2024-06-01");
+    const sha = short(r);
+    // The lines on both sides are new, and one of them names the other file.
+    r.write({ "page.md": "New.\n\n1. Back out:\n\n   ```sh\n   ONE sh ops/b.sh\n   sh ops/a.sh\n   THREE\n   ```\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "page.md", plan: false, files: found(["ops/a.sh"], sha, "2024-06-01") }] });
+    // Indented code has no fence of its own to count.
+    r.write({ "page.md": "New.\n\n    ONE sh ops/b.sh\n    sh ops/a.sh\n    THREE\n" });
+    r.commit("2025-02-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("dates a command in a sentence by the line its path is on, and by none where another line of the paragraph has that path too", () => {
+    const r = gitRepo();
+    const page = (last: string) => `Back out with \`ops/a.sh pay\`,\nthen check\nwith \`ops/b.sh pay\`.${last}\n`;
+    r.write({ "ops/a.sh": "a", "ops/b.sh": "b", "page.md": page("") });
+    r.commit("2024-01-01");
+    r.git(["rm", "-q", "ops/a.sh", "ops/b.sh"]);
+    r.commit("2024-06-01");
+    const sha = short(r);
+    // The second command's line is written again after its script went; the first's isn't.
+    r.write({ "page.md": page(" New.") });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "page.md", plan: false, files: found(["ops/a.sh"], sha, "2024-06-01") }] });
+    r.write({ "page.md": page(" Not\nops/a.sh.") });
+    r.commit("2025-02-01");
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 1, pages: [] });
+  });
+
+  it("reads no path in a command in a sentence that it doesn't read in a block: a URL's, a page's, a name alone, one from the home folder or the root", () => {
+    const { r } = without(
+      { "docs/page.md": "Run `curl https://example.org/run?file=ops/gone.sh`, `cat ops/gone.md gone.sh ops/Gonefile`, `sh ~/ops/gone.sh`, `sh $HOME/ops/gone.sh` or `sh /ops/gone.sh`.\n" },
+      "ops/gone.sh", "ops/gone.md", "docs/gone.sh", "ops/Gonefile",
+    );
+    expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+  });
+
+  it("dates each line that names a script by itself: the older one still tells", () => {
+    const r = gitRepo();
+    r.write({ "ops/a.sh": "a", "page.md": "```\nsh ops/a.sh\n```\n" });
+    r.commit("2024-01-01");
+    r.git(["rm", "-q", "ops/a.sh"]);
+    r.commit("2024-06-01");
+    const sha = short(r);
+    r.write({ "page.md": "```\nsh ops/a.sh\nsh ops/a.sh --again\n```\n" });
+    r.commit("2025-01-01");
+    expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "page.md", plan: false, files: found(["ops/a.sh"], sha, "2024-06-01") }] });
+  });
+
+  it("spends no old tree and no blame on a path no commit removed, so the rest have them", () => {
+    const { r } = without({ "docs/page.md": "```\nvim config/my-app.yaml other/rollback.sh\n```\n" }, "ops/rollback.sh");
+    const log = join(tempDir(), "calls");
+    withFakeGit(`echo "$@" >> '${log}'`, () => expect(gone(r.root, { maxTrees: 0, maxBlames: 0 })).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] }));
+    expect(readFileSync(log, "utf8").split("\n").filter((l) => l.includes("--name-only"))).toHaveLength(1);
+  });
+
+  it("asks what was removed once a run, and only where a block's path isn't in HEAD", () => {
+    const block = (path: string) => `\`\`\`\nsh ${path}\n\`\`\`\n`;
+    const asked = (pages: Record<string, string>) => {
+      const { r } = without(pages, "ops/rollback.sh");
+      const log = join(tempDir(), "calls");
+      withFakeGit(`echo "$@" >> '${log}'`, () => void gone(r.root));
+      return readFileSync(log, "utf8").split("\n").filter((l) => l.includes("--name-only")).length;
+    };
+    expect(asked({ "a.md": block("ops/still.sh"), "b.md": "Uses `made/up.sh` and [it](made/up.sh).\n" })).toBe(0);
+    expect(asked({ "a.md": block("made/up.sh"), "b.md": block("made/up.sh"), "c.md": block("ops/rollback.sh") })).toBe(1);
+  });
+
+  it("reads a word from the name the page had: one that climbs, on a page since moved to another depth", () => {
+    const r = gitRepo();
+    r.write({ "ops/rollback.sh": "x", "docs/pay/page.md": "```\nsh ../../ops/rollback.sh\n```\n" });
+    r.commit("2024-01-01");
+    r.git(["mv", "docs/pay/page.md", "docs/page.md"]);
+    r.git(["rm", "-q", "ops/rollback.sh"]);
+    r.commit("2025-01-01");
+    expect(gone(r.root).pages).toEqual([{ path: "docs/page.md", plan: false, files: found(["ops/rollback.sh"], short(r)) }]);
+  });
+
+  it("finds a script only a merge brought in and another threw away, which no commit alone removed", () => {
+    const r = gitRepo();
+    r.write({ "page.md": "```\nsh ops/a.sh\n```\n" });
+    r.commit("2024-01-01");
+    r.git(["checkout", "-qb", "side"]);
+    r.write({ "ops/a.sh": "a" });
+    r.commit("2024-02-01");
+    r.git(["checkout", "-q", "main"]);
+    r.write({ "other.txt": "o" });
+    r.commit("2024-03-01");
+    r.git(["merge", "-q", "--no-ff", "-s", "ours", "-m", "merge side, without its script", "side"], { committer: "2024-04-01" });
+    expect(gone(r.root).pages).toEqual([{ path: "page.md", plan: false, files: found(["ops/a.sh"], short(r), "2024-04-01") }]);
+  });
+
+  it("reads one long run of dots in a block in the time of the same dots in short runs", { timeout: 120_000 }, () => {
+    const inBlock = (text: string) => candidatesIn(`\`\`\`\n${text}\n\`\`\`\n`);
+    // Each is read as meant: the dots that end a word are taken off, and none of a word's own.
+    expect(inBlock("ops/a.sh... ...x ops/b.sh:.").map((c) => c.text)).toEqual(["ops/a.sh", "ops/b.sh"]);
+    const [one, short] = bestInTurns(inBlock, [`${".".repeat(64_000)}a`, `${".".repeat(7)}a`.repeat(8_000)]);
+    expect(one).toBeLessThan(Math.max(250, 10 * short));
+  });
+
+  it("looks a word up once, however often a page has it, among however many removed files of its name", { timeout: 120_000 }, () => {
+    /** A page with one word 40,000 times, once 4,000 files called `name` were removed. */
+    const repo = (name: string) => {
+      const r = gitRepo();
+      r.write({ "docs/page.md": `\`\`\`\n${"cat zz/index.ts\n".repeat(40_000)}\`\`\`\n`, ...Object.fromEntries(Array.from({ length: 4_000 }, (_, i) => [`src/m${i}/${name}`, `${i}\n`])) });
+      r.commit("2024-01-01");
+      r.git(["rm", "-rq", "src"]);
+      r.commit("2025-01-01");
+      expect(gone(r.root)).toEqual({ naming: 0, unchecked: 0, undated: 0, pages: [] });
+      return r.root;
+    };
+    const [same, others] = bestInTurns((root: string) => void gone(root), [repo("index.ts"), repo("other.ts")]);
+    expect(same).toBeLessThan(Math.max(500, 4 * others));
+  });
+
+  it("reads each word as it reads a code span where git can't say what was removed", () => {
+    const { r, sha } = without({ "docs/page.md": "```\nsh ops/rollback.sh\nvim config/my-app.yaml\n```\n" }, "ops/rollback.sh");
+    withFakeGit(`case "$*" in *--name-only*) exit 1;; esac`, () =>
+      expect(gone(r.root)).toEqual({ naming: 1, unchecked: 0, undated: 0, pages: [{ path: "docs/page.md", plan: false, files: found(["ops/rollback.sh"], sha) }] }),
+    );
   });
 });
 

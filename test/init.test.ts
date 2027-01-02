@@ -27,7 +27,7 @@ describe("docsworth init: R23", () => {
     const root = fresh();
     // --ci needs a published package (test/package-name.test.ts); here, a stand-in name.
     const r = initRepo(root, { org: "Acme", team: "platform", ci: true, package: "@example/docsworth@^0.2", now: NOW });
-    expect(r.created).toEqual([".knowledge/config.yaml", ".knowledge/.gitignore", "CODEOWNERS", "knowledge/index.md", "knowledge/glossary.md", "knowledge/guides/writing-pages.md", ".github/workflows/knowledge.yml"]);
+    expect(r.created).toEqual([".knowledge/config.yaml", ".knowledge/.gitignore", "CODEOWNERS", "knowledge/index.md", "knowledge/glossary.md", "knowledge/guides/writing-pages.md", ".github/workflows/knowledge.yml", ".github/workflows/affected.yml"]);
     const result = lintRepo(loadRepo(root), NOW);
     expect(result).toMatchObject({ errors: 0, warnings: 0, pages: 3 });
     expect(loadRepo(root).config.github).toMatchObject({ org: "acme" });
@@ -41,6 +41,10 @@ describe("docsworth init: R23", () => {
     expect(readFileSync(join(root, "CODEOWNERS"), "utf8")).toBe("* @acme/everyone\n");
     expect(r.hints.join()).toMatch(/\/knowledge\/ @acme\/platform/);
     expect(initRepo(root, { org: "acme", team: "platform", now: NOW }).created).toEqual([]);
+    // A team is one name in any case, as GitHub reads it.
+    const cased = fresh();
+    writeFileSync(join(cased, "CODEOWNERS"), "* @acme/platform\n");
+    expect(initRepo(cased, { org: "acme", team: "Platform", now: NOW }).hints).toEqual([]);
   });
 
   it("writes github.repo only when given", () => {
@@ -59,12 +63,25 @@ describe("docsworth init: R23", () => {
     expect(wf.permissions).toEqual({ contents: "read" });
   });
 
+  it("ships a workflow that lists the pages a pull request affects and notes them on its files, and can't fail it, write to it or run what a branch is called", () => {
+    const wf = parseYaml(readFileSync("templates/github/affected.yml", "utf8")) as { on: unknown; permissions: unknown; jobs: Record<string, { steps: Record<string, unknown>[] }> };
+    expect(wf.on).toEqual({ pull_request: null });
+    expect(wf.permissions).toEqual({ contents: "read" });
+    expect(Object.keys(wf.jobs)).toEqual(["affected"]);
+    const [checkout, , summary, notes, ...more] = wf.jobs.affected!.steps;
+    expect(checkout!.with).toEqual({ "fetch-depth": 0, "persist-credentials": false });
+    const step = (run: string) => ({ run, "continue-on-error": true, env: { BASE: "${{ github.base_ref }}" } });
+    expect(summary).toEqual(step('npx -y "__DOCSWORTH_PACKAGE__" affected . --base "origin/$BASE" --markdown >> "$GITHUB_STEP_SUMMARY"'));
+    expect(notes).toEqual(step('npx -y "__DOCSWORTH_PACKAGE__" affected . --base "origin/$BASE" --annotations'));
+    expect(more).toEqual([]);
+  });
+
   it("pins every action by commit SHA, in customers' workflow and in each of this repo's workflows", () => {
     // Customers' CI runs the template with a token that can push; the release workflow
     // publishes to npm.
     const ours = readdirSync(".github/workflows").filter((f) => /\.ya?ml$/.test(f)).map((f) => `.github/workflows/${f}`);
     expect(ours).toContain(".github/workflows/release.yml");
-    for (const file of ["templates/github/knowledge.yml", ...ours]) {
+    for (const file of ["templates/github/knowledge.yml", "templates/github/affected.yml", ...ours]) {
       const wf = parseYaml(readFileSync(file, "utf8")) as { jobs: Record<string, { steps: { uses?: string }[] }> };
       const uses = Object.values(wf.jobs).flatMap((j) => j.steps.map((st) => st.uses).filter((u): u is string => Boolean(u)));
       expect(uses.length, file).toBeGreaterThan(0);
@@ -97,28 +114,119 @@ describe("docsworth init: on a repo that already has docs", () => {
     expect(lintRepo(loadRepo(root), NOW)).toMatchObject({ errors: 0, pages: 2 });
   });
 
-  it("writes a CI workflow that runs when the knowledge root it names changes", () => {
-    const paths = (root: string) => {
-      const wf = parseYaml(readFileSync(join(root, ".github/workflows/knowledge.yml"), "utf8")) as { on: Record<string, { paths: string[] }> };
-      return ["pull_request", "push"].map((on) => wf.on[on]!.paths);
-    };
-    const ci = { ci: true, package: "@example/docsworth@^0.2", now: NOW };
-    const site = fresh();
-    mkdocsSite(site);
-    initRepo(site, { org: "pytexas", team: "organizers", knowledgeRoot: "docs", ...ci });
-    const rest = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS", ".knowledge/config.yaml"];
-    expect(paths(site)).toEqual([["docs/**", ...rest], ["docs/**", ...rest]]);
-    const plain = fresh();
-    initRepo(plain, { org: "acme", team: "platform", ...ci });
-    expect(paths(plain)).toEqual([["knowledge/**", ...rest], ["knowledge/**", ...rest]]);
-    // A paths filter reads `[1]` as a pattern, matching `docs1/` and never `docs[1]/`: refused,
-    // with nothing written.
-    const globbed = fresh();
-    mkdirSync(join(globbed, "docs[1]"));
-    expect(() => initRepo(globbed, { org: "acme", team: "platform", knowledgeRoot: "docs[1]", ...ci })).toThrow(
-      new InitError("the knowledge root `docs[1]` has a character a workflow's paths filter reads as a pattern (* ? + [ ] !), so --ci can't write a workflow that runs when it changes; rename the folder, or init without --ci"),
+  // An on-call team's first run (2026-12-30): told to add a line their `*` rule made needless.
+  // Then told to add one for the whole folder where one path had two owners: added last, as anyone would, it took every page
+  // from its team. So where pages have rules, those without one team are named, with the line that decides each.
+  const POOL = "every knowledge page needs exactly one owning team, and 1 of 2 has none: docs/runbooks/db/pool.md";
+  const BOTH = "every knowledge page needs exactly one owning team, and 2 of 2 have none: docs/runbooks/db/pool.md, docs/runbooks/deploy.md";
+  const INITS = "add `/handbook/ @acme/platform` to .github/CODEOWNERS; every knowledge page needs exactly one owning team, and the pages init writes are platform's";
+  it.each<[string, string, "docs/runbooks" | "handbook", string | null]>([
+    ["a rule gives its pages one team", "* @acme/payments\n/deploy/ @acme/platform\n", "docs/runbooks", null],
+    ["rules give its folders a team each", "/docs/ @acme/payments\n/docs/runbooks/db/ @acme/data\n", "docs/runbooks", null],
+    ["a page in it has two owners", "* @acme/payments\n/docs/runbooks/db/ @acme/data @acme/payments\n", "docs/runbooks", `${POOL} (CODEOWNERS line 2 names 2 owners; knowledge paths need exactly one team)`],
+    ["a person owns it", "* @sam\n", "docs/runbooks", `${BOTH} (CODEOWNERS line 1 assigns individual owner @sam; use a team (@acme/<team>))`],
+    ["another org's team owns it", "* @other/payments\n", "docs/runbooks", `${BOTH} (CODEOWNERS line 1 assigns @other/payments, which is not a team in org \`acme\`)`],
+    ["a later rule takes it away", "* @acme/payments\n/docs/runbooks/db/\n", "docs/runbooks", `${POOL} (CODEOWNERS line 2 (\`/docs/runbooks/db/\`) leaves this path unowned)`],
+    ["a rule covers only some of it", "/docs/runbooks/deploy.md @acme/payments\n", "docs/runbooks", `${POOL} (no CODEOWNERS rule matches this path)`],
+    [
+      "nothing covers it",
+      "/src/ @acme/payments\n",
+      "docs/runbooks",
+      "add `/docs/runbooks/ @acme/platform` to .github/CODEOWNERS as its first line; every knowledge page needs exactly one owning team, and the last line that matches a page decides which",
+    ],
+    // Pages init writes say the team it was given: CODEOWNERS has to say the same.
+    ["a rule gives the pages init writes to their team", "* @acme/platform\n", "handbook", null],
+    ["a rule gives the pages init writes to another", "* @acme/payments\n", "handbook", INITS],
+    ["a rule gives one of the pages init writes to another", "* @acme/platform\n/handbook/guides/ @acme/payments\n", "handbook", INITS],
+  ])("says what CODEOWNERS needs only when it needs something: %s", (_, codeowners, knowledgeRoot, hint) => {
+    const root = fresh();
+    mkdirSync(join(root, ".github"));
+    writeFileSync(join(root, ".github/CODEOWNERS"), codeowners);
+    mkdirSync(join(root, "docs/runbooks/db"), { recursive: true });
+    writeFileSync(join(root, "docs/runbooks/deploy.md"), "# Deploying\n");
+    writeFileSync(join(root, "docs/runbooks/db/pool.md"), "# The pool\n");
+    const { hints } = initRepo(root, { org: "Acme", team: "platform", knowledgeRoot, now: NOW });
+    expect(hints.filter((h) => h.includes("CODEOWNERS"))).toEqual(hint ? [hint] : []);
+    // It says so exactly where lint would.
+    adoptRepo(root, { now: NOW, team: "platform" });
+    expect(lintRepo(loadRepo(root), NOW).diagnostics.some((d) => d.rule === "ownership")).toBe(hint !== null);
+  });
+
+  it("names three pages with no one team at most, by the line that decides each, and following the hint takes no page from its team", () => {
+    const root = fresh();
+    const rules = "* @acme/payments\n/docs/policies/ @acme/payments @acme/compliance\n/docs/hr/ @sam\n";
+    writeFileSync(join(root, "CODEOWNERS"), rules);
+    for (const p of ["docs/a.md", "docs/hr/leave.md", "docs/policies/a.md", "docs/policies/b.md", "docs/policies/c.md"]) {
+      mkdirSync(join(root, p, ".."), { recursive: true });
+      writeFileSync(join(root, p), "# T\n");
+    }
+    expect(initRepo(root, { org: "acme", team: "docs", knowledgeRoot: "docs", now: NOW }).hints[0]).toBe(
+      "every knowledge page needs exactly one owning team, and 4 of 5 have none: docs/hr/leave.md (CODEOWNERS line 3 assigns individual owner @sam; use a team (@acme/<team>)), " +
+        "docs/policies/a.md, docs/policies/b.md (CODEOWNERS line 2 names 2 owners; knowledge paths need exactly one team), and 1 more",
     );
-    expect(readdirSync(globbed)).toEqual(["docs[1]"]);
+  });
+
+  it("writes a lint workflow that runs on every change: one outside the pages can break a page", () => {
+    // A `paths` filter on the pages let a pull request delete a script a page links, unlinted (2026-12-30).
+    const root = fresh();
+    mkdocsSite(root);
+    writeFileSync(join(root, "deploy.sh"), "echo\n");
+    writeFileSync(join(root, "docs/index.md"), "# Runbooks\n\nRun [it](../deploy.sh).\n");
+    initRepo(root, { org: "pytexas", team: "organizers", knowledgeRoot: "docs", ci: true, package: "@example/docsworth@^0.2", now: NOW });
+    adoptRepo(root, { now: NOW });
+    expect(lintRepo(loadRepo(root), NOW).errors).toBe(0);
+    rmSync(join(root, "deploy.sh"));
+    expect(lintRepo(loadRepo(root), NOW).diagnostics.filter((d) => d.severity === "error")).toMatchObject([{ path: "docs/index.md", rule: "broken-link" }]);
+    const wf = parseYaml(readFileSync(join(root, ".github/workflows/knowledge.yml"), "utf8")) as { on: unknown };
+    expect(wf.on).toEqual({ pull_request: null, push: { branches: ["main"] } });
+
+    // No filter to read `[1]` as a pattern, so a folder called that is one --ci takes.
+    const bracketed = fresh();
+    mkdirSync(join(bracketed, "docs[1]"));
+    expect(initRepo(bracketed, { org: "acme", team: "platform", knowledgeRoot: "docs[1]", ci: true, package: "@example/docsworth@^0.2", now: NOW }).created).toContain(".github/workflows/knowledge.yml");
+  });
+
+  // Its pushes were `main`'s everywhere, so in a repository on `master` lint never ran on one (2026-12-30).
+  describe("the branch whose pushes the lint workflow runs on", () => {
+    const git = (root: string) => (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+    /** A repository with these branches checked out from one commit, the last still checked out, and origin's default where it's known. */
+    const repo = (branches: string[], originHead?: string) => {
+      const root = fresh();
+      git(root)("init", "-q", "-b", branches[0] ?? "main");
+      if (branches.length) git(root)("commit", "-q", "--allow-empty", "-m", "c");
+      for (const b of branches.slice(1)) git(root)("checkout", "-q", "-b", b);
+      if (originHead) {
+        git(root)("update-ref", `refs/remotes/origin/${originHead}`, "HEAD");
+        git(root)("symbolic-ref", "refs/remotes/origin/HEAD", `refs/remotes/origin/${originHead}`);
+      }
+      return root;
+    };
+    const ci = (root: string) => {
+      const { hints } = initRepo(root, { org: "acme", team: "platform", ci: true, package: "@example/docsworth@^0.2", now: NOW });
+      const wf = parseYaml(readFileSync(join(root, ".github/workflows/knowledge.yml"), "utf8")) as { on: { push: { branches: unknown } } };
+      return { branches: wf.on.push.branches, asks: hints.filter((h) => h.includes("knowledge.yml")) };
+    };
+    const unborn = (branch: string) => {
+      const root = fresh();
+      git(root)("init", "-q", "-b", branch);
+      return root;
+    };
+    it.each<[string, () => string, string, boolean]>([
+      ["origin's default, whatever is checked out", () => repo(["main", "fix"], "trunk"), "trunk", false],
+      ["a name YAML would read as a number", () => repo(["main"], "1.0"), "1.0", false],
+      ["the only branch there is", () => repo(["master"]), "master", false],
+      ["the one a repository with no commit starts on", () => unborn("master"), "master", false],
+      ["main, where there are several and one is main", () => repo(["main", "fix"]), "main", false],
+      ["main, and says so, where there are several and none is main", () => repo(["master", "fix"]), "main", true],
+      ["main, and says so, where the one branch may not be all the remote has", () => (([root]) => (git(root!)("remote", "add", "origin", "git@github.com:acme/kb.git"), root!))([repo(["dev"])]), "main", true],
+      ["main, and says so, where the name would be read as a pattern", () => repo(["main"], "a+b"), "main", true],
+      ["main, outside git", fresh, "main", false],
+    ])("%s", (_, make, branch, asks) => {
+      expect(ci(make())).toEqual({
+        branches: [branch],
+        asks: asks ? ["git doesn't say which branch is the default, so .github/workflows/knowledge.yml lints pushes to `main`: change it there if that's not yours"] : [],
+      });
+    });
   });
 
   it("scaffolds the pages into a new knowledge root, and the writing guide names it", () => {
@@ -272,6 +380,24 @@ describe("docsworth init: the GitHub org and repo from the origin remote", () =>
     execFileSync("git", ["init", "-q", named]);
     expect(cli("init", named, "--team", "platform", "--local", "--org", "acme").status).toBe(0);
     expect(parseYaml(readFileSync(join(named, ".knowledge/config.yaml"), "utf8")).github).toEqual({ org: "acme" });
+  });
+
+  it("--local over a config that names a GitHub repository says that it's GitHub mode's, and what to take out, not local mode's next steps", () => {
+    const env = { ...process.env, XDG_CONFIG_HOME: fresh(), GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GITHUB_TOKEN: "", GH_TOKEN: "", DOCSWORTH_GITHUB_API_URL: "" };
+    const root = fresh();
+    const local = () => spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "init", root, "--local", "--org", "acme", "--team", "platform"], { env, encoding: "utf8" });
+    initRepo(root, { org: "acme", team: "platform", repo: "acme/kb", now: NOW });
+    const file = join(root, ".knowledge/config.yaml");
+    const before = readFileSync(file, "utf8");
+    const r = local();
+    expect([r.status, r.stderr]).toEqual([0, ""]);
+    expect(r.stdout).toContain("hint     .knowledge/config.yaml was here already and is GitHub mode's, so this folder isn't in local mode: for that, take `repo: acme/kb` out from under `github:` there, and run this again\n");
+    expect(r.stdout).not.toContain("local.yaml");
+    expect(readFileSync(file, "utf8")).toBe(before);
+    // What it says to do is enough.
+    writeFileSync(file, before.replace("  repo: acme/kb\n", ""));
+    expect(local().stdout).not.toContain("GitHub mode");
+    expect(local().stdout).toContain("In local mode your teams come from your own local.yaml");
   });
 
   it("in local mode, prints the local.yaml lines that put you on the team, which the web app's verify needs", () => {

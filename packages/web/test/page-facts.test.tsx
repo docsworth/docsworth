@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { DocsworthClient, DocsworthError } from "@docsworth/ui";
+import { DocsworthClient, DocsworthError, type HistoryVersion } from "@docsworth/ui";
 import { render } from "preact";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { gitAt } from "../../../test/git-fixture.js";
@@ -115,6 +115,32 @@ const rail = (root: HTMLElement, label: string) => root.querySelector<HTMLElemen
 const link = (root: ParentNode, text: string) => [...root.querySelectorAll("a")].find((a) => a.textContent === text);
 const byline = (root: HTMLElement) => root.querySelector<HTMLElement>(".dw-byline");
 
+describe("what replaced the page", () => {
+  it("is said under a retired page's status, linked, and nowhere on the page in force", async () => {
+    const root = await open("/p/rb-deploy-legacy", "Replaced by");
+    const said = [...root.querySelectorAll(".dw-page > .dw-note")].find((n) => n.textContent!.startsWith("Replaced by"))!;
+    expect(said.textContent).toBe("Replaced by Deploy to production.");
+    link(said, "Deploy to production")!.click();
+    await waitFor(() => expect(location.pathname).toBe("/p/rb-deploy-prod"));
+    await waitFor(() => expect(rail(root, "Details")?.textContent).toContain("Replacesrb-deploy-legacy"));
+    expect(root.querySelector(".dw-page")!.textContent).not.toMatch(/Replaced by|Retired\./);
+  });
+
+  it("is asked for on a click, where it's another team's", async () => {
+    const { client, calls } = clientWith();
+    const call = client.call.bind(client);
+    client.call = (async (name: string, args: Record<string, unknown> = {}) => {
+      const answer = await call<{ replaced_by: unknown }>(name, args);
+      return name === "ui_page" && !args.all ? { ...answer, replaced_by: { pages: [], others: 1 } } : answer;
+    }) as typeof client.call;
+    const root = await open("/p/rb-deploy-legacy", "Another page replaces this one.", client);
+    expect(calls.filter(([name]) => name === "ui_page").map(([, args]) => args)).not.toContainEqual(expect.objectContaining({ all: true }));
+    [...root.querySelectorAll<HTMLButtonElement>(".dw-page > .dw-note button")].find((b) => b.textContent === "Show it")!.click();
+    await waitFor(() => expect(root.textContent).toContain("Replaced by Deploy to production."));
+    expect(calls).toContainEqual(["ui_page", { id: "rb-deploy-legacy", all: true }]);
+  });
+});
+
 describe("the byline", () => {
   it("says when the page changed and by whom, when it was created, who changed it and how long it is, under its verified date", async () => {
     const root = await open("/p/guide-tour", "Third stop");
@@ -144,6 +170,40 @@ describe("the byline", () => {
     container.remove();
     const none = await open("/p/guide-tour", "Third stop", clientWith({ ui_byline: () => ({ checked: false, why: "no git" }) }).client);
     await waitFor(() => expect(byline(none)?.textContent).toBe("7 words, 1 min read"));
+  });
+
+  it("says when an agent wrote the text, in a part of its own, where the last change left it as it was", async () => {
+    const answer = { checked: true, changed: { date: "2026-12-20", by: ["Bo"] }, text_by_agent: "2026-12-12", created: "2026-12-01", people: ["Bo"], more_people: false, uncommitted: false };
+    const root = await open("/p/guide-tour", "Third stop", clientWith({ ui_byline: () => answer }).client);
+    await waitFor(() => expect(byline(root)?.textContent).toBe("Changed 2026-12-20 by Bo\u00B7Text written with an agent, 2026-12-12\u00B7Created 2026-12-01\u00B77 words, 1 min read"));
+  });
+
+  it("says that an agent wrote the last change, and in the history each one an agent wrote, a merged one apart from who merged it", async () => {
+    const [ana, merge, before] = [shas[2]!, "b".repeat(40), "c".repeat(40)];
+    const { client } = clientWith({
+      ui_byline: () => ({ checked: true, changed: { date: "2026-09-01", by: ["Ana"], agent: true }, created: null, people: ["Ana"], more_people: false, uncommitted: false }),
+      ui_history: ({ at, commit }) =>
+        at || commit
+          ? undefined
+          : { checked: true, commits: [{ sha: ana, date: "2026-09-01", author: "Ana", agent: true }, { sha: merge, date: "2026-08-01", author: "Bo", merged: true, agent: true }, { sha: before, date: "2026-07-01", author: "", agent: true }, { sha: shas[0], date: "2026-07-01", author: "Cy" }], more: false },
+    });
+    const root = await open("/p/guide-tour", "Third stop", client);
+    await waitFor(() => expect(byline(root)?.textContent).toBe("Changed 2026-09-01 by Ana, with an agent\u00B77 words, 1 min read"));
+    await waitFor(() => expect(rail(root, "History")?.querySelectorAll("li")).toHaveLength(4));
+    expect([...rail(root, "History")!.querySelectorAll("li button")].map((b) => b.textContent)).toEqual([
+      `2026-09-01 \u00B7 Ana, with an agent \u00B7 ${ana.slice(0, 7)}`,
+      "2026-08-01 \u00B7 merged by Bo, written with an agent \u00B7 bbbbbbb",
+      "2026-07-01 \u00B7 with an agent \u00B7 ccccccc",
+      `2026-07-01 \u00B7 Cy \u00B7 ${shas[0]!.slice(0, 7)}`,
+    ]);
+    rail(root, "History")!.querySelector<HTMLButtonElement>("li button")!.click();
+    await waitFor(() => expect(root.querySelector(".dw-change header")?.textContent).toContain("2026-09-01 \u00B7 Ana, with an agent"));
+    render(null, container);
+    container.remove();
+    // The version's own page says it too, from its own answer.
+    const real = clientWith().client;
+    const version = await open(`/p/guide-tour/version/${ana}`, "Third stop", clientWith({ ui_history: (args) => (args.at ? real.call<HistoryVersion>("ui_history", args).then((v) => ({ ...v, commit: { ...v.commit, agent: true } })) : undefined) }).client);
+    expect(version.querySelector(".dw-old")!.textContent).toContain("from 2026-09-01 by Cy Okafor, with an agent");
   });
 });
 
@@ -294,6 +354,21 @@ describe("an old version", () => {
   });
 });
 
+describe("a change's length", () => {
+  it("is said above its lines, and not of the change that added the page", async () => {
+    const root = await open("/p/guide-tour", "Third stop");
+    const entry = async (n: number) => {
+      await waitFor(() => expect(rail(root, "History")?.querySelectorAll("li button")).toHaveLength(3));
+      rail(root, "History")!.querySelectorAll<HTMLButtonElement>("li button")[n]!.click();
+      await waitFor(() => expect(root.querySelector(".dw-change h2")?.textContent).toBe(`Change ${shas[2 - n]!.slice(0, 7)}`));
+      await waitFor(() => expect(root.querySelector(".dw-change .dw-diff")).not.toBeNull());
+      return root.querySelector(".dw-change .dw-diff")!.previousElementSibling!.textContent;
+    };
+    expect(await entry(1)).toMatch(/^\d+ to \d+ words: \d+ added, \d+ removed\.$/);
+    expect(await entry(2)).toBe("The page was added in this change.");
+  });
+});
+
 describe("two versions compared", () => {
   it("compares any two by the URL, and picks others without a step in Back for each", async () => {
     const root = await open(`/p/guide-tour/compare/${shas[0]}/${shas[2]}`, "Compare versions");
@@ -344,13 +419,15 @@ describe("restoring a version", () => {
     return { ...c, root };
   };
 
-  it("says what comes back and which links would be broken, and needs a reason; the newest offers none", async () => {
+  it("says what comes back and which links would be broken, and asks for no reason, which a folder wouldn't keep; the newest offers none", async () => {
     const { root, calls } = await asked(`/p/guide-plan/version/${shas[0]}`);
     expect(form(root)!.textContent).toContain("text, title and description back to this version, as a draft until someone on its owning team verifies it");
     expect(form(root)!.textContent).toContain("One link in it leads nowhere now");
     expect(form(root)!.querySelector("li code")!.textContent).toBe("step.md");
-    expect(button(root, "Restore it")!.disabled).toBe(true);
-    form(root)!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(form(root)!.querySelector("input")).toBeNull();
+    expect(button(root, "Restore it")!.disabled).toBe(false);
+    // The keyboard is in the form, and not on its button: a key still held down would press it.
+    await waitFor(() => expect(document.activeElement).toBe(form(root)));
     expect(calls.filter(([n]) => n === "ui_restore")).toEqual([]);
     button(root, "Not now")!.click();
     await waitFor(() => expect(form(root)).toBeNull());
@@ -381,10 +458,13 @@ describe("restoring a version", () => {
       ui_capabilities: async () => ({ ...(await real.call<object>("ui_capabilities")), mode: "github" }),
       ui_restore: () => {
         if (refuse) throw new DocsworthError("unavailable", "`guide-plan` changed since you opened this version");
-        return { pr_url: "https://github.com/acme/knowledge/pull/7", pr_number: 7, branch: "docsworth/propose/guide-plan-x" };
+        return { pr_url: "https://github.com/acme/knowledge/pull/7", pr_number: 7, branch: "docsworth/propose/guide-plan-x", also_said_in_others: 2 };
       },
     });
     expect(form(root)!.textContent).toContain("Opens a pull request that puts the page's text");
+    expect(button(root, "Propose the restore")!.disabled).toBe(true); // no reason yet
+    form(root)!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(calls.filter(([n]) => n === "ui_restore")).toEqual([]);
     typeIn(form(root)!.querySelector("input")!, " The first was right. ");
     await waitFor(() => expect(button(root, "Propose the restore")!.disabled).toBe(false));
     button(root, "Propose the restore")!.click();
@@ -393,13 +473,12 @@ describe("restoring a version", () => {
     refuse = false;
     button(root, "Propose the restore")!.click();
     await waitFor(() => expect(root.querySelector<HTMLAnchorElement>('.dw-old [role="status"] a')?.href).toBe("https://github.com/acme/knowledge/pull/7"));
+    expect(root.querySelector(".dw-old .dw-also-said")?.textContent).toContain("on 2 other pages");
     expect(calls.filter(([n]) => n === "ui_restore")[1]![1]).toEqual({ id: "guide-plan", at: shas[0], reason: "The first was right.", version: expect.stringMatching(/^[0-9a-f]{40}$/) });
   });
 
   it("in local mode puts it back in the folder, as a draft", async () => {
     const { root, client } = await asked(`/p/guide-plan/version/${shas[0]}`);
-    typeIn(form(root)!.querySelector("input")!, "The first was right.");
-    await waitFor(() => expect(button(root, "Restore it")!.disabled).toBe(false));
     button(root, "Restore it")!.click();
     await waitFor(() => expect(root.querySelector('.dw-old [role="status"]')?.textContent).toContain("Saved. It's a draft"));
     const now = await client.call<{ title: string; content: string; status: string }>("ui_page", { id: "guide-plan" });
@@ -411,6 +490,6 @@ describe("restoring a version", () => {
     expect(newest.textContent).toContain("The newest version in this page's history");
     expect(form(newest)!.textContent).toContain("Today's page has changes that aren't committed.");
     expect(form(newest)!.textContent).not.toContain("See what would change");
-    expect(document.activeElement).toBe(form(newest)!.querySelector("input"));
+    await waitFor(() => expect(document.activeElement).toBe(form(newest)));
   });
 });

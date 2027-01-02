@@ -6,9 +6,9 @@ import type { TeamServer } from "../serve/server.js";
 import type { IdentitySource } from "../service.js";
 import type { TeamConfig } from "../service/registry.js";
 import { PrLedger } from "./ledger.js";
-import { namedTeams, PersonIdentity, TeamDirectory } from "./identity.js";
-import type { PeopleStore, Person } from "./people.js";
-import type { RepoAccess } from "./routes.js";
+import { GuestIdentity, namedTeams, PersonIdentity, TeamDirectory } from "./identity.js";
+import { type Guest, type PeopleStore, type Person, type Who, whoKey } from "./people.js";
+import type { GuestRepo, RepoAccess } from "./routes.js";
 import { type AccountProfile, type CommentLimit, type TeamWrites, teamWrites } from "./writes.js";
 
 // What `docsworth service run` adds to each repo in team mode. The repo starts as today, proving
@@ -45,6 +45,8 @@ export function teamRepo(args: {
   loaded: () => Parameters<typeof namedTeams>;
   /** The teams its comments name, and the server's one count of comment writes. Not optional: without them teams' comments would be hidden and no one's writes counted, and nothing else would say so. */
   comments: { teams: () => Iterable<string>; limit: CommentLimit };
+  /** A guest as the admin has let them in now: null once revoked, or their time is over. */
+  guest: (id: string) => Guest | null;
   log?: (msg: string) => void;
   clock?: () => number;
 }): TeamRepoParts {
@@ -82,14 +84,29 @@ export function teamRepo(args: {
     if (now.mode !== "github" || now.login?.toLowerCase() !== serverLogin.toLowerCase())
       throw new TeamRepoError(`the server's GitHub token is now ${now.login ? `@${now.login}'s` : "no account's"}, not @${serverLogin}'s, the account this repo started as: sign gh in as @${serverLogin} again`);
   };
+  const recoverForGuest = () =>
+    recover().catch((err: unknown) => {
+      args.log?.(`a guest's comment wasn't written: ${(err as Error)?.message ?? String(err)}`);
+      throw err;
+    });
   // One identity per person: their sessions and their `/repos` share its cache.
-  const people = new Map<number, PersonIdentity>();
-  const identityOf = (p: { userId: number; login: string }) => {
-    let id = people.get(p.userId);
-    if (!id) people.set(p.userId, (id = new PersonIdentity({ person: p, gh, repo, directory, named, commented, ttlMs, clock: args.clock, recover })));
+  const people = new Map<string, PersonIdentity | GuestIdentity>();
+  // By the config the pages are served by now, so a merged change counts as soon as it's in the server's checkout.
+  const takesGuests = () => args.loaded()[0].config.policy.guests === "internal";
+  const identityOf = (p: Who) => {
+    let id = people.get(whoKey(p));
+    if (!id)
+      people.set(
+        whoKey(p),
+        (id = p.guest
+          ? new GuestIdentity({ guest: p.guest, gh, repo, find: args.guest, takesGuests, recover: recoverForGuest })
+          : new PersonIdentity({ person: p, gh, repo, directory, named, commented, ttlMs, clock: args.clock, recover })),
+      );
     return id;
   };
   const team: TeamRepo = {
+    repo,
+    takesGuests,
     access: (p) => identityOf(p).access(),
     warnings: () => directory.warnings(named()),
     user: async (login) => {
@@ -137,6 +154,14 @@ export function teamServer(args: { config: TeamConfig; people: PeopleStore; host
       const host = byName.get(name);
       const team = host ? await started(host) : null;
       return team ? team.access(who) : null;
+    },
+    guestRepos: async () => {
+      const out: GuestRepo[] = [];
+      for (const h of args.hosts) {
+        const team = await started(h);
+        out.push(team ? { name: h.name, repo: team.repo, takes: team.takesGuests() } : { name: h.name, repo: null, takes: null });
+      }
+      return out;
     },
     user: async (login) => {
       for (const h of args.hosts) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseQuery, type SearchDoc, SearchIndex } from "../src/core/search.js";
+import { type ParsedQuery, parseQuery, type SearchDoc, SearchIndex } from "../src/core/search.js";
 import { bestInTurns } from "./helpers.js";
 
 // People's search (`match`) at the scale the bench holds agents' search to (5,000 pages), on a
@@ -7,8 +7,10 @@ import { bestInTurns } from "./helpers.js";
 // to look through. Each is timed against plain BM25 on the same index, in turns (AGENTS.md:
 // never an absolute bound; a loaded CI runner is 4-8x slower at both).
 
+// The product stays within what a double holds. One that didn't looped after 15,337 draws, which made
+// 1,926 words: too few for a cost that grows with the vocabulary to show.
 let seed = 11;
-const rand = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+const rand = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
 const LETTERS = "abcdefghiklmnoprstuvy";
 const VOCAB = [
   ...new Set(
@@ -34,42 +36,63 @@ const queries = {
 };
 const parsed = Object.fromEntries(Object.entries(queries).map(([k, qs]) => [k, qs.map(parseQuery)])) as Record<keyof typeof queries, ReturnType<typeof parseQuery>[]>;
 
+// Asked five times over: a batch under 50 ms is timed once (`bestInTurns`), and once is mostly warming up.
 const run = (what: string) => {
-  if (what === "bm25") for (const q of queries.bm25) ix.search(q, 25, half);
-  else for (const q of parsed[what as keyof typeof queries]) ix.match(q, half);
+  for (let n = 0; n < 5; n++) {
+    if (what === "bm25") for (const q of queries.bm25) ix.search(q, 25, half);
+    else for (const q of parsed[what as keyof typeof queries]) ix.match(q, half);
+  }
 };
 
 describe("people's search at 5,000 pages", () => {
   it("each option within 4x of plain BM25, measured in turns", () => {
     run("prefix"); // the first call builds the vocabulary: timed below, not here
     const [bm25, prefix, typo, phrase] = bestInTurns(run, ["bm25", "prefix", "typo", "phrase"]);
-    console.log(`40 queries each: bm25 ${bm25.toFixed(1)} ms, prefix ${prefix.toFixed(1)} ms, typo ${typo.toFixed(1)} ms, phrase ${phrase.toFixed(1)} ms`);
+    console.log(`40 queries each, five times: bm25 ${bm25.toFixed(1)} ms, prefix ${prefix.toFixed(1)} ms, typo ${typo.toFixed(1)} ms, phrase ${phrase.toFixed(1)} ms`);
     expect(prefix).toBeLessThan(4 * bm25);
     expect(typo).toBeLessThan(4 * bm25);
     expect(phrase).toBeLessThan(4 * bm25);
   }, 60_000);
 
+  // What a first query builds, held against the build of the index it's asked of. Each is timed by
+  // itself: a build on both sides only added its own noise.
+  const buildThenFirst = (q: ParsedQuery) => {
+    let fresh: SearchIndex;
+    return bestInTurns(
+      (what) => {
+        if (what === "build") fresh = new SearchIndex(DOCS, { positions: true });
+        else fresh.match(q, half);
+      },
+      ["build", "first"],
+    );
+  };
+  // The two commonest words: nearly every page holds both, so nearly every page the reader sees is read.
+  const worst = parseQuery(`"${VOCAB[0]} ${VOCAB[1]}"`);
+
   it("the first people's query, which builds the vocabulary, costs at most one index build more", () => {
-    const build = (what: string) => {
-      const fresh = new SearchIndex(DOCS, { positions: true });
-      if (what === "first") fresh.match(parsed.prefix[0]!, half);
-    };
-    const [index, first] = bestInTurns(build, ["index", "first"]);
-    console.log(`index build ${index.toFixed(0)} ms; with the first people's query ${first.toFixed(0)} ms`);
-    expect(first).toBeLessThan(2 * index);
+    const [build, first] = buildThenFirst(parsed.prefix[0]!);
+    console.log(`index build ${build.toFixed(0)} ms; the first people's query ${first.toFixed(0)} ms, ${(first / build).toFixed(2)} of it`);
+    expect(first).toBeLessThan(build);
   }, 120_000);
 
   it("the first phrase, which reads the pages it needs, costs at most one index build more, at worst", () => {
-    // The two commonest words: nearly every page holds both, so nearly every page is read.
-    const worst = parseQuery(`"${VOCAB[0]} ${VOCAB[1]}"`);
-    const build = (what: string) => {
-      const fresh = new SearchIndex(DOCS, { positions: true });
-      if (what === "first") fresh.match(worst, half);
-    };
-    const [index, first] = bestInTurns(build, ["index", "first"]);
-    console.log(`index build ${index.toFixed(0)} ms; with the first phrase, at worst ${first.toFixed(0)} ms`);
-    expect(first).toBeLessThan(2 * index);
+    const [build, first] = buildThenFirst(worst);
+    console.log(`index build ${build.toFixed(0)} ms; the first phrase, at worst ${first.toFixed(0)} ms, ${(first / build).toFixed(2)} of it`);
+    expect(first).toBeLessThan(build);
   }, 120_000);
+
+  it("a phrase reads each page it needs once, and none its reader can't see", () => {
+    // Counted, not timed: twice the pages is about twice the time, and a busy machine can be that slow.
+    const pages = DOCS.slice(0, 500);
+    const reads = pages.map(() => 0);
+    const counted = new SearchIndex(pages.map((d, i) => ({ ...d, get body() { reads[i]!++; return d.body; } })), { positions: true });
+    reads.fill(0); // the build read them all
+    counted.match(worst, half);
+    counted.match(worst, half);
+    expect(reads.filter((n, i) => n > 0 && !half(i))).toEqual([]);
+    expect(Math.max(...reads)).toBe(1);
+    expect(reads.filter((n) => n === 1).length).toBeGreaterThan(200); // nearly all of the 250 it can see
+  });
 
   it("finds what each kind of query asks for", () => {
     // Not a timing: a sanity check that the timed queries did the work they're named for.

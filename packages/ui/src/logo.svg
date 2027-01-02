@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- Docsworth's logo: a page that is also a D, in a butler's bow tie. For more than 32 px; logo-small.svg is for less.
+       draw-icon.mjs makes every PNG of it from these two files. It reads a path's M, L, H, V, C, Q and Z, and a plain fill. -->
+  <rect width="100" height="100" rx="22.5" fill="#1e2a4a"/>
+  <!-- the page: a straight spine, a round back, its corner folded -->
+  <path d="M40 16 H49 C67.8 16 83 31.2 83 50 C83 68.8 67.8 84 49 84 H25 Q20 84 20 79 V36 Z" fill="#fbf7ee"/>
+  <path d="M40 16 V31 Q40 36 35 36 H20 Z" fill="#d3c8b1"/>
+  <!-- the tie: two wings, then the knot in a line of the page's colour -->
+  <path d="M48.7 50.6 C41 45.9 35.6 41 30.7 41 Q28 41 28 43.6 Q29.8 54 28 64.4 Q28 67 30.7 67 C35.6 67 41 62.1 48.7 57.4 Z" fill="#a62b40"/>
+  <path d="M52.3 50.6 C60 45.9 65.4 41 70.3 41 Q73 41 73 43.6 Q71.2 54 73 64.4 Q73 67 70.3 67 C65.4 67 60 62.1 52.3 57.4 Z" fill="#a62b40"/>
+  <path d="M48.3 46.8 H52.7 Q55.9 46.8 55.9 50 V58 Q55.9 61.2 52.7 61.2 H48.3 Q45.1 61.2 45.1 58 V50 Q45.1 46.8 48.3 46.8 Z" fill="#fbf7ee"/>
+  <path d="M48.4 47.9 H52.6 Q54.8 47.9 54.8 50.1 V57.9 Q54.8 60.1 52.6 60.1 H48.4 Q46.2 60.1 46.2 57.9 V50.1 Q46.2 47.9 48.4 47.9 Z" fill="#a62b40"/>
+</svg>

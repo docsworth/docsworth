@@ -245,7 +245,7 @@ export function Options({ env }: { env: OptionsEnv }) {
   if (env.team)
     return (
       <main class="dw-main">
-        <h1>Connect Docsworth</h1>
+        <h1 class="dw-logo">Connect Docsworth</h1>
         <p class="dw-sub">The extension talks to your team's Docsworth at {host}.</p>
         {leftNotice}
         {kept === "ok" && <p role="status">{login ? `Connected to ${host} as @${login}.` : "Connected."}</p>}
@@ -281,7 +281,7 @@ export function Options({ env }: { env: OptionsEnv }) {
 
   return (
     <main class="dw-main">
-      <h1>Connect Docsworth</h1>
+      <h1 class="dw-logo">Connect Docsworth</h1>
       <p class="dw-sub">The extension talks only to Docsworth on this computer.</p>
       {leftNotice}
       {kept === "ok" && <p role="status">Connected.</p>}

@@ -1,12 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { isAlias, isMap, isNode, isScalar, type Node, parseDocument, type Scalar, visit } from "yaml";
+import { isAlias, isMap, isNode, isScalar, isSeq, type Node, type Pair, parseDocument, type Scalar, visit } from "yaml";
 import { DURATION_RE } from "./duration.js";
 import { type Edit as OffsetEdit, applyEdits as applyOffsets } from "./edits.js";
-import { FRONTMATTER_MAX, frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
+import { FRONTMATTER_MAX, type FrontmatterSpan, frontmatterSpan, sourcesLines, splitFrontmatter, supersedesLines, writtenFields, yamlScalar } from "./frontmatter.js";
 import { decodeContent, type GitHubClient, GitHubError, type TreeEntry } from "./github.js";
-import { EDITABLE_FIELDS, OPTIONAL_FIELDS, PAGE_TYPES, REQUIRED_FIELDS, STATUSES, validateFrontmatter } from "./schema.js";
+import { type Collection, defOf, type FieldDef, type FieldValue, noSuchField, valueOf, type Written, writtenAs, type WrittenFields } from "./page-fields.js";
+import { EDITABLE_FIELDS, ID_RE, MAX_SOURCES, MAX_SUPERSEDES, OPTIONAL_FIELDS, PAGE_TYPES, parseSourceFiles, parseSources, REQUIRED_FIELDS, sameSource, type Source, type SourceFile, type SourceFileGiven, STATUSES, truthProblem, validateFrontmatter } from "./schema.js";
 import { COMMENTS_BRANCH, commentsPath } from "./comments.js";
+import { followedPath } from "./followed.js";
 import { RECORDS_BRANCH, recordPath } from "./verifications.js";
 
 export interface Edit {
@@ -46,14 +48,24 @@ export function assertProtectedFieldsUnchanged(before: string, after: string): v
 
 export { EDITABLE_FIELDS };
 export type EditableField = (typeof EDITABLE_FIELDS)[number];
-/** Checked by `checkFields`: values for any of the five, and `description: null` to remove it. */
+/** Checked by `checkFields`: values for any of these, and null to remove `description` or `source_of_truth`. */
 export interface FieldChanges {
   title?: string;
   type?: string;
   status?: string;
   review_every?: string;
   description?: string | null;
+  /** Where the page's truth lives: `page`, `code` or a link. */
+  source_of_truth?: string | null;
+  /** Files the page names or stops naming (`setSources`), never the whole list: it can hold one its caller isn't shown. */
+  sources?: { add?: SourceFile[]; remove?: SourceFile[] };
+  /** Pages it replaces, by id, to list or to stop listing (`setSupersedes`): never the whole list, for the same reason. */
+  supersedes?: { add?: string[]; remove?: string[] };
+  /** Its collection's fields, by name, as a page would have each (`setPageFields`); null takes one away. */
+  fields?: Record<string, Written | null>;
 }
+/** The same as `propose_edit` is given them, before `checkFields`. */
+export type FieldsGiven = Omit<FieldChanges, "sources" | "fields"> & { fields?: unknown; sources?: { add?: SourceFileGiven[]; remove?: SourceFileGiven[] } };
 
 /**
  * One line of 1 to `max` characters: what `draft_page` takes for a title or a description, and
@@ -67,18 +79,20 @@ const KNOWN_FIELDS = new Set<string>([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
 const isOneOf = (v: unknown, xs: readonly string[]) => typeof v === "string" && xs.includes(v);
 
 /**
- * `frontmatter` as `propose_edit` was given it, checked: only the five fields, each a value the
- * schema takes. The protected four are refused by name, as a text change to them is.
+ * `frontmatter` as `propose_edit` was given it, checked: only the editable fields, `sources` and
+ * `supersedes`, each a value the schema takes. The protected four are refused by name, as a text change to them is.
+ * `own`: the knowledge repository, which a file given without its repository is in. `collections`: whether the caller
+ * is told of any; for one who isn't, `fields` is a key like any other there isn't.
  */
-export function checkFields(raw: unknown): FieldChanges {
+export function checkFields(raw: unknown, own?: string, collections = false): FieldChanges {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new WriteError("`frontmatter` must be an object of fields");
   const given = raw as Record<string, unknown>;
   const keys = Object.keys(given);
   if (!keys.length) throw new WriteError("`frontmatter` is empty");
   for (const k of keys) {
     if ((PROTECTED_FIELDS as readonly string[]).includes(k)) throw protectedRefusal(k);
-    if (!(EDITABLE_FIELDS as readonly string[]).includes(k))
-      throw new WriteError(KNOWN_FIELDS.has(k) ? `\`frontmatter\` can't change \`${k}\`; edit the page's text with \`edits\` instead` : "`frontmatter` takes only title, type, status, review_every and description");
+    if (k !== "sources" && k !== "supersedes" && !(k === "fields" && collections) && !(EDITABLE_FIELDS as readonly string[]).includes(k))
+      throw new WriteError(KNOWN_FIELDS.has(k) && k !== "fields" ? `\`frontmatter\` can't change \`${k}\`; edit the page's text with \`edits\` instead` : "`frontmatter` takes only title, type, status, review_every, description, source_of_truth, sources and supersedes");
   }
   const has = (k: EditableField) => Object.hasOwn(given, k);
   if (has("title") && !isOneLine(given.title, 200)) throw new WriteError("`title` must be one line of 1 to 200 characters");
@@ -88,7 +102,69 @@ export function checkFields(raw: unknown): FieldChanges {
     throw new WriteError("`review_every` must be a period like 30d, 12w, 6m or 1y");
   if (has("description") && given.description !== null && !isOneLine(given.description, 280))
     throw new WriteError("`description` must be one line of 1 to 280 characters, or null to remove it");
-  return Object.fromEntries(EDITABLE_FIELDS.filter(has).map((k) => [k, given[k]])) as FieldChanges;
+  if (has("source_of_truth") && given.source_of_truth !== null) {
+    const problem = truthProblem(given.source_of_truth);
+    if (problem) throw new WriteError(`\`source_of_truth\` ${problem}${problem.startsWith("must") ? ", or null to remove it" : ""}`);
+  }
+  const sources = Object.hasOwn(given, "sources") ? { sources: checkSourceChange(given.sources, own) } : {};
+  const supersedes = Object.hasOwn(given, "supersedes") ? { supersedes: checkSupersedesChange(given.supersedes) } : {};
+  const fields = Object.hasOwn(given, "fields") ? { fields: checkPageFields(given.fields, "fields") } : {};
+  return { ...Object.fromEntries(EDITABLE_FIELDS.filter(has).map((k) => [k, given[k]])), ...sources, ...supersedes, ...fields } as FieldChanges;
+}
+
+/** `raw`, a map of a collection's fields as a tool is given it, each as a page would have it. Whether they're its fields, and fit, is `fitFields`' to say. */
+export function checkPageFields(raw: unknown, what: string): Record<string, Written | null> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Object.keys(raw).length) throw new WriteError(`\`${what}\` must be an object of the collection's fields, each a value or null to remove it`);
+  return Object.fromEntries(
+    Object.entries(raw).map(([name, v]) => {
+      const written = v === null ? null : writtenAs(v);
+      if (written === null && v !== null) throw new WriteError(`\`${what}.${name.slice(0, 100)}\` must be text, a number, true or false, or a list of texts`);
+      return [name, written];
+    }),
+  );
+}
+
+/** Refuses what of `fields` the collection `c` hasn't, or what doesn't fit it. An empty value is refused: null is how one is taken away. */
+export function fitFields(fields: Record<string, Written | null>, c: Pick<Collection, "folder" | "fields">): void {
+  for (const [name, written] of Object.entries(fields)) {
+    const def = defOf(c, name);
+    if (!def) throw new WriteError(noSuchField(c, name));
+    if (written === null) continue;
+    const read = valueOf(def, written);
+    if (!read) throw new WriteError(`\`fields.${name}\` is empty: give null to remove it`);
+    if ("problem" in read) throw new WriteError(`\`fields.${name}\` ${read.problem}`);
+  }
+}
+
+function checkSupersedesChange(raw: unknown): NonNullable<FieldChanges["supersedes"]> {
+  const shape = new WriteError("`supersedes` must be `{ add, remove }`, each a list of page ids");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw shape;
+  const given = raw as Record<string, unknown>;
+  if (!Object.keys(given).length || Object.keys(given).some((k) => k !== "add" && k !== "remove")) throw shape;
+  const [add, remove] = [given.add ?? [], given.remove ?? []].map((ids) => {
+    if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string" && ID_RE.test(id))) throw shape;
+    return [...new Set(ids as string[])];
+  }) as [string[], string[]];
+  if (!add.length && !remove.length) throw new WriteError("`supersedes` names no page to add or remove");
+  if (add.length > MAX_SUPERSEDES || remove.length > MAX_SUPERSEDES) throw new WriteError(`\`supersedes\` takes at most ${MAX_SUPERSEDES} page ids in \`add\`, and in \`remove\``);
+  if (add.some((id) => remove.includes(id))) throw new WriteError("`supersedes` has one page in both `add` and `remove`");
+  return { add, remove };
+}
+
+function checkSourceChange(raw: unknown, own?: string): NonNullable<FieldChanges["sources"]> {
+  const shape = "`sources` must be `{ add, remove }`, each a list of files as `path`, and `repo` where it isn't the knowledge repository";
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new WriteError(shape);
+  const given = raw as Record<string, unknown>;
+  if (!Object.keys(given).length || Object.keys(given).some((k) => k !== "add" && k !== "remove")) throw new WriteError(shape);
+  const [add, remove] = (["add", "remove"] as const).map((k) => {
+    if (given[k] === undefined) return [];
+    const r = parseSourceFiles(given[k], `sources.${k}`, own);
+    if ("problem" in r) throw new WriteError(r.problem);
+    return r.files;
+  }) as [SourceFile[], SourceFile[]];
+  if (!add.length && !remove.length) throw new WriteError("`sources` names no file to add or remove");
+  if (add.some((a) => remove.some((r) => sameSource(a, r)))) throw new WriteError("`sources` has one file in both `add` and `remove`");
+  return { add, remove };
 }
 
 /** Where the frontmatter setFields reads came from, for its refusals: what to fix differs. */
@@ -108,8 +184,8 @@ const INVALID = {
  * the parser, never by a pattern that a body or a comment could also match.
  *
  * - A field already holding the value is left alone, so a `status: "deprecated"` isn't requoted.
- * - A missing field is added as the block's last line; `description: null` removes its lines,
- *   an empty `description:` included.
+ * - A missing field is added as the block's last line; null removes a field's lines, an empty
+ *   `description:` included.
  * - The result is read back before it's returned (`serialize` is a parameter so a test can
  *   prove that check): each field must read as given, under YAML 1.2's core schema and under
  *   YAML 1.1; every other field as it was; the body unchanged; the frontmatter valid.
@@ -119,23 +195,9 @@ const INVALID = {
  * default branch's, or the caller's after their own `edits` changed the frontmatter.
  */
 export function setFields(text: string, fields: FieldChanges, serialize = (v: string) => yamlScalar(v, true), from: "main" | "edits" = "main"): string {
-  const span = frontmatterSpan(text);
-  if (!span) throw new WriteError("page has no frontmatter block");
-  const src = text.slice(span.start, span.end);
-  const tooBig = (s: string) => Buffer.byteLength(s, "utf8") > FRONTMATTER_MAX;
-  if (tooBig(src)) throw new WriteError(`frontmatter is over ${FRONTMATTER_MAX / 1024} KB`);
-  const doc = parseDocument(src, { schema: "core" });
-  if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow) throw new WriteError(CANT_BY_FIELD[from]);
-  // Only plain keys, and no anchors or aliases: a value another key repeats can't change alone.
-  let plain = doc.contents.items.every((p) => isScalar(p.key) && p.key.type === "PLAIN" && typeof p.key.value === "string");
-  visit(doc, (_, node) => {
-    if (isAlias(node) || (isNode(node) && node.anchor)) plain = false;
-  });
-  if (!plain) throw new WriteError(CANT_BY_FIELD[from]);
-  const items = doc.contents.items;
-  const before = doc.toJS() as Record<string, unknown>;
-
+  const { span, src, items, before } = fieldsOf(text, from);
   const edits: OffsetEdit[] = [];
+  const gone: Lines[] = [];
   const changed: EditableField[] = [];
   for (const k of EDITABLE_FIELDS) {
     if (!Object.hasOwn(fields, k)) continue;
@@ -146,48 +208,299 @@ export function setFields(text: string, fields: FieldChanges, serialize = (v: st
       // removing it is how such a page is fixed field by field.
       if (!pair) continue;
       const key = pair.key as Scalar;
-      const lineStart = src.lastIndexOf("\n", key.range![0] - 1) + 1;
-      // Its own lines only: to the end of the line its value ends on, comment included (a block
-      // scalar's value already ends after a line break). Not the node's range[2], which takes in
-      // a comment line after an empty value (Codex branch review). On the block's last line, the
-      // line break before it goes instead.
-      const stop = isNode(pair.value) ? Math.max(pair.value.range![1], key.range![1]) : key.range![1];
-      const nl = src.indexOf("\n", stop);
-      const end = src[stop - 1] === "\n" ? stop : nl === -1 ? src.length : nl + 1;
-      const lastLine = !src.slice(lineStart, end).endsWith("\n");
-      const start = lastLine && lineStart > 0 ? lineStart - (src[lineStart - 2] === "\r" ? 2 : 1) : lineStart;
-      edits.push({ start, end, insert: "" });
+      // Its value's end, not the node's range[2], which takes in a comment line after an empty value
+      // (Codex branch review).
+      gone.push(ownLines(src, key, isNode(pair.value) ? Math.max(pair.value.range![1], key.range![1]) : key.range![1]));
     } else {
       if (before[k] === want) continue;
       const value = serialize(want);
       if (!pair) {
         edits.push({ start: src.length, end: src.length, insert: `${span.eol}${k}: ${value}` });
       } else {
-        const node = pair.value;
-        if (!isScalar(node) || !node.range) throw new WriteError(CANT_BY_FIELD[from]); // a list or a map where a value goes
-        const [a, b] = node.range;
-        if (a === b) {
-          // An empty value sits just after the colon, or on its comment: keep them apart.
-          edits.push({ start: a, end: a, insert: `${/[ \t]$/.test(src.slice(0, a)) ? "" : " "}${value}${src[a] === "#" ? " " : ""}` });
-        } else {
-          // A block scalar's range takes in its header (`> # comment`) and the line breaks that
-          // end it: keep the header's comment on the key's line, and the breaks.
-          const block = node.type === "BLOCK_FOLDED" || node.type === "BLOCK_LITERAL" ? src.slice(a, b) : "";
-          const tail = /(?:\r?\n)+$/.exec(block)?.[0].length ?? 0;
-          const comment = /^[|>][1-9+-]{0,2}([ \t]+#[^\r\n]*)?/.exec(block)?.[1] ?? "";
-          edits.push({ start: a, end: b - tail, insert: value + comment });
-        }
+        if (!isScalar(pair.value) || !pair.value.range) throw new WriteError(CANT_BY_FIELD[from]); // a list or a map where a value goes
+        edits.push(scalarEdit(src, pair.value, value));
       }
     }
     changed.push(k);
   }
   if (!changed.length) return text;
 
-  const out = applyOffsets(src, edits);
-  if (tooBig(out)) throw new WriteError(`frontmatter is over ${FRONTMATTER_MAX / 1024} KB`);
-  const next = text.slice(0, span.start) + out + text.slice(span.end);
+  const next = withEdits(text, span, src, [...edits, ...removals(src, gone)]);
   checkSet(next, text.slice(span.bodyStart), before, fields, changed, from);
   return next;
+}
+
+/** The edit that puts `value`, one line of YAML, where the value `node` is. */
+function scalarEdit(src: string, node: Scalar, value: string): OffsetEdit {
+  const [a, b] = node.range!;
+  // An empty value sits just after the colon, or on its comment: keep them apart.
+  if (a === b) return { start: a, end: a, insert: `${/[ \t]$/.test(src.slice(0, a)) ? "" : " "}${value}${src[a] === "#" ? " " : ""}` };
+  // A block scalar's range takes in its header (`> # comment`) and the line breaks that
+  // end it: keep the header's comment on the key's line, and the breaks.
+  const block = node.type === "BLOCK_FOLDED" || node.type === "BLOCK_LITERAL" ? src.slice(a, b) : "";
+  const tail = /(?:\r?\n)+$/.exec(block)?.[0].length ?? 0;
+  const comment = /^[|>][1-9+-]{0,2}([ \t]+#[^\r\n]*)?/.exec(block)?.[1] ?? "";
+  return { start: a, end: b - tail, insert: value + comment };
+}
+
+const tooBig = (yaml: string) => Buffer.byteLength(yaml, "utf8") > FRONTMATTER_MAX;
+const TOO_BIG = `frontmatter is over ${FRONTMATTER_MAX / 1024} KB`;
+
+/** A page's frontmatter as fields that can be changed one by one, or a refusal. */
+function fieldsOf(text: string, from: "main" | "edits"): { span: FrontmatterSpan; src: string; items: Pair<unknown, unknown>[]; before: Record<string, unknown> } {
+  const span = frontmatterSpan(text);
+  if (!span) throw new WriteError("page has no frontmatter block");
+  const src = text.slice(span.start, span.end);
+  if (tooBig(src)) throw new WriteError(TOO_BIG);
+  const doc = parseDocument(src, { schema: "core" });
+  if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow) throw new WriteError(CANT_BY_FIELD[from]);
+  // Only plain keys, and no anchors or aliases: a value another key repeats can't change alone.
+  let plain = doc.contents.items.every((p) => isScalar(p.key) && p.key.type === "PLAIN" && typeof p.key.value === "string");
+  visit(doc, (_, node) => {
+    if (isAlias(node) || (isNode(node) && node.anchor)) plain = false;
+  });
+  if (!plain) throw new WriteError(CANT_BY_FIELD[from]);
+  return { span, src, items: doc.contents.items, before: doc.toJS() as Record<string, unknown> };
+}
+
+/** Whole lines of the block, the last one's line break included where it has one. */
+interface Lines {
+  start: number;
+  end: number;
+}
+
+/** The lines a field holds alone: from its key's to the one it ends on (`stop`, already past a line break for a block scalar), comment included. */
+function ownLines(src: string, key: Scalar, stop: number): Lines {
+  const nl = src.indexOf("\n", stop);
+  return { start: src.lastIndexOf("\n", key.range![0] - 1) + 1, end: src[stop - 1] === "\n" ? stop : nl === -1 ? src.length : nl + 1 };
+}
+
+/** The edits that take `gone` away. Lines that follow each other go as one; where that's to the block's end, the line break before them goes instead of theirs. */
+function removals(src: string, gone: readonly Lines[]): OffsetEdit[] {
+  const runs: Lines[] = [];
+  for (const g of [...gone].sort((a, b) => a.start - b.start)) {
+    const last = runs.at(-1);
+    if (last?.end === g.start) last.end = g.end;
+    else runs.push({ ...g });
+  }
+  return runs.map(({ start, end }) => ({ start: src[end - 1] !== "\n" && start > 0 ? start - (src[start - 2] === "\r" ? 2 : 1) : start, end, insert: "" }));
+}
+
+function withEdits(text: string, span: FrontmatterSpan, src: string, edits: OffsetEdit[]): string {
+  const out = applyOffsets(src, edits);
+  if (tooBig(out)) throw new WriteError(TOO_BIG);
+  return text.slice(0, span.start) + out + text.slice(span.end);
+}
+
+/**
+ * `text` with `add` named in its `sources` and `remove` no longer, and every other byte kept. The
+ * list is written again whole, as `adopt` writes one: a file that stays keeps its commit, one named
+ * already is left as it is, and an empty list takes the field away. Refused where writing it again
+ * would lose something it holds beside its files (a comment, a tag), or it isn't a list of files as it is.
+ *
+ * `remove` holds only files the caller may be told of: another is refused in the same words as one
+ * that isn't there. The result is read back, as `setFields` reads its own (`write` is a parameter so a
+ * test can prove that check).
+ */
+export function setSources(text: string, { add, remove }: { add: readonly Source[]; remove: readonly SourceFile[] }, from: "main" | "edits" = "main", write = sourcesLines): string {
+  const { span, src, items, before } = fieldsOf(text, from);
+  const pair = items.find((p) => (p.key as Scalar).value === "sources");
+  const byHand = new WriteError(`the list of files this page names${from === "edits" ? ", after your `edits`," : ""} can't be changed file by file; change it in the page's text with \`edits\` instead`);
+  const read = pair ? parseSources(before.sources) : { sources: [] };
+  if ("problem" in read) throw byHand;
+  if (remove.some((r) => !read.sources.some((s) => sameSource(s, r)))) throw new WriteError(NOT_NAMED);
+  const want = [...read.sources.filter((s) => !remove.some((r) => sameSource(s, r))), ...add.filter((a) => !read.sources.some((s) => sameSource(s, a))).map(({ repo, path, commit }) => ({ repo, path, commit }))];
+  if (want.length > MAX_SOURCES) throw new WriteError(`a page names at most ${MAX_SOURCES} files, and this one would name ${want.length}`);
+  if (isDeepStrictEqual(want, read.sources)) return text;
+
+  return withList(text, "sources", { span, src, pair, before }, want, want.length ? write(want, span.eol) : "", byHand);
+}
+
+/**
+ * `text` with `add` listed in its `supersedes` and `remove` no longer, written as `setSources` writes its
+ * list and refused where that would be. `kept`: ids on it that the caller isn't shown. One to remove is refused
+ * in the same words, at the same point, as one that isn't there.
+ */
+export function setSupersedes(text: string, { add = [], remove = [] }: NonNullable<FieldChanges["supersedes"]>, from: "main" | "edits" = "main", write = supersedesLines, kept: readonly unknown[] = []): string {
+  const { span, src, items, before } = fieldsOf(text, from);
+  const pair = items.find((p) => (p.key as Scalar).value === "supersedes");
+  const byHand = new WriteError(`the list of pages this page replaces${from === "edits" ? ", after your `edits`," : ""} can't be changed one by one; change it in the page's text with \`edits\` instead`);
+  const listed = pair ? before.supersedes : [];
+  if (!Array.isArray(listed) || !listed.every((id) => typeof id === "string")) throw byHand;
+  if (remove.some((id) => !listed.includes(id) || kept.includes(id))) throw new WriteError(NOT_LISTED);
+  const want = [...new Set([...listed.filter((id) => !remove.includes(id)), ...add])];
+  if (isDeepStrictEqual(want, listed)) return text;
+  return withList(text, "supersedes", { span, src, pair, before }, want, want.length ? write(want, span.eol) : "", byHand);
+}
+
+/** setSupersedes' refusal of an id to stop listing: the page doesn't list it, or its caller isn't shown that it does. */
+export const NOT_LISTED = "the page doesn't list a page of that id that you're shown among those it replaces";
+
+/**
+ * `text` with its list field `key` (`pair`, where it has one) written again as `lines`, or taken away
+ * where there are none; `byHand` where that would lose something, or what's written doesn't read as `want`.
+ */
+function withList(text: string, key: "sources" | "supersedes", field: Pick<ReturnType<typeof fieldsOf>, "span" | "src" | "before"> & { pair: Pair<unknown, unknown> | undefined }, want: readonly unknown[], lines: string, byHand: WriteError): string {
+  const { span, src, pair, before } = field;
+  const insert = lines && lines.slice(0, -span.eol.length);
+  let next: string;
+  if (!pair) next = withEdits(text, span, src, [{ start: src.length, end: src.length, insert: `${span.eol}${insert}` }]);
+  else {
+    const name = pair.key as Scalar;
+    // What the list is made of but its keys and values: only YAML's own marks may be there, or something
+    // would be lost. Its last value ends it, or its closing bracket: what follows on that line is looked at too.
+    const value = pair.value;
+    if (!isNode(value) || !value.range) throw byHand;
+    const parts: [number, number][] = [[name.range![0], name.range![1]]];
+    visit(value, { Scalar: (_, n) => void parts.push([n.range![0], n.range![1]]) });
+    const stop = Math.max(...parts.map(([, b]) => b), "flow" in value && value.flow ? value.range[1] : 0);
+    const own = ownLines(src, name, stop);
+    let marks = "";
+    let at = name.range![0];
+    for (const [a, b] of [...parts].sort((x, y) => x[0] - y[0])) {
+      marks += src.slice(at, a);
+      at = b;
+    }
+    marks += src.slice(at, own.end);
+    if (/[^\s\-:,[\]{}]/.test(marks)) throw byHand;
+    const lineStart = src.lastIndexOf("\n", name.range![0] - 1) + 1;
+    const ends = /\r?\n$/.exec(src.slice(lineStart, own.end))?.[0].length ?? 0;
+    next = withEdits(text, span, src, want.length ? [{ start: lineStart, end: own.end - ends, insert }] : removals(src, [own]));
+  }
+  checkList(next, text.slice(span.bodyStart), before, key, want, byHand);
+  return next;
+}
+
+/** A value of a field as YAML, on one line: a date, a number and a checkbox plainly, as people write them; text quoted where YAML would read it as something else. */
+function fieldYaml(def: FieldDef, v: FieldValue): string {
+  if (typeof v === "number" || typeof v === "boolean" || def.type === "date") return String(v);
+  // In a list on one line, a comma or a bracket is YAML's own.
+  const item = (s: string) => ((yaml) => (/^["']/.test(yaml) || !/[,[\]{}]/.test(yaml) ? yaml : JSON.stringify(s)))(yamlScalar(s, true));
+  return typeof v === "string" ? yamlScalar(v, true) : `[${v.map(item).join(", ")}]`;
+}
+
+/**
+ * `text` with its collection's `fields` set as `changes` says, null taking one away, and every other byte kept, as `setFields`
+ * keeps them: another field's line, a comment, the order. One already of that value is left as it's written. A new one goes
+ * after the last; `fields:` itself comes with the first and goes with the last. Refused where it isn't a map with each field on
+ * lines of its own. The result is read back (`write` is a parameter so a test can prove that check).
+ */
+export function setPageFields(text: string, changes: Record<string, Written | null>, c: Pick<Collection, "folder" | "fields">, from: "main" | "edits" = "main", write = fieldYaml): string {
+  fitFields(changes, c);
+  const { span, src, items, before } = fieldsOf(text, from);
+  const byHand = new WriteError(`this page's \`fields\`${from === "edits" ? ", after your `edits`," : ""} can't be changed one by one; change them in the page's text with \`edits\` instead`);
+  const was = writtenFields(text, before);
+  if (was.fieldsProblem) throw byHand;
+  const valueIn = (written: WrittenFields | undefined, def: FieldDef) => {
+    const read = written && Object.hasOwn(written, def.name) ? valueOf(def, written[def.name]!) : null;
+    return read && "value" in read ? read.value : read;
+  };
+  const pair = items.find((p) => (p.key as Scalar).value === "fields");
+  const map = isMap(pair?.value) ? pair.value : null;
+  if (pair && (map ? map.flow || !map.items.every((i) => isScalar(i.key)) : !isScalar(pair.value) || pair.value.range![0] !== pair.value.range![1])) throw byHand;
+  const its = map?.items ?? [];
+  const at = (name: string) => its.find((i) => String((i.key as Scalar).value) === name);
+
+  const wanted = c.fields.flatMap((def) => {
+    if (!Object.hasOwn(changes, def.name)) return [];
+    const read = changes[def.name] === null ? null : (valueOf(def, changes[def.name]!) as { value: FieldValue });
+    const same = read ? isDeepStrictEqual(valueIn(was.fields, def), read.value) : !at(def.name);
+    return same ? [] : [{ def, value: read && read.value }];
+  });
+  if (!wanted.length) return text;
+
+  const edits: OffsetEdit[] = [];
+  const gone: Lines[] = [];
+  const added: string[] = [];
+  for (const { def, value } of wanted) {
+    const item = at(def.name);
+    const yaml = value === null ? "" : write(def, value);
+    if (!item) added.push(`${def.name}: ${yaml}`);
+    else if (value === null) gone.push(wholeOf(src, item, byHand));
+    else if (isScalar(item.value)) edits.push(scalarEdit(src, item.value, yaml));
+    else {
+      const own = wholeOf(src, item, byHand);
+      const node = item.value as Node;
+      if ((isSeq(node) || isMap(node)) && node.flow) edits.push({ start: node.range![0], end: node.range![1], insert: yaml });
+      else {
+        // Each entry's line goes, and what's beside the last with it.
+        const ends = /\r?\n$/.exec(src.slice(own.start, own.end))?.[0].length ?? 0;
+        if (src.slice(own.stop, own.end).includes("#")) throw byHand;
+        edits.push({ start: (item.key as Scalar).range![1], end: own.end - ends, insert: `: ${yaml}` });
+      }
+    }
+  }
+  if (added.length) {
+    const last = its.at(-1);
+    if (last) {
+      const key = (its[0]!.key as Scalar).range![0];
+      const indent = src.slice(src.lastIndexOf("\n", key - 1) + 1, key);
+      const { end } = wholeOf(src, last, byHand, false);
+      const lines = added.map((l) => indent + l);
+      edits.push({ start: end, end, insert: src[end - 1] === "\n" ? lines.map((l) => l + span.eol).join("") : lines.map((l) => span.eol + l).join("") });
+    } else {
+      // After `fields:` and what's beside it, or a new one at the block's end.
+      const nl = pair ? src.indexOf("\n", (pair.key as Scalar).range![1]) : -1;
+      const end = nl === -1 ? src.length : nl - (src[nl - 1] === "\r" ? 1 : 0);
+      edits.push({ start: end, end, insert: [...(pair ? [] : ["fields:"]), ...added.map((l) => `  ${l}`)].map((l) => span.eol + l).join("") });
+    }
+  } else if (pair && gone.length === its.length) {
+    // Its last field gone, `fields:` goes too, unless a comment under it would.
+    const all = { start: src.lastIndexOf("\n", (pair.key as Scalar).range![0] - 1) + 1, end: Math.max(...gone.map((g) => g.end)) };
+    if (gone.reduce((n, g) => n + g.end - g.start, 0) === all.end - src.indexOf("\n", all.start) - 1 && /^fields:[ \t]*\r?\n/.test(src.slice(all.start))) gone.splice(0, gone.length, all);
+  }
+  const next = withEdits(text, span, src, [...edits, ...removals(src, gone)]);
+
+  // Read back: each as given, every other field and key as it was, and the body.
+  const fail = new WriteError(`couldn't set ${wanted.map((w) => `\`fields.${w.def.name}\``).join(", ")} exactly; edit the page's text with \`edits\` instead`);
+  const now = frontmatterSpan(next);
+  if (!now || next.slice(now.bodyStart) !== text.slice(span.bodyStart)) throw fail;
+  const [core, v11] = ([{ schema: "core" }, { version: "1.1" }] as const).map((how) => parseDocument(next.slice(now.start, now.end), how)) as [ReturnType<typeof parseDocument>, ReturnType<typeof parseDocument>];
+  if (core.errors.length || v11.errors.length || !isMap(core.contents)) throw fail;
+  const [{ fields: _, ...rest }, { fields: __, ...others }] = [core.toJS() as Record<string, unknown>, before];
+  const is = writtenFields(next, core.toJS() as Record<string, unknown>).fields ?? {};
+  const read11 = ((v11.toJS() as Record<string, unknown> | null)?.fields ?? {}) as Record<string, unknown>;
+  const touched = new Set(wanted.map((w) => w.def.name));
+  const kept = (w: WrittenFields | undefined) => Object.fromEntries(Object.entries(w ?? {}).filter(([name]) => !touched.has(name)));
+  if (!isDeepStrictEqual(rest, others) || !isDeepStrictEqual(kept(is), kept(was.fields))) throw fail;
+  for (const { def, value } of wanted) {
+    if (!isDeepStrictEqual(valueIn(is, def), value) || (value === null && Object.hasOwn(is, def.name))) throw fail;
+    if ((typeof value === "string" && def.type !== "date") || Array.isArray(value)) if (!isDeepStrictEqual(read11[def.name], value)) throw fail;
+  }
+  const valid = validateFrontmatter(core.toJS() as Record<string, unknown>);
+  if (!valid.ok) throw new WriteError(INVALID[from](valid.issues[0]!.field));
+  return next;
+}
+
+/** The lines a field holds: from its key's to its last value's. With `alone`, refused where a comment is among them that isn't at its end, since they'd go with it. */
+function wholeOf(src: string, item: Pair<unknown, unknown>, byHand: WriteError, alone = true): Lines & { /** Where its last value ends, before a comment beside it. */ stop: number } {
+  const key = item.key as Scalar;
+  const parts: [number, number][] = [[key.range![0], key.range![1]]];
+  const value = item.value;
+  if (isNode(value)) visit(value, { Scalar: (_, n) => void parts.push([n.range![0], n.range![1]]) });
+  const stop = Math.max(...parts.map(([, b]) => b), isNode(value) && "flow" in value && value.flow ? value.range![1] : 0);
+  if (alone && !isScalar(value)) {
+    let [marks, from] = ["", key.range![0]];
+    for (const [a, b] of parts.sort((x, y) => x[0] - y[0])) [marks, from] = [marks + src.slice(from, a), b];
+    if (/[^\s\-:,[\]{}]/.test(marks + src.slice(from, stop))) throw byHand;
+  }
+  return { ...ownLines(src, key, stop), stop };
+}
+
+/** setSources' refusal of a file to stop naming: the page doesn't name it, or its caller isn't shown that it does. */
+export const NOT_NAMED = "the page names no such file that you're shown; one whose repository can't be confirmed is changed in the page's text, with `edits`";
+
+/** withList's self-check: `next` lists `want` under `key`, everything else is as `before`, and `body` comes after its frontmatter. */
+function checkList(next: string, body: string, before: Record<string, unknown>, key: "sources" | "supersedes", want: readonly unknown[], refusal: WriteError): void {
+  const span = frontmatterSpan(next);
+  if (!span || next.slice(span.bodyStart) !== body) throw refusal;
+  const { [key]: _, ...rest } = before;
+  for (const how of [{ schema: "core" }, { version: "1.1" }] as const) {
+    const doc = parseDocument(next.slice(span.start, span.end), how);
+    if (doc.errors.length) throw refusal;
+    const { [key]: list, ...others } = doc.toJS() as Record<string, unknown>;
+    if (!isDeepStrictEqual(list, want.length ? want : undefined) || ("schema" in how && !isDeepStrictEqual(others, rest))) throw refusal;
+  }
 }
 
 /** setFields' self-check: `next` holds the fields as given, everything else as `before`, and `body` after its frontmatter. */
@@ -522,18 +835,18 @@ export class UncertainWriteError extends WriteError {}
 
 /**
  * The branches Docsworth writes to with no PR, each a history of its own with one file per page.
- * A write names which of the two it's for, never a branch or a path.
+ * A write names what it's for, never a branch or a path.
  */
 // Read when a write asks, not as this module loads: comments.js and this one are in one import
 // cycle (through acl.js), so either may load first.
-const ownBranch = (kind: BranchFileRequest["kind"]) => (kind === "records" ? { branch: RECORDS_BRANCH, path: recordPath } : { branch: COMMENTS_BRANCH, path: commentsPath });
+const ownBranch = (kind: BranchFileRequest["kind"]) => (kind === "records" ? { branch: RECORDS_BRANCH, path: recordPath } : { branch: COMMENTS_BRANCH, path: kind === "followed" ? followedPath : commentsPath });
 
 export interface BranchFileRequest {
   repo: string;
   /** Every name the default branch goes by: the configured one and GitHub's own, read just before. */
   defaults: readonly string[];
-  kind: "records" | "comments";
-  /** The page whose file it is: `pages/<id>.json`, the one file the commit changes. */
+  kind: "records" | "comments" | "followed";
+  /** The page whose file it is: `pages/<id>.json`, or `followed/<id>.json` beside them, the one file the commit changes. */
   id: string;
   /**
    * The file's text, or how to make it from the file on the branch's head as it is at each try

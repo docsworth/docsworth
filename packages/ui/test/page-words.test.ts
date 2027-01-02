@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { findWords, searched, wordsAt } from "../../../src/core/comment-words.js";
 import { plainText } from "../../../src/core/search.js";
+import { stepWords } from "../src/components/comment-words.js";
 import { renderMarkdown } from "../src/markdown.js";
+import { showBoxes, stepsIn } from "../src/steps.js";
 import { type DrawnText, drawnText, placeOf, rangeOf, UNSAID } from "../src/page-words.js";
 
 // What's chosen in the page as drawn is looked for by the server in the page's markdown, and what the
@@ -175,5 +177,58 @@ describe("a selection", () => {
     expect(rangeOf(drawn, place)!.toString()).toBe("Watch");
     root.innerHTML = "<p>Other.</p>";
     expect(rangeOf(drawn, place)).toBeNull();
+  });
+});
+
+describe("the words a report of a step is on", () => {
+  /** Of each step of `markdown`, with its boxes. */
+  const words = (markdown: string) => {
+    const root = draw(markdown);
+    const steps = stepsIn(root);
+    showBoxes(steps, new Set(), true);
+    return steps.map((li) => stepWords(root, li));
+  };
+  const exact = (markdown: string) => words(markdown).map((w) => w?.exact ?? null);
+
+  it("are its own: its code too, and not the steps in it", () => {
+    expect(exact("1. Stop the *worker*:\n\n   ```\n   stop  it\n   ```\n\n   It says so.\n2. Drain it\n   1. first `this`\n   - and that\n\n   Then wait.\n")).toEqual(["Stop the worker: stop it It says so.", "Drain it", "first this"]);
+    expect(words("Before.\n\n1. a b\n2. c\n")[0]).toEqual({ exact: "a b", before: "Before. ", after: " c " });
+  });
+
+  it("are no more than a comment can be on, to the end of a word", () => {
+    expect(exact(`1. ${"runbook ".repeat(80)}\n2. b\n`)[0]).toBe("runbook ".repeat(37).trim());
+    expect(exact(`1. ${"x".repeat(400)}\n2. b\n`)[0]).toBe("x".repeat(300));
+    expect(exact(`1. ${"word ".repeat(60).trim()}\n2. b\n`)[0]).toHaveLength(299);
+    expect(exact(`1. ${"word ".repeat(60).trim()}s\n2. b\n`)[0]).toHaveLength(300);
+  });
+
+  it("are the longest part beside a link its reader can't see, or an image with no words", () => {
+    expect(exact("1. See [restricted page], then press Drain.\n2. Open it with care, by [restricted page] or ![](i.png) it.\n")).toEqual([", then press Drain.", "Open it with care, by"]);
+  });
+
+  it("are none where nothing of it can be: a link its reader can't see alone, a step with only steps in it, the same step twice over", () => {
+    expect(exact("1. [restricted page]\n2. - a\n   - b\n")).toEqual([null, null]);
+    const twice = "- [ ] Press the button and wait for it to say done\n".repeat(5);
+    expect(exact(twice).map(Boolean)).toEqual([true, false, false, false, true]);
+  });
+
+  it.each([1, 2, 3, 4])("are where the server finds them, whatever the page holds (seed %i)", { timeout: 60_000 }, async (seed) => {
+    const r = rng(seed);
+    let found = 0;
+    for (let n = 0; n < 150; n++) {
+      if (n % 50 === 49) await new Promise((done) => setImmediate(done));
+      const inside = (s: string) => s.replace(/\n/g, "\n   ");
+      const markdown = `${pick(r, BLOCKS)(r)}\n\n${Array.from({ length: 2 + Math.floor(r() * 3) }, () => `1. ${inside([line(r), ...(r() < 0.5 ? [pick(r, BLOCKS)(r)] : [])].join("\n\n"))}`).join("\n")}`;
+      if (/!\[\]|:::/.test(markdown)) continue; // where the two read a page apart, above
+      const server = searched(plainText(markdown, " "));
+      for (const w of words(markdown)) {
+        if (!w) continue;
+        found++;
+        const place = findWords(server, w);
+        expect(place && place !== "several" && server.text.slice(place.start, place.end).replace(/\s/g, ""), `${JSON.stringify(w)} in\n${markdown}`).toBe(w.exact.replace(/\s/g, ""));
+        expect([w.exact.length <= 300, w.exact.includes("[restricted page]")]).toEqual([true, false]);
+      }
+    }
+    expect(found).toBeGreaterThan(200);
   });
 });

@@ -38,7 +38,8 @@ export function atxText(text: string, hash: number, end: number, earliest: (min:
 /**
  * The line the page view drops: a first line `# <title>` (after any whitespace) whose text, less
  * a closing run of `#`, is the page's title. The same as `/^\s*#[ \t]+(.+?)[ \t]*#*[ \t]*(?:\r?\n|$)/`
- * with its first group trimmed and compared, in one pass.
+ * with its first group trimmed and compared, in one pass. As it's written, or as it reads: a title
+ * `DB_1` is `# DB\_1` where whatever wrote the page escapes Markdown.
  */
 export function titleLine(content: string, title: string): string | null {
   let at = 0;
@@ -53,5 +54,9 @@ export function titleLine(content: string, title: string): string | null {
   while (m > at + 1 && content[m - 1] === "#") m--;
   while (m > at + 1 && isBlank(content[m - 1])) m--;
   const heading = atxText(content, at, end, (min) => Math.max(m, min));
-  return heading !== null && heading.trim() === title.trim() ? content.slice(0, end + eol) : null;
+  if (heading === null) return null;
+  const same = heading.trim() === title.trim() || heading.trim().replace(ESCAPED, "$1") === title.trim();
+  return same ? content.slice(0, end + eol) : null;
 }
+/** A backslash escape: before ASCII punctuation alone, as CommonMark reads one. */
+const ESCAPED = /\\([!-/:-@[-`{-~])/g;

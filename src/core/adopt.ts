@@ -5,25 +5,26 @@ import { isDeepStrictEqual } from "node:util";
 import type { Node } from "commonmark";
 import { Parser } from "./commonmark.js";
 import { Document, isMap, isSeq, parse as parseYaml, parseDocument, stringify } from "yaml";
-import { type Codeowners, describeOwnershipProblem, loadCodeowners, parseCodeowners, resolveTeamOwner } from "./codeowners.js";
-import { CONFIG_PATH, type Config, ConfigSchema, loadConfig } from "./config.js";
+import { type Codeowners, describeOwnershipProblem, loadCodeowners, matchRule, parseCodeowners, resolveTeamOwner } from "./codeowners.js";
+import { CONFIG_PATH, type Config, loadConfig, parseConfig } from "./config.js";
 import { DURATION_RE, formatDate, utcToday } from "./duration.js";
-import { siteBuilding } from "./docs-site.js";
+import { holdsSite, siteBuilding } from "./docs-site.js";
 import { applyEdits, type Edit } from "./edits.js";
 import { UserError } from "./errors.js";
 import { honoursNoLazyFetch, isPartialClone, parseGitVersion } from "./freshness.js";
-import { gitAt, gitBytesAt } from "./git.js";
-import { frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
+import { defaultBranch, gitAt, gitBytesAt } from "./git.js";
+import { frontmatterSpan, sourcesLines, splitFrontmatter, yamlScalar } from "./frontmatter.js";
 import { EXTERNAL, isAttachment, isCategoryIndex, type LinkSpan, linkFault, linkPath, linkSpans, pageLinks, readDestination, routePages, servedFrom, shownPath, siteRoute, unprefixed } from "./links.js";
 
 export { unprefixed };
 import { ID_RE, OPTIONAL_FIELDS, type PageType, parseSources, REQUIRED_FIELDS, SLUG_RE, SOURCE_REPO_RE, type Source as SourceEntry, validateFrontmatter } from "./schema.js";
-import { isGithubApi } from "./url.js";
+import { githubHost } from "./url.js";
 
 // `docsworth adopt`: give existing markdown docs the frontmatter Docsworth needs, and turn
 // their route links into links to page files, in the working tree only. A page's id is its
-// own, else its file name, so a Docusaurus site's URLs don't move. Pages are drafts until a
-// team verifies them. A page adopt can't settle is left byte for byte, and reported.
+// own, else its file name, so a Docusaurus site's URLs don't move; where no URL comes from it,
+// its folders tell it from other pages of that name. Pages are drafts until a team verifies
+// them. A page adopt can't settle is left byte for byte, and reported.
 
 export class AdoptError extends UserError {}
 
@@ -45,6 +46,8 @@ export interface AdoptResult {
   dryRun: boolean;
   /** Pages adopt changed (or would, on a dry run). */
   adopted: string[];
+  /** The adopted pages given an id that isn't their file name, where nothing depends on it: none on a Docusaurus site. */
+  madeIds: { path: string; id: string }[];
   /** Pages it had nothing to change on. */
   unchanged: string[];
   /** Pages, and symbolic links, it left as they are, and why. */
@@ -155,8 +158,8 @@ const TYPE_DIRS = new Map<string, PageType>([
   ["policies", "policy"],
 ]);
 
-/** A page's type from its closest directory that names one, else `guide`. */
-function typeFor(dirs: string[]): PageType {
+/** A page's type from its closest directory that names one, the knowledge root last, else `guide`. */
+export function typeFor(dirs: string[]): PageType {
   for (const d of [...dirs].reverse()) {
     const t = TYPE_DIRS.get(d.toLowerCase());
     if (t) return t;
@@ -177,7 +180,7 @@ function headingText(node: Node): string {
 }
 
 /** The text of the first level-one heading (ATX or setext) outside code, as CommonMark reads it. */
-function firstHeading(body: string): string | null {
+export function firstHeading(body: string): string | null {
   const walker = new Parser().parse(body).walker();
   for (let e = walker.next(); e; e = walker.next()) {
     if (e.entering && e.node.type === "heading" && e.node.level === 1) {
@@ -335,18 +338,7 @@ function newestIn(index: ContentIndex, bytes: Buffer): string {
 // pinned only to commits its remote-tracking default branch holds, which were fetched from
 // GitHub, so GitHub should have them (a pin it lacks, `stale` reports as unchecked).
 
-/**
- * The GitHub the config names, by the host its repositories are cloned from: github.com, or
- * `github.api_url`'s host. GitHub Enterprise Server serves its API under the same host
- * (`https://ghe.example.com/api/v3`); GHE.com from `api.` before it (`https://api.acme.ghe.com`).
- */
-export function githubHost(config: Pick<Config, "github">): string {
-  const api = config.github.api_url;
-  if (!api || isGithubApi(api)) return "github.com";
-  const u = new URL(api);
-  const host = u.hostname.toLowerCase();
-  return host.startsWith("api.") && u.pathname.replace(/\/+$/, "") === "" ? host.slice("api.".length) : host;
-}
+export { githubHost };
 
 /**
  * A remote URL's repository as GitHub names it (`owner/name`), or why it names none. Forms:
@@ -397,7 +389,6 @@ interface Named {
 
 const REGULAR = (mode: string) => mode === "100644" || mode === "100755";
 const PAGE_FILE = /\.mdx?$/;
-const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** `index`'s repo as a source: its remote, GitHub name and default branch, read; or why adopt names no file in it. */
 function nameSource(index: ContentIndex, config: Config, knowledgeTop: string | null): Named | { why: string } {
@@ -415,16 +406,10 @@ function nameSource(index: ContentIndex, config: Config, knowledgeTop: string | 
   if ("why" in name) return { why: `its remote \`${remote}\` ${name.why}` };
   if (config.github.repo && name.slug.toLowerCase() === config.github.repo.toLowerCase()) return { why: `its remote \`${remote}\` is the knowledge repository itself (github.repo)` };
 
-  const head = `refs/remotes/${remote}/HEAD`;
-  const prefix = `refs/remotes/${remote}/`;
-  const fix = `run \`git remote set-head ${remote} --auto\` in it`;
-  const sym = gitAt(repo, ["symbolic-ref", "--quiet", head], NO_FETCH);
-  const target = sym.status === 0 ? sym.stdout.trim() : "";
-  if (!target) return { why: `doesn't know ${remote}'s default branch (${head}): ${fix}` };
-  if (!target.startsWith(prefix) || target === prefix || target === head) return { why: `its ${head} points outside ${prefix}: ${fix}` };
   // Frozen: the walk and the tip's tree read this one commit, whatever the ref does meanwhile.
-  const tip = gitAt(repo, ["rev-parse", "--verify", "--quiet", `${target}^{commit}`], NO_FETCH).stdout.trim();
-  if (!COMMIT_ID.test(tip)) return { why: `its ${head} names no commit: ${fix}` };
+  const main = defaultBranch(repo, remote);
+  if ("why" in main) return main;
+  const { branch, tip } = main;
 
   // --topo-order: each commit before its parents, so the first introduction seen is the newest.
   const log = blobLog(repo, tip, ["--topo-order"]);
@@ -445,7 +430,7 @@ function nameSource(index: ContentIndex, config: Config, knowledgeTop: string | 
     if (!m || !REGULAR(m[1]!) || !PAGE_FILE.test(m[3]!)) continue;
     current.set(m[2]!, [...(current.get(m[2]!) ?? []), m[3]!]);
   }
-  return { github: name.slug, remote, branch: target.slice(prefix.length), tip, intros, current };
+  return { github: name.slug, remote, branch, tip, intros, current };
 }
 
 /** A latin1 name as UTF-8 text, or null where its bytes aren't UTF-8. */
@@ -453,6 +438,9 @@ function utf8Text(name: string): string | null {
   const text = Buffer.from(name, "latin1").toString("utf8");
   return Buffer.from(text, "utf8").equals(Buffer.from(name, "latin1")) ? text : null;
 }
+
+/** Up to three of `paths`, and how many more: hundreds of files can share a name, or their content. */
+const some = (paths: string[]) => `${paths.slice(0, 3).join(", ")}${paths.length > 3 ? ` and ${paths.length - 3} more` : ""}`;
 
 /**
  * The page's file in `named` and its pin, from the page's blob ids; or why adopt names none.
@@ -467,9 +455,8 @@ function pinFor(named: Named, ids: string[]): { entry: SourceEntry } | { reason:
   const paths = current.length ? current : [...new Set(intros.map((i) => i.path))].sort();
   if (!paths.length) return { reason: `no commit on ${where} gave a file this content` };
   if (paths.length > 1) {
-    const shown = paths.slice(0, 3).map((p) => utf8Text(p) ?? Buffer.from(p, "latin1").toString("utf8"));
-    const more = paths.length > 3 ? ` and ${paths.length - 3} more` : "";
-    return { reason: `its content is in ${paths.length} files on ${where} (${shown.join(", ")}${more}): add \`sources\` by hand` };
+    const shown = some(paths.map((p) => utf8Text(p) ?? Buffer.from(p, "latin1").toString("utf8")));
+    return { reason: `its content is in ${paths.length} files on ${where} (${shown}): add \`sources\` by hand` };
   }
   const path = paths[0]!;
   const commit = intros.find((i) => i.path === path)?.commit ?? named.tip;
@@ -480,11 +467,7 @@ function pinFor(named: Named, ids: string[]): { entry: SourceEntry } | { reason:
   return "problem" in parsed ? { reason: `\`sources\` can't name it: ${parsed.problem}` } : { entry };
 }
 
-/** A `sources` field holding `entries`, as lines ending in `eol`; a value YAML would read as other than its text (a commit of digits) is quoted. */
-export function sourcesLines(entries: SourceEntry[], eol: string): string {
-  const v = (s: string) => yamlScalar(s, true);
-  return `sources:${eol}${entries.map((e) => `  - repo: ${v(e.repo)}${eol}    path: ${v(e.path)}${eol}    commit: ${v(e.commit)}${eol}`).join("")}`;
-}
+export { sourcesLines };
 
 type Field = (typeof REQUIRED_FIELDS)[number];
 const KNOWN_FIELDS = new Set<string>([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
@@ -494,45 +477,60 @@ const KNOWN_FIELDS = new Set<string>([...REQUIRED_FIELDS, ...OPTIONAL_FIELDS]);
  * byte for byte; or why not: YAML wouldn't write it back as it was, or the result wouldn't be
  * a config that loads, the same but for those keys.
  */
-function withExtraFields(text: string, keys: string[]): { text: string } | { why: string } {
+export function withExtraFields(text: string, keys: string[], verb = "adopt"): { text: string } | { why: string } {
+  return withListed(text, ["frontmatter", "extra_fields"], keys, verb);
+}
+
+/** The config with `items` added to the list at `path`, by the same care: only them, or the reason it can't be. */
+export function withListed(text: string, path: readonly [string, ...string[]], items: readonly unknown[], verb: string): { text: string } | { why: string } {
   const doc = parseDocument(text);
-  const cannot = { why: "adopt couldn't add them and keep a config that loads, the same but for them" };
+  const cannot = { why: `${verb} couldn't add them and keep a config that loads, the same but for them` };
   let next: string;
   if (!doc.errors.length && doc.toString({ lineWidth: 0 }) === text) {
     try {
-      const list = doc.getIn(["frontmatter", "extra_fields"]);
-      if (isSeq(list)) for (const k of keys) list.add(doc.createNode(k));
-      else doc.setIn(["frontmatter", "extra_fields"], doc.createNode(keys));
+      const list = doc.getIn(path);
+      if (isSeq(list)) for (const k of items) list.add(doc.createNode(k));
+      else doc.setIn(path, doc.createNode(items));
     } catch {
-      return cannot; // `frontmatter:` holding something other than a mapping
+      return cannot; // the key above it holding something other than a mapping
     }
     next = doc.toString({ lineWidth: 0 });
   } else {
     // YAML would write it differently (a flow mapping inside, say): where the top level is a
     // block mapping without the key, the list goes after the last line, as text.
-    if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow || doc.has("frontmatter"))
-      return { why: "YAML wouldn't write this config back byte for byte, and adopt can't append to it" };
+    if (doc.errors.length || !isMap(doc.contents) || doc.contents.flow || doc.has(path[0]))
+      return { why: `YAML wouldn't write this config back byte for byte, and ${verb} can't append to it` };
     const eol = text.includes("\r\n") ? "\r\n" : "\n";
-    const lines = ["frontmatter:", "  extra_fields:", ...keys.map((k) => `    - ${stringify(k, { lineWidth: 0 }).trimEnd()}`)];
+    const lines = stringify(nested(path, items), { lineWidth: 0 }).trimEnd().split("\n");
     next = `${text}${text === "" || text.endsWith("\n") ? "" : eol}${lines.join(eol)}${eol}`;
   }
-  const was = parseYaml(text, { schema: "core" }) as Record<string, Record<string, unknown> | undefined>;
-  const want = { ...was, frontmatter: { ...was.frontmatter, extra_fields: [...((was.frontmatter?.extra_fields as string[] | undefined) ?? []), ...keys] } };
+  const want = withIn(parseYaml(text, { schema: "core" }), path, items);
   let now: unknown;
   try {
     now = parseYaml(next, { schema: "core" });
   } catch {
     return cannot; // text appended after a document end (`...`), say
   }
-  return isDeepStrictEqual(now, want) && ConfigSchema.safeParse(now).success ? { text: next } : cannot;
+  try {
+    parseConfig(next); // as the loader will, which reads an option by its text
+  } catch {
+    return cannot;
+  }
+  return isDeepStrictEqual(now, want) ? { text: next } : cannot;
 }
+
+const nested = (path: readonly string[], items: readonly unknown[]): unknown => path.reduceRight<unknown>((inner, key) => ({ [key]: inner }), items);
+/** `value` with `items` after what the list at `path` has. */
+const withIn = (value: unknown, [key, ...rest]: readonly string[], items: readonly unknown[]): unknown =>
+  key === undefined ? [...((value as unknown[] | null | undefined) ?? []), ...items] : { ...(value as object), [key]: withIn((value as Record<string, unknown> | null | undefined)?.[key], rest, items) };
 
 /** A page's line ending: its frontmatter's opening line's, else its first line's. */
 function eol(text: string): "\n" | "\r\n" {
   return frontmatterSpan(text)?.eol ?? (/^[^\n]*\r\n/.test(text) ? "\r\n" : "\n");
 }
 
-interface Source {
+/** A page file, as adopt reads it. */
+export interface Source {
   abs: string;
   path: string;
   /** Directories from the knowledge root down to the page. */
@@ -572,20 +570,86 @@ function read(abs: string, repo: string, knowledge: string): Source {
   return { ...src, data: doc.data, body: doc.body };
 }
 
+/** What serves the pages at URLs a new id could move, as far as the repo says. */
+export type Site = "mkdocs" | "docusaurus" | "none";
+
+const FOLDER_INDEX = /^(?:index|readme)$/i;
+
 /**
- * Each page's id, or why it gets none: its own, else its file name, unique across the root.
- * On an MkDocs site (`mkdocs`), a directory's index.md or README.md takes its directory's.
+ * The site the pages are for: MkDocs where it builds them. Docusaurus wherever anything says a site,
+ * since its config can sit beside the pages or stay in another repo: a site's file, a key only it
+ * reads, or a page named after its directory, which only it makes an index.
  */
-function assignIds(sources: Source[], mkdocs: boolean): Map<Source, { id: string } | { problem: string }> {
+function siteOf(sources: Source[], repo: string, knowledge: string): Site {
+  if (siteBuilding(repo, knowledge)?.kind === "mkdocs") return "mkdocs";
+  const says = (s: Source) => (s.index && !FOLDER_INDEX.test(s.stem)) || Object.keys(s.data ?? {}).some((k) => k === "slug" || k.startsWith("sidebar_"));
+  return sources.some(says) || holdsSite(repo) ? "docusaurus" : "none";
+}
+
+/** A file's or folder's name as an id: as it is where it's one, else its letters and digits, unaccented and lower case, a dash for each run of anything else. "" where nothing is left. */
+function idFrom(name: string): string {
+  if (ID_RE.test(name)) return name;
+  return name.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+/** An id a page's path makes. `turn`: where several pages end up with one, the lowest goes first. */
+interface PathId {
+  id: string;
+  of: "file name" | "directory" | "path";
+  turn: number;
+}
+
+/**
+ * The id each page's path makes, where nothing depends on it: its file name, and where other pages have
+ * that name too, its folders before it, nearest first, as few as tell it from them and from the ids pages
+ * have (`holders`). An index goes by its directory, and so does a page whose name has nothing an id can keep.
+ * Every page takes part, one with an id of its own too: a page adopted later gets the id it would have got
+ * with the rest.
+ */
+function pathIds(sources: Source[], holders: ReadonlyMap<string, Source[]>): Map<Source, PathId> {
+  const made = new Map<Source, PathId & { folders: string[] }>();
+  for (const s of sources) {
+    const index = FOLDER_INDEX.test(s.stem);
+    const name = index ? "" : idFrom(unprefixed(s.stem));
+    const dirs = s.dirs.map((d) => idFrom(unprefixed(d)));
+    const folders = dirs.filter(Boolean);
+    const directory = folders.join("-") || (index && !dirs.length ? "index" : "");
+    // A file whose name is the id as written goes first, then any other file, index.md, README.md, and last a page that lost a name on the way.
+    if (name) made.set(s, { id: name, of: "file name", turn: name === s.stem ? 0 : 1, folders });
+    else if (directory) made.set(s, { id: directory, of: "directory", turn: !index || dirs.includes("") ? 4 : /^index$/i.test(s.stem) ? 2 : 3, folders: [] });
+  }
+  // Each id, and the pages that have it, want it, or wanted it and moved on. It only grows, so what comes of it is the same in any order.
+  const wanted = new Map([...holders].map(([id, pages]) => [id, new Set(pages)]));
+  const want = (id: string, s: Source) => wanted.set(id, (wanted.get(id) ?? new Set()).add(s));
+  for (const [s, { id }] of made) want(id, s);
+  for (let again = true; again; ) {
+    again = false;
+    for (const [s, m] of made) {
+      if (wanted.get(m.id)!.size === 1 || !m.folders.length) continue;
+      const id = `${m.folders.at(-1)}-${m.id}`;
+      made.set(s, { id, of: "path", turn: 1, folders: m.folders.slice(0, -1) });
+      want(id, s);
+      again = true;
+    }
+  }
+  return made;
+}
+
+/**
+ * Each page's id, or why it gets none: its own, else its file name, unique across the root. On an MkDocs
+ * site, and where there's none, a page's URL doesn't come from its id, so its whole path can make one.
+ */
+export function assignIds(sources: Source[], site: Site): Map<Source, { id: string } | { problem: string }> {
   const out = new Map<Source, { id: string } | { problem: string }>();
+  const docusaurus = site === "docusaurus";
   const holders = new Map<string, Source[]>(); // id → pages with it as their own
-  const wanting = new Map<string, Source[]>(); // id → pages whose file name (or directory) makes it
-  const byDirectory = new Set<Source>(); // the indexes among them, named after their directory
+  const wanting = new Map<string, Source[]>(); // id → pages whose file name (or path) makes it
   const add = (m: Map<string, Source[]>, id: string, s: Source) => m.set(id, [...(m.get(id) ?? []), s]);
   // Docusaurus routes a page by its directories and its id, else its file name: a new id
   // moves it, unless a slug pins it where it is. MkDocs routes by the file's path alone.
-  const keep = (s: Source, baseId: string) => (mkdocs ? "" : ` and, on a Docusaurus site, \`slug: /${[...s.dirs.map(unprefixed), baseId].join("/")}\` to keep its URL`);
+  const keep = (s: Source, baseId: string) => (docusaurus ? ` and, on a Docusaurus site, \`slug: /${[...s.dirs.map(unprefixed), baseId].join("/")}\` to keep its URL` : "");
   const dirId = (s: Source) => (s.dirs.length ? s.dirs.map(unprefixed).join("-").toLowerCase().replace(/[^a-z0-9-]+/g, "-") : "index");
+  const without: Source[] = []; // the pages with no id of their own
   for (const s of sources) {
     if (!s.data) continue;
     if (s.problem) {
@@ -593,34 +657,36 @@ function assignIds(sources: Source[], mkdocs: boolean): Map<Source, { id: string
       if (typeof s.data.id === "string" && ID_RE.test(s.data.id)) add(holders, s.data.id, s);
       continue;
     }
-    if (s.data.id !== undefined) {
-      if (typeof s.data.id === "string" && ID_RE.test(s.data.id)) add(holders, s.data.id, s);
-      else out.set(s, { problem: `its id \`${String(s.data.id)}\` isn't a Docsworth id (lowercase letters, digits and dashes): set one by hand${keep(s, String(s.data.id))}` });
-    } else if (mkdocs && ["index", "readme"].includes(s.stem.toLowerCase())) {
-      // MkDocs serves it at its directory, whatever its id: the directory names it.
-      const id = dirId(s);
-      if (ID_RE.test(id)) {
-        add(wanting, id, s);
-        byDirectory.add(s);
-      } else out.set(s, { problem: `its directory doesn't make an id (\`${id}\`: lowercase letters, digits and dashes only): set an \`id\` by hand` });
-    } else if (s.index && !mkdocs) {
+    if (s.data.id === undefined) without.push(s);
+    else if (typeof s.data.id === "string" && ID_RE.test(s.data.id)) add(holders, s.data.id, s);
+    else out.set(s, { problem: `its id \`${String(s.data.id)}\` isn't a Docsworth id (lowercase letters, digits and dashes): set one by hand${keep(s, String(s.data.id))}` });
+  }
+  const made = docusaurus ? null : pathIds(sources, holders);
+  for (const s of without) {
+    if (docusaurus && s.index) {
       out.set(s, {
         problem: `a category index: Docusaurus routes it by its directory, so it takes no id from its file name. Set an \`id\` by hand (say \`${dirId(s)}\`) and, on a Docusaurus site, \`slug: /${s.dirs.map(unprefixed).join("/")}\` to keep its URL`,
       });
-    } else {
-      const id = unprefixed(s.stem);
-      if (ID_RE.test(id)) add(wanting, id, s);
-      else out.set(s, { problem: `its file name doesn't make an id (\`${id}\`: lowercase letters, digits and dashes only): set an \`id\` by hand${keep(s, id)}` });
+      continue;
+    }
+    const name = unprefixed(s.stem);
+    const id = made ? made.get(s)?.id : name;
+    if (id !== undefined && ID_RE.test(id)) add(wanting, id, s);
+    else {
+      const what = made && FOLDER_INDEX.test(s.stem) ? `its directory doesn't make an id (\`${s.dirs.join("/")}\`` : `its file name doesn't make an id (\`${name}\``;
+      out.set(s, { problem: `${what}: lowercase letters, digits and dashes only): set an \`id\` by hand${keep(s, name)}` });
     }
   }
-  const others = (all: Source[], s: Source) => all.filter((o) => o !== s).map((o) => o.path).join(", ");
+  const others = (all: Source[], s: Source) => some(all.filter((o) => o !== s).map((o) => o.path));
+  const turn = (s: Source) => made?.get(s)?.turn ?? 0;
   for (const [id, pages] of holders) {
     for (const s of pages) out.set(s, pages.length === 1 ? { id } : { problem: `its id \`${id}\` is also on ${others(pages, s)}: set one by hand${keep(s, id)}` });
   }
   for (const [id, pages] of wanting) {
-    const all = [...(holders.get(id) ?? []), ...pages];
-    for (const s of pages)
-      out.set(s, all.length === 1 ? { id } : { problem: `its ${byDirectory.has(s) ? "directory" : "file name"} makes the id \`${id}\`, which ${others(all, s)} has or would get too: set an \`id\` by hand${keep(s, id)}` });
+    for (const s of pages) {
+      const all = [...(holders.get(id) ?? []), ...pages.filter((o) => turn(o) <= turn(s))];
+      out.set(s, all.length === 1 ? { id } : { problem: `its ${made?.get(s)?.of ?? "file name"} makes the id \`${id}\`, which ${others(all, s)} has or would get too: set an \`id\` by hand${keep(s, id)}` });
+    }
   }
   return out;
 }
@@ -660,12 +726,13 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
 
   const found = { files: [] as string[], symlinks: [] as string[] };
   walk(knowledge, found);
-  const result: AdoptResult = { dryRun: opts.dryRun === true, adopted: [], unchanged: [], left: [], hints: [], linksRewritten: 0, linksLeft: [], extraFields: [] };
+  const result: AdoptResult = { dryRun: opts.dryRun === true, adopted: [], madeIds: [], unchanged: [], left: [], hints: [], linksRewritten: 0, linksLeft: [], extraFields: [] };
   const rel = (abs: string) => relative(repo, abs).split(sep).join("/");
   for (const abs of found.symlinks) result.left.push({ path: rel(abs), reason: symlinkReason("adopt") });
 
   const sources = found.files.sort().map((abs) => read(abs, repo, knowledge));
-  const ids = assignIds(sources, siteBuilding(repo, knowledge)?.kind === "mkdocs");
+  const site = siteOf(sources, repo, knowledge);
+  const ids = assignIds(sources, site);
   const knowledgeRel = rel(knowledge);
   const own = dating ? { dates: new Map<string, string>(), why: null } : lastCommitDates(repo, knowledgeRel);
   const dates = own.dates;
@@ -736,7 +803,8 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
     const values: Record<Field, string> = {
       title: firstHeading(s.body) ?? s.stem,
       id: id.id,
-      type: typeFor(s.dirs),
+      // The root's own name, and none above it: those can be the code's (`services/checkout/docs`).
+      type: typeFor([posix.basename(knowledgeRel), ...s.dirs]),
       status: "draft",
       owner_team: owner.team,
       last_verified: missing.includes("last_verified") ? dateFor(s) : "",
@@ -762,7 +830,7 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
   for (const s of sources) {
     const dir = posix.dirname(s.path);
     links.byDir.set(dir, [...(links.byDir.get(dir) ?? []), s.path]);
-    const route = siteRoute([...s.dirs, `${s.stem}.md`].join("/"), s.data?.slug, s.data?.id);
+    const route = siteRoute([...s.dirs, `${s.stem}.md`].join("/"), s.data?.slug, site === "docusaurus" ? s.data?.id : undefined);
     if (route === null) continue;
     links.moved.add(s.path);
     links.aliases.set(route, [...(links.aliases.get(route) ?? []), s.path]);
@@ -808,6 +876,8 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
     }
     writes.push({ abs: s.abs, text: next, inside: knowledge });
     result.adopted.push(s.path);
+    const id = fields.merged.id as string;
+    if (site !== "docusaurus" && s.data.id === undefined && id !== s.stem) result.madeIds.push({ path: s.path, id });
     for (const key of Object.keys(fields.merged)) if (!KNOWN_FIELDS.has(key)) unknownKeys.add(key);
     result.linksRewritten += converted.edits.length;
     if (fields.ownerProblem) unowned.set(fields.ownerProblem, [...(unowned.get(fields.ownerProblem) ?? []), s.path]);
@@ -846,11 +916,13 @@ export function adoptRepo(root: string, opts: AdoptOptions): AdoptResult {
   for (const [problem, paths] of unowned) {
     const n = paths.length === 1 ? "1 adopted page" : `${paths.length} adopted pages`;
     const line = problem === "no_rule" ? codeownersLine(knowledgeRel, config.github.org, opts.team!, paths) : null;
+    // Put last, a line for the whole folder would take each page that has a team from it.
+    const first = [...result.adopted, ...result.unchanged].some((p) => matchRule(codeowners, p)) ? " as its first line" : "";
     result.hints.push(
       problem !== "no_rule"
         ? `${problem}: lint fails on ${n} until CODEOWNERS names one team of \`${config.github.org}\` for them`
         : line
-          ? `add \`${line}\` to ${codeowners.path ?? "CODEOWNERS"}: no rule there covers ${n}, and lint needs one team for each`
+          ? `add \`${line}\` to ${codeowners.path ?? "CODEOWNERS"}${first}: no rule there covers ${n}, and lint needs one team for each`
           : `give \`${knowledgeRel}/\` one team in ${codeowners.path ?? "CODEOWNERS"}: no line adopt can write matches it, and lint needs one team for each of ${n}`,
     );
   }
@@ -933,7 +1005,7 @@ function staticDirsIn(repo: string): string[] {
  * The CODEOWNERS line giving the knowledge root to `team`, its whitespace and `#` escaped; null
  * unless CODEOWNERS's own parser reads it as giving each of `paths` to that team.
  */
-function codeownersLine(knowledgeRel: string, org: string, team: string, paths: string[]): string | null {
+export function codeownersLine(knowledgeRel: string, org: string, team: string, paths: string[]): string | null {
   const pattern = `/${knowledgeRel.replace(/[\s#\\]/g, (c) => `\\${c}`)}/`;
   const line = `${pattern} @${org}/${team}`;
   const co = parseCodeowners(line);
@@ -948,7 +1020,7 @@ function codeownersLine(knowledgeRel: string, org: string, team: string, paths: 
  * The owning team: CODEOWNERS's, else --team (with what's wrong in CODEOWNERS: `no_rule`, or
  * the problem's description), else why there's none.
  */
-function ownerFor(path: string, co: Codeowners, config: Config, team: string | undefined): { team: string; problem?: string } | { problem: string } {
+export function ownerFor(path: string, co: Codeowners, config: Config, team: string | undefined): { team: string; problem?: string } | { problem: string } {
   const owner = resolveTeamOwner(co, path, config.github.org);
   if (owner.ok) return { team: owner.team };
   if (team) return { team, problem: owner.problem.kind === "no_rule" ? "no_rule" : describeOwnershipProblem(owner.problem, config.github.org) };
@@ -958,7 +1030,7 @@ function ownerFor(path: string, co: Codeowners, config: Config, team: string | u
 interface LinkContext {
   /** Directories a docs site serves at its root (config `static_dirs`). */
   staticDirs: readonly string[];
-  /** Pages a slug or an own id puts at another URL than their file's (Docusaurus's routing). */
+  /** Pages a slug, or on a Docusaurus site an own id, puts at another URL than their file's. */
   moved: Set<string>;
   /** The route each such page answers to instead, without a leading slash → its page files. */
   aliases: Map<string, string[]>;

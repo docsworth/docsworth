@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Identity } from "../src/core/acl.js";
+import { COMMENTS_BRANCH } from "../src/core/comments.js";
 import { loadConfig } from "../src/core/config.js";
 import { GitHubClient } from "../src/core/github.js";
 import { IdentityProvider } from "../src/core/identity.js";
@@ -16,7 +17,7 @@ import { PeopleStore } from "../src/core/team/people.js";
 import { COMMENT_TEAMS_MAX, TeamRepoError, teamRepo, teamServer } from "../src/core/team/serve.js";
 import { CommentLimit } from "../src/core/team/writes.js";
 import { FakeGitHub } from "./fake-github.js";
-import { acmeOnGitHub, NOW } from "./helpers.js";
+import { acmeOnGitHub, NOW, overHttp } from "./helpers.js";
 
 // What `service run` adds to each repo in team mode (R18): the server's account proves it can
 // read the org's teams, every team the repo names is read once at start, and one it can't list
@@ -49,7 +50,7 @@ function fixture(server: Partial<{ noReadOrg: boolean }> = {}) {
   const config = loadConfig(acme.root);
   const repo = loadRepo(acme.root);
   const parts = (who: Identity = SERVER_WHO) =>
-    teamRepo({ config, server: { get: async () => who, fresh: async () => who, github: client }, who, stateDir: state, loaded: () => [repo, []], comments: NO_COMMENTS });
+    teamRepo({ config, server: { get: async () => who, fresh: async () => who, github: client }, who, stateDir: state, loaded: () => [repo, []], comments: NO_COMMENTS, guest: () => null });
   return { gh, root: acme.root, state, parts, config };
 }
 
@@ -103,7 +104,7 @@ describe("teams that only comments name", () => {
       who: SERVER_WHO,
       stateDir: f.state,
       loaded: () => [loadRepo(f.root), []],
-      comments: { teams: typeof teams === "function" ? teams : () => teams, limit: new CommentLimit() },
+      comments: { teams: typeof teams === "function" ? teams : () => teams, limit: new CommentLimit() }, guest: () => null,
       log: (m) => log.push(m),
       clock: () => clock,
     });
@@ -223,7 +224,7 @@ describe("a config that comes to name another repository (R16, R21)", () => {
         const l = loader.current();
         return [l.repo, l.mirror];
       },
-      comments: NO_COMMENTS,
+      comments: NO_COMMENTS, guest: () => null,
     });
     loader = new RepoLoader(acme.root, { now: () => NOW, pin: parts.pin });
     cleanups.push(() => loader.close());
@@ -264,34 +265,37 @@ describe("a config that comes to name another repository (R16, R21)", () => {
   });
 });
 
-describe("a server token GitHub stops accepting (R18)", () => {
-  /** The server's identity as `service run` builds it: from `gh`, built again after a 401. */
-  async function rotating(next: string) {
-    const acme = acmeOnGitHub();
-    cleanups.push(acme.cleanup);
-    const gh = new FakeGitHub(
-      "acme/knowledge",
-      "acme",
-      {
-        old: { login: SERVER, teams: [], push: true, id: 9000 },
-        [SERVER]: { login: SERVER, teams: [], push: true, id: 9000 },
-        mallory: { login: "mallory", teams: [], push: true, id: 9001 },
-        alice: { login: "alice", teams: ["platform"], push: true, id: 1001 },
-      },
-      acme.root,
-    );
-    const state = mkdtempSync(join(tmpdir(), "docsworth-team-serve-"));
-    cleanups.push(() => rmSync(state, { recursive: true, force: true }));
-    const config = loadConfig(acme.root);
-    const provider = (token: string) => new IdentityProvider(config, new GitHubClient(token, { fetch: gh.fetch, sleep: async () => {} }));
-    const server = new RebuildingIdentity(provider("old"), () => provider(next), undefined, { sameAccount: true });
-    const who = await server.fresh();
-    const repo = loadRepo(acme.root);
-    const parts = teamRepo({ config, server, who, stateDir: state, loaded: () => [repo, []], comments: NO_COMMENTS });
-    await parts.prove();
-    return { gh, server, parts };
-  }
+/** The server's identity as `service run` builds it: from `gh`, built again after a 401. */
+async function rotating(next: string) {
+  /** Whether a guest is let in now, and whether that ends as soon as GitHub is asked anything. */
+  const letIn = { now: true, ends: false };
+  const acme = acmeOnGitHub();
+  cleanups.push(acme.cleanup);
+  const gh = new FakeGitHub(
+    "acme/knowledge",
+    "acme",
+    {
+      old: { login: SERVER, teams: [], push: true, id: 9000 },
+      [SERVER]: { login: SERVER, teams: [], push: true, id: 9000 },
+      mallory: { login: "mallory", teams: [], push: true, id: 9001 },
+      alice: { login: "alice", teams: ["platform"], push: true, id: 1001 },
+    },
+    acme.root,
+  );
+  const state = mkdtempSync(join(tmpdir(), "docsworth-team-serve-"));
+  cleanups.push(() => rmSync(state, { recursive: true, force: true }));
+  const log: string[] = [];
+  const config = loadConfig(acme.root);
+  const provider = (token: string) => new IdentityProvider(config, new GitHubClient(token, { fetch: (...args) => ((letIn.now &&= !letIn.ends), gh.fetch(...args)), sleep: async () => {} }));
+  const server = new RebuildingIdentity(provider("old"), () => provider(next), undefined, { sameAccount: true });
+  const who = await server.fresh();
+  const repo = loadRepo(acme.root);
+  const parts = teamRepo({ config, server, who, stateDir: state, loaded: () => [{ ...repo, config: { ...repo.config, policy: { ...repo.config.policy, guests: "internal" } } }, []], comments: NO_COMMENTS, guest: (id) => (letIn.now ? { id, name: "Sam Lee", repos: ["acme/knowledge"], since: "", by: "", until: "" } : null), log: (m) => log.push(m) });
+  await parts.prove();
+  return { root: acme.root, gh, server, parts, log, letIn };
+}
 
+describe("a server token GitHub stops accepting (R18)", () => {
   it("builds the server's identity again from gh, and reads the person's with the new token", async () => {
     const { gh, server, parts } = await rotating(SERVER);
     const alice = { userId: 1001, login: "alice", tokenId: "tok" };
@@ -314,6 +318,51 @@ describe("a server token GitHub stops accepting (R18)", () => {
     await expect(parts.team.access({ userId: 1001, login: "alice" })).rejects.toThrow();
     await expect(parts.team.access({ userId: 1002, login: "bob" })).rejects.toThrow();
     expect(server.github).toBe(original);
+  });
+});
+
+describe("a server token GitHub stops accepting, with only a guest there (R18)", () => {
+  const SAM = { guest: { id: "0123456789abcdef", name: "Sam Lee" }, tokenId: "tok" };
+
+  it("is replaced when they comment, since nothing of a guest's but a write asks GitHub anything", async () => {
+    const { gh, server, parts } = await rotating(SERVER);
+    const sam = parts.personIdentity(SAM);
+    const old = server.github;
+    delete gh.users.old;
+    const asked = gh.requests.length;
+    expect(await sam.get()).toMatchObject({ guest: SAM.guest, canWrite: false });
+    expect(gh.requests.length).toBe(asked);
+    expect(await sam.fresh()).toMatchObject({ guest: SAM.guest, canWrite: false });
+    expect(server.github).not.toBe(old);
+    expect(sam.github).toBe(server.github);
+  });
+
+  it("is replaced before their comment is written, which is then saved", async () => {
+    const { root, gh, parts } = await rotating(SERVER);
+    const config = join(root, ".knowledge/config.yaml");
+    writeFileSync(config, `${readFileSync(config, "utf8").trimEnd()}\npolicy:\n  guests: internal\n`);
+    const loader = new RepoLoader(root, { positions: true, now: () => NOW });
+    const s = overHttp(new KnowledgeService(root, parts.personIdentity(SAM), () => NOW, loader, parts.teamWrites(SAM)));
+    cleanups.push(() => s.close());
+    delete gh.users.old;
+    expect(await s.uiComment({ id: "rb-deploy-prod", action: "add", text: "Which cluster?" })).toMatchObject({ comment: expect.any(String) });
+    expect(gh.file("pages/rb-deploy-prod.json", COMMENTS_BRANCH)).toContain("Which cluster?");
+  });
+
+  it("is waited for before they're asked about last: revoked meanwhile, they write nothing", async () => {
+    const { parts, letIn } = await rotating(SERVER);
+    letIn.ends = true;
+    await expect(parts.personIdentity(SAM).get()).resolves.toMatchObject({ guest: SAM.guest });
+    await expect(parts.personIdentity(SAM).fresh()).rejects.toThrow("Sam Lee has no access to this repository as a guest");
+  });
+
+  it("isn't replaced by another account's: they're told that nothing was saved and no more, and the log says why", async () => {
+    const { gh, server, parts, log } = await rotating("mallory");
+    const old = server.github;
+    delete gh.users.old;
+    await expect(parts.personIdentity(SAM).fresh()).rejects.toThrow("this server can't write to GitHub now, so nothing was saved; try again, or tell whoever invited you");
+    expect(server.github).toBe(old);
+    expect(log).toEqual([expect.stringMatching(/^a guest's comment wasn't written: .*gh now gives a token for @mallory, not @docsbot/)]);
   });
 });
 

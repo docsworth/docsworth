@@ -2,6 +2,7 @@ import type { Node } from "commonmark";
 import type { ComponentType } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { linesOf as linesAt, pageTree } from "../blocks.js";
+import { isFieldKey, labelFor } from "../fields.js";
 import { type Clash, type Field, type Form, isClash, type Part, type Take, takesFor } from "../join.js";
 import type { HistorySide } from "../types.js";
 import { wordsFor } from "./details.js";
@@ -25,7 +26,9 @@ export interface Chosen {
   fields: Partial<Record<Field, "now" | "mine">>;
 }
 
-export const FIELD_NAME: Record<Field, string> = { title: "Title", type: "Type", status: "Status", review_every: "Review every", description: "Description", path: "Path" };
+const FIELD_NAME: Record<string, string> = { title: "Title", type: "Type", status: "Status", review_every: "Review every", description: "Description", source_of_truth: "Where its truth lives", path: "Path" };
+/** A field as a person reads its name: one of the page's own, or of its collection's. */
+export const fieldName = (f: Field): string => (isFieldKey(f) ? labelFor(f) : FIELD_NAME[f]!);
 
 /** The heading each clash is under in the page now, or null for none. */
 function headings(parts: readonly Part[]): (string | null)[] {
@@ -124,13 +127,13 @@ export function ClashDialog({ choices, save, onChosen, onClosed }: { choices: Ch
         </p>
         {fields.map((f) => (
           <fieldset class="dw-clash" key={f}>
-            <legend>{FIELD_NAME[f]}</legend>
+            <legend>{fieldName(f)}</legend>
             {(["now", "mine"] as const).map((side) => (
               <label key={side}>
                 <span>
                   <input type="radio" name={`field-${f}`} value={side} required /> {SAYS[side]}
                 </span>
-                <p>{wordsFor(f, (side === "now" ? now : mine)[f]) || <span class="dw-muted">None</span>}</p>
+                <p>{wordsFor(f, (side === "now" ? now : mine)[f] ?? "") || <span class="dw-muted">None</span>}</p>
               </label>
             ))}
           </fieldset>
@@ -164,6 +167,8 @@ export const sideOf = (p: EditedPage): HistorySide => ({
     description: p.description ?? null,
     supersedes: p.supersedes,
     sources: p.source_count ?? 0,
+    source_of_truth: p.source_of_truth ?? null,
+    ...(p.fields ? { fields: p.fields } : {}),
   },
 });
 /** What someone else changed on the page, by the change view a page's history has, loaded when it's asked for. */

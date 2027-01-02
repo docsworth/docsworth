@@ -66,7 +66,8 @@ instead (step 4).
   skipped". Lead with the words that name the page: its whole words up to 40 characters
   become the page's id (`rb-deploy-a-commit-railway-skipped`), which agents cite and a
   pointer in the memory note would name.
-- **Body:** keep the note's facts. Don't add steps or commands it doesn't have. For a
+- **Body:** keep the note's facts, each said once, and open with what the page is for. Don't
+  add steps or commands it doesn't have. For a
   runbook, use `## When to use`, `## Steps`, `## Checks` and `## Rollback`. Where the note
   says nothing for a section, write a `TODO(owner):` line.
 - **Leave out what names a person, an account or a machine,** even where it isn't a secret:

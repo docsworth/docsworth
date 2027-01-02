@@ -22,7 +22,8 @@ export const MAX_ATTACHMENTS_TOTAL = 10 * 1024 * 1024;
 export const MIME: Readonly<Record<AttachmentType, string>> = { png: "image/png", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf" };
 const BY_EXTENSION: Readonly<Record<string, AttachmentType>> = { ".png": "png", ".jpg": "jpeg", ".jpeg": "jpeg", ".gif": "gif", ".webp": "webp", ".pdf": "pdf" };
 const SHOWN: Readonly<Record<AttachmentType, string>> = { png: "a PNG", jpeg: "a JPEG", gif: "a GIF", webp: "a WebP", pdf: "a PDF" };
-const SUFFIX: Readonly<Record<AttachmentType, string>> = { png: ".png", jpeg: ".jpg", gif: ".gif", webp: ".webp", pdf: ".pdf" };
+/** The extension each is named with. */
+export const SUFFIX: Readonly<Record<AttachmentType, string>> = { png: ".png", jpeg: ".jpg", gif: ".gif", webp: ".webp", pdf: ".pdf" };
 
 /** The type a path's extension names, or null for one that isn't taken. */
 export function typeOfPath(path: string): AttachmentType | null {
@@ -65,14 +66,22 @@ export function checkAttachment(name: unknown, data: unknown, position: number):
     return { refused: `attachment ${position}'s \`name\` must be lowercase letters, digits, \`-\` and \`_\` (at most 64), ending .png, .jpg, .jpeg, .gif, .webp or .pdf` };
   const raw = typeof data === "string" ? decodeBase64Strict(data) : null;
   if (!raw) return { refused: `attachment \`${name}\`: \`data\` isn't base64` };
-  if (raw.length === 0) return { refused: `attachment \`${name}\` is empty` };
-  if (raw.length > MAX_ATTACHMENT_BYTES) return { refused: `attachment \`${name}\` is over ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MiB` };
+  const checked = checkFile(raw, name);
+  return "refused" in checked ? { refused: `attachment \`${name}\` ${checked.refused}` } : checked;
+}
+
+/**
+ * A file's bytes, checked as an upload's are, whoever holds them (`docsworth import` too): its type
+ * by its first bytes, which a `name` given must agree with, or why not, as said after the file's name.
+ */
+export function checkFile(raw: Buffer, name?: string): { bytes: Buffer; type: AttachmentType; size: number } | { refused: string } {
+  if (raw.length === 0) return { refused: "is empty" };
+  if (raw.length > MAX_ATTACHMENT_BYTES) return { refused: `is over ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MiB` };
   const type = sniff(raw);
-  if (!type)
-    return { refused: looksLikeMarkup(raw) ? `attachment \`${name}\` is markup (SVG, HTML or XML), which can carry script: upload a PNG instead` : `attachment \`${name}\` isn't a PNG, JPEG, GIF, WebP or PDF` };
-  if (typeOfPath(name) !== type) return { refused: `attachment \`${name}\` is ${SHOWN[type]}: name it ${SUFFIX[type]}` };
+  if (!type) return { refused: looksLikeMarkup(raw) ? "is markup (SVG, HTML or XML), which can carry script: upload a PNG instead" : "isn't a PNG, JPEG, GIF, WebP or PDF" };
+  if (name !== undefined && typeOfPath(name) !== type) return { refused: `is ${SHOWN[type]}: name it ${SUFFIX[type]}` };
   const cleaned = cleanMetadata(type, raw);
-  if ("refused" in cleaned) return { refused: `attachment \`${name}\` ${cleaned.refused}` };
+  if ("refused" in cleaned) return cleaned;
   // `size` is the upload as sent (decoded), which the caps count; `bytes` what's committed.
   return { bytes: cleaned.bytes, type, size: raw.length };
 }
@@ -134,6 +143,41 @@ function checkJpeg(b: Buffer): { bytes: Buffer } | { refused: string } {
       else if (b[i + 1] === 0xff) i++;
       else break;
     }
+  }
+}
+
+/**
+ * A JPEG without its metadata, for one stored the way up it's shown; null for one whose EXIF says to
+ * turn it, or says nothing this can read, since taking that off would show it wrong. For files nobody
+ * is there to save again (`docsworth import`): an upload is refused instead. What's left is `checkFile`'s to check.
+ */
+export function uprightJpeg(b: Buffer): Buffer | null {
+  if (sniff(b) !== "jpeg") return null;
+  const kept: Buffer[] = [b.subarray(0, 2)];
+  for (let i = 2; ; ) {
+    if (i + 4 > b.length || b[i] !== 0xff) return null;
+    const marker = b[i + 1]!;
+    const end = i + 2 + b.readUInt16BE(i + 2);
+    if (marker === 0xda) return Buffer.concat([...kept, b.subarray(i)]);
+    if (end > b.length) return null;
+    if (marker !== 0xe1 && marker !== 0xed) kept.push(b.subarray(i, end));
+    else if (marker === 0xe1 && !uprightExif(b.subarray(i + 4, end))) return null;
+    i = end;
+  }
+}
+
+/** Whether an APP1 segment's EXIF leaves the picture as stored: orientation 1, or none. One that isn't EXIF says nothing of it. */
+function uprightExif(s: Buffer): boolean {
+  if (s.subarray(0, 6).toString("latin1") !== "Exif\0\0") return true;
+  const t = s.subarray(6);
+  const le = t.subarray(0, 2).toString("latin1") === "II";
+  const u16 = (at: number) => (le ? t.readUInt16LE(at) : t.readUInt16BE(at));
+  try {
+    const at = le ? t.readUInt32LE(4) : t.readUInt32BE(4);
+    for (let n = 0; n < u16(at); n++) if (u16(at + 2 + n * 12) === 0x112) return u16(at + 10 + n * 12) === 1;
+    return true;
+  } catch {
+    return false; // cut short: a read past its end
   }
 }
 
@@ -210,7 +254,7 @@ export function besidePages(repo: Repo, path: string): { pages: Page[]; unreadab
  * `cafe` with a combining accent would otherwise open a hidden page's file while matching none of the page
  * paths `besidePages` compared (the security review, 2026-12-10).
  */
-function attachmentFile(repoRoot: string, knowledgeRoot: string, path: string): string | null {
+export function attachmentFile(repoRoot: string, knowledgeRoot: string, path: string): string | null {
   const root = knowledgeRoot.replace(/\/+$/, "");
   if (!path.startsWith(`${root}/`)) return null;
   const below = path.slice(root.length + 1).split("/");

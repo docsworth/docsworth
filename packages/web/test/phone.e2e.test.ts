@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type TeamFixture, teamFixture } from "../../../test/team-fixture.js";
 import { Chrome, findChrome, until } from "../../extension/test/cdp.js";
 import { SHORTCUTS, type ShortcutName } from "../../ui/src/shortcuts.js";
-import { ALL_IN_FRONT, ANDROID_AS_DESKTOP, button, type Found, IPHONE, IPHONE_HOME, PHONE, RULES, type Rule, screens, servePhone, SIDEWAYS, type Size, SIZES, Tab, TABLET, walk } from "./phone.js";
+import { ALL_IN_FRONT, ANDROID_AS_DESKTOP, button, type Found, IPHONE, IPHONE_HOME, naming, ON_GITHUB, PHONE, RULES, type Rule, screens, servePhone, SIDEWAYS, type Size, SIZES, Tab, TABLET, walk } from "./phone.js";
 
 // The web app on a phone: the built app in a real Chrome with a phone's size, touch and name, on every
 // screen. It proves sizes and layout. What only a phone has (its keyboard, its own menus, the home
@@ -70,7 +70,7 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
       await tab.resize(PHONE);
       await tab.run(button("Connect").press);
       await tab.until([".dw-repos a"]);
-      await walk([["repositories", "/", [".dw-repos a"]]], team.origin, [tab], seen);
+      await walk([["repositories", "/", [".dw-repos a"]], ...naming("alpha")], team.origin, [tab], seen);
       // On an iPhone: the invite with its steps, and the home screen's app, asking for it and then connected.
       const [safari, home] = await Promise.all([Tab.open(chrome, IPHONE, true), Tab.open(chrome, IPHONE_HOME, true)]);
       await home.go(`${served.origin}/#t=${served.token}`, [".dw-tiles"]);
@@ -83,7 +83,7 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
 
     for (const [rule, does] of Object.entries(RULES) as [Rule, string][]) {
       it(does, () => {
-        expect(walked.size).toBe(38);
+        expect(walked.size).toBe(50);
         expect(found[rule]).toEqual([]);
       });
     }
@@ -388,13 +388,16 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
   });
 
   it("goes to what a save still needs, wherever that is on the page", async () => {
-    await at("/p/gd-phone/edit", ".dw-editor-host:not([hidden])");
-    await tab.run("__phone.caretAt(2)");
-    await type(" And more.");
-    await tab.until([".dw-edit-save [aria-disabled=true]"]);
-    await tab.run(`document.querySelector(".dw-edit-save button[type=submit]").click()`);
-    await tab.until([".dw-edit-save input:focus", ".dw-edit-save [role=alert]"]);
-  });
+    // In a folder, a change needs nothing more: on GitHub it needs its reason, at the end of the page.
+    const hub = await Tab.open(chrome, ON_GITHUB);
+    await hub.go(`${served.origin}/p/gd-phone/edit#t=${served.token}`, [".dw-editor-host:not([hidden])", "input[name=reason]"]);
+    expect(await hub.run<Found>("__phone.measure()")).toEqual({ sideways: [], fields: [], targets: [], hidden: [] });
+    await hub.run("__phone.caretAt(2)");
+    await hub.chrome.send("Input.insertText", { text: " And more." }, hub.session);
+    await hub.until([".dw-edit-save [aria-disabled=true]"]);
+    await hub.run(`document.querySelector(".dw-edit-save button[type=submit]").click()`);
+    await hub.until([".dw-edit-save input:focus", ".dw-edit-save [role=alert]"]);
+  }, 60_000);
 
   // The second's is far past the lines the editor draws at first.
   it.each([["gd-phone", -1, "## Added later", ""], ["gd-long", 59, "## Section 60", ""], ["gd-long, positions following late", 59, "## Section 60", LATE]])("opens a section's Edit at its line, under the bars: %s", async (name, nth, line, late) => {
@@ -465,7 +468,6 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
       await at("/p/gd-phone/edit", ".dw-editor-host:not([hidden])");
       await tab.run("__phone.caretAt(0)");
       await type(" and more");
-      await tab.run(`(() => { const f = document.querySelector("input[name=reason]"); f.value = "more"; f.dispatchEvent(new Event("input", { bubbles: true })); })()`);
       writeFileSync(served.probe, was.replace("\n# A page for the phone test\n", `\n# A page for the phone test, ${"changed-by-someone-else".repeat(4)}\n`));
       await tab.run(`document.querySelector(".dw-edit-save button[type=submit]").click()`);
       await tab.until(["dialog[open] .dw-clash pre"]);
@@ -565,6 +567,23 @@ describe.skipIf(!CHROME)("the web app on a phone", () => {
     expect(new Set(tiles).size).toBe(Math.ceil(tiles.length / 2));
     await at(`/p/gd-phone/compare/${served.from}/${served.to}`, ".dw-diff");
     expect(await tab.run(`[...document.querySelectorAll(".dw-diff, .dw-diff *")].filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).overflowX !== "visible").length`)).toBe(0);
+  });
+
+  it("opens an edit at the files a page describes, where its truth lives, or its path, with that field in sight over what sticks to the foot", async () => {
+    const phone = await Tab.open(chrome, undefined, true);
+    await phone.go(`${team.origin}/${new URL(team.invite("bob")).hash}`, [".dw-connect button"]);
+    await phone.run(button("Connect").press);
+    await phone.until([".dw-repos a"]);
+    for (const [at, field] of [["sources", "#dw-source-files"], ["truth", "#dw-truth"], ["move", "input[name=path]"]] as const) {
+      await phone.go(`${team.origin}/r/alpha/p/rb-deploy-prod/edit?${at}`, [".dw-editor-host:not([hidden])", field]);
+      expect(await phone.run(`document.activeElement === document.querySelector(${JSON.stringify(field)})`), at).toBe(true);
+      const { top, bottom, foot, head } = await phone.run<Record<string, number>>(`(() => {
+        const { top, bottom } = document.querySelector(${JSON.stringify(field)}).getBoundingClientRect();
+        return { top, bottom, foot: document.querySelector(".dw-edit-save .dw-actions").getBoundingClientRect().top, head: document.querySelector("header").getBoundingClientRect().bottom };
+      })()`);
+      expect(top, at).toBeGreaterThan(head!);
+      expect(bottom, at).toBeLessThan(foot!);
+    }
   });
 
   it("takes an invite from an iPhone's browser to its home screen, used once, there", async () => {

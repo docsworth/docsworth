@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { Identity } from "../src/core/acl.js";
+import { fromRoot, inFull } from "../src/core/from-root.js";
 import { checkDestination, linkingPages, MOVE_TO_SHAPE, planMoves, rewriteLinks } from "../src/core/move.js";
 import { run } from "../scripts/fuzz-move-links.js";
 import { makeRepo, page } from "./helpers.js";
@@ -13,6 +14,25 @@ const FROM = "knowledge/runbooks/deploy.md";
 const TO = "knowledge/ops/release/ship.md";
 const MOVES = planMoves(FROM, TO, ["knowledge/runbooks/deploy.assets/a.png", "knowledge/runbooks/deploy.assets/sub/b c.png"]);
 const body = (r: ReturnType<typeof rewriteLinks>) => ("body" in r ? r.body : `refused: ${JSON.stringify(r.refused)}`);
+
+describe("fromRoot: a path given from the repository's top, or from the knowledge root", () => {
+  it.each([
+    ["knowledge", "knowledge/a.md", "a.md"],
+    ["knowledge", "a.md", "a.md"],
+    ["knowledge", "knowledge", ""],
+    ["knowledge", "knowledge-old/a.md", "knowledge-old/a.md"],
+    ["knowledge", "knowledge/knowledge/a.md", "knowledge/a.md"],
+    ["docs/kb", "docs/kb/a.md", "a.md"],
+    ["docs/kb", "docs/a.md", "docs/a.md"],
+  ])("in %s, %s is %s", (root, given, under) => {
+    expect(fromRoot(root, given)).toBe(under);
+  });
+
+  it("reads what `inFull` gives as the path it was given for, which is left alone where it can be", () => {
+    for (const under of ["a.md", "knowledge", "knowledge/a.md", "knowledge/knowledge/a.md", "knowledge-old/a.md"]) expect(fromRoot("knowledge", inFull("knowledge", under)), under).toBe(under);
+    expect([inFull("knowledge", "ops/a.md"), inFull("knowledge", "knowledge/a.md")]).toEqual(["ops/a.md", "knowledge/knowledge/a.md"]);
+  });
+});
 
 describe("checkDestination (R4's shape)", () => {
   it("takes a path under the knowledge root, ending .md", () => {

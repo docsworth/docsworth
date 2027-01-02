@@ -2,13 +2,14 @@ import { render } from "preact";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StaleTable } from "../src/components/basics.js";
 import { ChangeView } from "../src/components/diff.js";
-import { DiscardAction, PrDone, VerifyAction } from "../src/components/forms.js";
+import { AppendForm, DiscardAction, PrDone, VerifyAction } from "../src/components/forms.js";
 import { LinkGraph } from "../src/components/graph.js";
+import { MoveFolderForm } from "../src/components/move-folder.js";
 import { PageView, plainSnippet, Prose, ResultList } from "../src/components/pages.js";
 import { PageRail } from "../src/components/rail.js";
 import { type DocsworthClient, DocsworthError } from "../src/client.js";
 import type { Target } from "../src/headings.js";
-import type { Capabilities, Graph, HistoryFields, MirrorReadResponse, ReadResponse, SearchResponse, UiReadResponse, VerifiedSources, WaitingChange } from "../src/types.js";
+import type { Capabilities, Graph, HistoryFields, MirrorReadResponse, ReadResponse, ReplacedBy, SearchResponse, UiReadResponse, VerifiedSources, WaitingChange } from "../src/types.js";
 
 let root: HTMLElement;
 afterEach(() => {
@@ -79,6 +80,40 @@ describe("PageView", () => {
   it("doesn't link a mirrored page's source unless it is http or https", () => {
     const el = mount(<PageView page={{ ...MIRROR, source_url: "javascript:alert(1)" }} pageIds={new Map()} navigate={() => {}} />);
     expect([...el.querySelectorAll("a")].some((a) => a.textContent === "the original")).toBe(false);
+  });
+
+  describe("what replaced it", () => {
+    const [ARGO, KEYS] = [{ id: "rb-argo", title: "Deploy with Argo" }, { id: "rb-keys", title: "Rotate the keys" }];
+    const RETIRED = { status: "deprecated", citable: false, gate_reason: "status is deprecated" } as const;
+    const see = (page: Partial<UiReadResponse>, allReplacements?: () => Promise<ReplacedBy | undefined>) => mount(<PageView page={{ ...PAGE, ...page } as UiReadResponse} pageIds={new Map()} navigate={() => {}} allReplacements={allReplacements} />);
+    /** The notices above the page's text. */
+    const notices = (el: HTMLElement) => [...el.querySelectorAll(".dw-page > .dw-note")].map((n) => n.textContent);
+    const WONT = "Agents won't cite this page: status is deprecated.";
+
+    it("names each page, linked, on a retired page and on one that isn't retired yet", () => {
+      const el = see({ ...RETIRED, replaced_by: { pages: [ARGO, KEYS], others: 0 } });
+      expect(notices(el)).toEqual([WONT, "Replaced by Deploy with Argo and Rotate the keys."]);
+      expect([...el.querySelectorAll(".dw-note a")].map((a) => a.getAttribute("href"))).toEqual(["/p/rb-argo", "/p/rb-keys"]);
+      expect(notices(see({ replaced_by: { pages: [ARGO], others: 0 } }))).toEqual(["Replaced by Deploy with Argo. This page isn't retired yet."]);
+    });
+
+    it("says that a retired page has none, and nothing of a page in force or for a server that doesn't say", () => {
+      const none = { pages: [], others: 0 };
+      expect(notices(see({ ...RETIRED, replaced_by: none }))).toEqual([WONT, "Retired. No page you can see says that it replaces this one."]);
+      expect(notices(see({ replaced_by: none }))).toEqual([]);
+      expect(notices(see(RETIRED))).toEqual([WONT]);
+    });
+
+    it("counts another team's, and names it on a click, or says why it can't", async () => {
+      const answers = [Promise.reject(new DocsworthError("forbidden", "Not now.")), Promise.resolve({ pages: [ARGO], others: 0 })];
+      const el = see({ ...RETIRED, replaced_by: { pages: [], others: 1 } }, () => answers.shift()!);
+      expect(notices(el)[1]).toBe("Another page replaces this one. Only some teams can see it, or a page it names. Show it");
+      const show = () => el.querySelector<HTMLButtonElement>(".dw-note button")!.click();
+      show();
+      await vi.waitFor(() => expect(el.querySelector("[role=alert]")?.textContent).toBe("Not now."));
+      show();
+      await vi.waitFor(() => expect(notices(el)[1]).toBe("Replaced by Deploy with Argo."));
+    });
   });
 
   // The title line was dropped by a regex that backtracked cubically on a run of spaces: 4 s at
@@ -225,7 +260,7 @@ describe("VerifyAction", () => {
         { repo: "acme/infra", path: "docs/same.md", from: "a".repeat(40), to: "b".repeat(40), change: { state: "unchanged" } },
         { repo: "acme/infra", path: "docs/dark.md", from: "a".repeat(40), to: "b".repeat(40), change: { state: "unchecked", reason: "GitHub didn't answer" } },
       ],
-      left: [{ repo: "acme/infra", path: "docs/gone.md", reason: "the file is gone from the default branch" }, { reason: "this is the knowledge repository itself" }],
+      left: [{ repo: "acme/infra", path: "docs/gone.md", reason: "the file is gone from the default branch" }, { reason: "it's in the knowledge repository's pages folder" }],
     };
     const root = mount(<VerifyAction caps={caps} page={PAGE} onVerify={async () => ({ ...recorded, sources })} />);
     [...root.querySelectorAll("button")].find((b) => b.textContent === "Verify (still true)")!.click();
@@ -234,10 +269,10 @@ describe("VerifyAction", () => {
     await vi.waitFor(() => expect(root.textContent).toContain("Verified today"));
     const link = root.querySelector<HTMLAnchorElement>(`a[href='${compare}']`)!;
     expect([link.textContent, link.getAttribute("rel")]).toEqual(["the change", "noopener noreferrer"]);
-    expect(root.textContent).toContain("docs/scale.md in acme/infra changed since the page was last checked against it");
+    expect(root.textContent).toContain("docs/scale.md in acme/infra changed since the version the page named");
     expect(root.textContent).toContain("docs/dark.md in acme/infra: whether it changed couldn't be read (GitHub didn't answer)");
     expect(root.textContent).toContain("Left the pin of docs/gone.md in acme/infra: the file is gone from the default branch.");
-    expect(root.textContent).toContain("Left a source's pin: this is the knowledge repository itself.");
+    expect(root.textContent).toContain("Left a source's pin: it's in the knowledge repository's pages folder.");
     expect(root.textContent).not.toContain("docs/same.md");
   });
 
@@ -249,7 +284,7 @@ describe("VerifyAction", () => {
     [...root.querySelectorAll("button")].find((b) => b.textContent === "Record that it's still true")!.click();
     await vi.waitFor(() => expect(root.textContent).toContain("Verified today"));
     expect(root.querySelector("a[href^='javascript']")).toBeNull();
-    expect(root.textContent).toContain("a.md in acme/infra changed since the page was last checked against it");
+    expect(root.textContent).toContain("a.md in acme/infra changed since the version the page named");
   });
 
   it("asks the owner to confirm a draft is still true, then opens the verify PR", async () => {
@@ -359,6 +394,37 @@ describe("VerifyAction", () => {
   });
 });
 
+describe("AppendForm", () => {
+  it.each([["github", "Propose the addition"], ["local", "Add it"]] as const)("asks why only where a pull request says it: %s", async (mode, name) => {
+    const submit = vi.fn(async () => ({ pr_url: "https://github.com/acme/knowledge/pull/7", pr_number: 7, branch: "b" }));
+    const root = mount(<AppendForm caps={{ mode, writes: true, write_tools: ["propose_edit"] } as unknown as Capabilities} pageTitle="Deploy" onSubmit={submit} />);
+    const add = [...root.querySelectorAll("button")].find((b) => b.textContent === name)!;
+    root.querySelector("textarea")!.value = "Seen again.";
+    root.querySelector("textarea")!.dispatchEvent(new Event("input", { bubbles: true }));
+    const why = root.querySelector("input");
+    if (mode === "github") {
+      await new Promise((r) => setTimeout(r, 20));
+      expect(add.disabled).toBe(true);
+      why!.value = "INC-412";
+      why!.dispatchEvent(new Event("input", { bubbles: true }));
+    } else expect(why).toBeNull();
+    await vi.waitFor(() => expect(add.disabled).toBe(false));
+    add.click();
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith("Seen again.", mode === "github" ? "INC-412" : expect.stringMatching(/\S/)));
+  });
+});
+
+describe("MoveFolderForm", () => {
+  it("starts from the folder's path as it's to be given: in full for one with the knowledge root's own name", () => {
+    const caps = { mode: "local", writes: true, write_tools: ["ui_move_folder"], knowledge_root: "knowledge" } as unknown as Capabilities;
+    const at = (path: string) => {
+      const root = mount(<MoveFolderForm client={{} as DocsworthClient} caps={caps} path={path} navigate={vi.fn()} onClose={vi.fn()} />);
+      return [root.querySelector("input")!.value, root.querySelector<HTMLButtonElement>("button[type=submit]")!.disabled];
+    };
+    expect([at("runbooks"), at("knowledge/old")]).toEqual([["runbooks", true], ["knowledge/knowledge/old", true]]);
+  });
+});
+
 describe("PrDone", () => {
   it("says a folder's write is saved, a draft until the owning team verifies it, with no link", () => {
     const root = mount(<PrDone result={{ applied: true, id: "rb-x", path: "knowledge/runbooks/x.md", status: "draft", history: "b".repeat(40) }} what="Proposed" team="platform" />);
@@ -381,7 +447,7 @@ describe("PageRail: Details", () => {
   const details = (el: HTMLElement) => el.querySelector<HTMLElement>('.dw-rail [aria-label="Details"]')!;
 
   it("names the file, the review cadence and the next review date", () => {
-    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} onOpenSource={() => {}} openSource={null} loadAttachment={async () => null} />);
+    const root = mount(<PageRail client={client} page={page} caps={null} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} onOpenSource={() => {}} sources={{ data: null, loading: false }} openSource={null} loadAttachment={async () => null} />);
     expect(details(root).textContent).toContain("Fileknowledge/runbooks/deploy-production.md");
     expect(details(root).textContent).toContain("every 90d, due 2027-01-13");
     expect(details(root).querySelector("a[target]")).toBeNull();
@@ -389,7 +455,7 @@ describe("PageRail: Details", () => {
 
   it("links the file on GitHub when there's a repository, each part of its path encoded", () => {
     const caps: Capabilities = { mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", writes: true, write_tools: [], teams: [], pro: [] };
-    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} onOpenSource={() => {}} openSource={null} loadAttachment={async () => null} />);
+    const root = mount(<PageRail client={client} page={{ ...page, path: "knowledge/run books/a#b?.md" }} caps={caps} headings={[]} active={null} navigate={() => {}} onOpenChange={() => {}} open={null} onOpenSource={() => {}} sources={{ data: null, loading: false }} openSource={null} loadAttachment={async () => null} />);
     const a = details(root).querySelector<HTMLAnchorElement>("a[target]")!;
     expect(a.textContent).toBe("on GitHub");
     expect(a.getAttribute("href")).toBe("https://github.com/acme/knowledge/blob/HEAD/knowledge/run%20books/a%23b%3F.md");

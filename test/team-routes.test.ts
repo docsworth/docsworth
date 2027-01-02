@@ -59,8 +59,9 @@ async function teamServer(opts: { repos?: string[]; idleDays?: number; failStep?
     people,
     access: async (who, repo) => {
       if (repo === opts.failAccess) throw new Error("GitHub didn't answer");
-      return ACCESS[who.userId]?.[repo] ?? null;
+      return ACCESS[who.userId ?? 0]?.[repo] ?? null;
     },
+    guestRepos: async () => [],
     user: async (login) => (USERS[login.toLowerCase()] ? { id: USERS[login.toLowerCase()]!, login: login.toLowerCase() } : null),
     step: async (step, who) => {
       if (step === opts.failStep) throw new Error("the audit log refused");

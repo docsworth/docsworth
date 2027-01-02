@@ -4,7 +4,7 @@ import { request as httpsRequest } from "node:https";
 import { proof } from "../serve/pairing.js";
 import type { RepoInfo } from "../serve/repo-host.js";
 import { tokenMatches } from "../serve/token.js";
-import type { Invited, PersonListing } from "../team/routes.js";
+import type { GuestInvited, GuestListing, Invited, PersonListing } from "../team/routes.js";
 
 // The CLI talking to the login service: `install` waiting for it, `status` reading each repo's
 // state, `open` asking for a single-use code. Before the token goes anywhere, the server must
@@ -191,10 +191,21 @@ export class ServiceClient {
     return (await this.authorized("POST", "/admin/invite", hours === undefined ? { login } : { login, hours })) as unknown as Invited;
   }
 
-  /** Team mode: who is connected or invited. */
-  async people(): Promise<PersonListing[]> {
+  /** Team mode: lets in someone with no GitHub account, by name, or renews them. */
+  async inviteGuest(guest: string, opts: { repos?: readonly string[]; days?: number; hours?: number }): Promise<GuestInvited> {
+    return (await this.authorized("POST", "/admin/invite", { guest, ...(opts.repos?.length ? { repos: opts.repos } : {}), ...(opts.days === undefined ? {} : { days: opts.days }), ...(opts.hours === undefined ? {} : { hours: opts.hours }) })) as unknown as GuestInvited;
+  }
+
+  /** Team mode: who is connected or invited, and the guests. */
+  async people(): Promise<{ people: PersonListing[]; guests: GuestListing[] }> {
     const body = await this.authorized("GET", "/admin/people");
-    return Array.isArray(body.people) ? (body.people as PersonListing[]) : [];
+    return { people: Array.isArray(body.people) ? (body.people as PersonListing[]) : [], guests: Array.isArray(body.guests) ? (body.guests as GuestListing[]) : [] };
+  }
+
+  /** Team mode: ends a guest's access, by name, and forgets them. */
+  async revokeGuest(guest: string): Promise<string[]> {
+    const body = await this.authorized("POST", "/admin/revoke", { guest });
+    return Array.isArray(body.revoked) ? (body.revoked as string[]) : [];
   }
 
   /** Team mode: a person's tokens and invite, by login, or one token (and what it connected), by id. */

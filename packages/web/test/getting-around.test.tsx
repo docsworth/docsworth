@@ -400,6 +400,10 @@ describe("New page here", () => {
     await go(el, "/pages", "All pages");
     await go(el, "/capture?dir=onboarding&type=guide", "Capture a page");
     await until(() => expect([el.querySelector<HTMLInputElement>("input[placeholder=runbooks]")!.value, el.querySelector("select")!.value]).toEqual(["onboarding", "guide"]));
+    // A folder in the root with the root's own name, as this app's link says it: given in full, or it would be the root.
+    await go(el, "/pages", "All pages");
+    await go(el, "/capture?dir=knowledge", "Capture a page");
+    await until(() => expect(el.querySelector<HTMLInputElement>("input[placeholder=runbooks]")!.value).toBe("knowledge/knowledge"));
     await go(el, "/pages", "All pages");
     await go(el, "/capture?dir=..%2F..&type=adr", "Capture a page");
     await until(() => expect([el.querySelector<HTMLInputElement>("input[placeholder=runbooks]")!.value, el.querySelector("select")!.value]).toEqual(["", "runbook"]));

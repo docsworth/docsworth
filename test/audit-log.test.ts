@@ -63,10 +63,11 @@ async function connect(service: KnowledgeService, sinks: AuditSink[], who: () =>
   return { audit, call, client };
 }
 
-function localAcme() {
+/** `who`: the service's own identity source, where a test's audit log asks it too, as every server's does. */
+function localAcme(who: () => Promise<Identity> = async () => LOCAL_IDENTITY) {
   const acme = copyAcme();
   cleanups.push(acme.cleanup);
-  return { root: acme.root, service: new KnowledgeService(acme.root, fixedIdentity(LOCAL_IDENTITY), () => NOW) };
+  return { root: acme.root, service: new KnowledgeService(acme.root, { get: who, fresh: who, github: null }, () => NOW) };
 }
 
 describe("audit at the JSON-RPC boundary", () => {
@@ -178,6 +179,19 @@ describe("audit at the JSON-RPC boundary", () => {
       ]),
     );
     expect(JSON.stringify(sink.events)).not.toMatch(/SECRET|deprecated/);
+  });
+
+  it("records how many files a page is said to describe, never which", async () => {
+    const { service } = localAcme();
+    const sink = new MemorySink(false);
+    const { call, audit } = await connect(service, [sink], async () => LOCAL_IDENTITY);
+    const files = ["a", "b"].map((n) => ({ repo: "acme/quokka", path: `${n}.sh` }));
+    await call("draft_page", { type: "runbook", title: "T", owner_team: "platform", body: "b", reason: "r", sources: files });
+    await call("draft_page", { type: "runbook", title: "T", owner_team: "platform", body: "b", reason: "r", sources: [{ ...files[0], commit: "quokka" }] });
+    await call("propose_edit", { id: "rb-deploy-prod", frontmatter: { title: "T", sources: { add: files } }, reason: "r" });
+    await audit.flush();
+    expect(sink.events.filter((e) => e.kind === "tool_intent").map((e) => e.args?.sources ?? e.args?.frontmatter)).toEqual([2, "<invalid>", "sources,title"]);
+    expect(JSON.stringify(sink.events)).not.toContain("quokka");
   });
 
   // The write path's moves, attachments and PR updates: where to, which PR, the files' names,
@@ -829,13 +843,14 @@ describe("the file sink", () => {
 
 describe("review fixes: the audit log's edges", () => {
   it("attributes an event to the last resolved identity, and says so, when identity fails mid-session", async () => {
-    const { service } = localAcme();
     const sink = new MemorySink();
     let fail = false;
-    const { call, audit } = await connect(service, [sink], async () => {
+    const who = async () => {
       if (fail) throw new Error("GitHub down");
       return { ...LOCAL_IDENTITY, login: "alice" };
-    });
+    };
+    const { service } = localAcme(who);
+    const { call, audit } = await connect(service, [sink], who);
     await call("list");
     fail = true;
     await call("list");
@@ -845,13 +860,13 @@ describe("review fixes: the audit log's edges", () => {
 
   // Codex merge gate, PR 1, round 5: name the person even when the very first lookup fails.
   it("falls back to the identity proven at server start when the first lookup fails", async () => {
-    const { service } = localAcme();
-    const sink = new MemorySink();
-    const audit = new AuditLog([sink], { session: "s1", server: SERVER }, () => NOW, () => {});
-    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const down = async (): Promise<Identity> => {
       throw new Error("GitHub down");
     };
+    const { service } = localAcme(down);
+    const sink = new MemorySink();
+    const audit = new AuditLog([sink], { session: "s1", server: SERVER }, () => NOW, () => {});
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     const initialActor = { login: "alice", mode: "github" as const, teams: ["platform"] };
     await createMcpServer(service).connect(auditTransport(serverSide, audit, down, { includeQueries: false, log: () => {}, initialActor }));
     const client = new Client({ name: "t", version: "0" });

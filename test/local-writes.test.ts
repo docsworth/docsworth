@@ -137,6 +137,18 @@ describe("local mode: propose_edit writes to the folder (R4, R5, R8)", () => {
     }
   });
 
+  it("says that agents cite the verified version meanwhile only where they do: not of one past its review date", async () => {
+    const { service, read, write } = local();
+    const note = async (change: Parameters<KnowledgeService["proposeEdit"]>[0]) => ((await service().proposeEdit(change)) as { note?: string }).note;
+    expect(await note({ id: "rb-hotfix", append: "More.", reason: "r" })).toMatch(/; until then agents are answered from its last verified version, which stays citable\.$/);
+    write(DEPLOY, read(DEPLOY).replace(/^last_verified: .*$/m, "last_verified: 2025-01-01"));
+    const { due, gate_reason } = (await service().read({ id: "rb-deploy-prod" })) as { due: string; gate_reason?: string };
+    expect(gate_reason).toBe(`past review date (due ${due}), owned by platform`);
+    // Moved too: what's said then is said in another place.
+    expect(await note({ id: "rb-deploy-prod", append: "More.", move_to: "runbooks/deploy/production.md", reason: "r" })).toMatch(new RegExp(`; until then agents cite neither the change nor its last verified version \\(past review date \\(due ${due}\\), owned by platform\\)\\.$`));
+    expect(await service().read({ id: "rb-deploy-prod" })).toMatchObject({ citable: false, gate_reason });
+  });
+
   it("moves a page, keeping its status and its file's permissions, and rewrites the links to it", async () => {
     const { root, service, read } = local();
     chmodSync(join(root, DEPLOY), 0o600);
@@ -147,6 +159,14 @@ describe("local mode: propose_edit writes to the folder (R4, R5, R8)", () => {
     expect(existsSync(join(root, DEPLOY))).toBe(false);
     expect(statSync(join(root, "knowledge/runbooks/deploy/production.md")).mode & 0o777).toBe(0o600);
     expect(read("knowledge/runbooks/rollback-deploy.md")).toContain("deploy/production.md");
+  });
+
+  it("moves a page, or writes a new one, where a path given from the folder's top says, as `read` gives a page's", async () => {
+    const { root, service } = local();
+    expect(await service().proposeEdit({ id: "rb-deploy-prod", move_to: "knowledge/runbooks/deploy/production.md", reason: "r" })).toMatchObject({ path: "knowledge/runbooks/deploy/production.md" });
+    const d = await service().draftPage({ type: "runbook", title: "Drain a queue", owner_team: "platform", dir: "knowledge/runbooks/queues", body: "# Drain\n\n## Steps\n\n1. Pause.\n", reason: "r" });
+    expect(d.path).toBe("knowledge/runbooks/queues/drain-a-queue.md");
+    expect(existsSync(join(root, "knowledge/knowledge"))).toBe(false);
   });
 
   it("attaches a file, which makes a canonical page a draft", async () => {

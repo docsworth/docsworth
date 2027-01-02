@@ -5,6 +5,7 @@
 
 import type { Details } from "./components/details.js";
 import { diff, RESTRICTED_PLACEHOLDER } from "./edits.js";
+import { isFieldKey } from "./fields.js";
 
 /** A stretch of the page in lines: as it will be, or where the two differ, as each has it. `line` is where that is in `now`, from 1. */
 export type Part = { lines: string[] } | { mine: string[]; now: string[]; line: number };
@@ -129,7 +130,11 @@ export interface Form extends Details {
   path: string;
 }
 export type Field = keyof Form;
-export const FIELDS: readonly Field[] = ["title", "type", "status", "review_every", "description", "path"];
+const FIELDS = ["title", "type", "status", "review_every", "description", "source_of_truth", "path"] as const satisfies readonly Field[];
+/** Every field that any of `forms` has: the page's own, and its collection's. */
+export const fieldsIn = (...forms: Partial<Form>[]): Field[] => [...FIELDS, ...new Set(forms.flatMap((f) => Object.keys(f).filter(isFieldKey)))];
+/** Whether `k` can be a field's key. */
+export const isField = (k: unknown): k is Field => typeof k === "string" && ((FIELDS as readonly string[]).includes(k) || isFieldKey(k));
 
 /**
  * The same for the fields, each as a whole: `form` has what one of them changed, and this person's own where
@@ -139,14 +144,15 @@ export function joinFields(base: Form, mine: Form, now: Form, locked: readonly F
   const form: Form = { ...now };
   const clashes: Field[] = [];
   const lost: Field[] = [];
-  const same = (k: Field, a: Form, b: Form) => a[k].trim() === b[k].trim();
-  for (const k of FIELDS) {
+  // One that isn't in a form is of a collection the page isn't in there: nothing was said of it.
+  const same = (k: Field, a: Form, b: Form) => (a[k] ?? "").trim() === (b[k] ?? "").trim();
+  for (const k of fieldsIn(base, mine, now)) {
     if (same(k, mine, base) || same(k, mine, now)) continue;
-    if (locked.includes(k)) {
+    if (locked.includes(k) || !(k in now)) {
       lost.push(k);
       continue;
     }
-    (form as unknown as Record<Field, string>)[k] = mine[k];
+    (form as unknown as Record<Field, string>)[k] = mine[k]!;
     if (!same(k, now, base)) clashes.push(k);
   }
   return { form, clashes, lost };

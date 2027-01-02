@@ -1812,6 +1812,6 @@ describe("Discard puts the verified version back (A10)", () => {
     const listed = (await client.listTools()).tools.map((t) => t.name);
     expect(listed).toContain("ui_page");
     expect(listed).not.toContain("ui_discard");
-    expect(await f.service("http").uiCapabilities()).toMatchObject({ mode: "local", write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_discard", "ui_move_folder", "ui_restore", "verify"] });
+    expect(await f.service("http").uiCapabilities()).toMatchObject({ mode: "local", write_tools: ["draft_page", "propose_edit", "report_problem", "ui_comment", "ui_discard", "ui_followed", "ui_move_folder", "ui_restore", "verify"] });
   });
 });

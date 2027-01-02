@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { loadRepo, type Repo } from "../src/core/repo.js";
 import { sessionContext, sessionContextAt } from "../src/core/session-context.js";
@@ -210,4 +212,22 @@ describe("whether the pointer speaks", () => {
       silent: "the server couldn't start: this is a GitHub App installation token, which acts for no person; use your own token (`gh auth token`, a personal access token, or a GitHub App user token)",
     });
   });
+});
+
+// The plugin's hook loads this module alone as a session starts, and the session waits: on a busy machine the whole CLI took so long that
+// the pointer was cut off. A new package here is a slower start for everyone, so add one on purpose.
+it("loads only the packages that reading the pages takes", () => {
+  const files = new Set<string>();
+  const packages = new Set<string>();
+  const walk = (file: string) => {
+    if (files.has(file)) return;
+    files.add(file);
+    for (const [, from] of readFileSync(file, "utf8").matchAll(/^(?:import|export)\s+(?!type\b)(?:[^"';]*\bfrom\s+)?"([^"]+)"/gm)) {
+      if (from!.startsWith(".")) walk(join(dirname(file), from!.replace(/\.js$/, ".ts")));
+      else if (!from!.startsWith("node:")) packages.add(from!.split("/").slice(0, from!.startsWith("@") ? 2 : 1).join("/"));
+    }
+  };
+  walk("src/core/session-context.ts");
+  expect([...packages].sort()).toEqual(["commonmark", "entities", "yaml", "zod"]);
+  expect(files).toContain(join("src", "core", "repo.ts")); // it walked
 });

@@ -1,16 +1,24 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { ComponentChildren, TargetedEvent } from "preact";
 import { draftSlug, NEW_PAGE_PREFIX } from "../../../../src/core/draft-name.js";
-import { PAGE_TEMPLATES } from "../../../../src/core/templates.js";
+import { fromRoot } from "../../../../src/core/from-root.js";
+import { type Collection, collectionAt, fieldLabel, type FieldValue } from "../../../../src/core/page-fields.js";
+import { NEW_PAGE_DIR, PAGE_TEMPLATES } from "../../../../src/core/templates.js";
 import { draftKey, type DraftStore, DraftKeeper, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
 import { DocsworthError } from "../client.js";
+import { asSent as fieldAsSent, fieldProblem } from "../fields.js";
 import { RESTRICTED_PLACEHOLDER } from "../page-copy.js";
+import { filesIn, NO_FILES, ownOf, type SourceFile } from "../source-files.js";
 import type { Capabilities, DiscardResult, DraftResult, PageTemplate, PageType, RecordResult, VerifiedSources, VerifyResult, WaitingChange, WriteResult } from "../types.js";
-import { ErrorNotice } from "./basics.js";
+import { ErrorNotice, Link, type Navigate } from "./basics.js";
 import { shortcutAria, shortcutLabel } from "../shortcuts.js";
+import { FieldInputs } from "./fields.js";
+import { pageHref } from "./rail.js";
 import { type Replaceable, Replaces } from "./replaces.js";
 import { SaveLine } from "./save-line.js";
+import { ADD_IT, SourceFiles } from "./source-files.js";
 import { WriteError } from "./start-again.js";
+import { NAME_THE_FILE, truthNeeds, TruthQuestion } from "./truth.js";
 
 export interface DraftInput {
   type: Exclude<PageType, "adr">;
@@ -21,6 +29,12 @@ export interface DraftInput {
   description?: string;
   /** The ids of the pages it replaces. */
   supersedes?: string[];
+  /** The files it describes. */
+  sources?: SourceFile[];
+  /** Where its truth lives: `page`, `code` or a link; "" where that isn't said. */
+  source_of_truth?: string;
+  /** Its values for the fields of the collection it goes in: as they're typed, until it's sent. */
+  fields?: Record<string, FieldValue>;
   body: string;
   source_url?: string;
   reason: string;
@@ -32,13 +46,15 @@ export interface DraftInput {
   links_from?: string;
 }
 
-const FIELDS = ["title", "owner_team", "acl", "dir", "description", "body", "source_url", "reason", "links_from"] as const;
+const FIELDS = ["title", "owner_team", "acl", "dir", "description", "body", "source_url", "source_of_truth", "reason", "links_from"] as const;
 type TextField = (typeof FIELDS)[number];
 /** A kept draft over a fresh form: its text fields, the pages it replaces, and its type if it's one Capture offers. */
 function restored(fresh: DraftInput, kept: Partial<Record<keyof DraftInput, unknown>>): DraftInput {
   const out: DraftInput = { ...fresh };
   for (const k of FIELDS) if (typeof kept[k] === "string") out[k] = kept[k] as string;
   if (Array.isArray(kept.supersedes)) out.supersedes = kept.supersedes.filter((id) => typeof id === "string");
+  if (filesIn(kept.sources).length) out.sources = filesIn(kept.sources);
+  if (kept.fields && typeof kept.fields === "object") out.fields = Object.fromEntries(Object.entries(kept.fields).filter(([, v]) => typeof v === "string"));
   if (typeof kept.type === "string" && Object.hasOwn(PAGE_TEMPLATES, kept.type)) out.type = kept.type as DraftInput["type"];
   return out;
 }
@@ -50,13 +66,23 @@ const BUILT_IN: readonly Start[] = Object.values(PAGE_TEMPLATES).map((body) => (
 const startOf = (d: DraftInput, own: readonly PageTemplate[]): Start | undefined => (d.links_from ? own.find((t) => t.path === d.links_from && t.body === d.body) : BUILT_IN.find((t) => t.body === d.body));
 const isForType = (t: PageTemplate) => Object.hasOwn(PAGE_TEMPLATES, t.name);
 
+/**
+ * Sent as a change's reason in local mode, where the person isn't asked for one: a folder keeps none, in no file, history or
+ * log (there's no pull request to say it in), and the server wants some words.
+ */
+export const NO_REASON = "Not asked for: a folder keeps no reasons.";
+
 /** Why a write tool can't be used here, or null when it can. */
 export function writeBlocked(caps: Capabilities | null, tool: string): string | null {
   if (!caps) return "checking what this server allows…";
-  if (!caps.writes) return caps.writes_off ?? "writes are off";
-  if (!caps.write_tools.includes(tool)) return `the policy doesn't allow you \`${tool}\``;
-  return null;
+  const listed = caps.write_tools.includes(tool);
+  // A guest changes no page, and may comment.
+  if (!caps.writes && !(caps.guest && listed)) return caps.writes_off ?? "writes are off";
+  return listed ? null : `the policy doesn't allow you \`${tool}\``;
 }
+
+/** Whether they can report a problem with a page: a server that knows of no such report doesn't list the agents' tool for it. A guest has the comments' alone, on a server that does. */
+export const canReportProblem = (caps: Capabilities | null): boolean => writeBlocked(caps, caps?.guest ? "ui_comment" : "report_problem") === null;
 
 function Field(props: { label: string; hint?: string; children: ComponentChildren }) {
   return (
@@ -69,6 +95,9 @@ function Field(props: { label: string; hint?: string; children: ComponentChildre
     </label>
   );
 }
+
+/** What a page keeps, and nothing shows, once it's moved out of its collection. */
+const Unshown = ({ fields = [] }: { fields?: string[] }) => (fields.length ? <> It keeps its fields ({fields.map(fieldLabel).join(", ")}), but nothing shows them there.</> : null);
 
 /**
  * What a write did: the PR it opened, and that nothing changes until its owners merge it; or, in
@@ -87,6 +116,7 @@ export function PrDone({ result, what, team, waiting }: { result: WriteResult; w
           </>
         )}
         .
+        <Unshown fields={result.fields_unshown} />
         {result.status === "draft" &&
           (waiting
             ? ` It's a draft until someone on ${who} verifies the change; till then agents cite the version verified before it.`
@@ -105,16 +135,61 @@ export function PrDone({ result, what, team, waiting }: { result: WriteResult; w
         </>
       )}
       . Its owners review it there; nothing changes until they merge it.
+      <Unshown fields={result.fields_unshown} />
+      {result.sources?.named.map((s) => {
+        if (s.newest) return <div key={`${s.repo}/${s.path}`}>{s.path} is named as it is now: GitHub doesn't have it as it stood when the page was last verified, so a change since isn't known.</div>;
+        const href = s.changed_since && httpsOnly(s.changed_since);
+        return (
+          href && (
+            <div key={`${s.repo}/${s.path}`}>
+              {s.path} has changed since the page was last verified:{" "}
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                what changed
+              </a>
+              . Check the page against it.
+            </div>
+          )
+        );
+      })}
     </div>
   );
 }
 
-/** The page as it's sent: trimmed, without what's empty or says the default. */
-function asSent(v: DraftInput): DraftInput {
+/** The pages a new one is close to: two that cover one subject come to disagree, and only a person can say which stays. */
+function CloseTo({ pages, navigate, local }: { pages: NonNullable<DraftResult["similar"]>; navigate: Navigate; local: boolean }) {
+  return (
+    <div class="dw-note">
+      Close to what's already here:{" "}
+      {pages.flatMap((p, i) => [
+        i > 0 && ", ",
+        <Link key={p.id} href={pageHref(p.id)} navigate={navigate}>
+          {p.title}
+        </Link>,
+      ])}
+      . If {pages.length > 1 ? "one of them" : "it"} covers the same subject, {local ? "keep one of the two" : "say in the PR which should stay"}.
+    </div>
+  );
+}
+
+/** The collection a new page goes in, by where the form has it; undefined for none. */
+function collectionFor({ type, dir }: DraftInput, collections: readonly Collection[], root: string): Collection | undefined {
+  const given = dir?.trim().replace(/\/+$/, "");
+  // A service with no directory of its own gets one under the type's, whose name isn't known yet: one no folder has.
+  return collectionAt(collections, `${given ? fromRoot(root, given) : `${NEW_PAGE_DIR[type]}${type === "service" ? "/\0" : ""}`}/a.md`);
+}
+/**
+ * The page as it's sent: trimmed, without what's empty or says the default. `collection`: the one it goes in, whose fields it can say.
+ * (A field is read by its name as it is, here and wherever one is: the config refuses a name that every object has, `nameProblem`.)
+ */
+function asSent(v: DraftInput, collection: Collection | undefined): DraftInput {
   const input: DraftInput = { ...v, title: v.title.trim(), reason: v.reason.trim() };
-  for (const k of ["dir", "description", "source_url"] as const) if (!input[k]?.trim()) delete input[k];
+  for (const k of ["dir", "description", "source_url", "source_of_truth"] as const) if (!input[k]?.trim()) delete input[k];
   if (input.acl === "internal") delete input.acl;
   if (!input.supersedes?.length) delete input.supersedes;
+  if (!input.sources?.length) delete input.sources;
+  const fields = (collection?.fields ?? []).flatMap((def) => ((sent) => (sent === null ? [] : [[def.name, sent] as const]))(fieldAsSent(def, String(v.fields?.[def.name] ?? ""))));
+  delete input.fields;
+  if (fields.length) input.fields = Object.fromEntries(fields);
   return input;
 }
 
@@ -136,6 +211,10 @@ export function CaptureForm(props: {
   bodyEditor?: (body: string, setBody: (body: string) => void, input: DraftInput, replaced: number) => ComponentChildren;
   /** The pages to offer for "Replaces", which only a form given this has (the web app's: internal pages, as `[[` offers there). */
   replaceable?: () => Promise<readonly Replaceable[]>;
+  /** Whether it asks where the page's truth lives and, on GitHub, which files it describes (the web app's). */
+  describes?: boolean;
+  /** The collections that a page for team `acl` can be in too, which asking for tells this session of (`ui_capabilities`' `with_acl`). */
+  teamCollections?: (acl: string) => Promise<readonly Collection[]>;
   /** The repository's own templates (`ui_templates`), once they're known. */
   templates?: readonly PageTemplate[];
   /** Where an unsent page is kept so a reload doesn't lose it (the web app's: this tab's session storage). */
@@ -154,6 +233,8 @@ export function CaptureForm(props: {
   saveKey?: boolean;
   /** Whether the form holds writing a reload would lose (the web app keeps its session alive then). */
   onWritten?: (written: boolean) => void;
+  /** Opens a page: with it, the form names the pages the new one is close to. */
+  navigate?: Navigate;
 }) {
   const { caps, teams } = props;
   const local = caps?.mode === "local";
@@ -199,8 +280,10 @@ export function CaptureForm(props: {
   const changed = (...fields: (TextField | "type")[]) => fields.some((k) => (v[k] ?? "").trim() !== (opened[k] ?? "").trim());
   const start = startOf(v, own);
   const written =
-    changed("title", "description", "source_url", "reason", "acl") ||
+    changed("title", "description", "source_url", "source_of_truth", "reason", "acl") ||
     Boolean(v.supersedes?.length) ||
+    Boolean(v.sources?.length) ||
+    Object.values(v.fields ?? {}).some(Boolean) ||
     ownDir(v) ||
     // Opened with a page's text, any change is the person's; opened blank, not its template (with
     // the directory that names), the type that picks one, or the owner it fills in.
@@ -212,10 +295,36 @@ export function CaptureForm(props: {
     if (startFor(v.type).path && unwritten(v) && !chosen(v)) replace((cur) => (chosen(cur) ? cur : started(cur)));
   }, [props.templates]);
   useEffect(() => props.onWritten?.(written), [written]);
+  // The fields the page's folder has: of a collection everyone is told of, or of one of the team's that the page is for.
+  // Those are absent until they're looked up, and null where they couldn't be.
+  const [theirs, setTheirs] = useState<ReadonlyMap<string, readonly Collection[] | null>>(new Map());
+  const [tries, setTries] = useState(0);
+  const audience = (v.acl ?? "").trim();
+  const ofTeam = props.teamCollections !== undefined && audience !== "internal" && (caps?.on_teams ?? caps?.teams ?? []).includes(audience);
+  useEffect(() => {
+    if (!ofTeam || theirs.get(audience)) return;
+    let live = true;
+    const found = (collections: readonly Collection[] | null | undefined) => live && setTheirs((all) => new Map(collections === undefined ? [...all].filter(([acl]) => acl !== audience) : [...all, [audience, collections]]));
+    found(undefined);
+    props.teamCollections!(audience).then(found, () => found(null));
+    return () => {
+      live = false;
+    };
+  }, [audience, ofTeam, tries]);
+  const placed = (collections: readonly Collection[]) => collectionFor(v, collections, caps?.knowledge_root?.replace(/\/+$/, "") ?? "");
+  const everyones = placed(caps?.collections ?? []);
+  const asked = ofTeam ? theirs.get(audience) : undefined;
+  // Not known, it's none: the team's own can be inside one everyone is told of, whose fields it needn't have.
+  const pending = ofTeam && !asked;
+  const collection = pending ? undefined : asked ? placed(asked) : everyones;
+  const filled = Object.entries(v.fields ?? {}).flatMap(([name, value]) => (value ? [name] : []));
+  const unknown = pending && filled.length > 0;
+  const unsent = pending ? [] : filled.filter((name) => !collection?.fields.some((def) => def.name === name));
+  const fieldText = (name: string) => String(v.fields?.[name] ?? "");
   // What the last PR opened from: kept no more, though the form still shows it. What's written
   // after it (a second page) is kept as the first was.
   const [sent, setSent] = useState<string | null>(null);
-  const isSent = JSON.stringify(asSent(v)) === sent;
+  const isSent = JSON.stringify(asSent(v, collection)) === sent;
   // Writing instead of answering an offer declines it: the new writing is kept.
   useEffect(() => {
     if (!keeper) return;
@@ -258,6 +367,7 @@ export function CaptureForm(props: {
   };
   // Typed in "Replaces" and not picked: it wouldn't be sent, so it's asked about.
   const [replacing, setReplacing] = useState("");
+  const [typedFile, setTypedFile] = useState("");
   // As Edit never sends it: it stands for a link the person can't see, and a new page would hold it as text.
   const withheld = (["title", "description", "body"] as const).filter((k) => v[k]?.includes(RESTRICTED_PLACEHOLDER));
   // Why it can't be saved, if it can't: what the button, Cmd-S and the line beside them all go by.
@@ -272,7 +382,12 @@ export function CaptureForm(props: {
           ...(v.owner_team ? [] : ["An owning team is needed."]),
           ...(v.body.trim() ? [] : ["The page has no text yet."]),
           ...(replacing.trim() ? ["Pick the page it replaces from the list, or clear that field."] : []),
-          ...(v.reason.trim() ? [] : [askWhy]),
+          ...(typedFile.trim() ? [ADD_IT] : []),
+          ...(unknown ? [asked === null ? "The fields you filled in couldn't be looked up: try again, beside them." : "The fields you filled in are being looked up."] : []),
+          ...(collection?.fields ?? []).flatMap((def) => fieldProblem(def, fieldText(def.name)) ?? []),
+          ...(truthNeeds(v.source_of_truth ?? "") ? [truthNeeds(v.source_of_truth ?? "")!] : []),
+          ...(v.source_of_truth === "code" && !v.sources?.length ? [NAME_THE_FILE] : []),
+          ...(local || v.reason.trim() ? [] : [askWhy]),
         ];
   const ready = !missing.length;
   const whole = useRef<HTMLFormElement>(null);
@@ -289,8 +404,8 @@ export function CaptureForm(props: {
     keeper?.flush();
     keeper?.suspend();
     try {
-      const input = asSent(v);
-      const result = await props.onSubmit(input);
+      const input = asSent(v, collection);
+      const result = await props.onSubmit(local ? { ...input, reason: NO_REASON } : input);
       // Opened: that draft goes, and keeping starts again for whatever's written next. What the
       // screen last showed was what was sent: leaving now (the cleanup may run after this) keeps none of it.
       latest.current = null;
@@ -312,6 +427,7 @@ export function CaptureForm(props: {
     keeper?.clear();
     setOffer(null);
     setReplacing("");
+    setTypedFile("");
     replace(fresh());
     props.onCancel?.();
   };
@@ -327,8 +443,11 @@ export function CaptureForm(props: {
     `owner_team: ${v.owner_team || "…"}`,
     "review_every: 90d",
     ...(v.supersedes?.length ? [`supersedes: [${v.supersedes.join(", ")}]`] : []),
+    ...(v.sources?.length ? ["sources:  # each with its newest commit, looked up as this is sent", ...v.sources.flatMap((s) => [`  - repo: ${s.repo}`, `    path: ${s.path}`])] : []),
     ...(v.acl && v.acl !== "internal" ? [`acl: ${v.acl}`] : []),
     ...(v.description ? [`description: ${v.description}`] : []),
+    ...(v.source_of_truth ? [`source_of_truth: ${v.source_of_truth}`] : []),
+    ...Object.entries(asSent(v, collection).fields ?? {}).flatMap(([name, value], i) => [...(i ? [] : ["fields:"]), `  ${name}: ${Array.isArray(value) ? `[${value.join(", ")}]` : value}`]),
     "---",
     ...(v.source_url ? [`> Captured from <${v.source_url}>.`, ""] : []),
     v.body || "…",
@@ -426,6 +545,38 @@ export function CaptureForm(props: {
       <Field label="Description" hint="optional, one line">
         <input value={v.description ?? ""} maxLength={280} onInput={set("description")} />
       </Field>
+      {/* While a team's own aren't known, those everyone is told of are shown and can't be filled in: the page's may be others. */}
+      {(collection ?? (pending && everyones)) && (
+        <FieldInputs
+          collection={(collection ?? everyones)!}
+          readOnly={pending}
+          value={fieldText}
+          onChange={(name, text) => {
+            if (session !== null) wrote.current = true;
+            setV((cur) => ({ ...cur, fields: { ...cur.fields, [name]: text } }));
+          }}
+        />
+      )}
+      {pending && (asked === null || unknown) && (
+        <div class="dw-note dw-fields-asked" role="status">
+          {asked === null ? (
+            <>
+              The fields that {audience}'s pages have here couldn't be looked up.{" "}
+              <button type="button" class="secondary dw-small" onClick={() => setTries((n) => n + 1)}>
+                Try again
+              </button>
+            </>
+          ) : (
+            `Looking up the fields that ${audience}'s pages have here, to send what you filled in…`
+          )}
+        </div>
+      )}
+      {/* Said once a page can be sent: until then what the folder's pages have may not be known. */}
+      {!blocked && unsent.length > 0 && (
+        <div class="dw-note dw-fields-unsent">
+          Not sent: {new Intl.ListFormat("en").format(unsent.map(fieldLabel))}, which the pages of this folder don't have.
+        </div>
+      )}
       {props.bodyEditor ? (
         // Not in a <label>: a click in the editor or its preview would go to the label's control.
         <div class="dw-field">
@@ -456,7 +607,7 @@ export function CaptureForm(props: {
         </div>
       )}
       <div class="dw-row">
-        <Field label="Source" hint="optional link">
+        <Field label="Captured from" hint="optional link, shown at the top of the page">
           <input type="url" value={v.source_url ?? ""} onInput={set("source_url")} placeholder="https://" />
         </Field>
         <Field label="Directory" hint="optional, under the knowledge root">
@@ -475,9 +626,34 @@ export function CaptureForm(props: {
           loadPages={props.replaceable}
         />
       )}
-      <Field label="Why it's needed" hint={local ? undefined : "goes in the PR"}>
-        <input ref={whyField} value={v.reason} onInput={set("reason")} required />
-      </Field>
+      {props.describes && (
+        <TruthQuestion
+          value={v.source_of_truth ?? ""}
+          onChange={(source_of_truth) => {
+            if (session !== null) wrote.current = true;
+            setV((cur) => ({ ...cur, source_of_truth }));
+          }}
+          code={caps?.mode === "github"}
+        />
+      )}
+      {props.describes && caps?.mode === "github" && (
+        <SourceFiles
+          value={{ ...NO_FILES, add: v.sources ?? [] }}
+          onChange={({ add }) => {
+            if (session !== null) wrote.current = true;
+            setV((cur) => ({ ...cur, sources: add }));
+          }}
+          typed={typedFile}
+          onTyped={setTypedFile}
+          host={caps.github_host}
+          own={ownOf(caps)}
+        />
+      )}
+      {!local && (
+        <Field label="Why it's needed" hint="goes in the PR">
+          <input ref={whyField} value={v.reason} onInput={set("reason")} required />
+        </Field>
+      )}
       <details>
         <summary>Preview</summary>
         <div class="dw-preview">{preview}</div>
@@ -501,6 +677,7 @@ export function CaptureForm(props: {
       {error ? props.draftName ? <ErrorNotice error={error} /> : <WriteError error={error} /> : null}
       {error instanceof DocsworthError && error.code === "session_expired" && <div class="dw-note">{SESSION_ENDED_HINT}</div>}
       {done && <PrDone result={done} what={`Drafted ${done.id}`} team={v.owner_team} />}
+      {done?.similar && props.navigate && <CloseTo pages={done.similar} navigate={props.navigate} local={local} />}
       <div class="dw-actions">
         <button type="submit" disabled={!ready || busy} {...(props.saveKey && { title: `${local ? "Save as a draft" : "Open a draft PR"} (${shortcutLabel("save")})`, "aria-keyshortcuts": shortcutAria("save"), "aria-describedby": "dw-capture-why" })}>
           {local ? (busy ? "Saving…" : "Save as a draft") : busy ? "Opening the PR…" : "Open a draft PR"}
@@ -534,13 +711,14 @@ export function AppendForm(props: { caps: Capabilities | null; pageTitle: string
   const [error, setError] = useState<unknown>(null);
   const [done, setDone] = useState<WriteResult | null>(null);
   const blocked = writeBlocked(props.caps, "propose_edit");
+  const why = local ? NO_REASON : reason.trim();
   const submit = async (e: TargetedEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (blocked || busy || !text.trim() || !reason.trim()) return;
+    if (blocked || busy || !text.trim() || !why) return;
     setBusy(true);
     setError(null);
     try {
-      setDone(await props.onSubmit(text, reason.trim()));
+      setDone(await props.onSubmit(text, why));
     } catch (err) {
       setError(err);
     } finally {
@@ -553,13 +731,15 @@ export function AppendForm(props: { caps: Capabilities | null; pageTitle: string
       <Field label={`Add to “${props.pageTitle}”`} hint="markdown, added at the end">
         <textarea value={text} onInput={(e) => setText(e.currentTarget.value)} />
       </Field>
-      <Field label="Why" hint={local ? undefined : "goes in the PR"}>
-        <input value={reason} onInput={(e) => setReason(e.currentTarget.value)} />
-      </Field>
+      {!local && (
+        <Field label="Why" hint="goes in the PR">
+          <input value={reason} onInput={(e) => setReason(e.currentTarget.value)} />
+        </Field>
+      )}
       {error ? <WriteError error={error} /> : null}
       {done && <PrDone result={done} what="Proposed" team={props.ownerTeam} />}
       <div>
-        <button type="submit" disabled={Boolean(blocked) || busy || !text.trim() || !reason.trim()}>
+        <button type="submit" disabled={Boolean(blocked) || busy || !text.trim() || !why}>
           {local ? (busy ? "Saving…" : "Add it") : busy ? "Opening the PR…" : "Propose the addition"}
         </button>
       </div>
@@ -582,7 +762,7 @@ function SourceNotes({ sources }: { sources: VerifiedSources }) {
         const href = httpsOnly(p.change.compare_url);
         return [
           <li>
-            {p.path} in {p.repo} changed since the page was last checked against it
+            {p.path} in {p.repo} changed since the version the page named
             {href && (
               <>
                 {": "}
@@ -598,7 +778,7 @@ function SourceNotes({ sources }: { sources: VerifiedSources }) {
       if (p.change?.state === "unchecked")
         return [
           <li>
-            {p.path} in {p.repo}: whether it changed couldn't be read ({p.change.reason}). Check the page against the file by hand.
+            {p.path} in {p.repo}: whether it changed couldn't be read ({p.change.reason}). Check the page against the {p.folder ? "folder" : "file"} by hand.
           </li>,
         ];
       return [];
@@ -653,6 +833,8 @@ export function VerifyAction(props: {
   page: { title: string; owner_team: string; status?: string; verified?: WaitingChange };
   onVerify: () => Promise<VerifyResult>;
   onVerified?: () => Promise<boolean>;
+  /** Shown above the question, once it's asked for. */
+  first?: ComponentChildren;
 }) {
   const local = props.caps?.mode === "local";
   const [asking, setAsking] = useState(false);
@@ -684,6 +866,7 @@ export function VerifyAction(props: {
         Verify (still true)
       </button>
       {blocked && <span class="dw-muted">Verifying is off here: {blocked}.</span>}
+      {asking && !blocked && props.first}
       {asking && !blocked && (
         <div class="dw-note dw-confirm">
           {props.page.status === "deprecated" ? (

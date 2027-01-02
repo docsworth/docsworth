@@ -94,7 +94,7 @@ async function tab(path: string, text: string | RegExp, over: Over = {}) {
   document.body.appendChild(el);
   containers.push(el);
   render(<App client={client} />, el);
-  await until(() => expect(el.textContent).toMatch(text));
+  await until(() => expect(el.querySelector("main")?.textContent).toMatch(text)); // not the tree, which lists a folder's pages too
   return { el, client, calls, asked: (tool: string) => calls.filter(([t]) => t === tool).map(([, a]) => a) };
 }
 const button = (el: Element, name: string) => {
@@ -106,6 +106,50 @@ const section = (el: Element, id: string) => el.querySelector<HTMLElement>(`sect
 const rows = (el: Element | null, selector: string) => [...(el?.querySelectorAll(selector) ?? [])].map((x) => x.textContent!.replace(/\s+/g, " ").trim());
 /** What the client was told trying to edit an internal page: null when it could. */
 const refused = (client: DocsworthClient) => client.call("propose_edit", { ...EDIT, edits: [{ old: "no such text", new: "x" }] }).then(() => null, (e: DocsworthError) => e.message);
+
+describe("the pages whose files changed, on the overview", () => {
+  const row = (id: string, title: string, changed: number, waiting: unknown) => ({ id, title, path: `knowledge/${id}.md`, type: "runbook", status: "canonical", owner_team: "platform", last_verified: "2026-06-01", due: null, sla_state: "fresh", citable: true, changed, waiting });
+  const first = {
+    checked: true,
+    pages: [row("rb-deploy-prod", XSS, 1, { since: "2026-09-05", days: 58 }), row("rb-rollback-deploy", "Roll back", 2, { since: "2026-01-02", days: 304, before: true }), row("index", "Home", 1, null), row("glossary", "Words", 1, { since: "2026-11-02", days: 0 }), row("svc", "Old", 1, { since: "2026-11-02", days: 0, before: true })],
+    total: 6,
+    others: 1,
+    unchecked: 2,
+  };
+
+  it("say how many changed and how long each page has waited, and lead to it; more only once asked for", async () => {
+    const { el, asked } = await tab("/", "Pages whose files changed", { ui_source_changes: (args) => (args.all ? { ...first, pages: [...first.pages, row("sec", "Keys", 1, null)], total: 7, others: 0 } : first) });
+    const its = section(el, "dw-sources-changed")!;
+    expect(rows(its, "li")).toEqual([`${XSS} · platform · 1 file changed, waiting 58 days`, "Roll back · platform · 2 files changed, waiting 304 days or more", "Home · platform · 1 file changed, since when, GitHub doesn't say", "Words · platform · 1 file changed, since today", "Old · platform · 1 file changed, since today or earlier"]);
+    expect(its.querySelector("b")).toBeNull();
+    expect(its.querySelector("a")!.getAttribute("href")).toBe("/p/rb-deploy-prod");
+    expect([...its.querySelectorAll("span[title]")].map((s) => s.getAttribute("title"))).toEqual(["since 2026-09-05", "since 2026-01-02 or earlier"]);
+    expect(its.textContent).toContain("The first 5 of 6.");
+    expect(its.textContent).toContain("2 files weren't checked, so they may have changed.");
+    expect(asked("ui_source_changes")).toEqual([{ limit: 20 }]);
+    [...its.querySelectorAll("button")].find((b) => /show/i.test(b.textContent!) && !/all 6/.test(b.textContent!))!.click();
+    await until(() => expect(rows(section(el, "dw-sources-changed"), "li")).toHaveLength(6));
+    expect(asked("ui_source_changes")).toEqual([{ limit: 20 }, { limit: 20, all: true }]);
+  });
+
+  it("say so when GitHub couldn't be asked for them, and take no room where there's nothing to say", async () => {
+    const { el } = await tab("/", "Pages whose files changed", {
+      ui_source_changes: () => {
+        throw new DocsworthError("unavailable", "GitHub is out");
+      },
+    });
+    expect(section(el, "dw-sources-changed")!.textContent).toBe("Pages whose files changedCouldn't check: GitHub is out");
+    for (const answer of [{ ...first, pages: [], total: 0, others: 0, unchecked: 0 }, { checked: false, why: "no token" }]) {
+      const quiet = await tab("/", "Open tasks", { ui_source_changes: () => answer });
+      await until(() => expect(quiet.asked("ui_source_changes")).toHaveLength(1));
+      expect(section(quiet.el, "dw-sources-changed")).toBeNull();
+    }
+    // The real server's, which has no GitHub: nothing, and no error.
+    const real = await tab("/", "Open tasks");
+    await until(() => expect(real.asked("ui_source_changes")).toHaveLength(1));
+    expect(section(real.el, "dw-sources-changed")).toBeNull();
+  });
+});
 
 describe("open tasks on the overview", () => {
   it("lists each page's first tasks, each linked to its heading, as text", async () => {
@@ -132,6 +176,12 @@ describe("open tasks on the overview", () => {
 
   const answer = (over: Partial<OpenTaskList>): OpenTaskList => ({ pages: [], total: 0, others: 0, unread: 0, ...over });
   const one = (id: string) => ({ id, title: `Page ${id}`, path: `knowledge/${id}.md`, type: "guide", status: "canonical", owner_team: "platform", last_verified: "2026-10-20", due: "2027-01-18", sla_state: "fresh", citable: true, open: 1, tasks: [{ text: "" }], headings: [] }) as OpenTaskList["pages"][number];
+
+  it("says which are late, before their words", async () => {
+    const late = { ...one("a"), open: 2, headings: ["Actions"], tasks: [{ text: "Tell legal by 2026-10-30", heading: 0, late: true as const }, { text: "Alert on lag, by 2026-11-12" }] };
+    const { el } = await tab("/", "Tell legal", { ui_tasks: () => answer({ pages: [late], total: 1 }) });
+    expect(rows(section(el, "dw-open-tasks"), ".dw-task-pages ul li")).toEqual(["late Tell legal by 2026-10-30 Actions", "Alert on lag, by 2026-11-12"]);
+  });
 
   it("goes on through the pages left at one click, and shows all of a long list, asking for no more audiences than before", async () => {
     const answers = [answer({ pages: [one("a")], total: 1, unread: 7 }), answer({ pages: [one("a")], total: 1, unread: 3 }), answer({ pages: [one("a"), one("b")], total: 12, unread: 0 }), answer({ pages: [one("a"), one("b"), one("c")], total: 3 })];

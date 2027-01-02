@@ -227,6 +227,29 @@ describe("the move", () => {
     expect(gh.file("knowledge/team/handbook/there.md", branch)).toContain("[a](a.md)");
   });
 
+  it("to a path given from the repository's top, as `read` gives a page's, and shown as the one it is", async () => {
+    setup();
+    const s = f.service("alice");
+    const r = await show(s, { to: "knowledge/team/handbook" });
+    expect(r).toMatchObject({ to: "team/handbook", seen: (await show(s)).seen });
+    const m = await s.uiMoveFolder({ from: "hb", to: r.to, reason: "r", seen: r.seen });
+    expect(m).toMatchObject({ to: "team/handbook", moved: { pages: 4 } });
+    expect(gh.pulls[0]!.title).toBe("Move folder: hb → team/handbook");
+  });
+
+  it("to such a path whatever folders are there", async () => {
+    setup({ "knowledge/knowledge/x.md": devex("in-x", "# X\n") });
+    expect(await show(f.service("alice"), { to: "knowledge/team/handbook" })).toMatchObject({ to: "team/handbook" });
+  });
+
+  it("to a new folder with the root's own name, which it's asked for in full, both times", async () => {
+    setup();
+    const s = f.service("alice");
+    const r = await show(s, { to: "knowledge/knowledge/hb" });
+    expect(r).toMatchObject({ to: "knowledge/knowledge/hb", pages: [{ to: "knowledge/hb/a.md" }, {}, {}, {}] });
+    expect(await show(s, { to: r.to })).toEqual(r);
+  });
+
   it("commits nothing GitHub stored other than as it was sent", async () => {
     setup();
     const s = f.service("alice");

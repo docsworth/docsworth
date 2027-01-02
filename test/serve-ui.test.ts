@@ -22,10 +22,10 @@ import { FakeGitHub } from "./fake-github.js";
 import { acmeOnGitHub, copyAcme, fixedIdentity, INDEX, makeRepo, NOW, page } from "./helpers.js";
 
 const TOKEN = "u".repeat(43);
-const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_byline", "ui_capabilities", "ui_comment", "ui_comments", "ui_copy_links", "ui_dead_links", "ui_filters", "ui_folder", "ui_for_you", "ui_gone", "ui_graph", "ui_history", "ui_link_check", "ui_link_targets", "ui_links_out", "ui_move_folder", "ui_my_changes", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_related", "ui_restore", "ui_search", "ui_source_change", "ui_sources", "ui_tasks", "ui_templates", "ui_titles", "ui_tree"];
+const UI_TOOLS = ["ui_attachment", "ui_backlinks", "ui_byline", "ui_capabilities", "ui_comment", "ui_comments", "ui_copy_links", "ui_dead_links", "ui_filters", "ui_folder", "ui_followed", "ui_for_you", "ui_gone", "ui_graph", "ui_history", "ui_link_check", "ui_link_targets", "ui_links_out", "ui_move_folder", "ui_my_changes", "ui_overview", "ui_page", "ui_page_prs", "ui_pages", "ui_pr_page", "ui_related", "ui_restore", "ui_search", "ui_since_verified", "ui_source_change", "ui_source_changes", "ui_sources", "ui_tasks", "ui_templates", "ui_titles", "ui_tree"];
 /** The web app's views that answer to `read`, not `list`: a page's own. */
-const UI_READ_TOOLS = ["ui_attachment", "ui_byline", "ui_comments", "ui_dead_links", "ui_for_you", "ui_gone", "ui_history", "ui_links_out", "ui_my_changes", "ui_page", "ui_page_prs", "ui_pr_page", "ui_source_change", "ui_sources", "ui_tasks"];
-const STDIO_TOOLS = ["check_pr", "draft_page", "list", "propose_edit", "read", "search", "stale", "verify"];
+const UI_READ_TOOLS = ["ui_attachment", "ui_byline", "ui_comments", "ui_dead_links", "ui_for_you", "ui_gone", "ui_history", "ui_links_out", "ui_my_changes", "ui_page", "ui_page_prs", "ui_pr_page", "ui_since_verified", "ui_source_change", "ui_source_changes", "ui_sources", "ui_tasks"];
+const STDIO_TOOLS = ["check_pr", "draft_page", "list", "propose_edit", "read", "report_problem", "search", "stale", "verify"];
 
 class MemorySink implements AuditSink {
   readonly name = "memory";
@@ -173,7 +173,7 @@ describe("ui tools: the HTTP surface and its policy (R4)", () => {
     const { client, call } = await httpClient(s.port);
     const names = async () => (await client.listTools()).tools.map((t) => t.name);
     expect(await names()).not.toEqual(expect.arrayContaining(["list"]));
-    for (const ui of UI_TOOLS.filter((t) => !UI_READ_TOOLS.includes(t) && !["ui_search", "ui_restore", "ui_move_folder", "ui_copy_links", "ui_comment"].includes(t))) expect(await names()).not.toContain(ui);
+    for (const ui of UI_TOOLS.filter((t) => !UI_READ_TOOLS.includes(t) && !["ui_search", "ui_restore", "ui_move_folder", "ui_copy_links", "ui_comment", "ui_followed"].includes(t))) expect(await names()).not.toContain(ui);
     for (const ui of UI_READ_TOOLS) expect(await names()).toContain(ui); // they answer to read: ui_page, ui_page_prs, a page's history, gone files and sources, its attachments and the caller's PR's version
     expect(await names()).toContain("ui_search"); // and it to search
     expect(await names()).toContain("ui_restore"); // and it to propose_edit

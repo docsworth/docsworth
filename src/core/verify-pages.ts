@@ -8,7 +8,7 @@ import { applyEdits, type Edit } from "./edits.js";
 import { UserError } from "./errors.js";
 import { frontmatterSpan, splitFrontmatter, yamlScalar } from "./frontmatter.js";
 import { isPage, parsePage, servedCopy } from "./repo.js";
-import { type Source, validateFrontmatter } from "./schema.js";
+import { sourcesToPin, type ToPin, validateFrontmatter } from "./schema.js";
 import type { Pin } from "./sources.js";
 import { copyNow, removeCopy } from "./verified-copies.js";
 
@@ -28,7 +28,12 @@ export interface VerifyResult {
   /** Pages, and symbolic links, it left as they are, and why. */
   left: { path: string; reason: string }[];
   /** When it was given pins: the ones it wrote, and the ones that stay, each with its page. */
-  sources?: { moved: (Pin & { page: string })[]; left: { page: string; repo: string; path: string; from: string; reason: string }[] };
+  sources?: {
+    moved: (Pin & { page: string })[];
+    left: { page: string; repo: string; path: string; from: string | null; reason: string }[];
+    /** Pages whose `sources` isn't valid, so none of it was read, and what's wrong with it. */
+    unread?: { page: string; reason: string }[];
+  };
   /**
    * Local mode: pages whose change was waiting, which verify accepts unseen (`since`: the date of
    * the version agents were answered from), each copy removed (or, on a dry run, that would be).
@@ -41,7 +46,9 @@ export interface VerifyResult {
 /** What a page's sources may be pinned to (`resolvePins`), and those that stay, with why. */
 export interface PinPlan {
   pins: Pin[];
-  left: { repo: string; path: string; from: string; reason: string }[];
+  left: { repo: string; path: string; from: string | null; reason: string }[];
+  /** The page's `sources` isn't valid: then no pin was looked for. */
+  problem?: string;
 }
 
 /** The pages under `paths` that verify would read, by real path, and the symbolic links it leaves. */
@@ -76,14 +83,20 @@ function findPages(root: string, paths: string[]) {
   return { rel, knowledge, found, repo, local: !config.github.repo };
 }
 
-/** The sources of each page verify would read under `paths`, by repo-relative path: the pins to resolve before verifying. */
-export function sourcesOf(root: string, paths: string[]): { path: string; sources: Source[] }[] {
+/** The sources of each page verify would read under `paths`, by repo-relative path: the pins to resolve before verifying. Or what's wrong with them. */
+export function sourcesOf(root: string, paths: string[]): { path: string; sources: ToPin[]; problem?: string }[] {
   const { rel, found } = findPages(root, paths);
-  const out: { path: string; sources: Source[] }[] = [];
+  const out: { path: string; sources: ToPin[]; problem?: string }[] = [];
   for (const abs of [...new Set(found.files)].sort()) {
-    const page = parsePage(rel(abs), readFileSync(abs, "utf8"));
+    const path = rel(abs);
+    const text = readFileSync(abs, "utf8");
+    const page = parsePage(path, text);
     // Not a deprecated page: verify leaves it, so its sources would only spend the run's budget.
-    if (isPage(page) && page.status !== "deprecated" && page.sources?.length) out.push({ path: rel(abs), sources: page.sources });
+    if (!isPage(page) || page.status === "deprecated" || !page.sources) continue;
+    // Read again from the file: a page that loads has no source without a commit, and this is where one gets it.
+    const read = sourcesToPin(splitFrontmatter(text, { quiet: true }).data!.sources);
+    if ("problem" in read) out.push({ path, sources: [], problem: read.problem });
+    else if (read.sources.length) out.push({ path, ...read });
   }
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
@@ -110,6 +123,7 @@ export function verifyPages(root: string, paths: string[], opts: { now: Date; dr
     // The pins written; those `resolvePins` left, then those it was given and couldn't place.
     result.sources?.moved.push(...out.moved.map((p) => ({ page: path, ...p })));
     result.sources?.left.push(...(plan?.left ?? []).map((l) => ({ page: path, ...l })), ...out.left.map((l) => ({ page: path, repo: l.pin.repo, path: l.pin.path, from: l.pin.from, reason: l.reason })));
+    if (plan?.problem) (result.sources!.unread ??= []).push({ page: path, reason: plan.problem });
     if (out.text === text) result.unchanged.push(path);
     else {
       writes.push({ abs, text: out.text });
@@ -154,6 +168,7 @@ export function verified(text: string, today: string, pins: Pin[]): Rewritten | 
 
 const FLOW = "its frontmatter is a flow mapping (`{…}`); verify edits a block mapping only";
 const PIN_CANT = "`sources` can't be rewritten in place: re-pin it by hand";
+const FIRST_PIN_CANT = "verify can't write its commit in place: put its `repo` and `path` on lines of their own and verify again";
 export const PIN_CHANGED = "the source changed since it was read: verify again";
 
 export interface Rewritten {
@@ -195,18 +210,23 @@ export function rewriteFrontmatter(text: string, values: Record<string, string>,
   const pinEdits: Edit[] = [];
   const seq: unknown = yaml.contents.get("sources", true);
   const inPlace = isSeq(seq) && !seq.flow && seq.items.every((it) => isMap(it) && !it.flow);
+  const cant = (pin: Pin) => ({ pin, reason: pin.from === null ? FIRST_PIN_CANT : PIN_CANT });
   const str = (m: YAMLMap, k: string) => {
     const n: unknown = m.get(k, true);
     return isScalar(n) && typeof n.value === "string" ? n.value : null;
   };
   for (const pin of pins) {
     if (!inPlace) {
-      left.push({ pin, reason: PIN_CANT });
+      left.push(cant(pin));
       continue;
     }
     const entry = (seq.items as YAMLMap[]).find((m) => str(m, "repo")?.toLowerCase() === pin.repo.toLowerCase() && str(m, "path") === pin.path);
     const commit: unknown = entry?.get("commit", true);
     if (!entry) left.push({ pin, reason: PIN_CHANGED });
+    else if (pin.from === null && !entry.has("commit")) {
+      pinEdits.push(newLine(text, span.start, entry, `commit: ${yamlScalar(pin.to, false)}`));
+      moved.push(pin);
+    }
     else if (!isScalar(commit) || !commit.range) left.push({ pin, reason: PIN_CANT });
     else if (commit.value !== pin.from) left.push({ pin, reason: PIN_CHANGED });
     else {
@@ -235,5 +255,16 @@ export function rewriteFrontmatter(text: string, values: Record<string, string>,
   if (reads(all, moved)) return { text: all, moved, left };
   const valuesOnly = applyEdits(text, valueEdits);
   if (!reads(valuesOnly, [])) return { reason: `writing ${what} would change what the page's other keys say: set ${keys.length === 1 ? "it" : "them"} by hand` };
-  return { text: valuesOnly, moved: [], left: [...left, ...moved.map((pin) => ({ pin, reason: PIN_CANT }))] };
+  return { text: valuesOnly, moved: [], left: [...left, ...moved.map(cant)] };
+}
+
+/** `line` put after `entry`'s last, under its first key. `at`: where the YAML starts in `text`. */
+function newLine(text: string, at: number, entry: YAMLMap, line: string): Edit {
+  const [first, last] = [entry.items[0]!.key, entry.items.at(-1)!.value] as [Scalar, Scalar];
+  const start = at + first.range![0];
+  const end = text.indexOf("\n", at + last.range![1]); // past a comment beside it; the frontmatter's own end has one too
+  const crlf = text[end - 1] === "\r";
+  const indent = " ".repeat(start - text.lastIndexOf("\n", start - 1) - 1);
+  const here = crlf ? end - 1 : end;
+  return { start: here, end: here, insert: `${crlf ? "\r\n" : "\n"}${indent}${line}` };
 }

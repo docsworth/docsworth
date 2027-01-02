@@ -73,14 +73,18 @@ export function isApart(drawn: DrawnText, range: Range): boolean {
 /** Whether `range` runs over rows a filter leaves out, which its reader doesn't see chosen. */
 export const skipsRows = (drawn: DrawnText, range: Range) => drawn.parts.some(({ node }) => isLeftOut(node) && range.intersectsNode(node));
 
+/** `place` less the spaces at its ends; null where it holds nothing else. */
+export function trimmed(drawn: DrawnText, { start, end }: Place): Place | null {
+  const words = drawn.page.text.slice(start, end);
+  const lead = words.length - words.trimStart().length;
+  return lead === words.length ? null : { start: start + lead, end: end - (words.length - words.trimEnd().length) };
+}
+
 /** Where `range` is in the text, less the spaces at its ends; null where it holds none of it, or no one run. */
 export function placeOf(drawn: DrawnText, range: Range): Place | null {
   const places = held(drawn, range);
   if (!places.length || isApart(drawn, range)) return null;
-  const [start, end] = [places[0]!.start, places.at(-1)!.end];
-  const words = drawn.page.text.slice(start, end);
-  const lead = words.length - words.trimStart().length;
-  return lead === words.length ? null : { start: start + lead, end: end - (words.length - words.trimEnd().length) };
+  return trimmed(drawn, { start: places[0]!.start, end: places.at(-1)!.end });
 }
 
 /** The part of the page at `place`: a range, or one for each row of a sorted table it's in. None where it's not in the page now. */

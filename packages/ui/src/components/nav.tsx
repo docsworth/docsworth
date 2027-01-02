@@ -1,8 +1,9 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { DocsworthClient } from "../client.js";
-import { folderHref, foldersOf, newPageHref } from "../folders.js";
+import { folderHref, foldersOf, foldersTo, newPageHref } from "../folders.js";
 import { matchTitles } from "../fuzzy.js";
+import { useGuest } from "../guest.js";
 import type { Mine } from "../personal.js";
 import type { PageSummary, TreeFolder } from "../types.js";
 import { Link, type Navigate } from "./basics.js";
@@ -119,10 +120,12 @@ const RECENT = 5;
 
 /**
  * `waiting`: a page route whose page hasn't loaded yet; the tree and the lists stay as they are until
- * it has. `mine`: the pages this browser keeps, where it keeps any.
+ * it has. `at`: the folder whose page is on screen, on a folder's route. `mine`: the pages this browser
+ * keeps, where it keeps any.
  */
-export function Sidebar(props: { client: DocsworthClient; navigate: Navigate; current: CurrentPage | null; knowledgeRoot: string | null; waiting?: boolean; mine?: Mine | null }) {
-  const { client, navigate, current, knowledgeRoot, waiting = false, mine } = props;
+export function Sidebar(props: { client: DocsworthClient; navigate: Navigate; current: CurrentPage | null; knowledgeRoot: string | null; waiting?: boolean; at?: string | null; mine?: Mine | null }) {
+  const mayStart = useGuest() === false;
+  const { client, navigate, current, knowledgeRoot, waiting = false, at = null, mine } = props;
   const scope = waiting ? null : { acl: current?.acl ?? "internal", current: current?.id };
   const folders = useRef(new Map<string, Loaded>()).current;
   const [, redraw] = useState(0);
@@ -151,14 +154,15 @@ export function Sidebar(props: { client: DocsworthClient; navigate: Navigate; cu
     );
   };
 
-  // The current page's folders open by themselves, filtered to its audience; with no page, the root, to internal pages.
+  // The current page's folders open by themselves, filtered to its audience; with no page, the root and the folders down
+  // to the one on screen, to internal pages: going to a folder marks the tab with nothing its page doesn't.
   useEffect(() => {
     if (!knowledgeRoot || waiting) return;
     const filter = current?.acl ?? "internal";
-    const auto = current ? foldersOf(current.path, knowledgeRoot).filter((f) => !closed.has(f)) : ["."];
+    const auto = current ? foldersOf(current.path, knowledgeRoot).filter((f) => !closed.has(f)) : foldersTo(at ?? ".").filter((f) => f === "." || !closed.has(f));
     setOpened((o) => new Set([...o, ...auto.filter((f) => !closed.has(f))]));
     for (const f of auto) load(f, filter, current?.id);
-  }, [current?.id, current?.path, current?.acl, knowledgeRoot, waiting]);
+  }, [current?.id, current?.path, current?.acl, at, knowledgeRoot, waiting]);
 
   const toggle = (path: string) => {
     if (opened.has(path)) {
@@ -198,10 +202,11 @@ export function Sidebar(props: { client: DocsworthClient; navigate: Navigate; cu
           return (
             <li key={d}>
               <div class="dw-tree-row">
-                <button type="button" class="dw-tree-folder" aria-expanded={open} onClick={() => toggle(d)} title={folders.has(d) ? undefined : "Opening it counts as reading the pages it lists"}>
+                <button type="button" class="dw-tree-toggle" aria-expanded={open} aria-label={`Pages in ${d}`} onClick={() => toggle(d)} title={folders.has(d) ? undefined : "Opening it counts as reading the pages it lists"} />
+                <Link href={folderHref(d)} navigate={navigate} class="dw-tree-folder" current={at === d}>
                   {last(d)}
-                </button>
-                {newHere && (
+                </Link>
+                {newHere && mayStart && (
                   <Link href={newHere} navigate={navigate} class="dw-tree-new" label={`New page in ${d}`}>
                     +
                   </Link>
@@ -243,12 +248,14 @@ export function Sidebar(props: { client: DocsworthClient; navigate: Navigate; cu
 /** Where a page sits: its folders under the knowledge root, each to its page, then its title. Beside them, a new page in its folder. */
 export function Breadcrumbs({ path, title, knowledgeRoot, navigate }: { path: string; title: string; knowledgeRoot: string; navigate: Navigate }) {
   const folders = foldersOf(path, knowledgeRoot).slice(1);
-  return <Crumbs folders={folders} title={title} newIn={folders.at(-1) ?? "."} navigate={navigate} />;
+  // A folder's own first page says nothing of the pages under it, which a search may have led past.
+  const opens = /\/(?:index|readme)\.md$/i.test(path) ? folders.at(-1) : undefined;
+  return <Crumbs folders={folders} title={title} newIn={folders.at(-1) ?? "."} opens={opens} navigate={navigate} />;
 }
 
-/** Breadcrumbs through `folders`, by their paths, to `title`, and "New page here" for folder `newIn`. */
-export function Crumbs({ folders, title, newIn, navigate }: { folders: readonly string[]; title: string; newIn: string; navigate: Navigate }) {
-  const newHere = newPageHref(newIn);
+/** Breadcrumbs through `folders`, by their paths, to `title`, and "New page here" for folder `newIn`. `opens`: the folder this is the first page of. */
+export function Crumbs({ folders, title, newIn, opens, navigate }: { folders: readonly string[]; title: string; newIn: string; opens?: string; navigate: Navigate }) {
+  const newHere = useGuest() === false ? newPageHref(newIn) : null;
   return (
     <div class="dw-crumbs-row">
       <nav class="dw-crumbs" aria-label="Breadcrumb">
@@ -268,10 +275,19 @@ export function Crumbs({ folders, title, newIn, navigate }: { folders: readonly 
           <li aria-current="page">{title}</li>
         </ol>
       </nav>
-      {newHere && (
-        <Link href={newHere} navigate={navigate} class="dw-new-here">
-          New page here
-        </Link>
+      {(opens || newHere) && (
+        <span class="dw-crumbs-tools">
+          {opens && (
+            <Link href={folderHref(opens)} navigate={navigate}>
+              Pages in this folder
+            </Link>
+          )}
+          {newHere && (
+            <Link href={newHere} navigate={navigate} class="dw-new-here">
+              New page here
+            </Link>
+          )}
+        </span>
       )}
     </div>
   );

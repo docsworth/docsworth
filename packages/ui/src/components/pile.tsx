@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { tabDrafts } from "../drafts.js";
+import { useGuest } from "../guest.js";
 import { pageRoute } from "../markdown.js";
 import { keepPile, keptPile, leftIn, passed, type Pile, pileOf, placeIn } from "../pile.js";
 import type { VerifyResult } from "../types.js";
@@ -102,7 +103,9 @@ export function usePile(here: string, navigate: Navigate): PileNow {
 /** By a list on screen: goes through its pages, in its order. Nothing for a list of one, which a click opens. */
 export function GoThrough({ ids, start }: { ids: readonly string[]; start: PileNow["start"] }) {
   const n = new Set(ids).size;
-  if (n < 2) return null;
+  // It's for putting pages right, one after another, which isn't a guest's to do.
+  const guest = useGuest();
+  if (n < 2 || guest !== false) return null;
   return (
     <p class="dw-go-through">
       <button type="button" class="secondary" onClick={() => start(ids)}>

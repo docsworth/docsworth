@@ -49,6 +49,7 @@ describe("layering", () => {
         "buildNewPage", "NEW_PAGE_PREFIX", "slugify",
         "readSources", "type PageSourceReport", "printable",
         "channelViews", "type ChannelView",
+        "sourceWait", "changedLately", "listProblems", "problemsUnread", "type ProblemEntry", "waiting", "waitingText", "type Waiting",
       ].sort(),
     );
   });

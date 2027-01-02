@@ -31,7 +31,7 @@ Every answer in this folder says which mode it holds in.
 | | **Local mode** (stdio, today) | **Team mode** (one server for a team) |
 | --- | --- | --- |
 | How | each user runs `docsworth mcp` on their own machine, from their own clone | one server the customer runs for a team, as a machine account of its own, from a clone users don't control, reached over HTTPS through the customer's TLS front (`tailscale serve`, Caddy) |
-| Identity | the user's own GitHub token | an invite link per person, which the admin vouches for and GitHub must back with read access to the repo; each person's access and teams are read from GitHub with the server's account, bound to their user id |
+| Identity | the user's own GitHub token | an invite link per person, which the admin vouches for and GitHub must back with read access to the repo; each person's access and teams are read from GitHub with the server's account, bound to their user id. Where a repository takes guests (off by default), the admin may also let in people with no GitHub account, by name and until a day, to read `internal` pages and comment |
 | Org policy | read from the user's clone, so it steers agents but the user can edit it | enforced by the server, against each person |
 | Audit log | written on each user's machine; ship it to a SIEM for a record users can't edit | written by the server, naming the person and their client's token |
 | Writes | enforced by GitHub in both modes: push access, branch protection, code-owner review | checked against the person, made by the server's account with the person credited as co-author; GitHub enforces the rest against that account |
@@ -39,9 +39,12 @@ Every answer in this folder says which mode it holds in.
 
 **What holds in both modes.** GitHub decides who can read the repository and who can
 merge. The server never writes to a default branch, never serves a page across its ACL,
-and, with `github.repo` set, fails closed when it can't establish who is calling. (With
-no `github.repo`, local-only mode serves `internal` pages to whoever runs it, and
-refuses writes.)
+and, with `github.repo` set, fails closed when it can't establish who is calling, unless the
+team lets `internal` pages be read while GitHub is down (local mode only, off by default:
+[security-model.md](../security-model.md#while-github-cant-be-reached)). (With
+no `github.repo`, Docsworth runs on a folder of the user's own, with no GitHub: it serves
+`internal` pages and those of the teams the user's own `local.yaml` claims, and writes to the
+folder. Access there is the file system's: [local mode](../security-model.md#local-mode-the-folders-writes).)
 
 ## The enterprise checklist
 
@@ -53,25 +56,25 @@ gets it from GitHub or their IdP once they configure it; the prerequisite is lis
 | --- | --- | --- |
 | SSO (SAML/OIDC) | Inherited | Identity is the caller's GitHub token. With SAML SSO enforced on the org, a token not authorized for it fails closed, with GitHub's authorization link. In team mode SSO gates who is in the org and the server's account, not each request: a person connects by the admin's invite. |
 | MFA | Inherited | Enforced by the GitHub org or the IdP (in team mode, on the org's members and the server's account). |
-| Deprovisioning | Inherited, with a window | Removal from the org (SCIM or EMU) stops writes at once and reads within `policy.identity_cache_seconds` (default 300). Removal from a team needs IdP group to team sync; the team's pages hide within the same window. |
+| Deprovisioning | Inherited, with a window | Removal from the org (SCIM or EMU) stops writes at once and reads within `policy.identity_cache_seconds` (default 300). Removal from a team needs IdP group to team sync; the team's pages hide within the same window. With `policy.github_unreachable: internal` (off by default), a machine GitHub doesn't answer can go on reading `internal` pages from its own clone, for 90 days at most. |
 | Roles and permissions | Built | Reader, contributor, owner and admin, derived from GitHub and `policy:`. Per-tool team allowlists, a write switch, owner-only verify. Enforced against the user only in team mode. |
 | Audit log, exportable | Built | One event per tool call, named for a person, with intent recorded before every write. Files with retention; `audit_http` ships each event to a SIEM (Pro). |
 | Agent access on behalf of a user | Built | The agent acts with the user's own token, so it can't reach more than the user can. Installation tokens, which act for no one, are refused. |
 | Admin reporting | Built (Pro) | `docsworth access-review` (who can see, verify and approve what, with branch-protection checks) and `docsworth usage-report`. |
-| Change management | Inherited | Every change is a PR. CODEOWNERS routes it to the owning team, and binds only when branch protection requires code-owner review; `docsworth access-review` checks that. |
+| Change management | Inherited | With `github.repo` set, every change to a page is a PR (a verification and a comment change no page, and go on branches of their own). CODEOWNERS routes it to the owning team, and binds only when branch protection requires code-owner review; `docsworth access-review` checks that. A folder with no GitHub has neither PRs nor that review. |
 | Encryption in transit | Built | Docsworth refuses to send a credential over plain HTTP: a GHES `api_url`, a Confluence URL, the SIEM collector and Slack webhooks must be `https://` (plain HTTP only on loopback). GitHub, Notion and Anthropic are fixed HTTPS endpoints. The SIEM sink also refuses redirects. |
 | Encryption at rest | Customer's | Docsworth encrypts nothing itself. GitHub encrypts the repository; machines need disk encryption for clones, the mirror cache and audit files. |
 | Retention and deletion | Built | [data-inventory.md](data-inventory.md), with `retention_days`, `docsworth mirror-purge` and a git-history erasure procedure. |
 | Data residency | Customer's | Data stays in the customer's GitHub, machines and connected systems. |
 | Deployment in the customer's network | Partly | Local mode runs anywhere the user does, including GitHub Enterprise Server (`github.api_url` and `DOCSWORTH_GITHUB_API_URL`; not yet tested against a live instance). Team mode runs one server in the customer's network, behind their TLS front. |
-| Resilience to GitHub outages and limits | Built | Reads retry what passes (no answer within 30 s, a 5xx, a rate limit GitHub says lifts within 10 s) up to three times; writes never retry, since a second try could open a second PR. A rate limit is named as one, with when it lifts, not as "no access". When GitHub can't confirm access, the call fails closed. |
+| Resilience to GitHub outages and limits | Built | Reads retry what passes (no answer within 30 s, a 5xx, a rate limit GitHub says lifts within 10 s) up to three times, and as `mcp` and `serve` start, for 20 s in all; writes never retry, since a second try could open a second PR. A rate limit is named as one, with when it lifts, not as "no access". When GitHub can't confirm access, the call fails closed. A team can choose to have `internal` pages answered meanwhile, read-only and marked, to people GitHub has confirmed on that machine (`policy.github_unreachable`). |
 | Vulnerability disclosure | Built | [SECURITY.md](../../SECURITY.md). |
-| Signed releases, provenance | Planned | CI produces an SBOM today. Signing and provenance come with the first published release. |
+| Signed releases, provenance | Built | Each release of the CLI is published to npm from CI with provenance, which says which commit and workflow built it (`npm audit signatures` checks it), and its CycloneDX SBOM is attached to the GitHub release. |
 | Contracts: SLA, support, breach notice, DPA | Not in this repo | Commercial terms. |
 
 **Not offered:** a hosted service (and so SOC 2), region choice, BYOK, HIPAA, FedRAMP,
 legal hold, DLP, IP allowlists (for team mode, that's the customer's TLS front),
-multiple IdPs, a web editor, and writing back to Confluence, Notion or Google.
+multiple IdPs, and writing back to Confluence, Notion or Google.
 
 ## Who is responsible for what
 

@@ -61,6 +61,16 @@ describe("titleLine: the page view's opening heading", () => {
     const old = PAGE_TITLE.exec(content);
     expect(old && old[1]!.trim() === title.trim() ? old[0] : null).toBe(want);
   });
+
+  it.each([
+    ["# DB\\_failover\n\nText.", "DB_failover", "# DB\\_failover\n"],
+    ["# \\!\\[Runbook\\]\\(x\\) \\<service\\> \\\\ ##\n", "![Runbook](x) <service> \\", "# \\!\\[Runbook\\]\\(x\\) \\<service\\> \\\\ ##\n"],
+    ["# DB\\_failover\n", "DB\\_failover", "# DB\\_failover\n"], // the title as it's written, as before
+    ["# a\\b\n", "ab", null], // before a letter, a backslash is one
+    ["# DB\\_failover\n", "DB failover", null],
+  ])("%j, with a title %j in Markdown's escapes, drops %j", (content, title, want) => {
+    expect(titleLine(content, title)).toBe(want);
+  });
 });
 
 describe("firstHeadingText: the edit screen's opening heading", () => {

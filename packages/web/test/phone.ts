@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Identity } from "../../../src/core/acl.js";
+import { LOCAL_DIR } from "../../../src/core/comment-store.js";
+import { noComments, serializeComments } from "../../../src/core/comments.js";
 import { startServer } from "../../../src/core/serve/server.js";
 import { copyAcme, fixedIdentity, NOW, page } from "../../../test/helpers.js";
 import { type Chrome, until } from "../../extension/test/cdp.js";
@@ -28,6 +30,19 @@ export const IPHONE_HOME: Named = {
   userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
   platform: "iPhone",
   script: `Object.defineProperty(navigator, "standalone", { value: true }); window.__asked = 0; StorageManager.prototype.persist = async () => (window.__asked++, false);`,
+};
+
+/** The local repository, told to the app as one on GitHub, whose changes have a reason to give. */
+export const ON_GITHUB: Named = {
+  ...ANDROID,
+  script: `{
+    const real = window.fetch;
+    window.fetch = async (...asked) => {
+      const r = await real(...asked);
+      if (!String(asked[1]?.body).includes('"ui_capabilities"')) return r;
+      return new Response((await r.text()).replaceAll('"mode":"local"', '"mode":"github"'), { status: r.status, headers: r.headers });
+    };
+  }`,
 };
 
 export type Size = readonly [width: number, height: number];
@@ -117,6 +132,13 @@ export type Screen = [name: string, path: string, has: string[], then?: Press];
 const click = (selector: string, ...shows: string[]): Press => ({ press: `document.querySelector(${JSON.stringify(selector)}).click()`, shows });
 export const button = (label: string, ...shows: string[]): Press => ({ press: `[...document.querySelectorAll("button")].find((b) => b.textContent.trim().startsWith(${JSON.stringify(label)})).click()`, shows });
 
+/**
+ * Starts a page's steps until `shown`, one of theirs, is there. Pressed again if they're off again: another tab of the walk,
+ * keeping something at that moment, can put back what was kept before. It gives up after 10 s: what waits for them says so.
+ */
+const startSteps = (shown: string) => `for (const end = Date.now() + 10_000; !document.querySelector("${shown}") && Date.now() < end; await new Promise((r) => setTimeout(r, 200)))
+          [...document.querySelectorAll("button")].find((b) => b.textContent === "Work through the steps")?.click();`;
+
 /** Every screen of a repository, `from` and `to` being two versions of the probe page. */
 export const screens = (from: string, to: string): Screen[] => [
   ["overview", "/", [".dw-tiles", ".dw-dead-links .dw-task-text"]],
@@ -129,7 +151,23 @@ export const screens = (from: string, to: string): Screen[] => [
   ["page: menu", "/p/gd-phone", [".dw-menu"], click(".dw-menu", "#dw-sidebar:not([hidden]) .dw-tree a")],
   ["page: Find", "/p/gd-phone", [".dw-qo-open"], click(".dw-qo-open", ".dw-qo li")],
   ["runbook", "/p/rb-deploy-prod", ["#dw-comments textarea"]],
-  ["runbook: working through it", "/p/rb-deploy-prod", [".dw-steps button", "#dw-comments textarea"], button("Work through the steps", ".dw-step", ".dw-steps [role=status]")],
+  ["runbook: working through it", "/p/rb-deploy-prod", [".dw-steps button", "#dw-comments textarea"], { press: `(async () => { ${startSteps(".dw-step")} })()`, shows: [".dw-step", ".dw-steps [role=status]"] }],
+  // Past its review date: Verify is above the text, and beside it which of the files it names changed since it was verified.
+  ["runbook: to verify again", "/p/rb-due", [".dw-status-action .dw-verify", ".dw-since li code"], button("Show 2 more", ".dw-since li:nth-child(7)")],
+  // Its problems beside Verify, in More as it's to be verified there; then a step of it that didn't work, its steps in and out of others.
+  ["runbook: problems reported", "/p/rb-phone", [".dw-problem a", ".dw-more-toggle"], click(".dw-more-toggle", ".dw-more-panel:not([hidden]) .dw-still-open li button")],
+  [
+    "runbook: a step didn't work",
+    "/p/rb-phone",
+    [".dw-problem a", ".dw-steps button", "#dw-comments textarea"],
+    {
+      press: `(async () => {
+        ${startSteps(".dw-step-failed")}
+        [...document.querySelectorAll(".dw-step-failed")].at(-1)?.click();
+      })()`,
+      shows: [".dw-step-failed", ".dw-comment-on", ".dw-comment-problem input:checked"],
+    },
+  ],
   [
     "page: long tables",
     "/p/gd-tables",
@@ -142,6 +180,13 @@ export const screens = (from: string, to: string): Screen[] => [
   ["page graph", "/p/gd-phone/graph", [".dw-graph circle"]],
   ["graph", "/graph", [".dw-graph circle"]],
   ["folder", "/folder?path=runbooks", [".dw-folder-pages li"]],
+  // A collection, its values longer than a phone is wide: as a board, as a table narrowed by a field, one page of it, and its form.
+  ["collection: board", "/folder?path=incidents", [".dw-board li a", ".dw-board .dw-badge"]],
+  ["collection: table", "/folder?path=incidents#view--table--is-reviewed--true", [".dw-collection tbody a", ".dw-only-where button", ".dw-collection-tools select"]],
+  ["page: fields", "/p/in-phone", [".dw-page-fields .dw-tag", "#dw-comments textarea"]],
+  ["collection: a value typed", "/folder?path=incidents#view--table", [".dw-collection-tools select"], { press: `{ const s = [...document.querySelectorAll(".dw-collection-tools select")].at(-1); s.value = [...s.options].find((o) => /^(Another|Type one)…$/.test(o.textContent)).value; s.dispatchEvent(new Event("change", { bubbles: true })); }`, shows: [".dw-typed input", ".dw-typed button"] }],
+  ["editor: fields", "/p/in-phone/edit", [".dw-title-field button"], click(".dw-title-field button", ".dw-collection-fields textarea")],
+  ["capture: fields", "/capture?dir=incidents&type=guide", [".dw-collection-fields select", ".dw-editor-host:not([hidden])"]],
   ["folder: moving it", "/folder?path=runbooks", [".dw-folder-tools button"], button("Move folder", ".dw-move-folder input")],
   ["team", "/t/platform", [".dw-main h1 + *"]],
   ["search", "/search?q=deploy", [".dw-result"]],
@@ -168,9 +213,32 @@ export const screens = (from: string, to: string): Screen[] => [
   ["editor: menu", "/p/gd-phone/edit", [".dw-menu"], click(".dw-menu", "#dw-sidebar:not([hidden]) .dw-nav a")],
   ["editor: Find", "/p/gd-phone/edit", [".dw-tool-find"], click(".dw-tool-find", ".dw-editor-host:not([hidden])")],
   ["editor: Details", "/p/gd-phone/edit", [".dw-title-field button"], click(".dw-title-field button", ".dw-more-fields:not([hidden]) input")],
+  ["editor: where its truth lives", "/p/gd-phone/edit?truth", ["#dw-truth", ".dw-editor-host:not([hidden])"], { press: `(() => { const q = document.querySelector("#dw-truth"); q.value = "link"; q.dispatchEvent(new Event("change", { bubbles: true })); })()`, shows: ["input[name=source_of_truth]"] }],
   ["settings", "/settings", [".dw-shortcuts"]],
   // Last: the tab keeps the list, so its pages have the bar from here on.
   ["page: going through a list", "/pages?type=guide", [".dw-go-through button"], button("Go through these", ".dw-pile button", "#dw-comments textarea")],
+];
+
+/** Where files a page describes can be named, which takes a repository on GitHub: in New page, one added and one that isn't a file, and in an edit's Details. */
+export const naming = (repo: string): Screen[] => [
+  [
+    "capture: Files it describes",
+    `/r/${repo}/capture`,
+    ["#dw-source-files", ".dw-editor-host:not([hidden])"],
+    {
+      press: `(async () => {
+        const field = document.querySelector("#dw-source-files");
+        const type = (text) => { field.value = text; field.dispatchEvent(new Event("input", { bubbles: true })); return new Promise((r) => setTimeout(r, 50)); };
+        await type("https://github.com/acme/infrastructure-of-the-platform-team/blob/main/a/path/${"longer-than-any-phone-is-wide/".repeat(3)}deploy.sh");
+        document.querySelector(".dw-add-file button").click();
+        while (!document.querySelector(".dw-source-files .dw-picked li")) await new Promise((r) => setTimeout(r, 50));
+        await type("https://github.com/acme/infra/pulls");
+        document.querySelector(".dw-add-file button").click();
+      })()`,
+      shows: [".dw-source-files .dw-picked button", "#dw-source-files-hint[role=alert]"],
+    },
+  ],
+  ["editor: Files it describes", `/r/${repo}/p/rb-deploy-prod/edit?sources`, [".dw-editor-host:not([hidden])", "#dw-source-files"]],
 ];
 
 /** Measures each of `list` at every size, `tabs` sharing the list out; `seen` is told of each. */
@@ -270,6 +338,53 @@ ${"Words after it, so the page goes on past the tables. ".repeat(80)}
 `,
 );
 
+/** A runbook whose steps hold others, code and paragraphs, or nothing but code. */
+const STEPS = page(
+  { id: "rb-phone", title: "Steps on a phone", type: "runbook", status: "canonical", owner_team: "platform", last_verified: "2026-10-20", review_every: "90d" },
+  `# Steps on a phone
+
+1. Stop it.
+   1. One
+   2. Two, in words enough to fill more than one line of any phone held upright, and then some.
+2. \`\`\`bash
+   kubectl -n payments rollout status deployment/payments-api --timeout=300s
+   \`\`\`
+3. Wait for it, looking at:
+   - the queue
+   - the pods
+
+- [ ] Say so
+
+- [ ] With a paragraph.
+
+  And another.
+`,
+);
+
+/** The files a runbook past its review date names, which change once it's been verified: paths wider than any phone. */
+const NAMED = Array.from({ length: 7 }, (_, n) => `services/payments-api/deploy/overlays/production-eu-west-1/scripts/step-${n + 1}-of-the-rollout.sh`);
+const DUE = page(
+  { id: "rb-due", title: "Past its review date", type: "runbook", status: "canonical", owner_team: "platform", last_verified: "2026-08-01", review_every: "30d" },
+  `# Past its review date\n\n${NAMED.map((path, n) => `${n + 1}. Run \`${path} --wait\`.`).join("\n")}\n`,
+);
+
+/** An incident, whose fields have words with nowhere to break a line, and values that aren't what they should be. */
+const incident = (n: number, fields: object) =>
+  page({ id: n ? `in-${n}` : "in-phone", title: n ? `Incident ${n}` : "Payments refused in the whole of the EU for twenty minutes", type: "guide", status: "canonical", owner_team: "platform", last_verified: "2026-10-20", review_every: "90d", fields }, "It went down.\n");
+const WIDE = "payments-api-with-a-name-longer-than-any-phone-is-wide-held-upright";
+const COLLECTION = `collections:
+  - folder: incidents
+    fields:
+      severity: { type: select, options: [sev1, sev2, sev3] }
+      started: { type: date }
+      services: { type: list }
+      minutes: { type: number }
+      reviewed: { type: checkbox }
+      cause: { type: text }
+    sort: -started
+    group: severity
+`;
+
 /** On the page's owning team, so every screen has all its controls. */
 const PERSON: Identity = { mode: "local", login: "Robin", teams: new Set(["platform"]), repoAccess: true, canWrite: true };
 
@@ -290,12 +405,26 @@ export async function servePhone(webRoot: string) {
   writeFileSync(join(at, "phone.md"), PROBE);
   writeFileSync(join(at, "long.md"), LONG);
   writeFileSync(join(at, "tables.md"), TABLES);
+  writeFileSync(join(acme.root, "knowledge/runbooks/phone.md"), STEPS);
+  writeFileSync(join(acme.root, "knowledge/runbooks/due.md"), DUE);
+  mkdirSync(join(acme.root, "knowledge/incidents"));
+  writeFileSync(join(acme.root, "knowledge/incidents/phone.md"), incident(0, { severity: "sev1", started: "2026-10-12", services: [WIDE, "ledger"], minutes: 22, reviewed: true, cause: `${WIDE} ran out of connections, and took the rest with it, until it was given more of them` }));
+  writeFileSync(join(acme.root, "knowledge/incidents/two.md"), incident(2, { severity: WIDE, started: "last week", services: "ledger" }));
+  const config = join(acme.root, ".knowledge/config.yaml");
+  writeFileSync(config, `${readFileSync(config, "utf8").trimEnd()}\n${COLLECTION}`);
+  const nameFiles = (text: string) => NAMED.forEach((path) => (mkdirSync(join(acme.root, dirname(path)), { recursive: true }), writeFileSync(join(acme.root, path), text)));
+  nameFiles("one\n");
   git("add", "-A");
   commit("one");
   const from = git("rev-parse", "HEAD");
   writeFileSync(join(at, "phone.md"), `${PROBE}\n## Added later\n\nA new paragraph, long enough to wrap on a phone, so the change has something to show beside the old one.\n`);
-  commit("two");
+  nameFiles("two\n");
+  // An agent's, so the byline and the history say that too, after the name.
+  commit("two\n\nDocsworth-Agent: yes");
   const to = git("rev-parse", "HEAD");
+  const report = (n: number, text: string) => ({ id: `${n}`.padStart(16, "0"), by: { name: AUTHOR }, at: `2026-11-01T1${n}:00:00.000Z`, acl: "internal", text, problem: true as const, ...(n % 2 ? { agent: true as const } : {}) });
+  mkdirSync(join(acme.root, LOCAL_DIR), { recursive: true });
+  writeFileSync(join(acme.root, LOCAL_DIR, "rb-phone.json"), serializeComments({ ...noComments("rb-phone"), comments: [report(1, "It never stops: `deployment/payments-api-with-a-name-longer-than-any-phone-is-wide` hangs."), report(2, "Two is wrong.")] }));
   const token = randomBytes(32).toString("base64url");
   const serve = await startServer({ root: acme.root, identity: fixedIdentity(PERSON), who: PERSON, audit: null, includeQueries: false, now: () => NOW, port: 0, token, extensions: new Set(), webRoot, log: () => {} });
   return {

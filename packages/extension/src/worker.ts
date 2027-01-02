@@ -80,7 +80,7 @@ export async function onAlarm(api: Pick<WorkerApi, "storage" | "alarms">, alarm:
   }
 }
 
-/** The toolbar icon's two looks: Docsworth's D in the web app's accent, or grey (scripts/icons.mjs draws them). */
+/** The toolbar icon's two looks: the logo in its colours, or in grey (scripts/icons.mjs draws them). */
 export const ICONS = {
   on: { path: { 16: "icons/on-16.png", 32: "icons/on-32.png" }, title: "Docsworth (connected)" },
   off: { path: { 16: "icons/off-16.png", 32: "icons/off-32.png" }, title: "Docsworth (not connected)" },

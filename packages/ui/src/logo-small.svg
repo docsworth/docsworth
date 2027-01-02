@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- logo.svg for 32 px and less: no fold, no line round the knot, and a larger page and tie. The page's top, foot
+       and spine and the tie's edges are on sixteenths, so at 16 px they're sharp. -->
+  <rect width="100" height="100" rx="22.5" fill="#1e2a4a"/>
+  <path d="M25 12.5 H47 C67.7 12.5 84.5 29.3 84.5 50 C84.5 70.7 67.7 87.5 47 87.5 H25 Q18.75 87.5 18.75 81.25 V18.75 Q18.75 12.5 25 12.5 Z" fill="#fbf7ee"/>
+  <path d="M50 46.5 C43.5 43 37.5 31.25 29 31.25 Q25 31.25 25 35 Q26.5 50 25 65 Q25 68.75 29 68.75 C37.5 68.75 43.5 57 50 53.5 C56.5 57 62.5 68.75 71 68.75 Q75 68.75 75 65 Q73.5 50 75 35 Q75 31.25 71 31.25 C62.5 31.25 56.5 43 50 46.5 Z" fill="#a62b40"/>
+  <path d="M46 43.75 H54 Q56.25 43.75 56.25 46 V54 Q56.25 56.25 54 56.25 H46 Q43.75 56.25 43.75 54 V46 Q43.75 43.75 46 43.75 Z" fill="#a62b40"/>
+</svg>

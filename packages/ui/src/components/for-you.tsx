@@ -87,9 +87,11 @@ export function ForYouLink({ now, mine, navigate }: { now: ForYouNow; mine: Mine
 }
 
 const RANK = { named: 0, replied: 2, team: 4 } as const;
-/** How much one matters: why, then whether its thread is still open. */
-const rank = (i: ForYouItem) => RANK[i.why] + (i.resolved ? 1 : 0);
+/** How much one matters: why, then whether its thread is still open, and an open problem before a comment. */
+const rank = (i: ForYouItem) => RANK[i.why] + (i.resolved ? 1 : i.problem ? -0.5 : 0);
 const SAID = { named: "named you", replied: "replied in a thread you're in", team: "commented on your team's page" } as const;
+/** The same of a problem reported, which a thread begins with. */
+const REPORTED = { ...SAID, named: "reported a problem and named you", team: "reported a problem with your team's page" } as const;
 
 /** One page's: the one that matters most, and how many more. */
 function Row({ page, navigate }: { page: ForYou["pages"][number]; navigate: Navigate }) {
@@ -101,7 +103,7 @@ function Row({ page, navigate }: { page: ForYou["pages"][number]; navigate: Navi
         {page.title}
       </Link>{" "}
       <span class="dw-muted">
-        · {top.by} {SAID[top.why]} <span class="dw-num">{top.at.slice(0, 10)}</span>
+        · {top.agent ? `an agent for ${top.by}` : top.by} {(top.problem ? REPORTED : SAID)[top.why]} <span class="dw-num">{top.at.slice(0, 10)}</span>
         {top.resolved && " · since resolved"}
         {more > 0 && ` · and ${more} more`}
       </span>

@@ -37,6 +37,7 @@ interface Case {
 const TITLES = ["Deploy to production", "Deploy: prod", "yes", "no", "2026-01-01", "null", "~", "*star", "&anchor", "!tag", "%pct", "@team", "`tick`", "- dash", "? q", "a #b", "a # b", "it's", '"q"', "'s'", "[x]", "{x}", "x, y", "trailing ", " leading", "ü unicode", "emoji 🚀", "1e3", "0x1F", "true", "[restricted page]"];
 const CHARS = "abcXYZ 019:#'\"-?*&!%@`,[]{}|>.~/ü";
 const UNITS = "dwmy";
+const TRUTHS = ["page", "code", "https://docs.example.com/d/a%20b?x=1&y=:#h=true", "http://h/'q'/{a},[b]", "https://example.com/#"];
 
 function generate(r: () => number, seed: number): Case {
   const pick = <T,>(xs: readonly T[]) => xs[Math.floor(r() * xs.length)]!;
@@ -91,6 +92,7 @@ function generate(r: () => number, seed: number): Case {
   if (chance(0.5)) parts.push(chance(0.5) ? scalar("supersedes", "[rb-secret, rb-other]") : { key: "supersedes", lines: ["supersedes:", "  - rb-secret", "  - rb-other"], after: "" });
   if (chance(0.3)) parts.push(scalar("applies_to", "[service:payments]"));
   if (chance(0.3)) parts.push(scalar("sidebar_position", "3"));
+  if (chance(0.4)) parts.push(scalar("source_of_truth", chance(0.5) ? quoted(pick(TRUTHS)) : "page"));
   // Shuffle, then put comment lines between some parts.
   for (let i = parts.length - 1; i > 0; i--) {
     const j = Math.floor(r() * (i + 1));
@@ -110,6 +112,7 @@ function generate(r: () => number, seed: number): Case {
     if (k === "status") change.status = pick(["canonical", "draft", "deprecated"]);
     if (k === "review_every") change.review_every = `${1 + Math.floor(r() * 999)}${pick([...UNITS])}`;
     if (k === "description") change.description = chance(0.3) ? null : text();
+    if (k === "source_of_truth") change.source_of_truth = chance(0.3) ? null : pick(TRUTHS);
   }
   if (!Object.keys(change).length) change.status = "deprecated";
   // An empty `description:` is null, which the schema refuses, so no page served has one. Here

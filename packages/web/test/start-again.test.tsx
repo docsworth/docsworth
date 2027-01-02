@@ -78,7 +78,7 @@ async function tab(path: string, text: string | RegExp, before?: (client: Docswo
   document.body.appendChild(el);
   containers.push(el);
   render(<App client={client} />, el);
-  await until(() => expect(el.textContent).toMatch(text));
+  await until(() => expect(el.querySelector("main")?.textContent).toMatch(text)); // not the tree, which lists a folder's pages too
   return { el, client };
 }
 const main = (el: HTMLElement) => el.querySelector("main")!.textContent!.replace(/\s+/g, " ");
@@ -95,7 +95,6 @@ const allPages = (client: DocsworthClient) => client.call("ui_pages", {});
 async function changed(el: HTMLElement, description: string) {
   await until(() => expect(field(el, "Description")).toBeTruthy());
   type(field(el, "Description"), description);
-  type(field(el, "What changed and why"), "clearer");
   await until(() => expect(button(el, "Save")!.disabled).toBe(false));
   button(el, "Save")!.click();
 }
@@ -113,7 +112,7 @@ async function startAgain(el: HTMLElement, client: DocsworthClient) {
 
 describe("the edit screen", () => {
   it("saves the home page, whose links to security's pages it shows, with nothing said", async () => {
-    const { el } = await tab("/p/index/edit", "What changed and why");
+    const { el } = await tab("/p/index/edit", "Nothing is changed yet.");
     await changed(el, "Where to start.");
     await until(() => expect(readFileSync(join(root, "knowledge/index.md"), "utf8")).toContain("description: Where to start."));
     expect(document.body.textContent).not.toContain("You can't save this");
@@ -123,7 +122,6 @@ describe("the edit screen", () => {
     const { el, client } = await tab("/p/rb-rollback-deploy/edit", "You can't save this", allPages);
     expect(main(el)).toContain(`${SAID} Start again for a clean tab. What you've typed here won't come with you: copy it first, but nothing that came from those pages.`);
     // Save is off, whatever's changed, and the line beside it says why.
-    type(field(el, "What changed and why"), "clearer");
     type(field(el, "Description"), "Undo a deploy.");
     await until(() => expect(el.querySelector("#dw-edit-why")!.textContent).toBe("You can't save from this tab: see the note at the top."));
     expect(button(el, "Save")!.disabled).toBe(true);
@@ -133,21 +131,21 @@ describe("the edit screen", () => {
     // The old session is over on the server too: a tab made by duplicating this one can't go on in it.
     const old = new DocsworthClient({ url: origin, token, session: was });
     await expect(old.call("ui_page", { id: "index" }).then(() => old.sessionId)).resolves.not.toBe(was);
-    const after = await tab("/p/rb-rollback-deploy/edit", "What changed and why");
+    const after = await tab("/p/rb-rollback-deploy/edit", "Nothing is changed yet.");
     await changed(after.el, "Undo a deploy.");
     await until(() => expect(readFileSync(join(root, "knowledge/runbooks/rollback-deploy.md"), "utf8")).toContain("description: Undo a deploy."));
     expect(after.client.sessionId).not.toBe(was);
   });
 
   it("says it on a refused save, where the tab read a team's page after the screen opened, and what was typed isn't restored", async () => {
-    const { el, client } = await tab("/p/rb-deploy-prod/edit", "What changed and why");
+    const { el, client } = await tab("/p/rb-deploy-prod/edit", "Nothing is changed yet.");
     expect(main(el)).not.toContain("You can't save this");
     await client.call("ui_page", { id: KEYS });
     await changed(el, "Pasted from the security page.");
     await until(() => expect(el.querySelector("[role=alert]")?.textContent).toContain("You can't save this from this tab"));
     expect(main(el)).not.toContain("propose_edit");
     await startAgain(el, client);
-    const after = await tab("/p/rb-deploy-prod/edit", "What changed and why");
+    const after = await tab("/p/rb-deploy-prod/edit", "Nothing is changed yet.");
     await until(() => expect(main(after.el)).toContain("so those changes can't be restored here"));
     expect(field(after.el, "Description").value).not.toContain("Pasted");
   });
@@ -163,9 +161,8 @@ describe("a comment and a new page", () => {
     await until(() => expect(main(el)).toContain(SAID));
     const refused = await client.call("draft_page", { type: "guide", title: "x", owner_team: "platform", body: "# x\n", reason: "r" }).catch((e: Error) => e.message);
     expect(refused).toMatch(/^this session read pages restricted to @acme\/security;/);
-    const capture = await tab("/capture", "Why");
+    const capture = await tab("/capture", "A title is needed.");
     type(field(capture.el, "Title"), "A new page");
-    type(field(capture.el, "Why"), "new");
     await until(() => expect(capture.el.querySelector<HTMLButtonElement>("form.dw-form button[type=submit]")!.disabled).toBe(false));
     capture.el.querySelector<HTMLButtonElement>("form.dw-form button[type=submit]")!.click();
     await until(() => expect(main(capture.el)).toContain(SAID));

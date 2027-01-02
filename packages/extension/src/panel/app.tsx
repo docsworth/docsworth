@@ -15,6 +15,7 @@ import {
   Loaded,
   type MirrorReadResponse,
   type Navigate,
+  OutageBar,
   PageMeta,
   PageView,
   type ReadResponse,
@@ -23,9 +24,11 @@ import {
   type SearchResponse,
   StartAgain,
   type Target,
+  type UiReadResponse,
   useCall,
   type WriteResult,
 } from "@docsworth/ui";
+import { Fragment } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Mode } from "../capture.js";
 import { ConnectBox, useConnector, useRetry } from "../connect-box.js";
@@ -110,7 +113,7 @@ export function Panel({ env }: { env: PanelEnv }) {
     // Nothing from a page is shown here: no capture, no tab title, only the panel's own words.
     return (
       <main class="dw-main">
-        <h1>Docsworth</h1>
+        <h1 class="dw-logo">Docsworth</h1>
         {env.notice ? (
           <p class="dw-error" role="alert">
             {env.notice}
@@ -153,6 +156,9 @@ function PairHere({ env, make }: { env: PanelEnv; make: NonNullable<PanelEnv["co
 function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) {
   const caps = useCall(() => client.call<Capabilities>("ui_capabilities"), "caps");
   const [view, setView] = useState<View>({ name: "search", q: "" });
+  // Who this is, asked again once GitHub is back; and how often the view was read again for that.
+  const [back, setBack] = useState<Capabilities | null>(null);
+  const [reads, setReads] = useState(0);
   const [capture, setCapture] = useState<Taken | null>(null);
   const [waiting, setWaiting] = useState<Taken[]>([]);
   // The capture on screen, for the captures callback, which outlives renders.
@@ -209,7 +215,7 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
   // A capture made here, by a Save button: never stored, so nothing to be done with.
   const captured = (capture: Pending) => show({ key: `local:${crypto.randomUUID()}`, capture });
 
-  const c = caps.data;
+  const c = back ?? caps.data;
   let body;
   if (caps.error) body = <ConnectError error={caps.error} env={env} />;
   else if (view.name === "capture" && capture)
@@ -241,6 +247,7 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
         )}
       </header>
       <main class="dw-main">
+        <OutageBar client={client} screen={JSON.stringify(view)} onBack={() => void client.call<Capabilities>("ui_capabilities").then(setBack, () => {})} onAgain={view.name === "capture" ? undefined : () => setReads((n) => n + 1)} />
         {c && <SaveBar capture={env.capture} onCaptured={captured} />}
         {waiting.length > 0 && (
           <div class="dw-note" role="status">
@@ -250,7 +257,9 @@ function Connected({ client, env }: { client: DocsworthClient; env: PanelEnv }) 
             </button>
           </div>
         )}
-        <StartAgain.Provider value={env.newSession}>{body}</StartAgain.Provider>
+        <StartAgain.Provider value={env.newSession}>
+          <Fragment key={reads}>{body}</Fragment>
+        </StartAgain.Provider>
         <p class="dw-muted" style={{ marginTop: "32px" }}>
           This panel has its own session: once it has shown a page, drafting follows that page's audience.{" "}
           <button type="button" class="secondary" onClick={env.newSession}>
@@ -406,7 +415,14 @@ function PageRoute(props: { client: DocsworthClient; caps: Capabilities | null; 
     <Loaded call={call}>
       {(page) => (
         <>
-          <PageView page={page} pageIds={pageIds} navigate={navigate} target={props.target} onTargetSettled={props.onTargetSettled} />
+          <PageView
+            page={page}
+            pageIds={pageIds}
+            navigate={navigate}
+            target={props.target}
+            onTargetSettled={props.onTargetSettled}
+            allReplacements={() => client.call<UiReadResponse>("ui_page", { id, all: true }).then((p) => p.replaced_by)}
+          />
           {!isMirror(page) && (
             <div style={{ marginTop: "20px" }}>
               {adding ? (
@@ -510,6 +526,8 @@ export function CaptureView({ client, caps, capture, navigate, onDrafted }: { cl
         caps={caps}
         teams={caps?.teams ?? []}
         initial={initial}
+        navigate={navigate}
+        teamCollections={(acl) => client.call<Capabilities>("ui_capabilities", { with_acl: acl }).then((c) => c.collections ?? [])}
         onSubmit={async (input: DraftInput) => {
           const drafted = await client.call<DraftResult>("draft_page", { ...input });
           onDrafted();

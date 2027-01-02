@@ -1,9 +1,11 @@
 import {
+  AlsoSaid,
   appPath,
   appRepo,
   type AttachmentResponse,
   type Call,
   Breadcrumbs,
+  canReportProblem,
   Byline,
   canCopy,
   type Capabilities,
@@ -32,12 +34,14 @@ import {
   hashTarget,
   headingsIn,
   type HistoryChange,
+  type Followed,
   type HistoryEntry,
   Link,
   LinkGraph,
   type LinkedPage,
   LinkPreview,
   Loaded,
+  LongPages,
   type Mine,
   type Navigate,
   type NewPagePlace,
@@ -46,6 +50,7 @@ import {
   type MirrorReadResponse,
   OpenTasks,
   Others,
+  OutageBar,
   type Overview,
   PageActions,
   PageMarks,
@@ -54,6 +59,7 @@ import {
   type PageHeading,
   PageLength,
   PageRail,
+  type PageSources,
   type PagesFilter,
   type PagesIndex,
   PagesTable,
@@ -68,8 +74,11 @@ import {
   PopularLabels,
   PrDone,
   type SourceChange,
+  SourceLine,
+  TruthLine,
   type UiPrPage,
   type UiReadResponse,
+  inFull,
   listVisiblePages,
   matches,
   QuickOpen,
@@ -77,6 +86,7 @@ import {
   SearchPage,
   shown,
   ShortcutList,
+  SinceVerified,
   ShortcutSheet,
   SMALL_TOUCH,
   Sidebar,
@@ -86,6 +96,7 @@ import {
   TeamBars,
   ThemeToggle,
   Tiles,
+  SourcesChanged,
   ToReview,
   type UiSearchResponse,
   useCall,
@@ -101,13 +112,19 @@ import {
   type VerifyResult,
   type WaitingChange,
   WatchedChanges,
+  whoMade,
   wordsIn,
+  Guest,
+  personLabel,
+  useGuest,
   writeBlocked,
   WorkThrough,
   type WriteResult,
+  Waited,
   YourChanges,
 } from "@docsworth/ui";
-import type { ComponentChildren } from "preact";
+import { type ComponentChildren, Fragment } from "preact";
+import type { Problems } from "@docsworth/ui/comments";
 import type { EditedPage, LinkCheckAnswer, LinkTarget, PagePr, PagePrs } from "@docsworth/ui/edit";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { keepAlive, tabDrafts } from "@docsworth/ui/drafts";
@@ -226,7 +243,7 @@ function TeamConnect({ reason = "none", onInvite, here = location, unrevoked, on
   };
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">{headline(reason === "expired" ? "none" : reason)}</p>
       {reason === "refused" && <p>It was revoked, or went unused too long. Ask this server's admin for a new invite{at.system === "ios" ? "" : ", then open it in this browser"}.</p>}
       {unrevoked && <Unrevoked onRevoke={onRevoke} />}
@@ -295,7 +312,7 @@ export function Invite({ origin, code, onConnect, onKeep }: { origin: string; co
   };
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">
         Connect {twoWays ? "" : `${thisOne()} `}to {new URL(origin).host}.
       </p>
@@ -359,7 +376,7 @@ function LocalConnect({
   };
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">{headline(reason)}</p>
       {reason === "refused" && (
         <p>
@@ -505,7 +522,7 @@ function RepoHome({ repos, client, team, onDisconnect }: { repos: Call<RepoInfo[
 
 /** A repo's state: who it reads as; in team mode, what GitHub lets the person do there. */
 const repoState = (r: RepoInfo) =>
-  r.state === "ready" ? (r.access ? `you can ${r.access}` : r.mode === "github" ? `as @${r.login ?? "?"}` : "local") : r.state === "starting" ? "starting…" : "unavailable";
+  r.state === "ready" ? (r.access ? `you can ${r.access}` : r.mode === "github" ? `as @${r.login ?? "?"}${r.github === "unreachable" ? "; GitHub can't be reached" : ""}` : "local") : r.state === "starting" ? "starting…" : "unavailable";
 
 /** Choosing another repo loads its app, with the same token, once the current screen may be left. */
 function RepoSwitch({ repos }: { repos: RepoInfo[] }) {
@@ -539,7 +556,7 @@ function RepoSwitch({ repos }: { repos: RepoInfo[] }) {
 export function ConnectingExtension() {
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">This tab is connecting the Docsworth extension. You can close it.</p>
       <p>
         <a href="/">Open Docsworth</a>
@@ -552,7 +569,7 @@ export function ConnectingExtension() {
 export function Connecting() {
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">Connecting…</p>
     </main>
   );
@@ -567,9 +584,10 @@ const SCREENS: [string, string, Route["name"]][] = [
 ];
 
 function MainLinks({ route, navigate, settings }: { route: Route; navigate: Navigate; /** Settings too. */ settings?: boolean }) {
+  const guest = useGuest();
   return (
     <nav class="dw-nav" aria-label="Main">
-      {[...SCREENS, ...(settings ? [["/settings", "Settings", "settings"] as const] : [])].map(([href, label, name]) => (
+      {[...SCREENS.filter(([, , name]) => name !== "capture" || guest === false), ...(settings ? [["/settings", "Settings", "settings"] as const] : [])].map(([href, label, name]) => (
         <a
           key={href}
           href={appPath(href)}
@@ -627,7 +645,7 @@ function Header({
   children?: ComponentChildren;
 }) {
   const repo = repoLabel(caps);
-  const mode = caps?.mode === "github" ? `@${caps.login}` : "local mode";
+  const mode = caps ? personLabel(caps) : "";
   return (
     <header class="dw-header">
       {sidebar !== null && (
@@ -691,6 +709,16 @@ function OpenComments(props: { o: Overview; ask: () => Promise<Overview>; more: 
                 {p.title}
               </Link>{" "}
               <span class="dw-muted">
+                {p.problems ? (
+                  <>
+                    · {p.problems} {p.problems === 1 ? "problem" : "problems"} reported
+                    {p.problems_waiting && (
+                      <>
+                        , <Waited waiting={p.problems_waiting} />
+                      </>
+                    )}{" "}
+                  </>
+                ) : null}
                 · {p.open} open · {p.last.by} <span class="dw-num">{p.last.at.slice(0, 10)}</span>
               </span>
             </li>
@@ -718,6 +746,7 @@ function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { 
   const [staleAll, setStaleAll] = useState(false);
   const [commentsAll, setCommentsAll] = useState(false);
   const [changedAll, setChangedAll] = useState(false);
+  const [longAll, setLongAll] = useState(false);
   const ask = () =>
     client.call<Overview>("ui_overview", {
       ...(all ? {} : { list_limit: OVERVIEW_LIST_LIMIT }),
@@ -727,12 +756,15 @@ function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { 
       ...(draftsAll ? { drafts_all: true } : {}),
       ...(commentsAll ? { comments_all: true } : {}),
       ...(changedAll ? { changed_all: true } : {}),
+      ...(longAll ? { long_all: true } : {}),
     });
   const call = useCall(
     ask,
-    `overview:${all}:${dueAll}:${staleAll}:${recentAll}:${draftsAll}:${commentsAll}:${changedAll}`,
+    `overview:${all}:${dueAll}:${staleAll}:${recentAll}:${draftsAll}:${commentsAll}:${changedAll}:${longAll}`,
   );
-  const work = useOpenWork(client, call.data !== undefined);
+  const guest = useGuest();
+  // Changes to pages, and what's in them to put right: not a guest's to do, nor to be told.
+  const work = useOpenWork(client, call.data !== undefined && guest === false);
   const forYouList = useForYouList(client, forYou);
   const more = (shown: number, total: number | undefined) =>
     !all && (total ?? 0) > shown ? (
@@ -749,7 +781,7 @@ function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { 
         <>
           <h1>Knowledge overview</h1>
           <p class="dw-sub">
-            As of {o.as_of}: the {o.totals.pages} pages {caps?.mode === "github" ? `@${caps.login} can see` : "visible in local mode"}.
+            As of {o.as_of}: the {o.totals.pages} pages {caps?.mode === "github" ? `${personLabel(caps)} can see` : "visible in local mode"}.
           </p>
           <Tiles
             items={[
@@ -803,10 +835,15 @@ function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { 
               {!draftsAll && (o.drafts_others ?? 0) > 0 && <Others n={o.drafts_others!} one="Another draft waits on your teams" many="more drafts wait on your teams" onShow={() => setDraftsAll(true)} />}
             </>
           )}
-          <ToReview list={work.changes} navigate={navigate} />
-          <YourChanges list={work.changes} navigate={navigate} />
+          {guest === false && (
+            <>
+              <ToReview list={work.changes} navigate={navigate} />
+              <YourChanges list={work.changes} navigate={navigate} />
+            </>
+          )}
           <ForYouList list={forYouList} said={o.open_comments_short === true} mine={mine} navigate={navigate} target={scroll.target} onTargetSettled={scroll.settled} />
           <OpenComments o={o} ask={ask} more={more} onAll={commentsAll ? undefined : () => setCommentsAll(true)} navigate={navigate} />
+          {guest === false && <SourcesChanged list={work.sources} navigate={navigate} />}
           <h2>Recently changed</h2>
           {o.recent_why ? (
             <p class="dw-muted">No change dates: {o.recent_why}.</p>
@@ -827,8 +864,13 @@ function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { 
             </ul>
           )}
           {!recentAll && (o.recent_others ?? 0) > 0 && <Others n={o.recent_others!} one="Another page changed recently too" many="more pages changed recently" onShow={() => setRecentAll(true)} />}
-          <OpenTasks list={work.tasks} navigate={navigate} />
-          <DeadLinks list={work.links} navigate={navigate} through={(ids) => <GoThrough ids={ids} start={pile.start} />} />
+          {guest === false && (
+            <>
+              <OpenTasks list={work.tasks} navigate={navigate} />
+              <DeadLinks list={work.links} navigate={navigate} through={(ids) => <GoThrough ids={ids} start={pile.start} />} />
+            </>
+          )}
+          <LongPages pages={o.long ?? []} others={longAll ? 0 : (o.long_others ?? 0)} onAll={() => setLongAll(true)} navigate={navigate} through={(ids) => <GoThrough ids={ids} start={pile.start} />} />
           <PopularLabels client={client} navigate={navigate} />
           <h2>By team</h2>
           <TeamBars teams={o.teams} navigate={navigate} />
@@ -864,7 +906,7 @@ function OverviewView({ client, caps, mine, forYou, pile, navigate, scroll }: { 
           {more(o.stale.length, o.stale_total)}
           {!staleAll && <Others n={o.stale_others ?? 0} one="Another page is past its review date, or has no owner" many="more pages are past their review date, or have no owner" onShow={() => setStaleAll(true)} />}
           {!changedAll && (o.changed_others ?? 0) > 0 && <Others n={o.changed_others!} one="Another page changed since it was verified" many="more pages changed since they were verified" onShow={() => setChangedAll(true)} />}
-          {caps && !caps.pro_commands?.length && (
+          {caps && !caps.guest && !caps.pro_commands?.length && (
             <div class="dw-note">
               Docsworth pro adds each team's review digest, an ownership dashboard, admin reports (audit, access review, usage), runbooks compiled into agent skills, and a read-only Confluence and Notion mirror.
             </div>
@@ -899,29 +941,42 @@ function useDiffModule(): DiffModule | "failed" | null {
   return mod;
 }
 
-// A page's comments are their own chunk too, asked for once the page is shown.
+// A page's comments are their own chunk too, with what's said above it of the problems they report: asked for once a
+// page that has them is `shown`.
 type CommentsModule = typeof import("@docsworth/ui/comments");
-let commentsModule: Promise<CommentsModule> | null = null;
+let commentsLoading: Promise<CommentsModule> | null = null;
 
-function PageComments(props: Parameters<CommentsModule["Comments"]>[0]) {
+function useCommentsModule(shown: boolean): CommentsModule | "failed" | null {
   const [mod, setMod] = useState<CommentsModule | "failed" | null>(null);
   useEffect(() => {
-    (commentsModule ??= import("@docsworth/ui/comments")).then(setMod, () => {
-      commentsModule = null;
+    if (!shown) return;
+    (commentsLoading ??= import("@docsworth/ui/comments")).then(setMod, () => {
+      commentsLoading = null;
+      setMod("failed");
+    });
+  }, [shown]);
+  return mod;
+}
+
+// What a folder's page has of its own is a chunk: moving it, loaded when someone asks to, and a collection's table and board.
+type FolderModule = typeof import("@docsworth/ui/move-folder");
+let folderModule: Promise<FolderModule> | null = null;
+
+function CollectionPages(props: Parameters<FolderModule["CollectionPages"]>[0]) {
+  const [mod, setMod] = useState<FolderModule | "failed" | null>(null);
+  useEffect(() => {
+    (folderModule ??= import("@docsworth/ui/move-folder")).then(setMod, () => {
+      folderModule = null; // asked for again the next time
       setMod("failed");
     });
   }, []);
-  if (mod === "failed") return <CouldntLoad what="The comments" />;
-  return mod && <mod.Comments {...props} />;
+  if (mod === "failed") return <CouldntLoad what="This folder's table" />;
+  return mod ? <mod.CollectionPages {...props} /> : <p class="dw-muted">Loading…</p>;
 }
-
-// Moving a folder is its own chunk, loaded when someone asks to.
-type MoveFolderModule = typeof import("@docsworth/ui/move-folder");
-let moveFolderModule: Promise<MoveFolderModule> | null = null;
 
 /** "Move folder…" on a folder's page, and the form it opens. */
 function MoveFolder(props: { client: DocsworthClient; caps: Capabilities | null; path: string; navigate: Navigate; onMoved: () => void }) {
-  const [mod, setMod] = useState<MoveFolderModule | "failed" | "loading" | null>(null);
+  const [mod, setMod] = useState<FolderModule | "failed" | "loading" | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   // Closed, the keyboard goes back to the button that opened it.
   const closed = useRef(false);
@@ -941,8 +996,8 @@ function MoveFolder(props: { client: DocsworthClient; caps: Capabilities | null;
     );
   const open = () => {
     setMod("loading");
-    (moveFolderModule ??= import("@docsworth/ui/move-folder")).then(setMod, () => {
-      moveFolderModule = null;
+    (folderModule ??= import("@docsworth/ui/move-folder")).then(setMod, () => {
+      folderModule = null;
       setMod("failed");
     });
   };
@@ -953,6 +1008,22 @@ function MoveFolder(props: { client: DocsworthClient; caps: Capabilities | null;
       </button>
       {mod === "failed" && <CouldntLoad what="It" />}
     </div>
+  );
+}
+
+/** What a guest finds at an address that changes a page, or makes one; nothing until it's known that they're one. */
+function NotForGuests({ guest, id, navigate }: { guest: boolean | null; id?: string; navigate: Navigate }) {
+  if (guest === null) return <p class="dw-muted">Loading…</p>;
+  return (
+    <>
+      <h1>Guests don't change pages</h1>
+      <p>
+        You can read pages here, comment on them, and report what's wrong, and the team that looks after the page will see it.{" "}
+        <Link href={id === undefined ? "/" : pageHref(id)} navigate={navigate}>
+          {id === undefined ? "To the overview" : "Back to the page"}
+        </Link>
+      </p>
+    </>
   );
 }
 
@@ -989,7 +1060,7 @@ function ChangePanel({ client, id, entry, onClose }: { client: DocsworthClient; 
   if (mod === "failed") return <CouldntLoad what="The change" />;
   return (
     <div ref={box} class="dw-change-box">
-      <Loaded call={call}>{(change) => (mod ? <mod.ChangeView change={change} sha={sha} date={entry.date} author={entry.author} onClose={onClose} /> : <p class="dw-muted">Loading…</p>)}</Loaded>
+      <Loaded call={call}>{(change) => (mod ? <mod.ChangeView change={change} sha={sha} date={entry.date} author={whoMade(entry)} onClose={onClose} /> : <p class="dw-muted">Loading…</p>)}</Loaded>
     </div>
   );
 }
@@ -1059,12 +1130,19 @@ type Settled = { id: string; page: CurrentPage | null };
 
 function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: Mine | null; pile: PileNow; id: string; navigate: Navigate; scroll: Scroll; onSettled: (s: Settled) => void }) {
   const { client, caps, id, pile, navigate, scroll } = props;
+  // A guest changes no page, and isn't answered of any other file: until it's known that this isn't one, neither is asked for.
+  const mayChange = useGuest() === false;
   const loaded = useCall(() => client.call<UiPage>("ui_page", { id }), id);
   // After a verify that changed the page in place: the page as it is now, asked again without the
   // loading screen, so More keeps the verify's result open. `n` remounts the rail, whose sections
   // (its sources' pins, its history) changed with it. (A route is keyed by its id.)
   const [fresh, setFresh] = useState<{ page: UiPage; n: number } | null>(null);
   const call: Call<UiPage> = fresh ? { data: fresh.page, loading: false } : loaded;
+  // The files it names: the line under its date and the rail say of one answer. Asked for once the page says it names any, and again with it (after a verify).
+  const names = call.data && !isMirror(call.data) && Boolean(call.data.source_count || call.data.sources_problem);
+  const sources = useCall(() => (names && mayChange ? client.call<PageSources>("ui_sources", { id }) : Promise.resolve(null)), `sources:${id}:${names && mayChange}:${fresh?.n ?? 0}`);
+  // Files it names that aren't there now, where that's said beside Verify: the rail's list leaves them out.
+  const [told, setTold] = useState<ReadonlySet<string>>(new Set());
   const reload = async () => {
     const page = await client.call<UiPage>("ui_page", { id });
     setFresh((f) => ({ page, n: (f?.n ?? 0) + 1 }));
@@ -1091,7 +1169,27 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
   if (scroll.target && aimed !== null) toComment.current = { comment: aimed, key: scroll.target.key };
   // The page as it's drawn, for the comments on its words: a new object each time.
   const [drawn, setDrawn] = useState<{ root: HTMLElement } | null>(null);
-  const steps = useSteps(drawn, call.data && !isMirror(call.data) ? call.data : null, props.mine);
+  const commentsModule = useCommentsModule(call.data !== undefined && !isMirror(call.data));
+  const comments = commentsModule === "failed" ? null : commentsModule;
+  // The open problems its comments report, as they say once they've been read: nothing more is asked for them.
+  const [problems, setProblems] = useState<Problems | null>(null);
+  const [report, setReport] = useState<{ step: Element | null; key: number } | null>(null);
+  const reportOn = (step: Element | null) => setReport({ step, key: Math.random() });
+  // Who followed it, as its comments' answer has it; and, once the person says that they did, as that answers.
+  const [followed, setFollowed] = useState<Followed | null>(null);
+  // Asked beside the steps, once they've said from More that they followed it, or ticked the last.
+  const [askWorked, setAskWorked] = useState(false);
+  const [said, setSaid] = useState(0);
+  const sayWorked = async (version: string | undefined, undo: boolean) => {
+    const r = await client.call<{ followed: Followed | null }>("ui_followed", { id, version, ...(undo ? { undo: true } : {}) });
+    setFollowed(r.followed);
+    setAskWorked(false);
+    setSaid((n) => n + 1);
+  };
+  // A server that knows of no such report doesn't list the tool.
+  const canReport = commentsModule !== "failed" && canReportProblem(caps ?? null);
+  const canSay = commentsModule !== "failed" && writeBlocked(caps ?? null, "ui_followed") === null;
+  const steps = useSteps(drawn, call.data && !isMirror(call.data) ? call.data : null, props.mine, canReport ? reportOn : undefined);
   // The pages its links may preview: the rail's list, which it asks for anyway. (Never another page's: a route is keyed by its id.)
   const [linked, setLinked] = useState<LinkedPage[] | null>(null);
   // One at a time: a change from the page's history, or what changed in one of its sources.
@@ -1117,6 +1215,8 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
   // going through. It stays there for the route, so a verify that makes the page canonical, and asks for it
   // again, or a list stopped, keeps its result where it was.
   const sight = useRef<boolean | null>(null);
+  // Verified from here, so what changed until then is behind it. Not told by its date, which stays as it was where that's today.
+  const [verified, setVerified] = useState(false);
   const asks = (page: UiReadResponse) => page.status === "draft" || (page.can_verify === true && (page.sla_state === "overdue" || page.sla_state === "unverified" || page.changed_since_verified === true || pile.place(id) !== null));
   if (loaded.data) sight.current ??= !isMirror(loaded.data) && asks(loaded.data);
   const verifyInSight = sight.current === true;
@@ -1146,6 +1246,7 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
     const release = pile.hold(id);
     try {
       const result = await client.call<VerifyResult>("verify", { id: page.id, ...(page.version ? { version: page.version } : {}) });
+      setVerified(true);
       movedOn.current = going && here.current && pile.verified({ id: page.id, title: page.title, result });
       return result;
     } finally {
@@ -1156,12 +1257,18 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
   const loadAttachment = useMemo(() => attachmentLoader(client, id), [client, id, call.data]);
   // The version shown: verify refuses another, so a change saved or merged since isn't vouched for unseen.
   const verifyAction = (page: UiReadResponse & { links: Record<string, string> }) => (
-    <VerifyAction
-      caps={caps ?? null}
-      page={page}
-      onVerify={() => verify(page)}
-      onVerified={() => (movedOn.current ? Promise.resolve(true) : reload())}
-    />
+    <>
+      <VerifyAction
+        caps={caps ?? null}
+        page={page}
+        onVerify={() => verify(page)}
+        onVerified={() => (movedOn.current ? Promise.resolve(true) : reload())}
+        first={verifyInSight ? undefined : <SinceVerified client={client} id={page.id} onTold={setTold} />}
+      />
+      {verifyInSight && page.status === "canonical" && !verified && <SinceVerified client={client} id={page.id} onTold={setTold} />}
+      {followed && comments && <comments.FollowedLine followed={followed} />}
+      {problems && comments && <comments.StillOpen problems={problems} go={verifyInSight ? { id: page.id, navigate } : undefined} />}
+    </>
   );
   return (
     <Loaded call={call}>
@@ -1179,7 +1286,7 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
           onTargetSettled={scroll.settled}
           codeTools
           sectionEdit={(fragment) => {
-            const hash = hashFor(fragment);
+            const hash = mayChange ? hashFor(fragment) : null;
             return hash ? `${pageHref(page.id)}/edit${hash}` : null;
           }}
           onRendered={(root) => {
@@ -1194,16 +1301,24 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
           byline={
             <>
               {isMirror(page) ? <PageLength words={words} /> : <Byline key={fresh?.n ?? 0} client={client} id={page.id} words={words} comments={openComments} onComments={showComments} />}
+              {!isMirror(page) && (
+                <>
+                  <TruthLine page={page} sources={sources.data} sayHref={page.status !== "deprecated" && writeBlocked(caps ?? null, "propose_edit") === null ? `${pageHref(page.id)}/edit?truth` : null} navigate={navigate} />
+                  <SourceLine sources={sources.data} />
+                  {followed && comments && <comments.FollowedLine followed={followed} />}
+                </>
+              )}
               {small && <FoldedContents headings={headings} active={active} navigate={navigate} />}
             </>
           }
           changeShown={waitingShown}
           onToggleChange={() => setWaitingShown((v) => !v)}
+          allReplacements={() => client.call<UiReadResponse>("ui_page", { id, all: true }).then((p) => p.replaced_by)}
           statusAction={
             verifyInSight && !isMirror(page) ? (
               <>
                 {page.status === "draft" && <>Someone on {page.owner_team} makes it citable by verifying it. </>}
-                {verifyAction(page)}
+                {mayChange && verifyAction(page)}
               </>
             ) : undefined
           }
@@ -1212,8 +1327,8 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
           // edited here.
           tools={
             isMirror(page) ? undefined : (
-              <PageActions editHref={`${pageHref(page.id)}/edit`} navigate={navigate} marks={props.mine && <PageMarks mine={props.mine} page={page} />}>
-                {!verifyInSight && verifyAction(page)}
+              <PageActions editHref={mayChange ? `${pageHref(page.id)}/edit` : null} navigate={navigate} marks={props.mine && <PageMarks mine={props.mine} page={page} />}>
+                {!verifyInSight && mayChange && verifyAction(page)}
                 {/* Local mode, a change waiting: Discard takes back both versions shown, so neither changes unseen. */}
                 {(page.verified ?? discarded) && page.version && (
                   <DiscardAction
@@ -1229,9 +1344,9 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
                     onDiscarded={reload}
                   />
                 )}
-                <PageMenu page={page} navigate={navigate} steps={page.type === "runbook" || steps?.on || steps?.done ? null : steps} />
+                <PageMenu page={page} navigate={navigate} steps={page.type === "runbook" || steps?.on || steps?.done ? null : steps} onReport={canReport ? () => reportOn(null) : undefined} onWorked={canSay && followed?.now?.mine === undefined ? () => setAskWorked(true) : undefined} />
                 {/* Last, and set apart: it opens the edit screen with the status set, where the person still gives a reason and opens the PR. */}
-                {page.status !== "deprecated" && (
+                {mayChange && page.status !== "deprecated" && (
                   <>
                     <hr />
                     <Link href={`${pageHref(page.id)}/edit?retire`} navigate={navigate} class="dw-retire">
@@ -1247,11 +1362,33 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
           {opened && !(opened.applied && opened.status === "draft" && !isMirror(page) && page.status !== "draft") && (
             <PrDone result={opened} what="Proposed" team={page.owner_team ?? undefined} waiting={!isMirror(page) && Boolean(page.verified?.citable)} />
           )}
+          {opened && <AlsoSaid said={opened} navigate={navigate} />}
           {waitingShown && !isMirror(page) && page.verified && <WaitingPanel waiting={page.verified} onClose={() => setWaitingShown(false)} />}
+          {problems && comments && !verifyInSight && <comments.ProblemBanner problems={problems} id={page.id} navigate={navigate} />}
           {!isMirror(page) && <WorkThrough steps={steps} offered={page.type === "runbook"} />}
+          {!isMirror(page) && comments && canSay && (askWorked || followed?.now?.mine !== undefined || (steps?.on && steps.done === steps.of)) && (
+            <comments.ItWorked repo={caps?.mode === "github" ? (caps.repo ?? "the repository") : undefined} guests={caps?.takes_guests} mine={followed?.now?.mine} say={(undo) => sayWorked(page.version, undo)} onFailed={canReport ? () => reportOn(null) : undefined} />
+          )}
         </PageView>
             <LinkPreview drawn={drawn} pages={linked} />
-            {!isMirror(page) && <PageComments client={client} caps={caps ?? null} id={page.id} navigate={navigate} onOpen={setOpenComments} page={page} drawn={drawn} to={toComment.current} onSeen={props.mine ? (marks) => props.mine!.change(shown(marks)) : undefined} />}
+            {commentsModule === "failed" && <CouldntLoad what="The comments" />}
+            {!isMirror(page) && comments && (
+              <comments.Comments
+                client={client}
+                caps={caps ?? null}
+                id={page.id}
+                navigate={navigate}
+                onOpen={setOpenComments}
+                page={page}
+                drawn={drawn}
+                to={toComment.current}
+                onSeen={props.mine ? (marks) => props.mine!.change(shown(marks)) : undefined}
+                report={report}
+                onProblems={setProblems}
+                onFollowed={setFollowed}
+                again={said}
+              />
+            )}
           </div>
           {isMirror(page) ? (
             !small && <MirrorRail headings={headings} active={active} navigate={navigate} />
@@ -1268,6 +1405,8 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
               onLinked={setLinked}
               open={change?.sha ?? null}
               onOpenChange={(entry) => setBeside({ change: entry })}
+              sources={sources}
+              told={told}
               openSource={source}
               onOpenSource={(at) => setBeside({ source: at })}
             />
@@ -1281,8 +1420,8 @@ function PageRoute(props: { client: DocsworthClient; caps?: Capabilities; mine: 
 /** The page with its text and fields as the caller's own PR has them; owner and audience stay the page's. */
 function withPrVersion<P extends UiReadResponse & { links: Record<string, string> }>(page: P, pr: UiPrPage): P {
   const { pr: _pr, ...version } = pr;
-  // Whether a field shows redacted is the version's to say: the default branch's flags go.
-  const { title_redacted: _t, description_redacted: _d, ...rest } = page;
+  // What the version leaves out, it hasn't: whether a field shows redacted, and its collection's fields, are its own to say, never the default branch's.
+  const { title_redacted: _t, description_redacted: _d, truth_redacted: _s, collection: _c, fields: _f, invalid_fields: _i, redacted_fields: _r, ...rest } = page;
   return { ...rest, ...version } as P;
 }
 
@@ -1316,7 +1455,7 @@ export const LOCAL_LEAVE_KEEPING_DRAFT = "Leave without saving? Your changes sta
 export const LOCAL_LEAVE_WHILE_SAVING = "Your change is still being saved. Leave anyway? It may still be saved (reload the page to see), but if it fails, these changes are lost.";
 export const LOCAL_LEAVE_WHILE_SAVING_KEPT = "Your change is still being saved. Leave anyway? It may still be saved (reload the page to see); if it isn't, your changes stay in this tab.";
 
-function EditRoute({ client, caps, id, retire, move, navigate }: { client: DocsworthClient; caps?: Capabilities; id: string; retire: boolean; move: boolean; navigate: Navigate }) {
+function EditRoute({ client, caps, id, retire, move, naming, telling, navigate }: { client: DocsworthClient; caps?: Capabilities; id: string; retire: boolean; move: boolean; naming: boolean; telling: boolean; navigate: Navigate }) {
   const [mod, setMod] = useState<EditModule | "failed" | null>(null);
   useEffect(() => {
     loadEditModule().then(setMod, () => {
@@ -1340,8 +1479,8 @@ function EditRoute({ client, caps, id, retire, move, navigate }: { client: Docsw
   useEffect(() => {
     prsAsk.then(setPrs, () => setPrs("failed"));
   }, []);
-  // A PR's version can't be moved, so Move is always a new change.
-  const [fresh, setFresh] = useState(move);
+  // A PR's version can't be moved, nor files named on it, so each is always a new change.
+  const [fresh, setFresh] = useState(move || naming);
   const login = caps?.login?.toLowerCase();
   const mine = !fresh && prs && prs !== "failed" && prs.checked ? (prs.prs.find((p) => isYours(p, login)) ?? null) : null;
   // The capabilities say where pages live, which the screen reads once, as it opens.
@@ -1449,6 +1588,9 @@ function EditRoute({ client, caps, id, retire, move, navigate }: { client: Docsw
             pendingPrs={() => prsAsk}
             section={section}
             move={move}
+            naming={naming}
+            telling={telling}
+            sources={() => client.call<PageSources>("ui_sources", { id: page.id })}
             session={client.sessionId}
             onDirty={setDirty}
             onSaving={setSaving}
@@ -1663,7 +1805,7 @@ function CopyView({ client, caps, from, navigate }: { client: DocsworthClient; c
  * are written for the new page's own folder as it's sent.
  */
 function CaptureView({ client, caps, place, source, navigate }: { client: DocsworthClient; caps?: Capabilities; place?: NewPagePlace; source?: RepoPage; navigate: Navigate }) {
-  const [initial] = useState(() => (source ? copyOf(source, caps?.knowledge_root ?? "") : { ...(place?.dir ? { dir: place.dir } : {}), ...(place?.type ? { type: place.type } : {}), ...(place?.title ? { title: place.title } : {}) }));
+  const [initial] = useState(() => (source ? copyOf(source, caps?.knowledge_root ?? "") : { ...(place?.dir ? { dir: inFull(caps?.knowledge_root ?? "", place.dir) } : {}), ...(place?.type ? { type: place.type } : {}), ...(place?.title ? { title: place.title } : {}) }));
   // The body is a textarea until the editor's chunk arrives (and stays one if it can't), as in
   // the edit screen: what's typed carries over.
   const [mod, setMod] = useState<EditModule | null>(null);
@@ -1712,7 +1854,7 @@ function CaptureView({ client, caps, place, source, navigate }: { client: Docswo
         <>
           <h1>Make a copy of “{source.title}”</h1>
           <p class="dw-sub">
-            This is a new page: change what differs, then send it as a draft. What the page applies to, its sources, its review cadence and the pages it replaces aren't copied. Its
+            This is a new page: change what differs, then send it as a draft. What the page applies to, its sources, where its truth lives, its collection's fields, its review cadence and the pages it replaces aren't copied. Its
             images and files stay beside it, and the copy shows them from there.
           </p>
         </>
@@ -1729,6 +1871,9 @@ function CaptureView({ client, caps, place, source, navigate }: { client: Docswo
         initial={initial}
         templates={templates}
         replaceable={pageLinks.load}
+        navigate={navigate}
+        describes
+        teamCollections={(acl) => client.call<Capabilities>("ui_capabilities", { with_acl: acl }).then((c) => c.collections ?? [])}
         onSubmit={async ({ links_from, ...input }: DraftInput) => {
           const { type, dir, body } = input;
           const placed = links_from ? await client.call<{ body: string }>("ui_copy_links", { path: links_from, type, ...(dir ? { dir } : {}), body }) : {};
@@ -1838,7 +1983,8 @@ function TeamBrowser({ client, onDisconnect }: { client: DocsworthClient; onDisc
       <p>
         {me.data ? (
           <>
-            Connected as <strong>@{me.data.login}</strong>.
+            Connected as <strong>{me.data.guest === undefined ? `@${me.data.login}` : me.data.guest}</strong>
+            {me.data.guest !== undefined && <>, a guest{me.data.until && ` until ${me.data.until.slice(0, 10)}. Ask whoever invited you to renew it`}</>}.
           </>
         ) : me.error ? (
           <>Connected. The server didn't say as whom: {me.error instanceof Error ? me.error.message : String(me.error)}</>
@@ -1847,9 +1993,9 @@ function TeamBrowser({ client, onDisconnect }: { client: DocsworthClient; onDisc
         )}{" "}
         {capital(staysConnected(true, "you disconnect it"))}
       </p>
-      <h3>Connect another browser or the extension</h3>
+      <h3>Connect another browser{me.data?.guest === undefined && " or the extension"}</h3>
       <p>
-        A link for you alone, which works once, for ten minutes: open it in the other browser, or paste it into the Docsworth extension's Connection settings, or into Docsworth opened from an iPhone's
+        A link for you alone, which works once, for ten minutes: open it in the other browser, or paste it into {me.data?.guest === undefined && "the Docsworth extension's Connection settings, or into "}Docsworth opened from an iPhone's
         home screen. Whoever uses it first connects as you, so send it to no one. Disconnecting {it} disconnects what you connected with it too.
       </p>
       <button type="button" class="secondary" onClick={() => void make()} disabled={making}>
@@ -1900,7 +2046,7 @@ function RepoSettings({ caps }: { caps: Capabilities }) {
         <tbody>
           <tr>
             <th scope="row">Mode</th>
-            <td>{caps.mode === "github" ? `GitHub, as @${caps.login}` : `local, as ${caps.login ?? "the local person"}: internal pages and your local.yaml teams`}</td>
+            <td>{caps.guest ? `a guest, as ${caps.guest}: the pages everyone here may read` : caps.mode === "github" ? `GitHub, as @${caps.login}` : `local, as ${caps.login ?? "the local person"}: internal pages and your local.yaml teams`}</td>
           </tr>
           <tr>
             <th scope="row">Repository</th>
@@ -1908,12 +2054,14 @@ function RepoSettings({ caps }: { caps: Capabilities }) {
           </tr>
           <tr>
             <th scope="row">Writes</th>
-            <td>{caps.writes ? caps.write_tools.join(", ") : caps.writes_off}</td>
+            <td>{caps.guest ? "comments" : caps.writes ? caps.write_tools.join(", ") : caps.writes_off}</td>
           </tr>
-          <tr>
-            <th scope="row">Docsworth pro</th>
-            <td>{caps.pro_commands?.length ? `installed: ${caps.pro_commands.join(", ")}` : "not installed"}</td>
-          </tr>
+          {!caps.guest && (
+            <tr>
+              <th scope="row">Docsworth pro</th>
+              <td>{caps.pro_commands?.length ? `installed: ${caps.pro_commands.join(", ")}` : "not installed"}</td>
+            </tr>
+          )}
         </tbody>
       </table>
     </>
@@ -1994,21 +2142,32 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
   const pile = usePile(`${stripBase(location.pathname)}${location.search}`, navigate);
   // Folders moved in place: each draws the tree anew, or it would still offer the old one.
   const [moves, setMoves] = useState(0);
+  // Who this is, asked again once GitHub is back: without it, the app would go on offering no edits. Put
+  // in place whole, never through "loading", which an open editor wouldn't outlive.
+  const [back, setBack] = useState<Capabilities | null>(null);
+  const [reads, setReads] = useState(0);
+  // Where the server won't say who this is with the rest (a policy can refuse someone that), it does by their token.
+  const unsaid = Boolean(team && !back && caps.error && !refused);
+  const person = useCall(() => (unsaid ? client.me() : Promise.resolve(null)), `who:${unsaid}`);
   if (refused) return <NoToken reason="refused" team={team} onToken={onToken} onPaired={onPaired} onInvite={onInvite} />;
   if (caps.error instanceof DocsworthError && caps.error.code === "choose_repo") return <RepoHome repos={repos} client={client} team={team} onDisconnect={onDisconnect} />;
   if (caps.error instanceof DocsworthError && caps.error.code === "unknown_repo")
     return (
       <main class="dw-main dw-connect">
-        <h1>Docsworth</h1>
+        <h1 class="dw-logo">Docsworth</h1>
         <p class="dw-sub">There's no repository named {appRepo() ?? "that"} on this server.</p>
         <p>
           <a href="/">See the repositories it serves</a>
         </p>
       </main>
     );
-  const c = caps.data;
+  const c = back ?? caps.data;
+  // Only a team server has guests, and until it has said who this is, it may be one. Where it won't say at all, they're taken for
+  // someone who isn't: what a guest isn't answered says so itself.
+  const guest = !team ? false : c ? c.guest !== undefined : person.data ? person.data.guest !== undefined : unsaid && person.error ? false : null;
   // Not on the edit and capture screens: they're wide, and a tree there would taint the tab before it writes.
-  const withTree = route.name !== "edit" && route.name !== "capture";
+  const typesHere = route.name === "edit" || route.name === "capture";
+  const withTree = !typesHere;
   const toggle = () => {
     const open = !sidebar;
     setSidebar(open);
@@ -2064,10 +2223,10 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
       view = <Filtered client={client}>{(offered) => <PagesView key={JSON.stringify(route)} client={client} route={route} offered={offered} pile={pile} navigate={navigate} />}</Filtered>;
       break;
     case "folder":
-      view = <FolderView key={route.path} tools={route.path !== "." && <MoveFolder client={client} caps={c ?? null} path={route.path} navigate={navigate} onMoved={() => setMoves((n) => n + 1)} />} client={client} path={route.path} knowledgeRoot={c?.knowledge_root ?? null} navigate={navigate} attachments={(id) => attachmentLoader(client, id)} target={scroll.target} onTargetSettled={scroll.settled} />;
+      view = <FolderView key={route.path} tools={route.path !== "." && guest === false && <MoveFolder client={client} caps={c ?? null} path={route.path} navigate={navigate} onMoved={() => setMoves((n) => n + 1)} />} client={client} path={route.path} view={hashTarget(location.hash) ?? ""} collection={(shown) => <CollectionPages {...shown} />} knowledgeRoot={c?.knowledge_root ?? null} navigate={navigate} attachments={(id) => attachmentLoader(client, id)} target={scroll.target} onTargetSettled={scroll.settled} />;
       break;
     case "edit":
-      view = <EditRoute key={`${route.id}${route.retire ? ":retire" : ""}`} client={client} caps={c} id={route.id} retire={route.retire} move={route.move} navigate={navigate} />;
+      view = guest !== false ? <NotForGuests guest={guest} navigate={navigate} id={route.id} /> : <EditRoute key={`${route.id}${route.retire ? ":retire" : ""}`} client={client} caps={c} id={route.id} retire={route.retire} move={route.move} naming={route.sources} telling={route.truth} navigate={navigate} />;
       break;
     case "team":
       view = <TeamView client={client} team={route.team} navigate={navigate} />;
@@ -2076,7 +2235,7 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
       view = <GraphView client={client} team={route.team} navigate={navigate} />;
       break;
     case "capture":
-      view = route.from ? <CopyView key={route.from} client={client} caps={c} from={route.from} navigate={navigate} /> : <CaptureView client={client} caps={c} place={route} navigate={navigate} />;
+      view = guest !== false ? <NotForGuests guest={guest} navigate={navigate} /> : route.from ? <CopyView key={route.from} client={client} caps={c} from={route.from} navigate={navigate} /> : <CaptureView client={client} caps={c} place={route} navigate={navigate} />;
       break;
     case "settings":
       view = <SettingsView caps={c} failed={Boolean(caps.error)} client={client} team={team} onDisconnect={onDisconnect} />;
@@ -2092,6 +2251,7 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
   const find = <QuickOpen loadPages={() => listVisiblePages(client)} navigate={navigate} />;
   const waits = <ForYouLink now={forYou} mine={mine} navigate={navigate} />;
   return (
+    <Guest.Provider value={guest}>
     <div class="dw dw-app">
       {small ? (
         <SmallHeader caps={c} repos={repos.data} navigate={navigate} menu={sidebar} onMenu={toggle}>
@@ -2114,17 +2274,31 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
                 <ReloadButton />
               </div>
             )}
-            {withTree && treeMounted && <Sidebar key={moves} client={client} navigate={treeNavigate} current={here} knowledgeRoot={c?.knowledge_root ?? null} waiting={waiting} mine={mine} />}
+            {withTree && treeMounted && <Sidebar key={moves} client={client} navigate={treeNavigate} current={here} knowledgeRoot={c?.knowledge_root ?? null} waiting={waiting} at={route.name === "folder" ? route.path : null} mine={mine} />}
           </aside>
         )}
         <main class={`dw-main${route.name === "page" ? " dw-main-page" : ""}`}>
           {caps.error ? <ErrorNotice error={caps.error} /> : null}
+          <OutageBar
+            client={client}
+            screen={entry}
+            onBack={() => void client.call<Capabilities>("ui_capabilities").then(setBack, () => {})}
+            onAgain={
+              typesHere
+                ? undefined
+                : () => {
+                    setReads((n) => n + 1);
+                    setMoves((n) => n + 1);
+                  }
+            }
+          />
           <PileSaid pile={pile} navigate={navigate} />
-          {view}
+          <Fragment key={reads}>{view}</Fragment>
           {route.name === "page" && <PileBar pile={pile} id={route.id} />}
         </main>
       </div>
     </div>
+    </Guest.Provider>
   );
 }
 

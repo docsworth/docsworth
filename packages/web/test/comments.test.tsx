@@ -59,6 +59,28 @@ describe("comments on a page", () => {
     expect(stored()).toEqual([]);
   });
 
+  it("say who can read them: guests too, where the repository lets them in", async () => {
+    const caps = (more: object) => ({ mode: "github", login: "alice", org: "acme", repo: "acme/knowledge", knowledge_root: "knowledge", writes: true, write_tools: ["ui_comment", "report_problem"], teams: [], pro: [], ...more });
+    for (const [more, said] of [
+      [{}, "Anyone who can read acme/knowledge on GitHub can read comments. Docsworth doesn't"],
+      [{ takes_guests: true }, "Anyone who can read acme/knowledge on GitHub can read comments, and so can guests of a team server on the pages they see. Docsworth doesn't"],
+    ] as const) {
+      await open(clientWith({ ui_capabilities: () => caps(more) }).client);
+      await waitFor(() => expect(section().textContent).toContain(said));
+      render(null, container);
+      container.remove();
+    }
+  });
+
+  it("gives a guest no button to close a thread that's someone else's, and keeps it for their own", async () => {
+    await open(clientWith({ ui_comments: () => answer({ threads: [thread(1, { text: "theirs", locked: true }), thread(2, { text: "mine", mine: true })] }) }).client);
+    await waitFor(() => expect(threads()).toHaveLength(2));
+    const of = (text: string) => threads().find((t) => t.textContent!.includes(text))!;
+    await waitFor(() => expect(button("Reply", of("theirs"))).toBeTruthy());
+    expect(button("Resolve", of("theirs"))).toBeFalsy();
+    expect(button("Resolve", of("mine"))).toBeTruthy();
+  });
+
   it("a keyboard goes on from the comment it changed, or from the comments where that one has gone", async () => {
     await open();
     /** As Enter on a focused button: what goes away with it takes the focus too. */

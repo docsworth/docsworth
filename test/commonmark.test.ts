@@ -51,6 +51,10 @@ describe("core's commonmark.js parser", () => {
     ["other whitespace", "[a](b\u000bc) [d](e\u000cf(g) [h](i\rj)"],
     // A run ends at a line break too: past it, these titles' parentheses would leave it open.
     ["a title on the next line, holding a parenthesis", '[a](b\n"(t") [c](d\n"((t")\n\n[r]: e\n"(t"\n\n[r]'],
+    ["titles with escapes in them", '[a](b "\\"\\\\c\\d") [e](f \'\\\'\\\ng\') [h](i (\\(\\)j)) [k](l "\\\\" m)'],
+    ["titles that never close, or close past an escape", '[a](b "c\\") [d](e \'f\\\') [g](h (i\\)) [j](k (l(m)) [n](o "p\\'],
+    ["a title that holds a NUL or a pair of code units", '[a](b "c\0d") [e](f "\\\u{1f600}")'],
+    ["definitions' titles", '[r]: a "b\\"c"\n[s]: d \'e\\\'\n\n[r] [s]'],
     // A run read in one paragraph is never one in the next, however alike.
     ["two paragraphs of one length, the second closed", `[a](${"x".repeat(200)}(\n\n[a](${"x".repeat(200)})`],
   ];
@@ -393,6 +397,24 @@ describe("core's commonmark.js parser", () => {
     ])("%s repeated, at 256 KB: within 10× of %s repeated", (unit, closed) => {
       const [hostile, benign] = best(() => new Parser(), fill(unit, 256 * 1024), fill(closed, 256 * 1024));
       expect(hostile, `${Math.round(hostile!)} ms against ${Math.round(benign!)} ms`).toBeLessThan(Math.max(250, 10 * benign!));
+    });
+
+    // A title that never closes: commonmark.js tries each escape in it two ways, twice as long for each
+    // (24 take 0.5 s). Few enough that it ends with the guard gone: 40 wouldn't.
+    const ESCAPED = (n: number): [string, string][] => [
+      ["in a link", `[a](b "${"\\!".repeat(n)}`],
+      ["in a link, in single quotes", `[a](b '${"\\*".repeat(n)}`],
+      ["in a link, in parentheses", `[a](b (${"\\)".repeat(n)}`],
+      ["in a definition", `[a]: b "${"\\!".repeat(n)}`],
+    ];
+    it.each(ESCAPED(26))("escapes in a title that never closes, %s: under 250 ms", (_, text) => {
+      const [hostile] = best(() => new Parser(), text);
+      expect(hostile).toBeLessThan(250);
+    });
+    it.each(ESCAPED(18))("commonmark.js's own parser is the slow one: escapes in a title that never closes, %s, past 5× of four fewer", (_, text) => {
+      // The premise. Each escape doubles it: four fewer take a sixteenth of the time.
+      const [hostile, benign] = best(() => new CommonMarkParser(), text, text.slice(0, -8));
+      expect(hostile, `${hostile} ms against ${benign} ms`).toBeGreaterThan(5 * benign!);
     });
 
     // A list nested on one line: at each level commonmark.js asks whether the rest of the line

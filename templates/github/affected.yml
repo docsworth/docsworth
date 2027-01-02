@@ -1,0 +1,35 @@
+# Docsworth: which pages describe what a pull request changes. Copy to
+# .github/workflows/affected.yml (`docsworth init --ci` does this).
+#  - It lists them in the run's summary, so whoever changed a script sees the runbook that names it,
+#    and whoever changed an alert sees the runbook it links to.
+#  - It notes them on the pull request's own files too.
+#  - It never fails the pull request, comments on it or writes anything. To have a page that names
+#    a changed file in its `sources`, or that a changed alert links to, fail it, add --fail to the
+#    first command and take out its continue-on-error.
+name: affected pages
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  affected:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # it compares with where the branch left its base
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npx -y "__DOCSWORTH_PACKAGE__" affected . --base "origin/$BASE" --markdown >> "$GITHUB_STEP_SUMMARY"
+        continue-on-error: true
+        env:
+          BASE: ${{ github.base_ref }} # not in the command itself: a branch can be called anything
+      - run: npx -y "__DOCSWORTH_PACKAGE__" affected . --base "origin/$BASE" --annotations
+        continue-on-error: true
+        env:
+          BASE: ${{ github.base_ref }}

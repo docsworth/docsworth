@@ -7,6 +7,7 @@ import { loadConfig } from "../src/core/config.js";
 import { GitHubClient } from "../src/core/github.js";
 import { IdentityProvider } from "../src/core/identity.js";
 import { NOT_NOTED } from "../src/core/landing.js";
+import { SIMILAR_NOTES } from "../src/core/mcp/text.js";
 import { forgetPrFiles, KnowledgeService, resetSourceCaches } from "../src/core/service.js";
 import { PrLedger } from "../src/core/team/ledger.js";
 import { CANT_READ, CommentLimit, teamWrites } from "../src/core/team/writes.js";
@@ -234,6 +235,14 @@ describe("a person's own PR, by the ledger (R23)", () => {
     expect(r.note).toBe(NOT_NOTED);
     expect(gh.pulls.find((p) => p.number === r.pr_number)?.state).toBe("open");
     await expect(t.as("alice", { ledger: stuck }).proposeEdit({ id: "rb-deploy-prod", pr_number: r.pr_number, append: "x", reason: "r" })).rejects.toThrow(NOT_YOURS(r.pr_number));
+  });
+
+  it("says so of a new page too, before what it says of the pages close to it", async () => {
+    const t = teamFixture();
+    const stuck = new PrLedger(join(t.state, "stuck"), { write: () => 0 });
+    const draft = { type: "runbook", title: "Roll back a bad release", owner_team: "platform", body: "Run `shipyard rollback` to go back to the previous good SHA after a bad deploy.", reason: "r" } as const;
+    const r = await t.as("alice", { ledger: stuck }).draftPage(draft);
+    expect(r).toMatchObject({ similar: [{ id: "rb-rollback-deploy" }], note: `${NOT_NOTED}. ${SIMILAR_NOTES.github}` });
   });
 
   it("keeps the ledger across a restart", async () => {

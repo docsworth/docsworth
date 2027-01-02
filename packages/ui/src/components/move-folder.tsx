@@ -1,11 +1,12 @@
 import type { TargetedEvent } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
+import { inFull } from "../../../../src/core/from-root.js";
 import type { DocsworthClient } from "../client.js";
 import { folderHref } from "../folders.js";
 import { pageRoute } from "../markdown.js";
 import type { Capabilities, MovedFolder, MovePreview } from "../types.js";
 import { ErrorNotice, Link, type Navigate } from "./basics.js";
-import { writeBlocked } from "./forms.js";
+import { NO_REASON, writeBlocked } from "./forms.js";
 import { Others } from "./personal.js";
 import { StartAgain } from "./start-again.js";
 
@@ -21,8 +22,10 @@ const n = (count: number, one: string, many = `${one}s`) => `${count} ${count ==
 export function MoveFolderForm(props: { client: DocsworthClient; caps: Capabilities | null; path: string; navigate: Navigate; onClose: () => void; onMoved?: () => void }) {
   const { client, caps, path, navigate } = props;
   const local = caps?.mode === "local";
-  const [to, setTo] = useState(path);
+  const [here] = useState(() => inFull(caps?.knowledge_root ?? "", path));
+  const [to, setTo] = useState(here);
   const [reason, setReason] = useState("");
+  const why = local ? NO_REASON : reason.trim();
   const [busy, setBusy] = useState<"look" | "move" | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [shown, setShown] = useState<MovePreview | null>(null);
@@ -63,7 +66,7 @@ export function MoveFolderForm(props: { client: DocsworthClient; caps: Capabilit
     e.preventDefault();
     if (blocked || busy) return;
     if (!shown) return look();
-    if (shown.ready && !shown.reload && reason.trim()) void call("move", { to: shown.to, reason: reason.trim(), seen: shown.seen, ...(all.current ? { all: true } : {}) });
+    if (shown.ready && !shown.reload && why) void call("move", { to: shown.to, reason: why, seen: shown.seen, ...(all.current ? { all: true } : {}) });
   };
 
   if (blocked) return <p class="dw-muted">You can't move this folder here: {blocked}.</p>;
@@ -98,10 +101,10 @@ export function MoveFolderForm(props: { client: DocsworthClient; caps: Capabilit
         Only pages you can see move, with their attachments. Anything else in the folder stays. Links to these pages from pages you can't see will break. If this folder might hold pages you can't see, ask someone who can see
         them to move it.
       </p>
-      {shown?.ready && !shown.reload && (
+      {shown?.ready && !shown.reload && !local && (
         <label>
           <span>
-            Why{!local && <span class="dw-muted"> · goes in the PR</span>}
+            Why<span class="dw-muted"> · goes in the PR</span>
           </span>
           <input value={reason} disabled={busy === "move"} onInput={(e) => setReason(e.currentTarget.value)} />
         </label>
@@ -109,11 +112,11 @@ export function MoveFolderForm(props: { client: DocsworthClient; caps: Capabilit
       {error ? <ErrorNotice error={error} /> : null}
       <div>
         {!shown ? (
-          <button type="submit" disabled={busy !== null || !wanted || wanted === path}>
+          <button type="submit" disabled={busy !== null || !wanted || wanted === here}>
             {busy ? "Looking…" : "Show what would move"}
           </button>
         ) : shown.ready && !shown.reload ? (
-          <button type="submit" disabled={busy !== null || !reason.trim()}>
+          <button type="submit" disabled={busy !== null || !why}>
             {local ? (busy === "move" ? "Moving…" : "Move it") : busy === "move" ? "Opening the PR…" : "Propose the move"}
           </button>
         ) : (
@@ -241,7 +244,8 @@ function Shown({ shown: s, local, navigate, busy, onAll }: { shown: MovePreview;
 /** What a move leaves as it is, for the person to look for. */
 function Kept({ shown: { left } }: { shown: MovePreview }) {
   const { linking, starting } = left.templates;
-  if (!left.links && !linking.length && !starting.length) return null;
+  const { collections = [], fields = 0 } = left;
+  if (!left.links && !linking.length && !starting.length && !collections.length && !fields) return null;
   const names = (xs: string[]) => xs.map((x, i) => [i > 0 && ", ", <code key={x}>{x}</code>]);
   return (
     <div class="dw-note">
@@ -250,6 +254,12 @@ function Kept({ shown: { left } }: { shown: MovePreview }) {
         {left.links > 0 && <li>{n(left.links, "link")} to these pages, or on them, written as HTML or as a whole URL</li>}
         {linking.length > 0 && <li>links in the page templates {names(linking)}, which won't be offered until they're changed</li>}
         {starting.length > 0 && <li>where the page templates {names(starting)} start new pages: still the old folder</li>}
+        {collections.length > 0 && (
+          <li>
+            <code>.knowledge/config.yaml</code>, which names {names(collections)} as a collection: until it names the new folder, its pages' fields aren't shown
+          </li>
+        )}
+        {!collections.length && fields > 0 && <li>{n(fields, "page")} with fields that may not be shown there: they keep them</li>}
       </ul>
     </div>
   );

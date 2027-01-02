@@ -774,8 +774,11 @@ describe("history through the store", () => {
     expect(readRegular(join(d, "gone.md"))).toBeNull();
   });
 
-  it("reports a file the page names that's gone, under the knowledge root, as a checkout does", async () => {
-    const titled = page({ id: "rb-titled", title: "Titled" }, "# Titled\n\nUses `knowledge/scripts/run.sh`.\n");
+  it.each([
+    ["in a code span", "Uses `knowledge/scripts/run.sh`."],
+    ["in a command", "```sh\nsh knowledge/scripts/run.sh\n```"],
+  ])("reports a file the page names %s that's gone, under the knowledge root, as a checkout does", async (_, names) => {
+    const titled = page({ id: "rb-titled", title: "Titled" }, `# Titled\n\n${names}\n`);
     const g = gitAt(tmp("checkout"));
     g.write({ ".knowledge/config.yaml": DEFAULT_CONFIG, CODEOWNERS: DEFAULT_CODEOWNERS, "knowledge/index.md": page({ id: "index", title: "Index" }), "knowledge/titled.md": titled, "knowledge/scripts/run.sh": "x" });
     g.commit("2026-09-01");

@@ -55,13 +55,19 @@ export interface RepoInfo {
   mode?: "github" | "local";
   login?: string | null;
   reason?: string;
+  /** GitHub can't be reached, so only internal pages are answered, read-only. */
+  github?: "unreachable";
   /** Team mode: what GitHub lets the person do in the repo. */
   access?: "read" | "write";
 }
 
 /** Team mode: who a person's token is (`GET /me`), and each repo they can access. */
 export interface Me {
-  login: string;
+  /** Null for a guest, who has no GitHub account. */
+  login: string | null;
+  /** A guest's name, and when their access ends. */
+  guest?: string;
+  until?: string;
   repos: { name: string; access: "read" | "write" }[];
 }
 
@@ -89,6 +95,23 @@ export class DocsworthClient {
   private lost = false;
   /** The token sent last is a person's (team mode), so a refusal is said in a team's words. */
   private personal = false;
+  /** Since when GitHub can't be reached, as the last answer said; null while it can. */
+  outage: string | null = null;
+  private readonly heeding = new Set<(since: string | null) => void>();
+
+  /** Calls `heed` when an answer says that GitHub went away, or that it's back; returns how to stop. */
+  onOutage(heed: (since: string | null) => void): () => void {
+    this.heeding.add(heed);
+    return () => void this.heeding.delete(heed);
+  }
+
+  private hear(result: ToolResult): void {
+    const since = result.structuredContent?.github_unreachable?.since;
+    const now = typeof since === "string" ? since : null;
+    if (now === this.outage) return;
+    this.outage = now;
+    for (const heed of this.heeding) heed(now);
+  }
 
   /**
    * The session a call has been answered in, or null before one has. The edit and capture screens
@@ -185,9 +208,10 @@ export class DocsworthClient {
   /** Team mode: who this token is, and the repos they can access. */
   async me(): Promise<Me> {
     const body = await this.person("/me", "GET");
-    if (typeof body.login !== "string") throw new DocsworthError("garbled", "the server didn't say who this is");
+    const guest = body.login === null && typeof body.guest === "string" ? body.guest : null;
+    if (typeof body.login !== "string" && guest === null) throw new DocsworthError("garbled", "the server didn't say who this is");
     const repos = Array.isArray(body.repos) ? (body.repos as Me["repos"]).filter((r) => typeof r?.name === "string" && REPO_NAME.test(r.name) && (r.access === "read" || r.access === "write")) : [];
-    return { login: body.login, repos };
+    return { ...(guest === null ? { login: body.login as string } : { login: null, guest, ...(typeof body.until === "string" ? { until: body.until } : {}) }), repos };
   }
 
   /**
@@ -208,7 +232,7 @@ export class DocsworthClient {
         jsonrpc: "2.0",
         id: ++this.nextId,
         method: "initialize",
-        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.10.0" } },
+        params: { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: this.opts.name ?? "docsworth-web", version: "0.10.1" } },
       });
       if (!res.ok) throw await this.failure(res);
       const session = res.headers.get("mcp-session-id");
@@ -275,6 +299,7 @@ export class DocsworthClient {
     this.served = true;
     if (msg.error) throw new DocsworthError(`jsonrpc_${msg.error.code}`, msg.error.message);
     const result = msg.result ?? {};
+    this.hear(result);
     const text = result.content?.find((c) => c.type === "text")?.text ?? "";
     if (result.isError) {
       const e = result.structuredContent?.error as { code?: string; message?: string } | undefined;

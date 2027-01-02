@@ -1,18 +1,22 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, posix } from "node:path";
+import { isRecord } from "./naming.js";
 import { matchRule } from "./codeowners.js";
 import { type Config, CONFIG_PATH } from "./config.js";
 import { pageStatus } from "./gate.js";
 import { type GitHubClient, GitHubError } from "./github.js";
 import { EXTERNAL, linkFault, linkPath, pageLinks, shownPath, siteRoute } from "./links.js";
+import { asLine, collectionAt, defOf, noSuchField, valueOf } from "./page-fields.js";
+import { startsWithDetails } from "./opening.js";
 import { pageTemplates } from "./page-templates.js";
 import { printable } from "./printable.js";
-import { type Repo, served } from "./repo.js";
+import { folderIndex, type Page, type Repo, served } from "./repo.js";
 import { sessionPages } from "./session-context.js";
 import { replacedBy } from "./superseded.js";
 import { tokenApi, urlForError } from "./url.js";
 import { COPIES_DIR } from "./verified-copies.js";
+import { CODE_NAMES_NO_FILE } from "./source-rules.js";
 
 export type Severity = "error" | "warning";
 export interface Diagnostic {
@@ -43,6 +47,16 @@ function lintedLinks(body: string): string[] {
     .filter(Boolean);
 }
 
+/** Does `page` only list `to`, retired or not: as a glossary, or as the index of the folder it's in (`ops/index.md`, or `ops.md` beside `ops/`)? */
+function lists(page: Page, to: Page): boolean {
+  const name = posix.basename(page.path);
+  const folder = /^(?:index|readme)\.md$/i.test(name) ? posix.dirname(page.path) : page.path.slice(0, -".md".length);
+  return /^glossary\.md$/i.test(name) || to.path.startsWith(`${folder}/`);
+}
+
+/** A page that lists others or terms, which its title says enough of. */
+const LISTING = /^(?:index|readme|glossary)\.md$/i;
+
 export function lintRepo(repo: Repo, now: Date): LintResult {
   const out: Diagnostic[] = [];
   const err = (path: string, rule: string, message: string) => out.push({ severity: "error", path, rule, message });
@@ -50,11 +64,24 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
   const root = repo.config.knowledge_root;
   const extraFields = new Set(repo.config.frontmatter.extra_fields);
 
+  let folders: Map<string, { path: string }[]> | undefined;
+  /** The pages of each folder, sorted out once, for the first link to one. */
+  const inFolders = () => {
+    if (!folders) {
+      folders = new Map();
+      for (const p of [...repo.pages, ...repo.invalid]) {
+        const there = folders.get(posix.dirname(p.path));
+        there ? there.push(p) : folders.set(posix.dirname(p.path), [p]);
+      }
+    }
+    return folders;
+  };
+
   // Repo-level structure.
   if (!repo.codeowners.path) err("CODEOWNERS", "codeowners-missing", "no CODEOWNERS file (.github/, root or docs/)");
   for (const e of repo.codeowners.errors) err(repo.codeowners.path ?? "CODEOWNERS", "codeowners-syntax", `line ${e.line}: ${e.message}`);
-  if (!repo.byPath.has(`${root}/index.md`) && !repo.invalid.some((p) => p.path === `${root}/index.md`))
-    err(`${root}/index.md`, "index-missing", "the root map agents read first is missing");
+  if (!folderIndex([...repo.pages, ...repo.invalid].filter((p) => posix.dirname(p.path) === root)))
+    err(`${root}/index.md`, "index-missing", "the root map agents read first is missing: add it, or a README.md there");
   if (!repo.byPath.has(`${root}/glossary.md`)) warn(`${root}/glossary.md`, "glossary-missing", "no glossary for acronyms and codenames");
 
   // Local mode: a verified copy no page is answered from (left by a hand edit, a crash, or a page
@@ -87,6 +114,12 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
   // not an error: whether a page is citable changes with the date.
   for (const s of sessionPages(repo, now))
     if (!s.named) warn(CONFIG_PATH, "session-pages", `session_pages lists \`${s.id}\`, which the session pointer leaves out: ${s.why}`);
+
+  // A collection no page is in: its folder may be named from the wrong place, or have moved.
+  const collections = repo.config.collections;
+  for (const { folder } of collections)
+    if (![...repo.pages, ...repo.invalid].some((p) => p.path.startsWith(`${root}/${folder}/`)))
+      warn(CONFIG_PATH, "collections", `collections names \`${folder}\`, where there's no page: a folder is given by its path under ${root}/`);
 
   // Local runtime state inside the checkout must be ignored by git, or one `git add -A`
   // commits the usage log (pages people read) or the mirror (copies of the old wiki).
@@ -142,32 +175,68 @@ export function lintRepo(repo: Repo, now: Date): LintResult {
     const status = pageStatus(page, repo, now);
     if (status.ownership_problem) err(page.path, "ownership", status.ownership_problem);
 
+    const current = served(repo, page).status === "canonical";
+    const retired = new Map<Page, string>(); // each retired page it links to, by its first link
     for (const path of lintedLinks(page.body)) {
       // Under the knowledge root a link names a page or an attachment. A directory or a file
       // with no extension names no page redaction could recognize (a Docusaurus route, say).
       const { target, fault, pages } = linkFault(repo.root, root, page.path, path, { aliases, staticDirs: repo.config.static_dirs });
       const link = shownPath(path);
+      const to = repo.byPath.get(target);
+      if (to?.status === "deprecated" && !retired.has(to)) retired.set(to, link);
       if (fault === "missing") err(page.path, "broken-link", `link to \`${link}\` does not resolve (${target})`);
-      else if (fault === "directory")
-        err(page.path, "broken-link", `link to \`${link}\` names a directory, not a page; link the page (\`${link.replace(/\/+$/, "")}/….md\`)`);
+      else if (fault === "directory") {
+        const at = link.replace(/\/+$/, "");
+        const index = folderIndex(inFolders().get(target.replace(/\/+$/, "")) ?? []);
+        const instead = index ? `link its index (\`${at}/${posix.basename(index.path)}\`)` : `link a page in it (\`${at}/….md\`), or give it a \`README.md\` or an \`index.md\` and link that`;
+        err(page.path, "broken-link", `link to \`${link}\` names a directory, not a page; ${instead}`);
+      }
       else if (fault === "extensionless")
         err(page.path, "broken-link", `link to \`${link}\` names a file with no extension, not a page; link a page (\`.md\`) or an attachment`);
       else if (fault === "route")
         err(page.path, "broken-link", `link to \`${link}\` names ${target}, outside the knowledge root, and on a docs site the page ${pages!.join(" or ")}: link the one you mean, with its extension`);
     }
 
+    // A page agents cite that sends its reader to one they won't. A record says what was so then, and the page that replaced
+    // a retired one links it to say so.
+    if (current && !isRecord({ path: page.path, page }))
+      for (const [to, link] of retired) {
+        const by = replacedBy(repo, to).pages;
+        if (by.includes(page) || page.supersedes?.includes(to.id) || lists(page, to)) continue;
+        const instead = by.length ? `link ${by.map((p) => `\`${p.id}\``).join(" or ")}, which replaced it` : "no page says that it replaces it. If this one does, list it in `supersedes`; if not, link another, or take the link out";
+        warn(page.path, "retired-link", `link to \`${link}\` leads to a retired page (\`${to.id}\`): ${instead}`);
+      }
+
     for (const id of page.supersedes ?? [])
       if (!seen.has(id)) warn(page.path, "supersedes-unknown", `supersedes \`${id}\`, which is not a page in this repo`);
-    const by = served(repo, page).status === "canonical" ? replacedBy(repo, page).pages : [];
+    const by = current ? replacedBy(repo, page).pages : [];
     if (by.length)
       warn(
         page.path,
         "superseded-canonical",
         `replaced by ${by.map((p) => `\`${p.id}\``).join(", ")} but still canonical, so agents can cite both: set \`status: deprecated\`, or take \`${page.id}\` out of the \`supersedes\` that lists it`,
       );
+    // An imported draft is laid out by `import` (a database's table, a row's properties): not until its team has made it theirs.
+    const imported = page.status === "draft" && ["notion_id", "confluence_id"].some((id) => page.unknownFields.includes(id));
+    if (page.status !== "deprecated" && !imported && !LISTING.test(posix.basename(page.path)) && !isRecord({ path: page.path, page }) && startsWithDetails(page))
+      warn(page.path, "no-opening", "starts with its details: say what the page is for in its first sentence, or in its `description`");
     for (const f of page.unknownFields) if (!extraFields.has(f)) warn(page.path, "unknown-field", `unknown frontmatter field \`${f}\``);
+    // Never an error: a value decides nothing that's served or cited, and one that doesn't fit shows as it's written.
+    const collection = collectionAt(collections, page.path.slice(root.length + 1));
+    // Outside a collection, a site generator's `fields` are its own.
+    const theirs = !collection && extraFields.has("fields");
+    if (page.fieldsProblem && !theirs) warn(page.path, "fields", page.fieldsProblem);
+    else if (page.fields && !collection && !theirs) warn(page.path, "fields", "no collection in .knowledge/config.yaml has this page, so its `fields` aren't shown");
+    for (const [name, written] of collection ? Object.entries(page.fields ?? {}) : []) {
+      const def = defOf(collection!, name);
+      const read = def && valueOf(def, written);
+      if (!def) warn(page.path, "fields", noSuchField(collection!, name));
+      else if (read && "problem" in read) warn(page.path, "fields", `\`fields.${name}\` is \`${asLine(written).slice(0, 100)}\`, and ${read.problem}`);
+    }
     // A malformed `sources` (or one naming this repo) fails lint, though the page is served.
     if (page.sourcesProblem) err(page.path, "sources", page.sourcesProblem);
+    if (page.truthProblem) err(page.path, "source_of_truth", page.truthProblem);
+    else if (page.source_of_truth === "code" && !page.sources?.length && !page.sourcesProblem) err(page.path, "source_of_truth", CODE_NAMES_NO_FILE);
 
     const dir = page.path.slice(root.length + 1).split("/")[0] ?? "";
     const wantType = DIR_TYPES[dir];

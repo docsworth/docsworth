@@ -1,12 +1,16 @@
 import type { DocsworthClient, TreeFolder } from "@docsworth/ui";
 import { render } from "preact";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/app.js";
+import { open, servingAcme } from "./comment-app.js";
 
-// An old version's view is in a chunk loaded on demand. Where it can't load (offline, or a server
-// updated since the page was opened), the app says so, and the page tree still loads.
+// An old version's view is in a chunk loaded on demand, and so are a page's comments. Where one can't load
+// (offline, or a server updated since the page was opened), the app says so, and the rest is as it was.
 
 vi.mock("@docsworth/ui/diff", () => {
+  throw new Error("no such chunk");
+});
+vi.mock("@docsworth/ui/comments", () => {
   throw new Error("no such chunk");
 });
 
@@ -29,4 +33,16 @@ it("says the history couldn't load, and doesn't leave the page tree waiting for 
   render(<App client={client} />, container);
   await vi.waitFor(() => expect(container.textContent).toContain("The page's history couldn't load."), { timeout: 8000 });
   await vi.waitFor(() => expect(container.querySelector(".dw-tree")?.textContent).toContain("runbooks"), { timeout: 8000 });
+});
+
+describe("a page's comments", () => {
+  servingAcme();
+
+  it("say they couldn't load, and no report of a problem is offered: their box is where one's written", async () => {
+    const page = await open(undefined, undefined, "The comments couldn't load.");
+    const more = page.querySelector(".dw-more-panel")!;
+    await vi.waitFor(() => expect(more.querySelector<HTMLButtonElement>(".dw-verify")?.disabled).toBe(false), { timeout: 8000 }); // it knows what the person may do
+    expect(more.textContent).toContain("Copy link");
+    expect(more.textContent).not.toContain("Report a problem");
+  });
 });

@@ -20,6 +20,8 @@ export interface ClaudeRun {
   toolResults: Map<string, { isError: boolean; text: string }>;
   seconds: number;
   exitCode: number | null;
+  /** To go on with the same conversation: `resume`. */
+  session: string;
 }
 
 /** A PATH entry with `docsworth` pointing at the local build, as an installed package would. */
@@ -31,7 +33,7 @@ export function docsworthOnPath(): string {
   return bin;
 }
 
-export function runClaude(cwd: string, prompt: string, opts: { allowedTools: string[]; env?: Record<string, string>; maxTurns?: number }): Promise<ClaudeRun> {
+export function runClaude(cwd: string, prompt: string, opts: { allowedTools: string[]; env?: Record<string, string>; maxTurns?: number; resume?: string }): Promise<ClaudeRun> {
   const t0 = Date.now();
   const args = [
     "-p",
@@ -45,6 +47,7 @@ export function runClaude(cwd: string, prompt: string, opts: { allowedTools: str
     String(opts.maxTurns ?? 30),
     "--allowedTools",
     opts.allowedTools.join(","),
+    ...(opts.resume ? ["--resume", opts.resume] : []),
   ];
   return new Promise((done) => {
     const child = spawn("claude", args, {
@@ -57,7 +60,7 @@ export function runClaude(cwd: string, prompt: string, opts: { allowedTools: str
       stdio: ["ignore", "pipe", "pipe"],
     });
     let buf = "";
-    const run: ClaudeRun = { result: "", subtype: "", denials: [], toolCalls: [], toolResults: new Map(), seconds: 0, exitCode: null };
+    const run: ClaudeRun = { result: "", subtype: "", denials: [], toolCalls: [], toolResults: new Map(), seconds: 0, exitCode: null, session: "" };
     child.stdout.on("data", (d: Buffer) => {
       buf += d.toString();
       let nl: number;
@@ -69,6 +72,7 @@ export function runClaude(cwd: string, prompt: string, opts: { allowedTools: str
             type: string;
             subtype?: string;
             result?: string;
+            session_id?: string;
             permission_denials?: ClaudeRun["denials"];
             message?: {
               content?: { type: string; id?: string; name?: string; input?: Record<string, unknown>; tool_use_id?: string; is_error?: boolean; content?: unknown }[];
@@ -82,7 +86,7 @@ export function runClaude(cwd: string, prompt: string, opts: { allowedTools: str
                 const text = typeof c.content === "string" ? c.content : ((c.content as { text?: string }[] | undefined) ?? []).map((x) => x.text ?? "").join("");
                 run.toolResults.set(c.tool_use_id, { isError: Boolean(c.is_error), text });
               }
-          if (msg.type === "result") Object.assign(run, { result: msg.result ?? "", subtype: msg.subtype ?? "", denials: msg.permission_denials ?? [] });
+          if (msg.type === "result") Object.assign(run, { session: msg.session_id ?? "", result: msg.result ?? "", subtype: msg.subtype ?? "", denials: msg.permission_denials ?? [] });
         } catch {
           /* non-JSON line */
         }

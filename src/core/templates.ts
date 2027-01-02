@@ -18,7 +18,7 @@ export const PAGE_TEMPLATES: Readonly<Record<NewPageType, string>> = {
     "",
     "## Steps",
     "",
-    "1. _The first action, with its exact command._",
+    "1. _The first action, with its exact command. For a value that can be looked up, write where to look, not the value._",
     "",
     "## Checks",
     "",

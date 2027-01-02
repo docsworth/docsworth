@@ -55,7 +55,7 @@ function seed(dir: string): void {
 
 async function connect(dir: string) {
   const client = new Client({ name: "docsworth-live", version: "0" });
-  const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", GITHUB_TOKEN: token! };
+  const env = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", XDG_STATE_HOME: join(work, "state"), GITHUB_TOKEN: token! };
   await client.connect(new StdioClientTransport({ command: "npx", args: ["tsx", CLI, "mcp", dir], env, stderr: "ignore" }));
   const call = async (tool: string, args: Record<string, unknown>) => {
     const r = await client.callTool({ name: tool, arguments: args });

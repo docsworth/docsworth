@@ -89,7 +89,7 @@ async function teamServer(o: Setup = {}) {
           includeQueries: false,
           now: () => NOW,
           log: () => {},
-          ...(o.forPeople === false ? {} : { personIdentity: o.identity ?? ((p: Person) => fixedIdentity(PEOPLE[p.login]!)) }),
+          ...(o.forPeople === false ? {} : { personIdentity: o.identity ?? ((p: Person) => fixedIdentity(PEOPLE[p.login ?? ""]!)) }),
           ...(o.perPerson ? { maxPerPerson: o.perPerson } : {}),
           ...(o.max ? { maxSessions: o.max } : {}),
         });
@@ -101,7 +101,8 @@ async function teamServer(o: Setup = {}) {
   const team: TeamServer = {
     config,
     people,
-    access: async (who, repo) => ACCESS[who.userId]?.[repo] ?? null,
+    access: async (who, repo) => ACCESS[who.userId ?? 0]?.[repo] ?? null,
+    guestRepos: async () => [],
     user: async (login) => (USERS[login] ? { id: USERS[login]!, login } : null),
   };
   const s = await startServer({ repos: hosts, port: 0, token: SERVER_TOKEN, extensions: new Set(), webRoot: null, log: () => {}, team });
@@ -226,7 +227,7 @@ describe("a session is its token's (R26)", () => {
     // A repo whose sessions are for people, in a server not in team mode: its token isn't a person's.
     const repo = makeRepo({ "knowledge/index.md": page({ id: "index", title: "Index" }) });
     cleanups.push(repo.cleanup);
-    const sessions = new SessionTable({ root: repo.root, identity: fixedIdentity(SERVER_WHO), who: SERVER_WHO, audit: null, includeQueries: false, now: () => NOW, log: () => {}, personIdentity: (p) => fixedIdentity(PEOPLE[p.login]!) });
+    const sessions = new SessionTable({ root: repo.root, identity: fixedIdentity(SERVER_WHO), who: SERVER_WHO, audit: null, includeQueries: false, now: () => NOW, log: () => {}, personIdentity: (p) => fixedIdentity(PEOPLE[p.login ?? ""]!) });
     const host = new ManagedRepo("alpha", { start: async () => ({ sessions, who: SERVER_WHO, audit: null, stop: () => sessions.close() }) });
     const s = await startServer({ repos: [host], port: 0, token: SERVER_TOKEN, extensions: new Set(), webRoot: null, log: () => {} });
     cleanups.push(() => s.close());
@@ -338,9 +339,9 @@ describe("sessions per person (R27)", () => {
     const identity = (p: Person): IdentitySource => ({
       get: async () => {
         if (asked++ === 0) await gate;
-        return PEOPLE[p.login]!;
+        return PEOPLE[p.login ?? ""]!;
       },
-      fresh: async () => PEOPLE[p.login]!,
+      fresh: async () => PEOPLE[p.login ?? ""]!,
       github: null,
     });
     const { port, table } = await teamServer({ perPerson: 1, max: 10, identity });

@@ -10,7 +10,7 @@ import { type FetchLike, GitHubClient } from "../src/core/github.js";
 import { formatDiagnostics, lintRepo, lintTeams, withDiagnostics } from "../src/core/lint.js";
 import { loadRepo } from "../src/core/repo.js";
 import { REQUIRED_FIELDS } from "../src/core/schema.js";
-import { ACME, DEFAULT_CONFIG, INDEX, makeRepo, NOW, page } from "./helpers.js";
+import { ACME, bestInTurns, DEFAULT_CONFIG, INDEX, makeRepo, NOW, page } from "./helpers.js";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => cleanups.splice(0).forEach((c) => c()));
@@ -129,13 +129,40 @@ describe("lint: R3 links", () => {
   it("fails on a link to a directory or an extensionless file under the knowledge root: it names no page (R8b)", () => {
     const dir = lint({ "knowledge/x.md": page({ id: "x" }, "[guides](guides) and [also](guides/)\n"), "knowledge/guides/a.md": page({ id: "a" }) });
     expect(dir.diagnostics.filter((d) => d.rule === "broken-link").map((d) => d.message)).toEqual([
-      "link to `guides` names a directory, not a page; link the page (`guides/….md`)",
-      "link to `guides/` names a directory, not a page; link the page (`guides/….md`)",
+      "link to `guides` names a directory, not a page; link a page in it (`guides/….md`), or give it a `README.md` or an `index.md` and link that",
+      "link to `guides/` names a directory, not a page; link a page in it (`guides/….md`), or give it a `README.md` or an `index.md` and link that",
+    ]);
+    // One that has either is named, whatever its case and whether or not it's a valid page yet; its index.md first, as the web app opens it.
+    const indexed = lint({
+      "knowledge/x.md": page({ id: "x" }, "[a](a/) [b](./b) [up](.)\n"),
+      "knowledge/a/ReadMe.md": "# No frontmatter\n",
+      "knowledge/a/c/README.md": page({ id: "c" }),
+      "knowledge/b/README.md": page({ id: "b" }),
+      "knowledge/b/index.md": page({ id: "b-index" }),
+    });
+    expect(indexed.diagnostics.filter((d) => d.rule === "broken-link").map((d) => d.message)).toEqual([
+      "link to `a/` names a directory, not a page; link its index (`a/ReadMe.md`)",
+      "link to `./b` names a directory, not a page; link its index (`./b/index.md`)",
+      "link to `.` names a directory, not a page; link its index (`./index.md`)",
     ]);
     const bare = lint({ "knowledge/x.md": page({ id: "x" }, "[notes](notes)\n"), "knowledge/notes": "plain text\n" });
     expect(bare.diagnostics.find((d) => d.rule === "broken-link")?.message).toBe("link to `notes` names a file with no extension, not a page; link a page (`.md`) or an attachment");
     // An attachment, and a directory outside the knowledge root, are fine as before.
     expect(lint({ "knowledge/x.md": page({ id: "x" }, "![d](d.png) [src](../src)\n"), "knowledge/d.png": "png", "src/a.ts": "x" }).errors).toBe(0);
+  });
+
+  it("looks a folder up once, however many links there are to one", { timeout: 120_000 }, () => {
+    // The same pages with a link to a file with no extension, whose message asks for no other page.
+    const linking = (to: string) => {
+      const pages = Object.fromEntries(Array.from({ length: 2_000 }, (_, i) => [`knowledge/p${i}.md`, page({ id: `p${i}`, title: `P ${i}` }, `See [it](${to}).\n`)]));
+      const repo = makeRepo({ ...INDEX, ...pages, "knowledge/guides/one.md": page({ id: "one", title: "One" }), "knowledge/notes": "n\n" });
+      cleanups.push(repo.cleanup);
+      expect(rules(lintRepo(repo, NOW)).filter((r) => r === "broken-link")).toHaveLength(2_000);
+      return repo;
+    };
+    const repos = { folder: linking("guides/"), file: linking("notes") };
+    const [folder, file] = bestInTurns((which: string) => lintRepo(repos[which as keyof typeof repos], NOW), ["folder", "file"]);
+    expect(folder).toBeLessThan(Math.max(250, 3 * file));
   });
 
   it("fails on a link to a file whose name ends in a bare dot: it has no extension (R8b)", () => {
@@ -244,7 +271,7 @@ describe("lint: R3 links", () => {
   it("fails on a link to a directory whose name ends in .md (R8b)", () => {
     const r = lint({ "knowledge/x.md": page({ id: "x" }, "[g](guide.md)\n"), "knowledge/guide.md/a.md": page({ id: "a" }) });
     expect(r.diagnostics.filter((d) => d.rule === "broken-link").map((d) => d.message)).toEqual([
-      "link to `guide.md` names a directory, not a page; link the page (`guide.md/….md`)",
+      "link to `guide.md` names a directory, not a page; link a page in it (`guide.md/….md`), or give it a `README.md` or an `index.md` and link that",
     ]);
   });
 
@@ -291,6 +318,18 @@ describe("lint: R4 duplicate ids and structure", () => {
     const repo = makeRepo({ "knowledge/x.md": page({ id: "x" }) });
     cleanups.push(repo.cleanup);
     expect(rules(lintRepo(repo, NOW))).toContain("index-missing");
+  });
+
+  it("takes a README.md there as the root map, valid or not, and none from a folder below", () => {
+    const at = (files: Record<string, string>) => {
+      const repo = makeRepo({ "knowledge/x.md": page({ id: "x" }), ...files });
+      cleanups.push(repo.cleanup);
+      return lintRepo(repo, NOW).diagnostics.filter((d) => d.severity === "error").map((d) => [d.path, d.rule]);
+    };
+    expect(at({ "knowledge/README.md": page({ id: "index" }) })).toEqual([]);
+    expect(at({ "knowledge/readme.md": page({ id: "index" }) })).toEqual([]);
+    expect(at({ "knowledge/README.md": "# Not a page yet\n" })).toEqual([["knowledge/README.md", "frontmatter"]]);
+    expect(at({ "knowledge/ops/README.md": page({ id: "ops" }), "README.md": "# The repo's\n" })).toEqual([["knowledge/index.md", "index-missing"]]);
   });
 
   it("skips directories inside the knowledge root whose names start with a dot, as the format spec says", () => {

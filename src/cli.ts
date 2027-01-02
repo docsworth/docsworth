@@ -6,23 +6,33 @@ import { fileURLToPath } from "node:url";
 import { Command, InvalidArgumentError, Option } from "commander";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { AdoptError, adoptRepo, repoPaths } from "./core/adopt.js";
+import { Confluence, confluenceCredentials } from "./core/confluence.js";
+import { readSpace, SPACE_KEY } from "./core/confluence-space.js";
+import { confluencePagesIn, type ConfluenceResult, importConfluence, ImportError, importNotion, type ImportResult } from "./core/import.js";
+import { alertReport, FILE_MAX, formatAlerts, hasSeverity, isBad, readRules, STDIN, withGone, withProblems } from "./core/alerts.js";
+import { agentSentence, describes, formatDescribes } from "./core/describes.js";
+import { affected, annotateAffected, failing, firstLines, formatAffected, markdownAffected, notRead } from "./core/affected.js";
+import { offlinePins } from "./core/clone-source.js";
 import { actorOf, createAuditLog, type AuditLog, stateDir } from "./core/audit-log.js";
-import { changedSinceVerified } from "./core/changed-since.js";
+import { canSee, type Identity } from "./core/acl.js";
 import { type Config, CONFIG_PATH, ConfigError, loadConfig } from "./core/config.js";
 import { computeCoverage, formatCoverage } from "./core/coverage.js";
+import { duplicates, formatDuplicates } from "./core/duplicates.js";
 import { parseDate } from "./core/duration.js";
-import { adoptionLines, formatFreshness, freshness } from "./core/freshness.js";
+import { adoptionLines, formatFreshness, freshness, goneInFiles, goneLines } from "./core/freshness.js";
+import { markVerifiedSince } from "./core/gate.js";
+import { ANYONE } from "./core/page-templates.js";
 import { GitHubClient } from "./core/github.js";
-import { checkTokenAccount, IdentityError, IdentityProvider, type ResolvedToken, resolveTokenFrom } from "./core/identity.js";
-import { checkGithubOrg, githubApiFor, githubRemote, initRepo, LOCAL_ORG, localTeamLines, missingOrgMessage } from "./core/init.js";
+import { checkTokenAccount, GitHubUnreachable, IdentityError, IdentityProvider, type ResolvedToken, resolveTokenFrom } from "./core/identity.js";
+import { checkGithubOrg, configured, githubApiFor, githubRemote, initRepo, LOCAL_ORG, localTeamLines, missingOrgMessage } from "./core/init.js";
 import { LocalFileError, localIdentity } from "./core/local-identity.js";
-import { inWorkTree, localOnlyRepo } from "./core/git.js";
+import { GIT, inWorkTree, localOnlyRepo } from "./core/git.js";
 import { folderWrite, settled, snapshotIfKept, unlock } from "./core/store.js";
 import { formatDiagnostics, lintRepo, lintTeams, teamsApi, withDiagnostics } from "./core/lint.js";
 import { auditTransport } from "./core/mcp/audit-transport.js";
 import { createMcpServer } from "./core/mcp/server.js";
 import { policySummary } from "./core/policy.js";
-import { loadRepo } from "./core/repo.js";
+import { knowledgeOf, loadRepo, type Page, type Repo } from "./core/repo.js";
 import { EXTENSION_ID } from "./core/serve/auth.js";
 import { pairingAsk, sanitizeLabel } from "./core/serve/dialog.js";
 import { maybeOpen, openInBrowser } from "./core/serve/open-browser.js";
@@ -45,8 +55,11 @@ import { appAround, findOnPath, serviceEnv, SOCKET_ON_STDIN } from "./core/servi
 import { memoryDirFor, offerNotes, readMemoryNotes } from "./core/memory-notes.js";
 import { KnowledgeService } from "./core/service.js";
 import { sessionContextAt } from "./core/session-context.js";
+import { sinceLines, sinceText, sinceUntold, type SinceVerified, sinceVerified } from "./core/since-verified.js";
+import { listProblems, problemsUnread } from "./core/problems.js";
+import { waiting, waitingText } from "./core/waiting.js";
 import { changedSourceLines, pinLine, pinResolver, readSources, sourcesClient, staleSourceEntries } from "./core/sources.js";
-import { listChanged, listDrafts, listStale, withSourceStates } from "./core/stale.js";
+import { listChanged, listDrafts, listStale, type StaleEntry, untoldLines, withSourceStates } from "./core/stale.js";
 import { logToStderr, printable, printableJson } from "./core/printable.js";
 import { type PinPlan, sourcesOf, VerifyError, verifyPages } from "./core/verify-pages.js";
 import { PACKAGE_NAME, PACKAGE_VERSION } from "./core/version.js";
@@ -55,7 +68,7 @@ import { parse as parseYaml } from "yaml";
 // Pro loads lazily through `pro()` below; the CLI knows it only by core's contract.
 import { isUserError } from "./core/errors.js";
 import { type CommandContext, HOST_API, type ProCommands } from "./core/host.js";
-import type { PageType } from "./core/schema.js";
+import { ACL_INTERNAL, type PageType } from "./core/schema.js";
 
 const program = new Command()
   .name("docsworth")
@@ -72,11 +85,35 @@ export function now(): Date {
   return asOf ? parseDate(asOf)! : new Date();
 }
 
-// Records are judged by the same clock as everything else: one dated after `--as-of` doesn't count.
-const repoAt = (dir: string | undefined) => {
+// Records are judged by the same clock as everything else: one dated after `--as-of` doesn't count, nor does a page's own date.
+/** The pages of `dir`, and those of them verified after `--as-of`. */
+const loadAt = (dir: string | undefined): { repo: Repo; since: Page[] } => {
   const root = resolve(dir ?? ".");
-  return loadRepo(root, loadConfig(root), { now: now() });
+  const repo = loadRepo(root, loadConfig(root), { now: now() });
+  return { repo, since: program.opts<{ asOf?: string }>().asOf ? markVerifiedSince(repo, now()) : [] };
 };
+/** On stderr, whatever the command: what it prints may be JSON. */
+const saySince = (since: number): void => {
+  const { asOf } = program.opts<{ asOf?: string }>();
+  if (since)
+    console.error(
+      `docsworth: ${since === 1 ? "1 page was" : `${since} pages were`} verified after ${asOf}, so ${since === 1 ? "it counts" : "they count"} as not verified by then. The pages are read as they are today, whatever --as-of says: for that day's own figures, run this on its last commit.`,
+    );
+};
+const repoAt = (dir: string | undefined) => {
+  const { repo, since } = loadAt(dir);
+  saySince(since.length);
+  return repo;
+};
+
+/** Of those of `pages` that name files here, by path, which changed since each was verified (since-verified.ts): for whoever has the checkout, so nothing is redacted. */
+async function filesSince(repo: Repo, pages: Page[]): Promise<Map<string, SinceVerified>> {
+  const answers = await sinceVerified(GIT, repo, pages.map((page) => ({ page, shown: page.body })));
+  return new Map(pages.flatMap((p, i) => (answers[i]!.said ? [[p.path, answers[i]!.said!] as const] : [])));
+}
+
+/** `stale --json`'s `waiting` for a page past its review date; null for one never verified, which has none. */
+const waitedOn = (s: StaleEntry, repo: Repo) => (s.reason === "overdue" ? { waiting: waiting({ day: s.due! }, repo.byPath.get(s.path)!, now()) } : s.reason === "unverified" ? { waiting: null } : {});
 
 /**
  * The change happened but its outcome isn't in a required log: say so, and exit 3 (done,
@@ -236,7 +273,7 @@ program
   .option("--repo <owner/name>", "GitHub repo; enables GitHub ACLs and PR tools (default: from the origin remote)")
   .option("--local", "do not set github.repo even if a GitHub remote exists; with no remote and no --org, the org is the label `local`")
   .option("--knowledge-root <dir>", "the folder of pages, such as an existing docs/ (default: knowledge)")
-  .option("--ci", "also add .github/workflows/knowledge.yml")
+  .option("--ci", "also add .github/workflows/knowledge.yml, which runs lint, and affected.yml, which lists the pages a pull request's change affects")
   .action(async (dir: string, opts: { org?: string; team: string; repo?: string; local?: boolean; knowledgeRoot?: string; ci?: boolean }) => {
     const root = resolve(dir);
     const remote = githubRemote(root);
@@ -261,13 +298,16 @@ program
     const r = initRepo(root, { org, team: opts.team, repo, ci: opts.ci, knowledgeRoot: opts.knowledgeRoot, now: now() });
     for (const f of r.created) console.log(`created  ${f}`);
     for (const f of r.skipped) console.log(`exists   ${f}`);
-    for (const h of [...checked, ...r.hints]) console.log(printable(`hint     ${h}`));
+    // init changes no config that's there: `--local` over GitHub mode's leaves it in GitHub mode, so its next steps aren't local mode's.
+    const kept = opts.local ? configured(root)?.github.repo : undefined;
+    const mode = kept ? [`${CONFIG_PATH} was here already and is GitHub mode's, so this folder isn't in local mode: for that, take \`repo: ${kept}\` out from under \`github:\` there, and run this again`] : [];
+    for (const h of [...mode, ...checked, ...r.hints]) console.log(printable(`hint     ${h}`));
     const at = dir === "." ? "." : dir;
     console.log(`\nNext: ${r.firstRun && r.existingPages > 0 ? `docsworth adopt ${at}, then ` : ""}docsworth lint ${at}, then install the Claude Code plugin (see README).`);
     // Local mode: verifying in the web app needs the page's team among the person's teams, which
     // only their own local.yaml gives. Without it, their first edit there made a draft they
     // couldn't verify back, with nothing saying what to write where.
-    const lines = repo ? null : localTeamLines(root, opts.team);
+    const lines = repo || kept ? null : localTeamLines(root, opts.team);
     if (lines) {
       console.log(
         `\n${printable(`To verify its pages in the web app, you need to be on ${opts.team.toLowerCase()} here. In local mode your teams come from your own local.yaml, never from the folder: add this to ${lines.file} (if it lists repos already, add the entry to them), or verify from a terminal with \`docsworth verify\`.`)}\n`,
@@ -321,10 +361,10 @@ program
  * folder's history, so edits by hand before it are recorded as outside and the change as the
  * person's. In GitHub mode no server writes the folder, so it runs as it is.
  */
-async function folderChange<T>(root: string, verb: "adopt" | "verify", change: () => T): Promise<T> {
+async function folderChange<T>(root: string, verb: "adopt" | "import" | "verify", change: () => T): Promise<T> {
   // The command's own checks of the folder first: one it refuses is refused before anything in it
   // is locked or snapshotted.
-  const { config } = repoPaths(root, verb === "adopt" ? AdoptError : VerifyError, verb);
+  const { config } = repoPaths(root, { adopt: AdoptError, import: ImportError, verify: VerifyError }[verb], verb);
   if (config.github.repo) return change();
   const author = (() => {
     try {
@@ -375,6 +415,13 @@ program
       else say(`not pinned ${f.repo}: ${f.why} (${n(f.matched, "page")} copied from it)`);
     }
     for (const u of r.unpinned ?? []) say(`unpinned   ${u.path}: ${u.reason}`);
+    if (r.madeIds.length) {
+      say(`ids        ${n(r.madeIds.length, "page")} ${r.dryRun ? "would get" : "got"} an id that isn't the file's name. Pages are cited by id, so change one before you commit it, not later:`);
+      for (const m of r.madeIds.slice(0, 5)) say(`           ${m.path}: ${m.id}`);
+      // Once they're written, `--json` has none to list: the next run finds each page with its id.
+      const rest = r.dryRun ? " (--json lists them all)" : `: each is ${inWorkTree(dir) ? "an `id:` line in the diff" : "the `id:` line of its page"}`;
+      if (r.madeIds.length > 5) say(`           and ${r.madeIds.length - 5} more${rest}`);
+    }
     console.log(
       `\n${r.dryRun ? "Would adopt" : "Adopted"} ${n(r.adopted.length, "page")} (${r.unchanged.length} unchanged, ${r.left.length} left); ` +
         `${r.linksRewritten} ${r.linksRewritten === 1 ? "link" : "links"} rewritten, ${r.linksLeft.length} left.`,
@@ -386,6 +433,89 @@ program
           ? `Nothing to commit: the folder isn't in git. Run \`docsworth lint ${dir}\`: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`
           : `Nothing is committed. Review the diff, run \`docsworth lint ${dir}\`, and ${localOnlyRepo(dir) ? "commit it" : "open a pull request"}: adopted pages are drafts, cited once their team runs \`docsworth verify\`.`,
     );
+  });
+
+program
+  .command("import")
+  .description("turn a Notion export (Markdown & CSV, unzipped) or a Confluence Cloud space into draft pages, with their images and links, and Notion's databases (working tree only)")
+  .argument("<from>", "the folder a Notion export was unzipped to; or `confluence:<KEY>`, a space read with CONFLUENCE_BASE_URL, CONFLUENCE_EMAIL and CONFLUENCE_API_TOKEN")
+  .argument("[dir]", "knowledge repo root", ".")
+  .option("--only <page>", "only this page or folder and all under it, by name or by the end of its path, as `Team/Wiki` (repeatable)", (v: string, all: string[]) => [...all, v], [] as string[])
+  .option("--skip <page>", "leave out every page or folder of this name, with all under it (repeatable)", (v: string, all: string[]) => [...all, v], [] as string[])
+  .option("--into <dir>", "directory under the knowledge root for the pages (default: `notion` or `confluence`)")
+  .option("--team <team>", "owning team for pages CODEOWNERS gives no single team")
+  .option("--acl <team>", "only this team can read the pages (default: everyone who can read the repo, whoever could read them where they come from)")
+  .option("--review-every <period>", "review period for the pages", "90d")
+  .option("--no-tables", "keep each Notion database as a table on its page, and leave the config's `collections` alone (a Docsworth before 0.10.1 refuses a config that has any)")
+  .option("--dry-run", "report what would be imported; write nothing")
+  .option("--json", "machine-readable output")
+  .action(async (from: string, dir: string, opts: { only: string[]; skip: string[]; into?: string; team?: string; acl?: string; reviewEvery: string; tables: boolean; dryRun?: boolean; json?: boolean }) => {
+    const root = resolve(dir);
+    const options = { now: now(), ...opts };
+    const change = <T>(run: () => T) => (opts.dryRun ? Promise.resolve(run()) : folderChange(root, "import", run));
+    // Names, links and reasons quote what someone else wrote: printed escaped.
+    const say = (line: string) => console.log(printable(line));
+    const n = (count: number, what: string) => `${count} ${what}${count === 1 ? "" : "s"}`;
+
+    // `confluence:ENG`: a folder of that name is `./confluence:ENG`.
+    const key = from.startsWith("confluence:") ? from.slice("confluence:".length) : null;
+    if (/^https?:\/\//i.test(from)) throw new ImportError(`${from} is an address: for a Confluence space give its key, as \`confluence:ENG\`, and its site in CONFLUENCE_BASE_URL`);
+    let r: ImportResult | ConfluenceResult;
+    if (key === null) r = await change(() => importNotion(resolve(from), root, options));
+    else {
+      if (!SPACE_KEY.test(key)) throw new ImportError(`\`${from}\` names no space: give its key, the part after /spaces/ in a page's address, as \`confluence:ENG\``);
+      // Everything that can be refused is, before Confluence is asked anything; and the folder isn't held while it is.
+      const known = confluencePagesIn(root, options);
+      const client = new Confluence(confluenceCredentials());
+      const space = await readSpace(client, key, { only: opts.only, skip: opts.skip }, known, (line) => console.error(printable(`docsworth: ${line}`)));
+      try {
+        r = await change(() => importConfluence(space, root, options));
+      } finally {
+        space.dispose();
+      }
+    }
+    // A team server's guests read internal pages too, and have no account on GitHub.
+    const readers = loadConfig(root).policy.guests === "none" ? "Everyone who can read the knowledge repo" : "Everyone who can read the knowledge repo, and every guest of its team server,";
+    // Each time, and apart from the JSON: who will be able to read them isn't who could in Confluence.
+    if ("macros" in r && r.imported.length) {
+      const who = opts.acl && opts.acl !== ACL_INTERNAL ? `Docsworth shows these pages to team \`${opts.acl}\` alone, and everyone who can read the repository's files can read them there` : `${readers} can read these pages`;
+      console.error(`docsworth: ${who}, whoever could read the space in Confluence. Pages with read restrictions were left out. Check the rest before you share them.`);
+    }
+    if (opts.json) return console.log(printableJson(r));
+    for (const p of r.imported) say(`page       ${p.path}: ${p.title}`);
+    if (!("macros" in r)) {
+      for (const t of r.tables) say(`table      ${t.path}/: ${t.fields.map((f) => f.name).join(", ")}`);
+      for (const f of r.flat) say(`on page    ${f.path} keeps its table: ${f.why}`);
+    }
+    for (const s of r.skipped) say(`in already ${s.path}: ${s.from}`);
+    for (const l of r.left) say(`left       ${l.from}: ${l.reason}`);
+    for (const l of r.linksLeft) say(`link left  ${l.path}: \`${l.link}\` ${l.why}`);
+    if ("macros" in r) {
+      for (const l of r.confluenceLinks) say(`to Confluence ${l.path}: ${l.urls.join(" ")}`);
+      for (const m of r.macros) say(`macro      ${m.name}, on ${n(m.pages, "page")}: ${m.how}`);
+      if (r.unnamed) say(`people     ${r.unnamed} mentioned whom Confluence doesn't name to these credentials: their mentions read @someone`);
+      for (const path of r.differs) say(`check      ${path}: it may not say all that the page in Confluence does; compare the two`);
+    } else for (const l of r.notionLinks) say(`to Notion  ${l.path}: ${l.urls.join(" ")}`);
+    for (const s of r.secrets) say(`secret?    ${s.path}:${s.line} looks like it holds ${s.what}`);
+    if (r.extraFields.length) say(`config     frontmatter.extra_fields gains ${r.extraFields.join(", ")}`);
+    for (const h of r.hints) say(`hint       ${h}`);
+    const linking = "macros" in r ? `${n(r.confluenceLinks.length, "page")} still linking to Confluence` : `${n(r.notionLinks.length, "page")} still linking to Notion`;
+    console.log(
+      `\n${r.dryRun ? "Would import" : "Imported"} ${n(r.imported.length, "page")} and ${n(r.attachments, "file")} ` +
+        `(${r.skipped.length} in already, ${r.notPicked ? `${r.notPicked} not picked, ` : ""}${r.left.length} left); ${n(r.linksLeft.length, "link")} left, ${linking}.`,
+    );
+    if (!("macros" in r) && r.tables.length)
+      console.log(
+        `${n(r.tables.length, "database")} ${r.tables.length === 1 ? "is a table" : "are tables"} of ${r.tables.length === 1 ? "its" : "their"} pages' fields, in the config's \`collections\`: a Docsworth before 0.10.1 refuses a config that has any, so have everyone on it first (or run it again with --no-tables).`,
+      );
+    const holding = new Set(r.secrets.map((s) => s.path)).size;
+    if (holding)
+      console.log(`${n(holding, "page")} ${holding === 1 ? "looks" : "look"} like ${holding === 1 ? "it holds" : "they hold"} a password or a key (\`secret?\` above${r.dryRun ? ", by the lines of the files it would write" : ""}). Take the passwords and keys out before you commit or share ${holding === 1 ? "it" : "them"}, and change any that still works. There can be others: import can't tell them all, and reads no image or PDF.`);
+    if (r.dryRun) return console.log("Dry run: nothing written.");
+    if (!r.imported.length) return;
+    if (!opts.acl && !("macros" in r)) console.log(`${readers} can read these pages: Notion's permissions aren't in an export. Check them before you share them.`);
+    const next = !inWorkTree(dir) ? "Nothing to commit: the folder isn't in git." : `Nothing is committed. Review the pages, then ${localOnlyRepo(dir) ? "commit them" : "open a pull request"}.`;
+    console.log(`${next} Run \`docsworth lint ${dir}\`: imported pages are drafts, cited once their team runs \`docsworth verify\`.`);
   });
 
 program
@@ -407,15 +537,13 @@ program
       const config = loadConfig(root);
       const client = await sourcesClient(config, process.env, root);
       // One resolver for the run: pages naming the same file share its reads and one budget.
-      const resolve = "gh" in client ? pinResolver(client.gh, { knowledgeRepo: config.github.repo }) : null;
+      const resolve = "gh" in client ? pinResolver(client.gh, knowledgeOf(root, config)) : offlinePins(root, config, client.why);
       for (const n of named) {
-        if (!resolve) pins.set(n.path, { pins: [], left: n.sources.map((s) => ({ repo: s.repo, path: s.path, from: s.commit, reason: `not read: ${"why" in client ? client.why : ""}` })) });
-        else {
-          const r = await resolve(n.sources);
-          pins.set(n.path, { pins: r.pins, left: r.left.map(({ confirmed: _, ...l }) => l) });
-        }
+        const r = await resolve(n.sources);
+        pins.set(n.path, { pins: r.pins, left: r.left.map(({ confirmed: _, ...l }) => l), ...(n.problem ? { problem: n.problem } : {}) });
       }
     }
+    const before = opts.json ? null : loadRepo(root, loadConfig(root), { now: now(), quiet: true }); // each page with the day it was last verified
     const verify = () => verifyPages(root, abs, { now: now(), dryRun: opts.dryRun, pins });
     const r = opts.dryRun ? verify() : await folderChange(root, "verify", verify);
     if (opts.json) return console.log(printableJson(r));
@@ -424,6 +552,7 @@ program
     for (const a of r.accepted ?? []) console.log(printable(`accepted ${a.path}: a change made since ${a.since}, verified unseen`));
     for (const c of r.cleaned ?? []) console.log(printable(`removed ${c}'s leftover verified copy`));
     for (const m of r.sources?.moved ?? []) console.log(printable(pinLine(m)));
+    for (const u of r.sources?.unread ?? []) console.log(printable(`left sources (${u.page}): not read: ${u.reason}`));
     for (const l of r.sources?.left ?? []) console.log(printable(`left pin ${l.repo}/${l.path} (${l.page}): ${l.reason}`));
     // Once the pin moves, stale no longer reports the change: say it once more where it can't be missed.
     const past = (r.sources?.moved ?? []).filter((m) => m.change?.state === "changed").length;
@@ -434,6 +563,18 @@ program
           : `\n${past} pins moved past a changed file: check each page against its change before you commit.`,
       );
     console.log(`\n${r.dryRun ? "Would verify" : "Verified"} ${r.verified.length} page${r.verified.length === 1 ? "" : "s"} (${r.unchanged.length} already verified today, ${r.left.length} left).`);
+    const since = await filesSince(before!, r.verified.flatMap((path) => before!.byPath.get(path) ?? []));
+    // A file that isn't there is told of once: where it went, if it moved, else that it's gone.
+    const gone = new Map(
+      [...(await goneInFiles(root, r.verified))].flatMap(([path, files]) => {
+        const left = files.filter((g) => !since.get(path)?.files.some((f) => f.path === g.path && f.change === "moved"));
+        return left.length ? [[path, left] as const] : [];
+      }),
+    );
+    for (const [path, said] of since) said.files = said.files.filter((f) => !gone.get(path)?.some((g) => g.path === f.path));
+    for (const line of goneLines(gone)) console.log(printable(line));
+    for (const line of sinceLines(since)) console.log(printable(line));
+    for (const line of sinceUntold(since)) console.error(printable(`docsworth: ${line}`));
     if (r.dryRun) return console.log("Dry run: nothing written.");
     console.log(
       !inWorkTree(root)
@@ -456,27 +597,36 @@ program
 
 program
   .command("stale")
-  .description("pages past their review SLA or without a team owner, then pages that changed, or whose sources did, since they were verified")
+  .description("pages past their review SLA or without a team owner, then pages that changed, or whose sources did, since they were verified, then pages with a problem reported")
   .argument("[dir]", "knowledge repo root", ".")
   .option("--owner-team <team>", "only this team's pages")
   .option("--no-sources", "don't ask GitHub whether the files pages name in `sources` changed")
   .addOption(new Option("--diff", "under each changed source, the lines that changed (with --json, as its `diff`)").conflicts("sources"))
   .option("--json", "machine-readable output")
-  .addHelpText("after", "\nSources are read as GitHub has them now, whatever --as-of says. Reading them needs a token (GITHUB_TOKEN, GH_TOKEN or `gh auth login`).")
+  .addHelpText(
+    "after",
+    "\nSources are read as GitHub has them now, whatever --as-of says. Reading them needs a token (GITHUB_TOKEN, GH_TOKEN or `gh auth login`).\nReported problems are read from the comments as this clone last fetched them (`git fetch`). What a report says is under its page in the web app.",
+  )
   .action(async (dir: string, opts: { ownerTeam?: string; json?: boolean; sources: boolean; diff?: boolean }) => {
     const repo = repoAt(dir);
     const stale = listStale(repo.pages, repo, now(), opts.ownerTeam);
     const edited = listChanged(repo.pages, repo, now(), opts.ownerTeam);
     // The pages stale reports on, as listStale picks them: not deprecated, and the team's if one is named.
     const live = repo.pages.filter((p) => p.status !== "deprecated" && (!opts.ownerTeam || p.owner_team === opts.ownerTeam));
-    const { reports, notes } = opts.sources ? await readSources(repo, live, { texts: opts.diff }) : { reports: [], notes: [] };
+    const { reports, notes } = opts.sources ? await readSources(repo, live, { texts: opts.diff, when: true }) : { reports: [], notes: [] };
     const changed = staleSourceEntries(reports, repo, now());
-    if (opts.json) console.log(printableJson([...stale, ...edited, ...changed]));
+    const problems = listProblems(live, repo, now());
+    // Of those to verify again: where to look first.
+    const since = await filesSince(repo, stale.flatMap((s) => (s.reason === "overdue" ? (repo.byPath.get(s.path) ?? []) : [])));
+    if (opts.json) console.log(printableJson([...stale.map((s) => ({ ...s, ...waitedOn(s, repo), ...(since.has(s.path) ? { files_since: since.get(s.path) } : {}) })), ...edited, ...changed, ...problems.entries]));
     else {
       // A draft isn't verified yet: past its review date, it's old, not wrong. Listed apart.
       const drafts = stale.filter((s) => s.status === "draft" && s.reason === "overdue");
       const rest = stale.filter((s) => !drafts.includes(s));
-      for (const s of rest) console.log(`${s.reason.padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
+      for (const s of rest) {
+        const files = since.has(s.path) ? sinceText(since.get(s.path)!) : "";
+        console.log(`${s.reason.padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}${files && `; ${printable(files)}`}`);
+      }
       console.log(`${rest.length} stale or unowned pages`);
       for (const s of drafts) console.log(`${"draft".padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
       if (drafts.length)
@@ -487,15 +637,17 @@ program
         );
       for (const s of edited) console.log(`${s.reason.padEnd(10)} ${s.id.padEnd(30)} @${s.owner_team.padEnd(10)} ${s.detail}`);
       if (edited.length) console.log(`${edited.length} ${edited.length === 1 ? "page" : "pages"} changed since being verified: still citable, and verifying ${edited.length === 1 ? "it" : "one"} clears this`);
-      for (const line of changedSourceLines(reports)) console.log(printable(line));
+      for (const line of changedSourceLines(reports, now())) console.log(printable(line));
       if (reports.length) console.log(`${changed.length} ${changed.length === 1 ? "page" : "pages"} with a changed source`);
+      for (const p of problems.entries) console.log(printable(`${"problem".padEnd(10)} ${p.id.padEnd(30)} @${p.owner_team.padEnd(10)} ${p.detail}; ${waitingText(p.waiting)}`));
+      if (problems.entries.length) console.log(`${problems.entries.length} ${problems.entries.length === 1 ? "page" : "pages"} with a problem reported: read it under the page in the web app, and resolve it there once it's fixed`);
     }
     for (const line of notes) console.error(line);
-    const untold = [...changedSinceVerified(repo, now()).untold].filter((p) => !opts.ownerTeam || p.owner_team === opts.ownerTeam).length;
-    if (untold)
-      console.error(
-        `docsworth: couldn't tell whether ${untold} citable ${untold === 1 ? "page" : "pages"} changed since being verified: this folder must be the top of a full clone, up to date with the default branch, and git 2.31 or later (or the page had another audience then)`,
-      );
+    for (const line of sinceUntold(since)) console.error(printable(`docsworth: ${line}`));
+    const unread = problemsUnread(problems.unread);
+    if (unread) logToStderr(unread);
+    const [untold, ...pages] = untoldLines(repo, now(), opts.ownerTeam);
+    if (untold) console.error([`docsworth: ${untold}`, ...pages].map(printable).join("\n"));
   });
 
 program
@@ -509,6 +661,95 @@ program
   .action((dir: string, opts: { olderThan: string; json?: boolean }) => {
     const run = freshness(dir, { now: now(), olderThan: opts.olderThan });
     console.log(opts.json ? printableJson(run.report) : formatFreshness(run, adoptionLines(run, process.cwd())));
+  });
+
+/** Standard input's bytes, up to one more than `max`: enough to tell that it's over. */
+async function standardInput(max: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of process.stdin as AsyncIterable<Buffer>) {
+    chunks.push(chunk);
+    if ((size += chunk.length) > max) break;
+  }
+  return Buffer.concat(chunks);
+}
+
+program
+  .command("alerts")
+  .description("which alerts link to a runbook you can trust: reads Prometheus, Loki and Grafana rule files, and says for each alert whether its runbook_url is a page here that's canonical and inside its review date. Offline: no link is opened")
+  .argument("<rules...>", `rule files, folders of them (their .yml and .yaml files), or ${STDIN} for standard input`)
+  .option("--dir <dir>", "knowledge repo root", ".")
+  .option("--severity <list>", "only alerts whose severity label is one of these, such as critical,page")
+  .option("--fail", "exit 1 when an alert's runbook is missing or isn't one to trust, when a file can't be read, or when there's no alert to check")
+  .option("--json", "machine-readable output")
+  .addHelpText("after", `\nRules in a Helm chart or a cluster: helm template … | docsworth alerts ${STDIN}, or kubectl get prometheusrules -A -o yaml | docsworth alerts ${STDIN}\nIt names pages by their paths, restricted ones too: run it where everyone who reads its output may see them.`)
+  .action(async (paths: string[], opts: { dir: string; severity?: string; fail?: boolean; json?: boolean }) => {
+    const repo = repoAt(opts.dir);
+    const { rules, unread, notes } = readRules(paths, paths.includes(STDIN) ? await standardInput(FILE_MAX) : null);
+    const wanted = opts.severity?.split(",").map((s) => s.trim()).filter(Boolean);
+    const checked = wanted ? rules.filter((r) => hasSeverity(r, wanted)) : rules;
+    const { report, unread: untold } = withProblems(repo, await withGone(repo.root, alertReport(repo, checked, now())), now());
+    console.log(opts.json ? printableJson({ ...report, unread }) : formatAlerts(report));
+    for (const { file, why } of unread) logToStderr(`not read: ${file} ${why}`);
+    for (const note of notes) logToStderr(note);
+    const comments = problemsUnread(untold);
+    if (comments) logToStderr(comments);
+    if (!checked.length) {
+      const theirs = [...new Set(rules.flatMap((r) => r.severity ?? []))].sort();
+      if (!rules.length) logToStderr("no alert was found, so nothing was checked");
+      else logToStderr(`no alert has the severity ${opts.severity}, so nothing was checked: ${theirs.length ? `theirs are ${theirs.join(", ")}` : "none has one"}`);
+    }
+    if (opts.fail && (unread.length || !checked.length || report.alerts.some((a) => isBad(a.state)))) process.exitCode = 1;
+  });
+
+program
+  .command("affected")
+  .description("which pages describe what a change touches: those that name a changed file in `sources` or in their text, and the runbooks of the alerts it changes. For a pull request's checks, or before opening one")
+  .argument("[dir]", "knowledge repo root", ".")
+  .option("--base <ref>", "the branch, tag or commit the change goes into, such as origin/main")
+  .option("--code <checkout>", "the repository the change is in, where the pages are in another: only `sources` and alerts' links count then")
+  .option("--repo <owner/name>", "what `sources` call the repository the change is in (default: github.repo in the config, else the one its `origin` names)")
+  .option("--sources-only", "leave out pages that only mention a file in their text")
+  .option("--fail", "exit 1 when a page listed here names a changed file in `sources`, or a folder that's gone, or is a changed alert's runbook, and the change doesn't edit it")
+  .option("--json", "machine-readable output")
+  .addOption(new Option("--markdown", "for a pull request's summary; prints nothing when no page is affected").conflicts("json"))
+  .addOption(new Option("--annotations", "for a pull request's own files: a note on each, as the commands GitHub Actions reads from a step's output").conflicts(["json", "markdown"]))
+  .addHelpText(
+    "after",
+    "\nIt reads what's committed, and needs no token and no network. An alert's rule is one of those `docsworth alerts` reads, in a .yml or .yaml file, and its link names a page as it does there. Only pages everyone can see are named; the rest are counted, and --fail never counts them. Exits 2 when it couldn't tell, on a shallow clone say.",
+  )
+  .action(async (dir: string, opts: { base?: string; code?: string; repo?: string; sourcesOnly?: boolean; fail?: boolean; json?: boolean; markdown?: boolean; annotations?: boolean }) => {
+    if (!opts.base) throw new ConfigError("affected needs --base <ref>: the branch the change goes into, such as origin/main");
+    const r = await affected(resolve(dir), { base: opts.base, now: now(), code: opts.code && resolve(opts.code), repo: opts.repo, sourcesOnly: opts.sourcesOnly });
+    const text = opts.json ? printableJson(r) : opts.markdown ? markdownAffected(r) : opts.annotations ? annotateAffected(r, await firstLines(resolve(opts.code ?? dir), r)) : formatAffected(r);
+    if (text) console.log(text);
+    for (const file of r.unread ?? []) logToStderr(notRead(file));
+    const why = opts.fail ? failing(r) : null;
+    if (!why) return;
+    logToStderr(why);
+    process.exitCode = 1;
+  });
+
+program
+  .command("describes")
+  .description("which pages describe a file: those that name it in `sources`, and those whose text does. Before you change it, or for an agent's hook")
+  .argument("<file>", "the file, in this repository or another's checkout")
+  .argument("[dir]", "knowledge repo root (default: DOCSWORTH_KNOWLEDGE_DIR, else the current directory)")
+  .option("--json", "machine-readable output")
+  .addOption(new Option("--brief", "only the sentence an agent is told, as the Claude Code plugin's hook tells it; nothing when there's nothing to say or anything fails").conflicts("json"))
+  .addHelpText(
+    "after",
+    "\nBy the same rules as `affected`. Only pages everyone can see are named, and it doesn't say whether there are others. A file of another repository is told by its checkout's `origin`, and only `sources` count for it.",
+  )
+  .action(async (file: string, dir: string | undefined, opts: { json?: boolean; brief?: boolean }) => {
+    const root = resolve(dir ?? (process.env.DOCSWORTH_KNOWLEDGE_DIR || "."));
+    if (opts.brief) {
+      const sentence = await agentSentence(root, file, now(), process.env, undefined, () => true).catch(() => null);
+      if (sentence) console.log(sentence);
+      return;
+    }
+    const r = await describes(root, file, now());
+    console.log(opts.json ? printableJson(r) : formatDescribes(r));
   });
 
 program
@@ -529,9 +770,9 @@ program
     if (opts.json) console.log(printableJson(queue));
     else {
       const resync = (d: (typeof queue)[number]) => ("source" in d && d.source === "changed" ? "re-sync" : "");
-      // Column widths, once: a reduce, not a spread, so a long queue can't overflow the call stack.
+      // Column widths, once: a reduce, not a spread, so a long queue can't overflow the call stack. A path past 60 puts only its own title out of line.
       const widest = (f: (d: (typeof queue)[number]) => string) => queue.reduce((w, d) => Math.max(w, f(d).length), 0);
-      const [states, marks, owners, paths] = [widest((d) => d.sla_state), widest(resync), widest((d) => `@${d.owner_team}`), widest((d) => d.path)];
+      const [states, marks, owners, paths] = [widest((d) => d.sla_state), widest(resync), widest((d) => `@${d.owner_team}`), Math.min(60, widest((d) => d.path))];
       // Titles and paths quote what pages hold: printed escaped. The re-sync column only when one is.
       for (const d of queue)
         console.log(printable(`${d.changed}  ${d.sla_state.padEnd(states)}  ${marks ? `${resync(d).padEnd(marks)}  ` : ""}${`@${d.owner_team}`.padEnd(owners)}  ${d.path.padEnd(paths)}  ${d.title}`));
@@ -549,6 +790,35 @@ program
       }
     }
     for (const line of notes) console.error(line);
+  });
+
+/** Who a report that answers to the ACL is for: whoever runs it, or, where GitHub can't be asked who that is, someone on no team. A no from GitHub is an error, as for `mcp`. Never an `unconfirmed` one, which only a provider made with `offline` gives. */
+async function callerOf(root: string, config: Config): Promise<{ who: Identity; why?: string }> {
+  if (config.github.repo && !resolveTokenFrom(process.env, root)) return { who: ANYONE, why: "there's no GitHub token (set GITHUB_TOKEN or run `gh auth login`)" };
+  try {
+    return { who: await IdentityProvider.fromEnv(config, process.env, {}, root).get(START_WITHIN_MS) };
+  } catch (err) {
+    if (err instanceof GitHubUnreachable) return { who: ANYONE, why: err.message };
+    throw err;
+  }
+}
+
+program
+  .command("duplicates")
+  .description("pages that hold largely the same text, with what's known of which is the original: read-only, for a person to decide which one stays")
+  .argument("[dir]", "knowledge repo root", ".")
+  .option("--json", "machine-readable output")
+  .addHelpText(
+    "after",
+    "\nIt looks for copied text, not for pages on one subject. Text that more than three pages have is taken for a template's, unless nearly the whole page is the same. Only pages you can see are compared: on GitHub, by who your token says you are; without one, the pages everyone can see. Pages marked deprecated, and a page beside one that says it replaces it (`supersedes`), are left out.",
+  )
+  .action(async (dir: string, opts: { json?: boolean }) => {
+    const { repo, since } = loadAt(dir);
+    const { who, why } = await callerOf(repo.root, repo.config);
+    saySince(since.filter((p) => canSee(p, who)).length);
+    if (why) logToStderr(`only the pages everyone can see were compared: ${why}`);
+    const report = await duplicates(repo, who, now());
+    console.log(opts.json ? printableJson(report) : formatDuplicates(report));
   });
 
 program
@@ -586,6 +856,20 @@ program
   .option("--include-restricted", "also compile runbooks whose acl is not internal")
   .action(async (dir: string, opts: { out?: string; check?: boolean; markStale?: boolean; dryRun?: boolean; includeRestricted?: boolean }) => (await proCommands("compile")).compile(ctx, dir, opts));
 
+/**
+ * How long `mcp` and `serve` wait for GitHub as they start. A client gives a server about 30 s: past it, the session has no tools,
+ * and nobody is told why.
+ */
+const START_WITHIN_MS = 25_000;
+
+/** Whom a server answers, for the line it starts with; and, unconfirmed, what the policy's allowlists leave of it. */
+function servedAs(who: Identity, config: Config): string {
+  const as = `${who.mode}${who.login ? ` as ${who.login}` : ""}`;
+  if (!who.unconfirmed) return as;
+  const kept = (["search", "read", "list", "stale"] as const).filter((t) => config.policy.tools[t]);
+  return `${as}, unconfirmed: GitHub can't be reached, so internal pages only, read-only${kept.length ? `, and without ${kept.join(", ")}, which the policy keeps to some teams` : ""}`;
+}
+
 program
   .command("mcp")
   .description("serve the knowledge repo to agents over MCP (stdio)")
@@ -596,9 +880,10 @@ program
     // goes through cmd.exe, which would split a path at a space.
     const root = resolve(dir ?? (process.env.DOCSWORTH_KNOWLEDGE_DIR || "."));
     const config = loadConfig(root);
-    const identity = IdentityProvider.fromEnv(config, process.env, {}, root);
-    // Fail closed: in GitHub mode, prove the caller's identity before serving anything.
-    const who = await identity.fresh();
+    const identity = IdentityProvider.fromEnv(config, process.env, {}, root, { offline: true });
+    // Fail closed: in GitHub mode, prove the caller's identity before serving anything, but where the
+    // policy lets someone GitHub has confirmed here read internal pages while it can't be reached.
+    const who = await identity.get(START_WITHIN_MS);
     const audit = await openAuditLog(root, config);
     // A required audit log that can't record the start refuses to serve at all.
     await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy) } });
@@ -619,7 +904,7 @@ program
         // required log can't take is said on stderr, and the process exits 1, however it was
         // stopped, rather than lose it silently.
         await audit
-          ?.emit({ kind: "server_stop", actor: actorOf(who), snapshot: service.snapshot(), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(service.policy()) } })
+          ?.emit({ kind: "server_stop", actor: actorOf(identity.known() ?? who), snapshot: service.snapshot(), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(service.policy()) } })
           .catch((err: unknown) => {
             process.stderr.write(`docsworth: couldn't record server_stop: ${(err as Error).message}\n`);
             process.exitCode = 1;
@@ -650,7 +935,7 @@ program
             snapshot: () => service.snapshot(),
           }) : stdio;
     await createMcpServer(service, { who, whoami: () => identity.get() }).connect(transport);
-    process.stderr.write(`docsworth: serving ${root} (${who.mode}${who.login ? ` as ${who.login}` : ""}) over stdio\n`);
+    process.stderr.write(`docsworth: serving ${root} (${servedAs(who, config)}) over stdio\n`);
   });
 
 program
@@ -721,9 +1006,9 @@ program
       console.log(loadToken(tokenDir, { rotate: opts.rotateToken }));
       return;
     }
-    const identity = IdentityProvider.fromEnv(config, process.env, {}, root);
-    // Fail closed, as `mcp` does: in GitHub mode, prove the identity before listening.
-    const who = await identity.fresh();
+    const identity = IdentityProvider.fromEnv(config, process.env, {}, root, { offline: true });
+    // Fail closed, as `mcp` does: in GitHub mode, prove the identity before listening, with the same exception.
+    const who = await identity.get(START_WITHIN_MS);
     const audit = await openAuditLog(root, config);
     await audit?.emit({ kind: "server_start", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } });
     const token = loadToken(tokenDir, { rotate: opts.rotateToken });
@@ -749,20 +1034,21 @@ program
       if (err.code === "EADDRINUSE") throw new ConfigError(`port ${opts.port} is in use (by the Docsworth service, if it's installed: \`docsworth open\` opens it); pick another with --port`);
       throw err;
     });
-    // The URL carries the token in its fragment, which the browser never sends to a server.
-    process.stderr.write(`docsworth: serving ${root} (${who.mode}${who.login ? ` as ${who.login}` : ""}) at ${serving.url}\n`);
     let opener: { kill(): void } | null = null;
     const stop = async () => {
       opener?.kill();
       await serving.close();
       await audit
-        ?.emit({ kind: "server_stop", actor: actorOf(who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } })
+        ?.emit({ kind: "server_stop", actor: actorOf(identity.known() ?? who), detail: { config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" } })
         .catch((err: unknown) => process.stderr.write(`docsworth: couldn't record server_stop: ${(err as Error).message}\n`));
       await audit?.flush();
       process.exit(0);
     };
     for (const s of ["SIGINT", "SIGTERM"] as const) process.once(s, () => void stop());
-    // After the handlers, so Ctrl-C always stops cleanly; not awaited, so a slow browser holds nothing up.
+    // After the handlers: a program that waits for this line may stop it at once, which has to be a clean stop.
+    // The URL carries the token in its fragment, which the browser never sends to a server.
+    process.stderr.write(`docsworth: serving ${root} (${servedAs(who, config)}) at ${serving.url}\n`);
+    // After them too, so Ctrl-C always stops cleanly; not awaited, so a slow browser holds nothing up.
     opener = maybeOpen({
       open: opts.open,
       isTTY: process.stderr.isTTY === true,
@@ -799,20 +1085,25 @@ const commentLimit = new CommentLimit();
  * later rejects its token. In team mode that identity is the server's account, which also
  * proves it can read the org's teams; each person's sessions answer by their own identity.
  */
-async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommands: readonly string[], team = false): Promise<Stoppable> {
+async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommands: readonly string[], people: PeopleStore | null): Promise<Stoppable> {
+  const team = people !== null;
+  let identity: RebuildingIdentity | undefined;
   try {
     const config = loadConfig(root);
-    const build = () => IdentityProvider.fromEnv(config, env, {}, root); // root: its own pin (git config docsworth.githubUser)
+    // root: its own pin (git config docsworth.githubUser). Never offline for a team: its people reach
+    // the server without a clone of their own, so GitHub alone says what each may read.
+    const build = () => IdentityProvider.fromEnv(config, env, {}, root, { offline: !team });
+    if (team && config.policy.github_unreachable === "internal") serviceLog(`${root}: policy.github_unreachable does nothing on a team server: while GitHub can't be reached, nobody is answered`);
     // Team mode: a token gh gives later must still be the server's own account's.
-    const identity = new RebuildingIdentity(build(), build, undefined, { sameAccount: team });
-    const who = await identity.fresh();
+    const mine = (identity = new RebuildingIdentity(build(), build, undefined, { sameAccount: team }));
+    const who = await mine.get();
     const audit = await openAuditLog(root, config);
     const detail = () => ({ config_sha256: configHash(root), mode: who.mode, policy: policySummary(config.policy), transport: "http" });
     let sessions: SessionTable | undefined;
-    const parts: TeamRepoParts | null = team
+    const parts: TeamRepoParts | null = people
       ? teamRepo({
           config,
-          server: identity,
+          server: mine,
           who,
           stateDir: stateDir(root),
           loaded: () => {
@@ -827,12 +1118,13 @@ async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommand
               return loader.comments.audiences((id) => repo.byId.has(id), config.github.repo ?? null);
             },
           },
+          guest: (id) => people.letInNow(id),
           log: serviceLog,
         })
       : null;
     sessions = new SessionTable({
       root,
-      identity,
+      identity: mine,
       who,
       audit,
       includeQueries: config.audit_log.include_queries,
@@ -851,16 +1143,19 @@ async function startServiceRepo(root: string, env: NodeJS.ProcessEnv, proCommand
     return {
       sessions,
       who,
+      known: () => mine.known(),
       audit,
       noCollector: config.audit_http != null && !proCommands.length,
       ...(parts ? { team: parts.team } : {}),
       async stop() {
         await sessions.close();
-        await audit?.emit({ kind: "server_stop", actor: actorOf(who), detail: detail() }).catch((err: unknown) => serviceLog(`couldn't record server_stop for ${root}: ${(err as Error).message}`));
+        mine.close();
+        await audit?.emit({ kind: "server_stop", actor: actorOf(mine.known() ?? who), detail: detail() }).catch((err: unknown) => serviceLog(`couldn't record server_stop for ${root}: ${(err as Error).message}`));
         await audit?.flush();
       },
     };
   } catch (err) {
+    identity?.close(); // tried again with another: this one mustn't go on asking GitHub
     throw service.startHint(err, root, process.platform, appAround(realpathSync(fileURLToPath(import.meta.url))) !== null);
   }
 }
@@ -990,16 +1285,19 @@ serviceCmd
 
 serviceCmd
   .command("invite")
-  .description("team mode: a link that connects one person's browser to this server once, as them, with what GitHub gives them")
-  .argument("<login>", "their GitHub login")
+  .description("team mode: a link that connects one person's browser to this server once, as them, with what GitHub gives them; or, with --guest, someone with no GitHub account")
+  .argument("[login]", "their GitHub login")
+  .option("--guest <name>", "someone with no GitHub account, by name: they read internal pages and comment, where the repository takes guests (policy.guests). The same name again renews them")
+  .option("--repo <name>", "with --guest: a repository they may read, by this server's name for it (repeatable; default: the only one that takes guests)", (v: string, all: string[]) => [...all, v], [] as string[])
+  .option("--days <n>", "with --guest: how long they're let in for, 365 at most (default: 90)")
   .option("--expires <duration>", "how long the link works: 30m, 24h or 7d at most (default: the registry's team.invite_hours, else 24h)")
-  .action(async (login: string, opts: { expires?: string }) => {
+  .action(async (login: string | undefined, opts: { expires?: string; guest?: string; repo: string[]; days?: string }) => {
     process.exitCode = await service.invite(serviceDeps(), login, opts);
   });
 
 serviceCmd
   .command("people")
-  .description("team mode: who is connected or invited, the repos GitHub gives them, and each client's token id")
+  .description("team mode: who is connected or invited, the repos they can read, each client's token id, and the guests, with when their access ends")
   .action(async () => {
     process.exitCode = await service.people(serviceDeps());
   });
@@ -1007,9 +1305,10 @@ serviceCmd
 serviceCmd
   .command("revoke")
   .description("team mode: end a person's access (by login: every client, and their invite) or one client's (by token id, with what it connected)")
-  .argument("<login-or-token-id>", "a GitHub login, or a token id from `docsworth service people`")
-  .action(async (target: string) => {
-    process.exitCode = await service.revoke(serviceDeps(), target);
+  .argument("[login-or-token-id]", "a GitHub login, or a token id from `docsworth service people`")
+  .option("--guest <name>", "a guest, by name: their access ends now, and they're forgotten")
+  .action(async (target: string | undefined, opts: { guest?: string }) => {
+    process.exitCode = await service.revoke(serviceDeps(), target, opts);
   });
 
 serviceCmd
@@ -1030,10 +1329,10 @@ serviceCmd
     const env = serviceEnv(process.env);
     const proCommands = await proForServe();
     const team = reg.team;
-    const hosts = reg.repos.map((r) => new ManagedRepo(r.name, { log: serviceLog, start: () => startServiceRepo(r.path, env, proCommands, Boolean(team)) }));
-    const port = opts.port ?? reg.port;
     // Team mode: people connect by invite, each with a personal token; there's no one to ask Allow.
     const people = team ? new PeopleStore(serviceStateDir(), { idleDays: team.tokenIdleDays }) : null;
+    const hosts = reg.repos.map((r) => new ManagedRepo(r.name, { log: serviceLog, start: () => startServiceRepo(r.path, env, proCommands, people) }));
+    const port = opts.port ?? reg.port;
     const serving = await startServer({
       repos: hosts,
       port,
@@ -1049,12 +1348,13 @@ serviceCmd
         throw err;
       },
     );
-    serviceLog(`serving ${hosts.length} repo${hosts.length === 1 ? "" : "s"} at http://127.0.0.1:${serving.port}/${team ? `, for people at ${team.origin}` : ""}`);
     // One stop for SIGINT and SIGTERM both: a second signal waits for the first to record
     // each repo's server_stop, rather than exit under it.
     let stopping: Promise<void> | undefined;
     const stop = () => (stopping ??= serving.close().then(() => process.exit(0)));
     for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => void stop());
+    // After the handlers, as in serve: what waits for this line may stop it at once.
+    serviceLog(`serving ${hosts.length} repo${hosts.length === 1 ? "" : "s"} at http://127.0.0.1:${serving.port}/${team ? `, for people at ${team.origin}` : ""}`);
   });
 
 program

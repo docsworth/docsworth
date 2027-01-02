@@ -127,8 +127,8 @@ export interface PersonalPlace {
   connected: () => boolean;
 }
 
-/** `person`: their GitHub account id on a team server, "" where the server answers one person. */
-export const personalKey = (token: string, person: number | "") => `${PERSONAL_PREFIX}${appRepo() ?? `~${fingerprint(token)}`}:${person}`;
+/** `person`: on a team server, their GitHub account id or a guest's own; "" where the server answers one person. */
+export const personalKey = (token: string, person: number | string) => `${PERSONAL_PREFIX}${appRepo() ?? `~${fingerprint(token)}`}:${person}`;
 
 /** Forgets every repository's and person's lists: a Disconnect. */
 export function forgetPersonal(storage: Pick<Storage, "length" | "key" | "removeItem">): void {
@@ -150,7 +150,7 @@ export interface Mine extends Personal {
  * kept. The storage is the one copy, read as they're shown and again before each change, so tabs
  * never undo each other's.
  */
-export function usePersonal(place: PersonalPlace | undefined, person: number | "" | null): Mine | null {
+export function usePersonal(place: PersonalPlace | undefined, person: number | string | null): Mine | null {
   const [, redraw] = useState(0);
   const key = place && person !== null ? personalKey(place.token, person) : null;
   useEffect(() => {

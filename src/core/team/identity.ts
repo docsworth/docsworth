@@ -4,6 +4,7 @@ import { GitHubError, type GitHubClient, parseSsoHeader } from "../github.js";
 import type { MirrorPage } from "../mirror-view.js";
 import type { Repo } from "../repo.js";
 import type { IdentitySource } from "../service.js";
+import type { Guest } from "./people.js";
 import type { RepoAccess } from "./routes.js";
 
 // A person's identity on one repo, in team mode, from what GitHub tells the server's account:
@@ -142,6 +143,65 @@ function within<T>(ms: number, p: Promise<T>): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout>;
   const over = new Promise<null>((r) => (timer = setTimeout(r, ms, null)));
   return Promise.race([p, over]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * A guest's identity on one repo: someone with no GitHub account, whom the admin let in by name. What they may do is
+ * the admin's word (the people file) and the repository's (`policy.guests`), and both are asked on every call and never
+ * kept: a revoke, an end, or a repository that stops taking guests ends it at the next, in an open session too.
+ * GitHub is asked nothing of them, since it can say nothing.
+ */
+export class GuestIdentity implements IdentitySource {
+  constructor(
+    private readonly args: {
+      guest: { id: string; name: string };
+      gh: () => GitHubClient;
+      repo: string;
+      /** The guest as let in now, or null: revoked, or their time is over. */
+      find: (id: string) => Guest | null;
+      /** Whether the repository takes guests, by the config its pages are served by now. */
+      takesGuests: () => boolean;
+      /** `PersonIdentity`'s: has the server's identity read again, from `gh` where GitHub refuses its token. */
+      recover?: () => Promise<void>;
+    },
+  ) {}
+
+  get github(): GitHubClient {
+    return this.args.gh();
+  }
+
+  async get(): Promise<Identity> {
+    const { guest, repo, find, takesGuests } = this.args;
+    const now = find(guest.id);
+    // One reason for all of it: which one it was is the admin's to know.
+    if (!now || !takesGuests() || !now.repos.includes(repo.toLowerCase())) throw new NoAccess(`${guest.name} has no access to this repository as a guest`);
+    return { mode: "github", login: null, guest: { id: now.id, name: now.name }, teams: new Set(), repoAccess: true, canWrite: false };
+  }
+
+  /**
+   * What a write uses. The server's account writes it, and nothing else of a guest's ever asks GitHub anything, so it's here
+   * that a token GitHub has stopped accepting is found, and replaced. Who they are is asked last, as it's what may have changed meanwhile.
+   */
+  async fresh(): Promise<Identity> {
+    await this.get();
+    try {
+      await this.args.recover?.();
+    } catch {
+      // Why is the admin's to know, and in the server's log.
+      throw new IdentityError("this server can't write to GitHub now, so nothing was saved; try again, or tell whoever invited you");
+    }
+    return this.get();
+  }
+
+  async access(): Promise<RepoAccess | null> {
+    try {
+      await this.get();
+      return "read";
+    } catch (err) {
+      if (err instanceof NoAccess) return null;
+      throw err;
+    }
+  }
 }
 
 /** A person's identity on one repo, as the server's account reads it from GitHub. */

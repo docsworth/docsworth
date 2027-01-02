@@ -25,9 +25,10 @@ export const GIT_OUTPUT_MAX = constants.MAX_STRING_LENGTH;
 /**
  * gitAt, its output as bytes: for file names, which git writes as they are, UTF-8 or not.
  * `input` goes to git's stdin, and must be bytes: with a buffer encoding, Node refuses a string.
+ * Past `timeout` (ms), git is stopped and has no status; without one it's waited for.
  */
-export function gitBytesAt(cwd: string, args: string[], env?: Record<string, string>, input?: Buffer, maxBuffer = GIT_OUTPUT_MAX) {
-  return spawnSync("git", ["-C", cwd, ...args], { encoding: "buffer", env: gitEnv(env), maxBuffer, input });
+export function gitBytesAt(cwd: string, args: string[], env?: Record<string, string>, input?: Buffer, maxBuffer = GIT_OUTPUT_MAX, timeout?: number) {
+  return spawnSync("git", ["-C", cwd, ...args], { encoding: "buffer", env: gitEnv(env), maxBuffer, input, timeout });
 }
 
 /**
@@ -162,6 +163,23 @@ export function localOnlyRepo(dir: string): boolean {
   if (!inWorkTree(dir)) return false;
   const remotes = gitAt(dir, ["remote"]);
   return remotes.status === 0 && remotes.stdout.trim() === "";
+}
+
+/**
+ * `remote`'s default branch as the clone at `repo` was told of it (`refs/remotes/<remote>/HEAD`), and the commit it was at when
+ * last fetched; or why that isn't known, to follow what the clone is called.
+ */
+export function defaultBranch(repo: string, remote: string): { branch: string; tip: string } | { why: string } {
+  const head = `refs/remotes/${remote}/HEAD`;
+  const prefix = `refs/remotes/${remote}/`;
+  const fix = `run \`git remote set-head ${remote} --auto\` in it`;
+  const sym = gitAt(repo, ["symbolic-ref", "--quiet", head], NO_FETCH);
+  const ref = sym.status === 0 ? sym.stdout.trim() : "";
+  if (!ref) return { why: `doesn't know ${remote}'s default branch (${head}): ${fix}` };
+  if (!ref.startsWith(prefix) || ref === prefix || ref === head) return { why: `its ${head} points outside ${prefix}: ${fix}` };
+  const tip = gitAt(repo, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], NO_FETCH).stdout.trim();
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(tip)) return { why: `its ${head} names no commit: ${fix}` };
+  return { branch: ref.slice(prefix.length), tip };
 }
 
 export interface GitVersion {

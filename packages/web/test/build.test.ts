@@ -73,6 +73,17 @@ describe("the web app's build", () => {
     for (const src of [icon, ...manifest.icons.map((i) => i.src)]) expect(src).toMatch(/^\/assets\/home-\d+-[\w-]{8}\.png$/);
   });
 
+  it("shows the logo in the browser's tab, by the name and on the screens that connect, each a file of its own", () => {
+    const html = bytes("/index.html").toString("utf8");
+    const drawing = (f: string) => readFileSync(new URL(`../../ui/src/${f}`, import.meta.url), "utf8");
+    const icons = [...html.matchAll(/<link rel="icon"[^>]*href="([^"]+)"/g)].map((m) => m[1]!);
+    expect(icons.map((path) => bytes(path).toString("utf8"))).toEqual([drawing("logo-small.svg")]);
+    const css = files.filter((f): f is Asset => f.type === "asset" && f.fileName.endsWith(".css")).map((f) => Buffer.from(f.source).toString("utf8")).join("");
+    const shown = (rule: RegExp) => bytes(rule.exec(css)![1]!).toString("utf8");
+    expect(shown(/\.dw-brand:{1,2}before\{[^}]*url\(([^)]+)\)/)).toBe(drawing("logo-small.svg"));
+    expect(shown(/\.dw-logo:{1,2}before\{[^}]*url\(([^)]+)\)/)).toBe(drawing("logo.svg"));
+  });
+
   // That it does what it's for, layout.e2e.test.ts says, in a real browser.
   it("stops where CodeMirror has changed at the place it mends, by a fix of its own too: made twice, a line break would be there twice", () => {
     const view = readFileSync(fileURLToPath(import.meta.resolve("@codemirror/view")), "utf8");

@@ -6,6 +6,12 @@ import { type Details, detailProblems, detailsOf, fieldChanges } from "../src/co
 const LOADED: Details = detailsOf({ title: "Deploy to production", type: "runbook", status: "canonical", review_every: "90d", description: "Ship a service." });
 
 describe("fieldChanges", () => {
+  it("never sends where its truth lives from a view it's hidden in, whatever the form holds", () => {
+    const loaded = detailsOf({ title: "T", type: "guide", status: "canonical", review_every: "90d", source_of_truth: "[restricted page]" });
+    expect(fieldChanges(loaded, { ...loaded, source_of_truth: "page" }, { truthLocked: true })).toEqual({});
+    expect(fieldChanges(loaded, { ...loaded, source_of_truth: "page" })).toEqual({ source_of_truth: "page" });
+  });
+
   it("sends nothing when nothing changed", () => {
     expect(fieldChanges(LOADED, { ...LOADED })).toEqual({});
   });

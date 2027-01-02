@@ -1,30 +1,35 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { AttachmentResponse } from "../attachments.js";
+import { fromRoot, inFull } from "../../../../src/core/from-root.js";
 import { DocsworthError } from "../client.js";
 import { type Apart, apart, together } from "../apart.js";
 import { draftKey, type DraftStore, DraftKeeper, fingerprint, type Kept, keptAt, SESSION_ENDED_HINT } from "../drafts.js";
+import { changedFields, fieldProblem, fieldsOf, formText, isFieldKey, keyOf, nameOf } from "../fields.js";
 import { bodyChanged, EditRefused, lf, movedOn, type Proposal, proposePage, RESTRICTED_PLACEHOLDER } from "../edits.js";
 import { firstHeadingText } from "../headings.js";
 import type { Drawer } from "../diagrams.js";
 import { resolveRelative } from "../markdown.js";
 import type { MountedEditor } from "../codemirror.js";
-import { type Field, FIELDS, type Form, isClash, joined, joinFields, joinText, type Part } from "../join.js";
+import { type Field, fieldsIn, type Form, isClash, isField, joined, joinFields, joinText, type Part } from "../join.js";
 import type { LinkTarget } from "../page-links.js";
 import { syncScroll } from "../scroll-sync.js";
 import { sectionLines } from "../sections.js";
 import { shortcutAria, shortcutLabel } from "../shortcuts.js";
 import { SMALL_TOUCH, useMedia } from "../touch.js";
 import { prepareUpload, toBase64, type Upload, uploadMarkdown } from "../uploads.js";
-import type { Capabilities, FieldChanges, ReadResponse, UiReadResponse, WriteResult } from "../types.js";
+import type { Capabilities, FieldChanges, PageSources, ReadResponse, UiReadResponse, WriteResult } from "../types.js";
 import type { Navigate } from "./basics.js";
-import { type Chosen, ClashDialog, FIELD_NAME, sideOf, WhatChanged } from "./clash.js";
+import { type Chosen, ClashDialog, fieldName, sideOf, WhatChanged } from "./clash.js";
 import { CannotSave, CopyText, WriteError } from "./start-again.js";
+import { changesFiles, type FilesChange, filesIn, NO_FILES, ownOf } from "../source-files.js";
 import { type Details, DetailsForm, detailProblems, detailsOf, fieldChanges, wordsFor } from "./details.js";
+import { ADD_IT } from "./source-files.js";
 import { type LoadEditor, MarkdownEditor } from "./editor.js";
-import { writeBlocked } from "./forms.js";
+import { NO_REASON, writeBlocked } from "./forms.js";
 import { LinkCheck, type LinkCheckAnswer } from "./link-check.js";
 import { Preview } from "./preview.js";
 import { SaveLine } from "./save-line.js";
+import { NAME_THE_FILE } from "./truth.js";
 
 // The edit screen: a page's details (./details.tsx) and its Markdown in the editor, beside the
 // preview the page view would show (the same safe renderer), a reason, and a PR for the owning
@@ -48,7 +53,7 @@ export const NOT_CHOSEN = "Nothing is changed or saved. The page still has someo
 const prGone = (n: number) => `Your PR #${n} can't take this change any more: it was merged or closed, or it changes something else now. Your text is kept: use “Open a new PR instead” at the top, then restore it there.`;
 
 /** A page being edited: `ui_page`'s, or its version in the caller's own open PR. */
-export type EditedPage = ReadResponse & { links: Record<string, string> } & Partial<Pick<UiReadResponse, "description" | "description_redacted" | "title_redacted" | "verified" | "blocked_by" | "source_count">>;
+export type EditedPage = ReadResponse & { links: Record<string, string> } & Partial<Pick<UiReadResponse, "description" | "description_redacted" | "title_redacted" | "source_of_truth" | "truth_redacted" | "verified" | "blocked_by" | "source_count" | "collection" | "fields" | "invalid_fields" | "redacted_fields">>;
 
 /** How long after each other a folder's page is asked for, while it reads as it did: its watcher sees a change on disk a moment later, or its sweep does within 5 s. */
 const LOOKS = [0, 300, 700, 1500, 3500];
@@ -58,7 +63,10 @@ class Stranded extends EditRefused {}
 
 /** What someone typed, to copy where it can't be saved or put back: the fields a line each, and the text. */
 function typedText(fields: FieldChanges & { path?: string }, dropped: readonly [Field, string][], text: string | null, why = ""): string {
-  const lines = [...FIELDS.flatMap((f): [Field, string][] => (fields[f] === undefined ? [] : [[f, fields[f] ?? ""]])), ...dropped].map(([f, value]) => `${FIELD_NAME[f]}: ${wordsFor(f, value)}`);
+  const { fields: its = {}, ...own } = fields;
+  const typed: Partial<Record<Field, string | null>> = { ...(own as Partial<Record<Field, string | null>>), ...Object.fromEntries(Object.entries(its).map(([name, v]) => [keyOf(name), formText(v)])) };
+  const lines = [...fieldsIn(typed as Partial<Form>).flatMap((f): [Field, string][] => (typed[f] === undefined ? [] : [[f, typed[f] ?? ""]])), ...dropped].map(([f, value]) => `${fieldName(f)}: ${wordsFor(f, value)}`);
+  for (const [what, files] of [["Files it describes", fields.sources?.add], ["Files it no longer describes", fields.sources?.remove]] as const) if (files?.length) lines.push(`${what}: ${files.map((f) => `${f.repo}/${f.path}`).join(", ")}`);
   if (why.trim()) lines.push(`What changed and why: ${why.trim()}`);
   return [lines.join("\n"), text].filter(Boolean).join("\n\n");
 }
@@ -74,10 +82,10 @@ interface Basis {
 }
 /** Whether two of a page's versions differ in anything this screen shows or sends. */
 const differs = (a: Basis, b: Basis) =>
-  a.page.content !== b.page.content || FIELDS.some((f) => a.loaded[f] !== b.loaded[f]) || (["path", "owner_team", "acl", "last_verified"] as const).some((k) => a.page[k] !== b.page[k]);
+  a.page.content !== b.page.content || fieldsIn(a.loaded, b.loaded).some((f) => a.loaded[f] !== b.loaded[f]) || (["path", "owner_team", "acl", "last_verified"] as const).some((k) => a.page[k] !== b.page[k]);
 
 /** The fields of a page that name one this person can't see, so they can't change them (details.tsx). */
-const lockedOn = (page: EditedPage): Field[] => [...(page.title_redacted ? (["title"] as const) : []), ...(page.description_redacted ? (["description"] as const) : [])];
+const lockedOn = (page: EditedPage): Field[] => [...(page.title_redacted ? (["title"] as const) : []), ...(page.description_redacted ? (["description"] as const) : []), ...(page.truth_redacted ? (["source_of_truth"] as const) : []), ...(page.redacted_fields ?? []).map(keyOf)];
 
 /** What this person has and the page now has, side by side: joined where they can be, and what to choose where not. */
 interface Meeting {
@@ -105,6 +113,8 @@ interface EditDraft {
   uploads?: string[];
   /** The page's new path under the knowledge root, when the change moves it. */
   path?: string;
+  /** The files it's to name, or to stop naming. */
+  files?: FilesChange;
   /**
    * The page it was made from, for the change to be joined with the page by where that has changed since: its fields,
    * those that couldn't be changed on it, and its text as the difference from this one (line endings aside; `base` proves it).
@@ -113,6 +123,13 @@ interface EditDraft {
   /** Fields typed that can't be saved now (`Basis`). */
   dropped?: [Field, string][];
 }
+
+/** What was kept, with the fields a version of the app before this one didn't have: not stated. */
+const upToDate = (d: Kept<object> | null): Kept<object> | null => {
+  const form = (d as { was?: { form?: Record<string, unknown> } } | null)?.was?.form;
+  if (form && typeof form === "object") form.source_of_truth ??= "";
+  return d;
+};
 
 const isEditDraft = (d: Kept<object> | null): d is Kept<EditDraft> => {
   const fields = (d as { fields?: unknown } | null)?.fields;
@@ -129,10 +146,10 @@ const isEditDraft = (d: Kept<object> | null): d is Kept<EditDraft> => {
     (uploads === undefined || (Array.isArray(uploads) && uploads.every((n) => typeof n === "string"))) &&
     (path === undefined || typeof path === "string") &&
     (was === undefined ||
-      (FIELDS.every((f) => typeof was?.form?.[f] === "string") &&
+      (fieldsIn((was?.form ?? {}) as Partial<Form>).every((f) => typeof was?.form?.[f] === "string") &&
         Array.isArray(was.locked) &&
         (was.page === undefined || (Number.isInteger(was.page?.head) && Number.isInteger(was.page?.tail) && typeof was.page?.text === "string")))) &&
-    (dropped === undefined || (Array.isArray(dropped) && dropped.every((x) => Array.isArray(x) && FIELDS.includes(x[0]) && typeof x[1] === "string"))) &&
+    (dropped === undefined || (Array.isArray(dropped) && dropped.every((x) => Array.isArray(x) && isField(x[0]) && typeof x[1] === "string"))) &&
     (session === undefined || session === null || typeof session === "string")
   );
 };
@@ -143,6 +160,10 @@ function withFields(loaded: Form, { fields, path }: Pick<EditDraft, "fields" | "
   for (const k of ["title", "type", "status", "review_every"] as const) if (typeof fields[k] === "string") (out as unknown as Record<string, string>)[k] = fields[k]!;
   if (fields.description === null) out.description = "";
   else if (typeof fields.description === "string") out.description = fields.description;
+  if (fields.source_of_truth === null) out.source_of_truth = "";
+  else if (typeof fields.source_of_truth === "string") out.source_of_truth = fields.source_of_truth;
+  // Only what the page still has a field for, as the form's own: the rest is `dropped` where it's joined.
+  for (const [name, v] of Object.entries(fields.fields ?? {})) if (keyOf(name) in loaded) out[keyOf(name)] = formText(v);
   return out;
 }
 
@@ -294,6 +315,12 @@ export function EditPage(props: {
   section?: string | null;
   /** Opens at the page's path, to change it: Move. */
   move?: boolean;
+  /** Opens at the files it describes, to name one. */
+  naming?: boolean;
+  /** Opens at where its truth lives, to say it. */
+  telling?: boolean;
+  /** The files the page names (`ui_sources`). With it, and on GitHub, they can be changed. */
+  sources?: () => Promise<PageSources>;
   /** For tests: how long a folder's page is waited for, how the editor loads, and what draws the preview's diagrams. */
   looks?: readonly number[];
   load?: LoadEditor;
@@ -301,7 +328,7 @@ export function EditPage(props: {
 }) {
   // Where the page's file is, under the knowledge root ("" where that isn't known): changed, the PR moves it there.
   const root = props.caps?.knowledge_root?.replace(/\/+$/, "") ?? null;
-  const basisOf = (page: EditedPage): Basis => ({ page, loaded: { ...detailsOf(page), path: root && page.path.startsWith(`${root}/`) ? page.path.slice(root.length + 1) : "" } });
+  const basisOf = (page: EditedPage): Basis => ({ page, loaded: { ...detailsOf(page), path: root && page.path.startsWith(`${root}/`) ? inFull(root, page.path.slice(root.length + 1)) : "" } });
   // What the change is worked out from: the page as it was opened, whatever re-renders after, until what changed
   // there since is joined in. Numbered by their place here, which the editor keeps with its text (codemirror.ts).
   const bases = useRef<Basis[]>([]);
@@ -318,7 +345,7 @@ export function EditPage(props: {
   // Local mode: a change is saved to the folder at once, with no pull request.
   const local = props.caps?.mode === "local";
   // The fields as they are now, and the page's path.
-  const [form, setForm] = useState<Form>(() => ({ ...loaded, ...props.preset }));
+  const [form, setForm] = useState<Form>(() => ({ ...loaded, ...props.preset }) as Form);
   const [where, movePath] = [loaded.path || null, form.path];
   const moveTo = where !== null && !props.pr && movePath.trim() !== where ? movePath.trim() : null;
   const moveProblem = moveTo !== null && !/^[^/].*\.md$/.test(moveTo) ? "The new path must end with .md, under the knowledge root." : null;
@@ -328,11 +355,23 @@ export function EditPage(props: {
   const [insert, setInsert] = useState<{ text: string; seq: number } | undefined>(undefined);
   const locked = Boolean(page.description_redacted);
   const titleLocked = Boolean(page.title_redacted);
-  const frontmatter = fieldChanges(loaded, form, { descriptionLocked: locked, titleLocked });
-  const problems = detailProblems(frontmatter);
+  const truthLocked = Boolean(page.truth_redacted);
+  const { collection, redacted_fields: fieldsLocked } = page;
+  const frontmatter = fieldChanges(loaded, form, { descriptionLocked: locked, titleLocked, truthLocked, collection, fieldsLocked });
+  // The files it describes: a change of its own, beside the fields. Two people naming different ones never clash.
+  const [files, setFiles] = useState<FilesChange>(NO_FILES);
+  const [typedFile, setTypedFile] = useState("");
+  const canName = props.caps?.mode === "github" && !props.pr && props.sources !== undefined;
+  const filesChanged = canName && changesFiles(files);
+  // A PR's version may name other files than the page's count says: the server knows.
+  const follows = form.source_of_truth === "code" && ("source_of_truth" in frontmatter || filesChanged) && !props.pr;
+  const nameless = follows && (page.source_count ?? 0) - (filesChanged ? files.remove.length - files.add.length : 0) < 1;
+  const problems = [...detailProblems(frontmatter), ...changedFields(collection, loaded, form, fieldsLocked).flatMap((def) => fieldProblem(def, form[keyOf(def.name)]!) ?? []), ...(nameless ? [NAME_THE_FILE] : [])];
+  /** The fields as they're sent, the files with them. */
+  const sent: FieldChanges = filesChanged ? { ...frontmatter, sources: { ...(files.add.length ? { add: files.add } : {}), ...(files.remove.length ? { remove: files.remove } : {}) } } : frontmatter;
   // Changed as the edits see it (blank lines alone add nothing to a page with no text), or a field.
   const textChanged = bodyChanged(base, text);
-  const dirty = textChanged || Object.keys(frontmatter).length > 0 || moveTo !== null;
+  const dirty = textChanged || Object.keys(sent).length > 0 || moveTo !== null;
   const { dropped = [] } = bases.current[basis]!;
   // What leaving would lose: a change, or what was typed and can't be one.
   const unsaved = dirty || dropped.length > 0;
@@ -397,7 +436,7 @@ export function EditPage(props: {
   // Files being readied (a photo re-encoded): until they're linked, a PR would go without them.
   const [preparing, setPreparing] = useState(0);
   // Why Save can't be used, if it can't: what the button, Cmd-S and the line beside them all go by.
-  const askWhy = `To ${local ? "save" : "open a PR"}, say what changed and why.`;
+  const askWhy = "To open a PR, say what changed and why.";
   const missing = blocked
     ? [`Saving is off here: ${blocked}.`]
     : page.blocked_by
@@ -405,8 +444,8 @@ export function EditPage(props: {
       : preparing
         ? ["Files are still being attached."]
         : !dirty
-          ? ["Nothing is changed yet."]
-          : [...problems, ...(moveProblem ? [moveProblem] : []), ...(lostLinked.length ? ["Some files need attaching again."] : []), ...(why.trim() ? [] : [askWhy])];
+          ? [typedFile.trim() ? ADD_IT : "Nothing is changed yet."]
+          : [...problems, ...(typedFile.trim() ? [ADD_IT] : []), ...(moveProblem ? [moveProblem] : []), ...(lostLinked.length ? ["Some files need attaching again."] : []), ...(local || why.trim() ? [] : [askWhy])];
   const ready = !busy && !missing.length;
   const line = busy ? "" : missing.length ? missing.join(" ") : `Ready to ${local ? "save" : "open the PR"}.`;
   const busyNow = useRef(busy);
@@ -423,28 +462,28 @@ export function EditPage(props: {
   const [keeper] = useState(() => (props.drafts ? new DraftKeeper<EditDraft>(props.drafts, draftKey(`edit:${page.id}`), undefined, undefined, (d) => (d.was ? { ...d, was: { form: d.was.form, locked: d.was.locked } } : d)) : null));
   const baseMark = useMemo(() => fingerprint(lf(base)), [base]);
   const [offer, setOffer] = useState<{ draft: Kept<EditDraft>; fits: boolean; /** The page it was made from, where that's another than this. */ was?: Basis; /** It can't be put back, but it's this person's to copy. */ copy?: true } | null>(() => {
-    const draft = keeper?.read() ?? null;
+    const draft = upToDate(keeper?.read() ?? null);
     if (!isEditDraft(draft)) return null;
     if (session === null || draft.session !== session) return { draft, fits: false };
     const same = draft.base === baseMark && draft.acl === page.acl;
-    if (same && (!draft.was || FIELDS.every((f) => draft.was!.form[f] === loaded[f]))) return { draft, fits: true };
+    if (same && (!draft.was || fieldsIn(draft.was.form, loaded).every((f) => draft.was!.form[f] === loaded[f]))) return { draft, fits: true };
     // Changed since. One that only a team could read isn't shown, once the page isn't that team's.
     if (draft.acl !== page.acl && draft.acl !== "internal") return { draft, fits: false };
     // Its own page is put together from what it kept, for what changed there to be joined in.
     const content = !draft.was ? null : draft.base === baseMark ? lf(base) : draft.was.page ? together(draft.was.page, draft.text) : null;
     if (content === null || fingerprint(content) !== draft.base) return { draft, fits: false, copy: true };
     const { form, locked } = draft.was!;
-    const { path, ...fields } = form;
-    // Whether a field shows redacted is that page's to say, not this one's.
-    const { title_redacted: _t, description_redacted: _d, ...rest } = page;
-    const flags = { ...(locked.includes("title") ? { title_redacted: true as const } : {}), ...(locked.includes("description") ? { description_redacted: true as const } : {}) };
-    return { draft, fits: true, was: { page: { ...rest, ...flags, ...fields, content, acl: draft.acl, path: path ? `${root}/${path}` : page.path }, loaded: form } };
+    const { path, title, type, status, review_every, description, source_of_truth } = form;
+    // Whether a field shows redacted, or fits, is that page's to say, not this one's.
+    const { title_redacted: _t, description_redacted: _d, truth_redacted: _s, redacted_fields: _f, invalid_fields: _i, ...rest } = page;
+    const flags = { ...(locked.includes("title") ? { title_redacted: true as const } : {}), ...(locked.includes("description") ? { description_redacted: true as const } : {}), ...(locked.includes("source_of_truth") ? { truth_redacted: true as const } : {}), redacted_fields: locked.filter(isFieldKey).map(nameOf) };
+    return { draft, fits: true, was: { page: { ...rest, ...flags, title, type, status, review_every, description, source_of_truth, fields: fieldsOf(page.collection, form), content, acl: draft.acl, path: path && root ? `${root}/${fromRoot(root, path)}` : page.path }, loaded: form } };
   });
   // A move is a change too: kept with the draft, and changing it declines an offer.
-  const [opened] = useState(() => JSON.stringify({ form, why }));
-  const touched = text !== base || JSON.stringify({ form, why }) !== opened;
+  const [opened] = useState(() => JSON.stringify({ form, why, files }));
+  const touched = text !== base || JSON.stringify({ form, why, files }) !== opened;
   const from = useMemo(() => apart(lf(base), text), [base, text]);
-  const draft = (): EditDraft => ({ base: baseMark, acl: page.acl, session, text, fields: frontmatter, reason: why, ...kept, ...(moveTo ? { path: moveTo } : {}), was: { form: loaded, locked: lockedOn(page), page: from }, ...(dropped.length ? { dropped } : {}) });
+  const draft = (): EditDraft => ({ base: baseMark, acl: page.acl, session, text, fields: frontmatter, reason: why, ...kept, ...(moveTo ? { path: moveTo } : {}), ...(filesChanged ? { files } : {}), was: { form: loaded, locked: lockedOn(page), page: from }, ...(dropped.length ? { dropped } : {}) });
   useEffect(() => {
     if (!keeper) return;
     if (offer) {
@@ -455,7 +494,7 @@ export function EditPage(props: {
     }
     if (unsaved) keeper.save(draft());
     else keeper.clear();
-  }, [text, why, JSON.stringify(frontmatter), unsaved, offer, touched, kept.uploads?.join("\n"), moveTo, basis]);
+  }, [text, why, JSON.stringify(sent), unsaved, offer, touched, kept.uploads?.join("\n"), moveTo, basis]);
   // What leaving keeps: the screen as it is now, unless an offer is still unanswered.
   const latest = useRef<EditDraft | null>(null);
   latest.current = offer || !unsaved ? null : draft();
@@ -518,9 +557,9 @@ export function EditPage(props: {
   };
   const take = (m: Meeting, chosen: Chosen = { takes: [], fields: {} }, from = page) => {
     const left = { ...m.form };
-    for (const f of m.clashes) if (chosen.fields[f] === "now") (left as unknown as Record<Field, string>)[f] = m.now.loaded[f];
+    for (const f of m.clashes) if (chosen.fields[f] === "now") (left as unknown as Record<Field, string>)[f] = m.now.loaded[f]!;
     const before = bases.current[onBasis.current]!.dropped ?? [];
-    const dropped: [Field, string][] = [...before.filter(([f]) => !m.lost.includes(f)), ...m.lost.map((f): [Field, string] => [f, m.mine[f]])];
+    const dropped: [Field, string][] = [...before.filter(([f]) => !m.lost.includes(f)), ...m.lost.map((f): [Field, string] => [f, m.mine[f]!])];
     const n = standOn({ ...m.now, dropped }, joined(m.parts, chosen.takes), left);
     setMet({ basis: n, from });
     setChoosing(null);
@@ -533,7 +572,7 @@ export function EditPage(props: {
     const undone = bases.current[was]!.before?.basis === to;
     const { found, left } = bases.current[undone ? was : to]!.before!;
     const [had, has] = undone ? [left, found] : [found, left];
-    setForm((f) => Object.fromEntries(FIELDS.map((k) => [k, f[k] === had[k] ? has[k] : f[k]])) as unknown as Form);
+    setForm((f) => Object.fromEntries(fieldsIn(has).map((k) => [k, f[k] === had[k] ? has[k] : (f[k] ?? has[k])])) as unknown as Form);
     onBasis.current = to;
     setBasis(to);
   };
@@ -543,6 +582,7 @@ export function EditPage(props: {
     if (props.pr) mine.path = loaded.path; // a PR's version can't move
     setWhy(d.reason);
     setLost(d.uploads ?? []);
+    setFiles({ add: filesIn(d.files?.add), remove: filesIn(d.files?.remove) });
     setOffer(null);
     bases.current[basis] = { ...bases.current[basis]!, dropped: d.dropped ?? [] };
     if (!was) {
@@ -715,9 +755,9 @@ export function EditPage(props: {
         ...(linked.length ? { attachments: linked.map((u) => ({ name: u.name, data: u.data })) } : {}),
         ...(props.pr ? { pr_number: props.pr.number } : {}),
       };
-      const send = (proposal: Proposal) => props.onSubmit({ ...proposal, ...extras }, why.trim());
+      const send = (proposal: Proposal) => props.onSubmit({ ...proposal, ...extras }, local ? NO_REASON : why.trim());
       // A move alone changes neither the text nor a field: it goes as it is.
-      const result = textChanged || fields ? await proposePage(base, text, frontmatter, send) : await send({});
+      const result = textChanged || Object.keys(sent).length > 0 ? await proposePage(base, text, sent, send) : await send({});
       // Opened: the draft goes, whether or not the person is still here.
       keeper?.close();
       if (!live.current) return;
@@ -741,7 +781,7 @@ export function EditPage(props: {
   const small = useMedia(SMALL_TOUCH);
   const press = useRef(() => {});
   // Cmd-S goes to the reason once that's all there is.
-  const typed = typedText({ ...frontmatter, ...(moveTo ? { path: moveTo } : {}) }, dropped, textChanged ? text : null);
+  const typed = typedText({ ...sent, ...(moveTo ? { path: moveTo } : {}) }, dropped, textChanged ? text : null);
   const said = met?.basis === basis ? met : null;
   const waitsFor = (
     <SaveLine id="dw-edit-why" line={line} save={ready ? () => void save() : null} unmet={() => missing.length === 1 && missing[0] === askWhy && whyField.current?.focus()} press={press} came={error ?? said} />
@@ -814,7 +854,7 @@ export function EditPage(props: {
             <button type="button" class="secondary" onClick={discard}>
               Discard them
             </button>{" "}
-            {offer.copy && <CopyText text={typedText({ ...offer.draft.fields, ...(offer.draft.path === undefined ? {} : { path: offer.draft.path }) }, offer.draft.dropped ?? [], offer.draft.text, offer.draft.reason)} />}
+            {offer.copy && <CopyText text={typedText({ ...offer.draft.fields, ...(offer.draft.files ? { sources: { add: filesIn(offer.draft.files.add), remove: filesIn(offer.draft.files.remove) } } : {}), ...(offer.draft.path === undefined ? {} : { path: offer.draft.path }) }, offer.draft.dropped ?? [], offer.draft.text, offer.draft.reason)} />}
           </div>
         )}
         <DetailsForm
@@ -824,9 +864,17 @@ export function EditPage(props: {
           onChange={(update) => setForm((f) => ({ ...f, ...update(f) }))}
           descriptionLocked={locked}
           titleLocked={titleLocked}
+          truthLocked={truthLocked}
+          collection={collection}
+          fieldsLocked={fieldsLocked}
+          code={canName || (page.source_count ?? 0) > 0 || Boolean(props.pr)}
+          problem={nameless ? NAME_THE_FILE : null}
           heading={firstHeadingText(text)}
           path={where !== null && root !== null ? { root, loaded: where, value: movePath, onChange: (path: string) => setForm((f) => ({ ...f, path })), readOnly: Boolean(props.pr), problem: moveProblem } : undefined}
+          files={canName ? { count: page.source_count ?? 0, host: props.caps?.github_host, own: ownOf(props.caps), load: props.sources!, value: files, onChange: setFiles, typed: typedFile, onTyped: setTypedFile } : undefined}
           move={props.move}
+          naming={props.naming}
+          telling={props.telling}
           readOnly={busy}
         />
         {base.trim() === "" && (
@@ -893,14 +941,16 @@ export function EditPage(props: {
           else void save();
         }}
       >
-        <label>
-          <span>
-            What changed and why{!local && <span class="dw-muted"> · goes in the PR</span>}
-          </span>
-          <input ref={whyField} name="reason" autocomplete="off" aria-describedby="dw-edit-why" value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
-        </label>
+        {!local && (
+          <label>
+            <span>
+              What changed and why<span class="dw-muted"> · goes in the PR</span>
+            </span>
+            <input ref={whyField} name="reason" autocomplete="off" aria-describedby="dw-edit-why" value={why} onInput={(e) => setWhy(e.currentTarget.value)} />
+          </label>
+        )}
         <div class="dw-actions">
-          <button type="submit" title={`${local ? "Save" : "Open a PR"} (${shortcutLabel("save")})`} aria-keyshortcuts={shortcutAria("save")} disabled={small ? busy : !ready} aria-disabled={small && !ready ? true : undefined}>
+          <button type="submit" title={`${local ? "Save" : "Open a PR"} (${shortcutLabel("save")})`} aria-keyshortcuts={shortcutAria("save")} aria-describedby={local ? "dw-edit-why" : undefined} disabled={small ? busy : !ready} aria-disabled={small && !ready ? true : undefined}>
             {local ? (busy ? "Saving…" : "Save") : busy ? "Opening the PR…" : "Open a PR"}
           </button>
           <button type="button" class="secondary" onClick={cancel}>
@@ -911,7 +961,7 @@ export function EditPage(props: {
         {!small && waitsFor}
         {dropped.map(([f, value]) => (
           <div class="dw-note" role="status" key={f}>
-            The {f} names a page you can't see now, so it can't be changed here. You'd typed: {value}
+            {f === "source_of_truth" ? "Where its truth lives is a page you can't see now" : isFieldKey(f) ? `${fieldName(f)} names a page you can't see now, or isn't a field of this page any more` : `The ${f} names a page you can't see now`}, so it can't be changed here. You'd typed: {wordsFor(f, value)}
           </div>
         ))}
         {error instanceof EditRefused ? (

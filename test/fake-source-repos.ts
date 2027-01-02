@@ -27,7 +27,9 @@ interface RepoRec {
    */
   readers?: ReadonlySet<string | number>;
   heads: Map<string, string>;
-  commits: Map<string, string>; // commit sha → root tree sha
+  commits: Map<string, { tree: string; at: string; parents: string[] }>; // by commit sha; `at`: its own date
+  /** Each branch's moves, oldest first, by GitHub's clock. */
+  moves: Map<string, { before: string; after: string; timestamp: string }[]>;
 }
 
 export interface FakeAnswer {
@@ -67,6 +69,7 @@ export class FakeSourceRepos {
       ...(opts.readers ? { readers: new Set(opts.readers.map((r) => (typeof r === "string" ? r.toLowerCase() : r))) } : {}),
       heads: new Map(),
       commits: new Map(),
+      moves: new Map(),
     });
   }
 
@@ -75,20 +78,45 @@ export class FakeSourceRepos {
     this.aliases.set(old.toLowerCase(), this.rec(to));
   }
 
-  /** A commit holding exactly these files, made the head of `branch` (the default branch unless named). Returns its sha. */
-  commit(slug: string, files: Record<string, FakeFile>, branch?: string): string {
+  /**
+   * A commit holding exactly these files, made the head of `branch` (the default branch unless named).
+   * `at`: when it was pushed, long ago unless given; `dated`: its own date, where that's another; `from`: its parents, the branch's
+   * head unless given. Returns its sha.
+   */
+  commit(slug: string, files: Record<string, FakeFile>, branch?: string, { at, dated, from }: { at?: string; dated?: string; from?: string[] } = {}): string {
     const repo = this.rec(slug);
     const tree = this.build(files);
     const sha = sha1(`commit ${tree} ${++this.counter}`);
-    repo.commits.set(sha, tree);
-    repo.heads.set(branch ?? repo.defaultBranch, sha);
+    const timestamp = at ?? new Date(Date.UTC(2025, 0, 1) + this.counter * 60_000).toISOString().replace(".000", "");
+    const head = repo.heads.get(branch ?? repo.defaultBranch);
+    repo.commits.set(sha, { tree, at: dated ?? timestamp, parents: from ?? (head ? [head] : []) });
+    this.move(slug, sha, branch, timestamp);
     return sha;
+  }
+
+  /** `branch` moved to `sha`, whatever it was at: a push, a merge, or a push over what was there. */
+  move(slug: string, sha: string, branch: string | undefined, timestamp: string): void {
+    const repo = this.rec(slug);
+    const on = branch ?? repo.defaultBranch;
+    repo.moves.set(on, [...(repo.moves.get(on) ?? []), { before: repo.heads.get(on) ?? "0".repeat(40), after: sha, timestamp }]);
+    repo.heads.set(on, sha);
+  }
+
+  /** Forgets a commit, as GitHub does one no branch reaches. */
+  drop(slug: string, sha: string): void {
+    this.rec(slug).commits.delete(sha);
   }
 
   private rec(slug: string): RepoRec {
     const r = this.repos.get(slug.toLowerCase());
     if (!r) throw new Error(`fake: no repo ${slug}`);
     return r;
+  }
+
+  private historyOf(repo: RepoRec, tip: string): Set<string> {
+    const all = new Set([tip]);
+    for (const sha of all) for (const p of repo.commits.get(sha)?.parents ?? []) all.add(p);
+    return all;
   }
 
   private blob(content: string | Buffer): string {
@@ -121,16 +149,42 @@ export class FakeSourceRepos {
 
   /** The tree sha of a directory at a commit, for `truncated`. */
   treeAt(slug: string, commit: string, dir = ""): string {
-    let tree = this.rec(slug).commits.get(commit)!;
+    let { tree } = this.rec(slug).commits.get(commit)!;
     for (const seg of dir.split("/").filter(Boolean)) tree = this.trees.get(tree)!.find((e) => e.path === seg)!.sha;
     return tree;
   }
 
   readonly fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
     const u = new URL(url);
-    const a = this.handle((init.method ?? "GET").toUpperCase(), u.pathname, u.search) ?? { status: 404, json: { message: "Not Found" } };
+    const a = this.graphql(u.pathname, String(init.body)) ?? this.handle((init.method ?? "GET").toUpperCase(), u.pathname, u.search) ?? { status: 404, json: { message: "Not Found" } };
     return new Response(typeof a.raw === "object" ? new Uint8Array(a.raw) : (a.raw ?? JSON.stringify(a.json)), { status: a.status, headers: { "content-type": "application/json", ...a.headers } });
   };
+
+  /**
+   * GraphQL's answer to the one query that's asked (`GitHubClient.entriesAt`), as GitHub gives it (tried 2026-12-31): a commit it
+   * hasn't is null, and a path a commit hasn't is null with an error of its own. Null for any other path.
+   */
+  graphql(path: string, body: string): FakeAnswer | null {
+    if (!path.endsWith("/graphql")) return null;
+    const { query, variables: v } = JSON.parse(body) as { query: string; variables: { owner: string; name: string; path: string } };
+    this.requests.push(`POST ${path}`);
+    const failed = this.fail?.("POST", path);
+    if (failed) return failed;
+    const slug = `${v.owner}/${v.name}`.toLowerCase();
+    const repo = this.repos.get(slug) ?? this.aliases.get(slug);
+    if (!repo) return { status: 200, json: { data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: "Could not resolve to a Repository." }] } };
+    const errors: unknown[] = [];
+    const repository: Record<string, unknown> = {};
+    for (const [, name, sha] of query.matchAll(/(c\d+):object\(oid:"([0-9a-f]{40})"\)\{\.\.\.on Commit\{file\(path:\$path\)\{oid mode type\}\}\}/g)) {
+      const commit = repo.commits.get(sha!);
+      let e: TreeEntry | undefined;
+      let tree = commit?.tree;
+      for (const seg of v.path.split("/")) (e = tree === undefined ? undefined : this.trees.get(tree)?.find((x) => x.path === seg)), (tree = e?.sha);
+      repository[name!] = commit ? { file: e ? { oid: e.sha, mode: parseInt(e.mode, 8), type: e.type } : null } : null;
+      if (commit && !e) errors.push({ type: "NOT_FOUND", path: ["repository", name, "file"], message: `Could not resolve file for path '${v.path}'.` });
+    }
+    return { status: 200, json: { data: { repository }, ...(errors.length ? { errors } : {}) } };
+  }
 
   /** The answer for a path under one of these repos; null for any other path. */
   handle(method: string, path: string, search = ""): FakeAnswer | null {
@@ -161,8 +215,24 @@ export class FakeSourceRepos {
     }
     const commit = /^\/git\/commits\/([0-9a-f]+)$/.exec(rest);
     if (commit) {
-      const tree = repo.commits.get(commit[1]!);
-      return tree ? { status: 200, json: { sha: commit[1], tree: { sha: tree } } } : { status: 404, json: { message: "Not Found" } };
+      const c = repo.commits.get(commit[1]!);
+      return c ? { status: 200, json: { sha: commit[1], tree: { sha: c.tree }, committer: { date: c.at } } } : { status: 404, json: { message: "Not Found" } };
+    }
+    // A branch's moves in the last year, the newest first, with a link to the next page (tried on GitHub, 2026-12-30).
+    if (rest === "/activity") {
+      const q = new URLSearchParams(search);
+      if (q.get("time_period") !== "year") return { status: 400, json: { message: "fake: only the year is asked for" } };
+      const all = (repo.moves.get((q.get("ref") ?? "").replace("refs/heads/", "")) ?? []).filter((m) => Date.now() - Date.parse(m.timestamp) < 365 * 86_400_000).reverse();
+      const [from, size] = [Number(q.get("after") ?? 0), Number(q.get("per_page") ?? 30)];
+      const next: Record<string, string> = from + size < all.length ? { link: `<https://api.github.com${path}?${new URLSearchParams([...q].filter(([k]) => k !== "after").concat([["after", String(from + size)]]))}>; rel="next"` } : {};
+      return { status: 200, json: all.slice(from, from + size), headers: next };
+    }
+    // Whether one commit is in another's history (tried on GitHub, 2026-12-31).
+    const compare = /^\/compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/.exec(rest);
+    if (compare) {
+      const [, base, tip] = compare as unknown as [string, string, string];
+      if (!repo.commits.has(base) || !repo.commits.has(tip)) return { status: 404, json: { message: "Not Found" } };
+      return { status: 200, json: { status: base === tip ? "identical" : this.historyOf(repo, tip).has(base) ? "ahead" : this.historyOf(repo, base).has(tip) ? "behind" : "diverged" } };
     }
     // Only ever asked for raw (GitHubClient.getBlob).
     const blob = /^\/git\/blobs\/([0-9a-f]+)$/.exec(rest);

@@ -176,7 +176,7 @@ describe("takesFor", () => {
 });
 
 describe("joinFields", () => {
-  const LOADED: Form = { title: "Deploy", type: "runbook", status: "canonical", review_every: "90d", description: "How to.", path: "runbooks/deploy.md" };
+  const LOADED: Form = { title: "Deploy", type: "runbook", status: "canonical", review_every: "90d", description: "How to.", source_of_truth: "", path: "runbooks/deploy.md" };
   it("takes each field either changed, and asks about one both did", () => {
     expect(joinFields(LOADED, { ...LOADED, title: "Deploying", description: "" }, { ...LOADED, status: "draft", description: "How to ship." })).toEqual({
       form: { ...LOADED, title: "Deploying", status: "draft", description: "" },

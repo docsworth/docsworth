@@ -229,6 +229,32 @@ describe.skipIf(!CHROME)("the extension in a real Chrome", () => {
     expect(alarms[0]!.scheduledTime).toBe(at + PENDING_TTL_MS + 1000);
   });
 
+  it("shows the logo by its settings' name and on both its pages' tabs, from files Chrome can draw", async () => {
+    const drawing = (f: string) => readFileSync(join(EXT, "../ui/src", f), "utf8");
+    const built = (path: string) => readFileSync(join(EXT, "dist", path), "utf8");
+    const options = await openPage("options.html");
+    await until("the settings", async () => ((await chrome.eval<boolean>(options, "!!document.querySelector('.dw-logo')")) ? true : undefined));
+    const shown = await chrome.eval<[string, number][]>(options, `Promise.all([document.querySelector("link[rel=icon]").href, /url\\("(.+)"\\)/.exec(getComputedStyle(document.querySelector(".dw-logo"), "::before").backgroundImage)[1]].map(async (src) => {
+      const image = Object.assign(new Image(), { src });
+      await image.decode();
+      return [new URL(src).pathname, image.naturalWidth];
+    }))`);
+    // Beside the name, and no taller than its line: a few pixels more push Connect out of a short window.
+    const laid = await chrome.eval<number[]>(options, `(() => {
+      const h1 = document.querySelector(".dw-logo"), name = document.createRange(), line = h1.cloneNode(true);
+      name.selectNodeContents(h1);
+      const { left, height } = h1.getBoundingClientRect();
+      const before = name.getBoundingClientRect().left - left;
+      line.className = "";
+      h1.replaceWith(line);
+      return [before, height - line.getBoundingClientRect().height];
+    })()`);
+    expect(laid).toEqual([48, 0]);
+    await chrome.send("Target.closeTarget", { targetId: optionsTarget });
+    expect(shown.map(([path, width]) => [built(path), width > 0])).toEqual([[drawing("logo-small.svg"), true], [drawing("logo.svg"), true]]);
+    expect(built("sidepanel.html")).toContain(`<link rel="icon" type="image/svg+xml" href="${shown[0]![0]}"`);
+  });
+
   it("gives the capture again to a reloaded panel, and lets it go once the panel moves on", async () => {
     const [target] = await panelTargets();
     const panel = await chrome.attach(target!.targetId);

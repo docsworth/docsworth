@@ -480,6 +480,13 @@ describe("EditPage, the details in a line", () => {
     expect(field("path")).toBeNull();
   });
 
+  it("gives the path in full in a folder with the knowledge root's own name, which from there would be read as from the repository's top", async () => {
+    open({ ...WHOLE, page: { ...WHOLE.page, path: "knowledge/knowledge/deploy.md" } });
+    expect(field("path").value).toBe("knowledge/knowledge/deploy.md");
+    open(WHOLE);
+    expect(field("path").value).toBe(PAGE.path.slice("knowledge/".length));
+  });
+
   it("opens at the path for a move", async () => {
     open({ ...WHOLE, move: true });
     await vi.waitFor(() => expect(document.activeElement).toBe(field("path")));
@@ -490,7 +497,8 @@ describe("EditPage, the details in a line", () => {
 describe("EditPage, Save", () => {
   it.each([
     ["on GitHub", CAPS, "Open a PR", "To open a PR, say what changed and why.", "Ready to open the PR."],
-    ["in a folder", { ...CAPS, mode: "local" as const }, "Save", "To save, say what changed and why.", "Ready to save."],
+    // Which keeps no reason, so none is asked for.
+    ["in a folder", { ...CAPS, mode: "local" as const }, "Save", null, "Ready to save."],
   ])("says beside it what it waits for, or that it's ready: %s", async (_where, caps, name, askWhy, readyTo) => {
     open({ caps: { ...caps, knowledge_root: "knowledge" } });
     const save = root.querySelector<HTMLButtonElement>("button[type=submit]")!;
@@ -500,14 +508,17 @@ describe("EditPage, Save", () => {
       expect(save.disabled).toBe(text !== readyTo);
     };
     expect(save.textContent).toBe(name);
-    expect(root.querySelector("input[name=reason]")!.getAttribute("aria-describedby")).toBe(line().id);
+    expect((root.querySelector("input[name=reason]") ?? save).getAttribute("aria-describedby")).toBe(line().id);
+    expect(root.querySelector("input[name=reason]") === null).toBe(askWhy === null);
     await says("Nothing is changed yet.");
     choose("status", "draft");
-    await says(askWhy);
+    await says(askWhy ?? readyTo);
     fill("title", " ");
     fill("path", "deploying");
-    await says(`A title is needed. The new path must end with .md, under the knowledge root. ${askWhy}`);
-    reason("r");
+    if (askWhy) {
+      await says(`A title is needed. The new path must end with .md, under the knowledge root. ${askWhy}`);
+      reason("r");
+    }
     await says("A title is needed. The new path must end with .md, under the knowledge root.");
     fill("title", "Deploying");
     await says("The new path must end with .md, under the knowledge root.");
@@ -763,9 +774,8 @@ describe("EditPage, a page that changed on GitHub", () => {
   it("in a folder, whose page is seen changed a moment after it is, asks for it until it does", async () => {
     let asked = 0;
     const now = async () => (++asked < 3 ? PAGE : { ...PAGE, content: PAGE.content.replace("2. Promote.", "2. Promote slowly.") });
-    open({ caps: { ...CAPS, mode: "local" }, now, looks: [0, 5, 5, 5], onSubmit: vi.fn(async () => Promise.reject(MOVED_ON)) });
+    const { submit } = open({ caps: { ...CAPS, mode: "local" }, now, looks: [0, 5, 5, 5], onSubmit: vi.fn(async () => Promise.reject(MOVED_ON)) });
     type(PAGE.content.replace("30 minutes", "45 minutes"));
-    reason("r");
     await vi.waitFor(() => expect(root.querySelector<HTMLButtonElement>("button[type=submit]")!.disabled).toBe(false));
     root.querySelector<HTMLButtonElement>("button[type=submit]")!.click();
     await vi.waitFor(() => expect(said()).toContain("Nothing is saved yet: read it over, then save."));
@@ -809,6 +819,26 @@ describe("EditPage, a page that changed on GitHub", () => {
     } finally {
       copied.mockRestore();
     }
+  });
+
+  it("goes by the page a kept draft was made from for what fits in a field, not by the page as it is now", async () => {
+    const kept = new Map<string, string>();
+    const drafts = { getItem: (k: string) => kept.get(k) ?? null, removeItem: (k: string) => void kept.delete(k), setItem: (k: string, v: string) => void kept.set(k, v) };
+    const collection = { folder: "runbooks", fields: [{ name: "tier", type: "select" as const, options: ["1", "2"] }] };
+    open({ drafts, session: "s", page: { ...PAGE, collection, fields: { tier: "1" } } });
+    choose('"fields.tier"', "");
+    type(PAGE.content.replace("30 minutes", "45 minutes"));
+    await vi.waitFor(() => expect([...kept.values()][0]).toMatch(/45 minutes[^]*"tier":null/));
+    leave();
+    // Someone else wrote the tier as a list, and the same line another way: the two are to be chosen between.
+    const now = { ...PAGE, content: PAGE.content.replace("30 minutes", "60 minutes"), collection, fields: { tier: ["1"] }, invalid_fields: ["tier"] };
+    open({ drafts, session: "s", page: now });
+    expect(root.querySelector(".dw-field-had")!.textContent).toContain("The page has “1”, not an option");
+    [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Restore those changes")!.click();
+    await vi.waitFor(() => expect(root.querySelector(".dw-draft")).toBeNull());
+    await settled();
+    expect(root.querySelector<HTMLSelectElement>('[name="fields.tier"]')!.value).toBe("");
+    expect(root.querySelector(".dw-field-had")).toBeNull();
   });
 
   it("asks before leaving while that's all there is left of it: it's nowhere else", async () => {

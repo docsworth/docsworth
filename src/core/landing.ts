@@ -7,6 +7,7 @@ import { decodeContent, type GitHubClient, GitHubError, type GitTreeEntry } from
 import { writeAtomically } from "./atomic-write.js";
 import { copyNow, copyPath, CopyRefusal, removeCopiesDirIfEmpty, removeCopy, writeCopy } from "./verified-copies.js";
 import { folderWrite, readRegular } from "./store.js";
+import { AGENT_TRAILER } from "./agents.js";
 import { withCredit } from "./team/writes.js";
 import { type ChangeRequest, EMPTY_CHANGE, type FileChange, gitBlobSha, openChangePr, openPagePr, type PrRequest, type PrResult, WriteError } from "./writes.js";
 
@@ -89,14 +90,16 @@ export type CopyOp =
 
 /**
  * openPagePr's request, without where it goes: the lander knows that. `copies`, read after the
- * transform (local mode only): the verified copies the write changes too.
+ * transform (local mode only): the verified copies the write changes too. `agent`: an agent wrote the
+ * change, which its commit says.
  */
-export type FileRequest = Omit<PrRequest, "repo" | "baseBranch"> & { copies?: () => CopyOp[] };
+export type FileRequest = Omit<PrRequest, "repo" | "baseBranch"> & { copies?: () => CopyOp[]; agent?: boolean };
 
 /** openChangePr's, with the tree the change reads through, and `copies` read after `changes`. */
 export type LandChangeRequest = Omit<ChangeRequest, "repo" | "baseBranch" | "changes"> & {
   changes: (ref: string, tree: RepoTree) => Promise<FileChange[]>;
   copies?: () => CopyOp[];
+  agent?: boolean;
 };
 
 /** Writes as pull requests, from a fresh `docsworth/` branch: never the default branch. */
@@ -115,20 +118,20 @@ export class GitHubLander {
     this.tree = new GitHubTree(gh, repo);
   }
 
-  /** The trailer each commit message ends with, or null (local mode). */
-  get credit(): string | null {
-    return this.openedFor?.credit ?? null;
+  /** The trailers a commit message ends with, in one block, or null: that an agent wrote the change, and in team mode the person it's for. */
+  trailers(agent = false): string | null {
+    return [...(agent ? [AGENT_TRAILER] : []), ...(this.openedFor ? [this.openedFor.credit] : [])].join("\n") || null;
   }
 
   async landFile(req: FileRequest): Promise<Landed> {
     if (req.copies) throw new Error("a pull request keeps no verified copy");
-    const pr = await openPagePr(this.gh, { ...req, commitMessage: this.credited(req.commitMessage), repo: this.repo, baseBranch: this.base });
+    const pr = await openPagePr(this.gh, { ...req, commitMessage: this.credited(req), repo: this.repo, baseBranch: this.base });
     return this.noted(pr);
   }
 
   async landChange(req: LandChangeRequest): Promise<Landed> {
     if (req.copies) throw new Error("a pull request keeps no verified copy");
-    const pr = await openChangePr(this.gh, { ...req, commitMessage: this.credited(req.commitMessage), repo: this.repo, baseBranch: this.base, changes: (at) => req.changes(at, this.tree) });
+    const pr = await openChangePr(this.gh, { ...req, commitMessage: this.credited(req), repo: this.repo, baseBranch: this.base, changes: (at) => req.changes(at, this.tree) });
     return this.noted(pr);
   }
 
@@ -137,8 +140,8 @@ export class GitHubLander {
     return read(await this.gh.getBranchSha(this.repo, this.base), this.tree);
   }
 
-  private credited(message: string | (() => string)): () => string {
-    return () => withCredit(typeof message === "function" ? message() : message, this.credit);
+  private credited({ commitMessage: message, agent }: Pick<FileRequest, "commitMessage" | "agent">): () => string {
+    return () => withCredit(typeof message === "function" ? message() : message, this.trailers(agent));
   }
 
   /** The PR as landed, noted as the person's first (team mode). */
@@ -479,14 +482,14 @@ export class FolderLander {
     }
   }
 
-  private async write(fn: () => Promise<void>): Promise<Landed> {
-    const { history } = await folderWrite(this.root, this.config, this.author, fn, this.log);
+  private async write({ agent }: { agent?: boolean }, fn: () => Promise<void>): Promise<Landed> {
+    const { history } = await folderWrite(this.root, this.config, this.author, fn, this.log, agent);
     return { kind: "applied", history };
   }
 
   /** One file, as openPagePr writes one: read, transformed, compared with the disk again, then renamed into place. */
   landFile(req: FileRequest): Promise<Landed> {
-    return this.write(async () => {
+    return this.write(req, async () => {
       checkWritePath(this.root, this.config.knowledge_root, req.path);
       const abs = join(this.root, req.path);
       const read = now(abs);
@@ -535,7 +538,7 @@ export class FolderLander {
    * puts back what it wrote, each file only if it still holds what this write put there.
    */
   landChange(req: LandChangeRequest): Promise<Landed> {
-    return this.write(async () => {
+    return this.write(req, async () => {
       const tree = new DiskTree(this.root);
       let changes: FileChange[];
       try {

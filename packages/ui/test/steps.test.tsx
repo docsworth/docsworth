@@ -90,14 +90,15 @@ describe("the boxes", () => {
   document.body.append(host);
   let root: HTMLElement;
   let mine: Mine;
-  function Page({ content, was = NONE, at }: { content: string; was?: Personal; at: { root: HTMLElement } }) {
+  type Failed = (step: Element) => void;
+  function Page({ content, was = NONE, at, onFailed }: { content: string; was?: Personal; at: { root: HTMLElement }; onFailed?: Failed }) {
     const [p, setP] = useState(was);
     mine = { ...p, change: (to) => setP(to) };
-    return <WorkThrough steps={useSteps(at, { id: "rb-a", content }, mine)} offered />;
+    return <WorkThrough steps={useSteps(at, { id: "rb-a", content }, mine, onFailed)} offered />;
   }
-  const show = (content: string, was?: Personal) => {
+  const show = (content: string, was?: Personal, onFailed?: Failed) => {
     root = drawn(content);
-    render(<Page content={content} was={was} at={{ root }} />, host);
+    render(<Page content={content} was={was} at={{ root }} onFailed={onFailed} />, host);
   };
   afterEach(() => {
     render(null, host);
@@ -179,6 +180,61 @@ describe("the boxes", () => {
     await start();
     expect(host.textContent).toContain("This page has changed since you started");
     expect(ticked().some(Boolean)).toBe(false);
+  });
+
+  const failed = () => [...root.querySelectorAll<HTMLElement>(".dw-step-failed")];
+
+  it("have \"Didn't work\" by them where a problem can be reported: said of that step, which it doesn't tick, and holding no text", async () => {
+    const said: Element[] = [];
+    show(RUNBOOK, undefined, (step) => said.push(step));
+    await settle();
+    expect(failed()).toEqual([]); // only once they're working through it
+    const before = [root.textContent, drawnText(root).page.bare];
+    await start();
+    expect(failed().map((b) => b.getAttribute("aria-label"))).toEqual(LABELS.map((_, i) => `Step ${i + 1} didn't work`));
+    expect([root.textContent, drawnText(root).page.bare]).toEqual(before);
+    failed()[1]!.click();
+    failed()[5]!.click();
+    await settle();
+    expect(said).toEqual([stepsIn(root)[1], stepsIn(root)[5]]);
+    expect(ticked().some(Boolean)).toBe(false);
+    // Each once, however often the boxes are drawn again.
+    boxes()[0]!.click();
+    await settle();
+    expect(failed()).toHaveLength(6);
+    await start("Stop");
+    expect(failed()).toEqual([]);
+    expect([root.textContent, root.innerHTML]).toEqual([before[0], drawn(RUNBOOK).innerHTML]);
+    document.body.lastElementChild!.remove();
+  });
+
+  it("have none where one can't be, nor once it can't any more", async () => {
+    show(RUNBOOK);
+    await settle();
+    await start();
+    expect([boxes().length, failed().length]).toEqual([6, 0]);
+    render(<Page content={RUNBOOK} at={{ root }} onFailed={() => {}} />, host);
+    await settle();
+    expect(failed()).toHaveLength(6);
+    render(<Page content={RUNBOOK} at={{ root }} />, host);
+    await settle();
+    expect([boxes().length, failed().length]).toEqual([6, 0]);
+  });
+
+  it.each([
+    ["a line", "1. Stop *it* now\n2. b\n", "Stop it now|"],
+    ["a line with steps in it", "1. Stop it\n   1. first\n2. b\n", "Stop it|first"],
+    ["a paragraph, before its code", "1. Run this:\n\n   ```\n   stop\n   ```\n\n   It says so.\n2. b\n", "Run this:|stop It says so."],
+    ["a line, before its code", "1. Run this:\n   ```\n   stop\n   ```\n2. b\n", "Run this:|stop"],
+    ["code alone", "1. ```\n   stop\n   ```\n2. b\n", "stop|"],
+    ["a task", "- [ ] Tell them\n- [ ] b\n", "Tell them|"],
+  ])("have it where the step's first words end: %s", (_, md, where) => {
+    root = drawn(md);
+    showBoxes(stepsIn(root), new Set(), true);
+    // In the same line as them.
+    if (root.querySelector("li > p")) expect(root.querySelector("li > p > .dw-step-failed")).toBeTruthy();
+    root.querySelector(".dw-step-failed")!.append("|");
+    expect(stepsIn(root)[0]!.textContent!.trim().replace(/\s+/g, " ").replace(/ ?\| ?/, "|")).toBe(where);
   });
 
   it("aren't offered on a page of one step, nor shown on one that has come to that", async () => {

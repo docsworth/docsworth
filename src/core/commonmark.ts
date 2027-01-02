@@ -1,4 +1,4 @@
-// commonmark.js's parser, with a link destination read in linear time, two steps of its block
+// commonmark.js's parser, with a link destination and a link title read in linear time, two steps of its block
 // parse on a list nested deep, its code fence check on a line of backticks, and an ATX
 // heading's closing sequence on a run of spaces or tabs. Everything core parses markdown with
 // goes through it
@@ -18,6 +18,13 @@
 // by a space, it's the only scan in its run to succeed there. Which way a scan goes changes
 // only how long it takes (the tree is compared with commonmark.js's on random text,
 // test/commonmark.test.ts).
+//
+// A link's title, after its destination. commonmark.js's regex for one reads an escape two ways:
+// `\!` is a backslash and a punctuation mark, and a backslash and anything else. So a title with no
+// closing quote is tried every way there is to read its escapes, twice as many for each: `[a](b "`
+// and 24 escapes took 0.5 s, and 40 would take hours (found by the storage fuzz, 2026-12-31). Here a
+// regex that takes the same titles and reads each escape one way is asked first. Where it finds none,
+// there's none; where it finds one, commonmark.js's own reads it, at the first try.
 //
 // A thematic break, asked at each level of a list. At each block start on a line,
 // commonmark.js asks whether the rest of the line is a thematic break, with a regex that reads
@@ -71,7 +78,7 @@
 // heading start is commonmark.js's with that strip, and takes its place only where, alone, it
 // reads a probe of headings as commonmark.js's own start does.
 //
-// The inline parser's `parseLinkDestination`, `subject` and `pos`, and the block parser's
+// The inline parser's `parseLinkDestination`, `parseLinkTitle`, `subject` and `pos`, and the block parser's
 // `blocks`, `blockStarts`, `incorporateLine`, `addLine`, `tip` and line fields, and the methods
 // the heading start calls, are commonmark.js internals (0.31). If one of the functions or tables
 // is missing, that step is commonmark.js's own; an upgrade that changes what one does fails the
@@ -85,6 +92,7 @@ type InlineParser = {
   subject: string;
   pos: number;
   parseLinkDestination: (this: InlineParser) => string | null;
+  parseLinkTitle: (this: InlineParser) => string | null;
 };
 
 /** A block, as the block parser holds it. */
@@ -118,6 +126,7 @@ export class Parser extends CommonMarkParser {
     // commonmark.js's `Parser` returns a plain object, which is `this` here.
     const parser = this as unknown as Partial<BlockParser>;
     linearDestinations(parser.inlineParser);
+    linearTitles(parser.inlineParser);
     linearBlockStarts(parser);
     linearBlankLines(parser);
   }
@@ -228,6 +237,18 @@ function linearDestinations(inline: Partial<InlineParser> | undefined): void {
     // Unbalanced at a space or the end: commonmark.js gives up there, as here.
     this.pos = run.end;
     return null;
+  };
+}
+
+/** commonmark.js's `reLinkTitle`, each escape read one way: a backslash, then any character. */
+const TITLE = /"(?:\\[^]|[^\\"\0])*"|'(?:\\[^]|[^\\'\0])*'|\((?:\\[^]|[^\\()\0])*\)/y;
+
+function linearTitles(inline: Partial<InlineParser> | undefined): void {
+  const read = inline?.parseLinkTitle;
+  if (!inline || typeof read !== "function") return;
+  inline.parseLinkTitle = function () {
+    TITLE.lastIndex = this.pos;
+    return TITLE.test(this.subject) ? read.call(this) : null;
   };
 }
 

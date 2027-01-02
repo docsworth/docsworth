@@ -1,12 +1,15 @@
+import { useGuest } from "../guest.js";
 import { useEffect, useState } from "preact/hooks";
 import { pressed, SHORTCUT_GROUPS, SHORTCUTS, shortcutLabel } from "../shortcuts.js";
 import { Dialog } from "./dialog.js";
 
 /** Every shortcut there is, by where it works (../shortcuts.ts). */
 export function ShortcutList() {
+  // A guest has no editor.
+  const guest = useGuest();
   return (
     <table class="dw-shortcuts">
-      {SHORTCUT_GROUPS.map(({ where, names }) => (
+      {SHORTCUT_GROUPS.filter((g) => !guest || !g.writes).map(({ where, names }) => (
         <tbody key={where}>
           <tr>
             <th scope="rowgroup" colSpan={2}>

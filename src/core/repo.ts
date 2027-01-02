@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, posix, relative, sep } from "node:path";
 import { type Codeowners, loadCodeowners } from "./codeowners.js";
-import { type Config, loadConfig } from "./config.js";
-import { splitFrontmatter } from "./frontmatter.js";
-import { type FieldIssue, type Frontmatter, parseSources, type Source, validateFrontmatter } from "./schema.js";
+import { type Config, loadConfig, pageFolders } from "./config.js";
+import { splitFrontmatter, writtenFields } from "./frontmatter.js";
+import type { WrittenFields } from "./page-fields.js";
+import { amongPages, type FieldIssue, type Frontmatter, parseSources, type Source, truthProblem, validateFrontmatter } from "./schema.js";
 import { applyRecords, contains, readRecords, type RecordsHooks, type Remembered, type Verification, type VerificationRecord } from "./verifications.js";
 import { copiesStamp, copyIdOf, listCopies, readCopy } from "./verified-copies.js";
 import { gitBlobSha } from "./writes.js";
@@ -24,12 +25,22 @@ export interface Page extends Frontmatter {
   sources?: Source[];
   /** Why `sources` is malformed: lint's error, and the check's "not checked". The page still loads. */
   sourcesProblem?: string;
+  /** Where it says its truth lives: `page`, `code` (the files in `sources`), or a link. Absent where it doesn't say. */
+  source_of_truth?: string;
+  /** Why the field is malformed: lint's error. The page still loads, as one that doesn't say. */
+  truthProblem?: string;
+  /** The values it has for its collection's fields (`fields`), as written. What they're of is the config's to say (`collectionAt`). */
+  fields?: WrittenFields;
+  /** Why `fields` holds none: lint's warning. */
+  fieldsProblem?: string;
   /**
    * Set when a verification record counts for the page (verifications.ts): then `last_verified` is
    * the record's date, and this says whose it is. The file's own date is `frontmatter_verified`.
    */
   verification?: Verification;
   frontmatter_verified?: string;
+  /** For a day gone by (`--as-of`): `last_verified` came after it, so by then the page isn't known to have been verified (`markVerifiedSince`). */
+  verified_since?: true;
   /** The file's own `sources`, when a record moved one of their pins (`sources` has the moved ones). */
   frontmatter_sources?: Source[];
   /**
@@ -132,6 +143,15 @@ export function extractHeadings(body: string): string[] {
     .map((l) => l.replace(/^#{1,6}\s+/, "").trim());
 }
 
+/**
+ * The page a folder opens with, of the pages in it: its index.md, else its README.md, which GitHub
+ * and MkDocs show there too. The knowledge root's is the root map.
+ */
+export function folderIndex<T extends { path: string }>(inDir: readonly T[]): T | undefined {
+  const named = (name: RegExp) => inDir.find((p) => name.test(posix.basename(p.path)));
+  return named(/^index\.md$/i) ?? named(/^readme\.md$/i);
+}
+
 /** Resolve a relative link from a page to a repo-relative posix path. */
 export function resolveLink(fromPath: string, target: string): string {
   let t = target;
@@ -158,8 +178,9 @@ export function walkMarkdown(dir: string): string[] {
   });
 }
 
-export function parsePage(path: string, text: string): Page | InvalidPage {
-  const doc = splitFrontmatter(text);
+/** `quiet` as `splitFrontmatter`'s: no YAML warning, which quotes the page's line on stderr. */
+export function parsePage(path: string, text: string, { quiet = false } = {}): Page | InvalidPage {
+  const doc = splitFrontmatter(text, { quiet });
   if (!doc.data) return { path, issues: [{ field: "(frontmatter)", message: doc.error ?? "missing frontmatter" }] };
   const rawId = typeof doc.data.id === "string" ? doc.data.id : undefined;
   const slug = typeof doc.data.slug === "string" ? { slug: doc.data.slug } : {};
@@ -167,10 +188,16 @@ export function parsePage(path: string, text: string): Page | InvalidPage {
   if (!v.ok) return { path, id: rawId, ...slug, issues: v.issues };
   const parsed = doc.data.sources === undefined ? null : parseSources(doc.data.sources);
   const sources = !parsed ? {} : "problem" in parsed ? { sources: [], sourcesProblem: parsed.problem } : { sources: parsed.sources };
+  // Out of the schema as `sources` is, and for the same reason: it never decides what is served or cited.
+  const told = doc.data.source_of_truth;
+  const problem = told === undefined ? null : truthProblem(told);
+  const truth = told === undefined ? {} : problem ? { truthProblem: `\`source_of_truth\` ${problem}` } : { source_of_truth: told as string };
   return {
     ...v.value,
     ...slug,
     ...sources,
+    ...truth,
+    ...writtenFields(text, doc.data),
     path,
     body: doc.body,
     headings: extractHeadings(doc.body),
@@ -181,16 +208,32 @@ export function parsePage(path: string, text: string): Page | InvalidPage {
 }
 
 /**
- * A source in the knowledge repo itself is refused, by slug here and by id where the check
- * reads GitHub. A page naming its own file would alarm again after every verify, and one
- * naming another page could show the caller a page they can't see. The problem names the
- * entry by its index, never its path.
+ * The knowledge repository, and where in it the pages are, for the rule on which of its files a page may
+ * name (`outsidePages`): each folder as the config names it and, where that's a symbolic link, as git has it.
  */
-function refuseKnowledgeRepo(page: Page, knowledgeRepo: string): void {
-  const i = page.sources?.findIndex((s) => s.repo.toLowerCase() === knowledgeRepo.toLowerCase()) ?? -1;
-  if (i < 0) return;
-  page.sources = [];
-  page.sourcesProblem = `\`sources[${i}]\` names this knowledge repository: a page's sources are files in other repositories`;
+export function knowledgeOf(root: string, config: Config): { knowledgeRepo?: string; pageFolders: string[] } {
+  const inGit = (folder: string) => {
+    try {
+      return [relative(realpathSync(root), realpathSync(join(root, folder))).split(sep).join("/")];
+    } catch {
+      return []; // not there
+    }
+  };
+  return { knowledgeRepo: config.github.repo, pageFolders: pageFolders(config).flatMap((folder) => [folder, ...inGit(folder)]) };
+}
+
+/**
+ * A source among the knowledge repo's own pages is refused, by slug here and by id where the check
+ * reads GitHub. The problem names the entry by its index, never its path.
+ */
+function refusePages(page: Page, { knowledgeRepo, pageFolders }: ReturnType<typeof knowledgeOf>): void {
+  for (const [i, s] of (page.sources ?? []).entries()) {
+    const why = s.repo.toLowerCase() === knowledgeRepo?.toLowerCase() ? amongPages(s.path, pageFolders) : null;
+    if (!why) continue;
+    page.sources = [];
+    page.sourcesProblem = `\`sources[${i}]\` is ${why}`;
+    return;
+  }
 }
 
 export function isPage(p: Page | InvalidPage): p is Page {
@@ -212,6 +255,8 @@ export interface LoadOptions extends RecordsHooks {
    * loader takes them for itself). Taken here when absent.
    */
   stamps?: { pages: string; copies: string };
+  /** Say nothing of a page's YAML on stderr, for a caller whose output is read by people who can't see every page. */
+  quiet?: boolean;
   /** Run after the pages are read, before the copies (tests). */
   afterPages?: () => void;
 }
@@ -231,9 +276,9 @@ export function served(repo: Repo, page: Page): Page {
  * audience: an audience narrowed by hand since, or an owner changed, isn't answered with the copy's
  * text. Parsed at the draft's path, so its links resolve where the page is now.
  */
-export function servedCopy(page: Page, bytes: Buffer): { page: Page } | { problem: string } {
+export function servedCopy(page: Page, bytes: Buffer, opts?: { quiet?: boolean }): { page: Page } | { problem: string } {
   if (page.status !== "draft") return { problem: `its page \`${page.id}\` isn't a draft` };
-  const parsed = parsePage(page.path, bytes.toString("utf8"));
+  const parsed = parsePage(page.path, bytes.toString("utf8"), opts);
   if (!isPage(parsed)) return { problem: "isn't a valid page" };
   if (parsed.status !== "canonical") return { problem: "isn't canonical" };
   if (parsed.id !== page.id) return { problem: `its id isn't its page's (\`${page.id}\`)` };
@@ -260,11 +305,12 @@ export function loadRepo(root: string, config: Config = loadConfig(root), opts: 
     const path = relative(root, abs).split(sep).join("/");
     // The bytes once: parsed as text, and hashed as git hashes a blob, so the blob is the file's.
     const bytes = readFileSync(abs);
-    const parsed = parsePage(path, bytes.toString("utf8"));
+    const parsed = parsePage(path, bytes.toString("utf8"), opts);
     parsed.blob = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
     (isPage(parsed) ? pages : invalid).push(parsed as never);
   }
-  if (config.github.repo) for (const p of pages) refuseKnowledgeRepo(p, config.github.repo);
+  const knowledge = knowledgeOf(root, config);
+  for (const p of pages) refusePages(p, knowledge);
   const records: RepoRecords = { commonDir: null, remote: null, commit: null, stamp: "", futureIgnored: false, contained: [], pending: [] };
   let candidates = opts.records;
   if (!candidates) {
@@ -284,7 +330,7 @@ export function loadRepo(root: string, config: Config = loadConfig(root), opts: 
   const byId = new Map<string, Page>();
   for (const p of pages) if (!byId.has(p.id)) byId.set(p.id, p);
   opts.afterPages?.();
-  const copies = before ? loadCopies(root, config, byId, before) : null;
+  const copies = before ? loadCopies(root, config, byId, before, opts) : null;
   return {
     root,
     config,
@@ -308,7 +354,7 @@ function stampsNow(root: string, config: Config): { pages: string; copies: strin
  * If the pages or the copies changed since `before`, none is served: the load may hold a page read
  * before a move and a copy written after it, whose links would resolve from the wrong place.
  */
-function loadCopies(root: string, config: Config, byId: ReadonlyMap<string, Page>, before: { pages: string; copies: string }): Pick<Repo, "verified" | "copies" | "copiesUnsettled" | "copyBlobs"> {
+function loadCopies(root: string, config: Config, byId: ReadonlyMap<string, Page>, before: { pages: string; copies: string }, opts: LoadOptions): Pick<Repo, "verified" | "copies" | "copiesUnsettled" | "copyBlobs"> {
   const verified = new Map<Page, Page>();
   const copies: CopyReport[] = [];
   const copyBlobs = new Map<string, string>();
@@ -322,7 +368,7 @@ function loadCopies(root: string, config: Config, byId: ReadonlyMap<string, Page
     const page = byId.get(file.id);
     const bytes = readCopy(root, file);
     copyBlobs.set(file.id, bytes ? gitBlobSha(bytes) : "other");
-    const r = !page ? { problem: "names no page" } : !bytes ? { problem: "can't be read" } : servedCopy(page, bytes);
+    const r = !page ? { problem: "names no page" } : !bytes ? { problem: "can't be read" } : servedCopy(page, bytes, opts);
     if ("page" in r) verified.set(page!, r.page);
     else copies.push({ path: file.path, problem: r.problem });
   }

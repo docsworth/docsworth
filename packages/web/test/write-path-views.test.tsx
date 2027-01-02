@@ -463,6 +463,19 @@ describe("the edit screen's write path (R20–R22)", () => {
     return { id: page.id, path: page.path, type: page.type, status: page.status, review_every: page.review_every, title: page.title, description: null, content: `${page.content}\nA line from PR 7.\n`, links: page.links, pr: { number: 7, url: "https://github.com/acme/knowledge/pull/7" } };
   };
 
+  it("has the PR's own fields and no more: one it took out isn't the default branch's again", async () => {
+    const { real } = clientWith();
+    const collection = { folder: "runbooks", fields: [{ name: "tier", type: "select", options: ["1", "2"] }, { name: "cause", type: "text" }] };
+    const { root } = await editing({
+      ...PRS("alice"),
+      ui_page: async (args) => ({ ...(await real<object>("ui_page", args)), collection, fields: { tier: "3", cause: "A cable" }, invalid_fields: ["tier"], redacted_fields: ["cause"] }),
+      ui_pr_page: async (args) => ({ ...(await prVersion(real)(args)), collection }),
+    });
+    await vi.waitFor(() => expect(root.textContent).toContain("You're changing this page as your open PR #7 has it"));
+    const field = (name: string) => root.querySelector<HTMLInputElement | HTMLSelectElement>(`[name="fields.${name}"]`)!;
+    expect([field("tier").value, field("cause").value, (field("cause") as HTMLInputElement).readOnly]).toEqual(["", "", false]);
+  });
+
   it("opens the caller's own PR's version by default, and adds the change to it with pr_number", async () => {
     const { real } = clientWith();
     const { root, view } = await editing({ ...PRS("Alice"), ui_pr_page: prVersion(real) });

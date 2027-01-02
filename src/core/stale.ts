@@ -1,5 +1,5 @@
 import { changedSinceVerified } from "./changed-since.js";
-import { pageStatus } from "./gate.js";
+import { pageStatus, sinceThen } from "./gate.js";
 import type { Page, Repo } from "./repo.js";
 import type { SlaState } from "./sla.js";
 import { type ChangedSource, changedOf, type PageSourceReport } from "./sources.js";
@@ -18,7 +18,7 @@ export interface StaleEntry {
   pending?: true;
 }
 
-const daysAgo = (n: number) => `${n} ${n === 1 ? "day" : "days"} ago`;
+export const daysAgo = (n: number) => `${n} ${n === 1 ? "day" : "days"} ago`;
 
 /**
  * Pages past their SLA or without a resolvable team owner (§4.2 `stale`). Deprecated
@@ -34,7 +34,7 @@ export function listStale(pages: Page[], repo: Repo, now: Date, ownerTeam?: stri
     if (!s.owned) out.push({ ...base, reason: "unowned", detail: s.ownership_problem ?? "unowned" });
     else if (s.sla.state === "overdue")
       out.push({ ...base, reason: "overdue", detail: `due ${s.sla.due}, ${daysAgo(-(s.sla.days_until_due ?? 0))}` });
-    else if (s.sla.state === "unverified") out.push({ ...base, reason: "unverified", detail: "no valid last_verified" });
+    else if (s.sla.state === "unverified") out.push({ ...base, reason: "unverified", detail: sinceThen(page) ?? "no valid last_verified" });
   }
   return out.sort((a, b) => (a.due ?? "").localeCompare(b.due ?? ""));
 }
@@ -59,6 +59,22 @@ export function listChanged(pages: Page[], repo: Repo, now: Date, ownerTeam?: st
       reason: "changed",
       detail: `changed since it was verified on ${p.last_verified}`,
     }));
+}
+
+/** How many pages one reason names. */
+const UNTOLD_NAMED = 3;
+
+/** What `stale` says of the citable pages it can't tell of (changed-since.ts): how many, then the first few for each reason. */
+export function untoldLines(repo: Repo, now: Date, ownerTeam?: string): string[] {
+  const { untold, why } = changedSinceVerified(repo, now);
+  const by = new Map<string, string[]>();
+  for (const p of untold) if (!ownerTeam || p.owner_team === ownerTeam) by.set(why.get(p)!, [...(by.get(why.get(p)!) ?? []), p.path]);
+  const all = [...by.values()].flat().length;
+  if (!all) return [];
+  return [
+    `couldn't tell whether ${all} citable ${all === 1 ? "page" : "pages"} changed since being verified:`,
+    ...[...by].map(([reason, paths]) => `  ${paths.slice(0, UNTOLD_NAMED).join(", ")}${paths.length > UNTOLD_NAMED ? ` and ${paths.length - UNTOLD_NAMED} more` : ""}: ${reason}`),
+  ];
 }
 
 export interface DraftEntry {

@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import { useMemo } from "preact/hooks";
+import { useEffect, useMemo } from "preact/hooks";
 import type { LoadAttachment } from "../attachments.js";
 import type { DocsworthClient } from "../client.js";
 import { folderHref } from "../folders.js";
@@ -8,6 +8,7 @@ import { pageRoute } from "../markdown.js";
 import type { FolderPage, PageSummary, UiReadResponse } from "../types.js";
 import { Description, ErrorNotice, Link, type Navigate, PageMeta } from "./basics.js";
 import { Loaded, useCall, useKept } from "./call.js";
+import type { CollectionPages } from "./collection.js";
 import { pagesHref } from "./listing.js";
 import { Crumbs } from "./nav.js";
 import { Prose } from "./pages.js";
@@ -57,11 +58,19 @@ function IndexText({ client, index, knowledgeRoot, navigate, attachments, ...scr
   );
 }
 
-/** Folder `path`'s page. `attachments` loads an index page's own images and files, by its id; `tools` is what else can be done with the folder. */
-export function FolderView(props: { tools?: ComponentChildren; client: DocsworthClient; path: string; knowledgeRoot: string | null; navigate: Navigate; attachments: (id: string) => LoadAttachment } & Scrolls) {
+/** How a collection is to be shown, as the address has it (page-fields.ts); any other fragment is a heading's, of the folder's index page. */
+const isView = (fragment: string) => fragment.startsWith("view--");
+
+/** Folder `path`'s page. `view`: what the address has after its `#`. `collection` draws the folder's pages where it's one: its code is a chunk of the host's. `attachments` loads an index page's own images and files, by its id; `tools` is what else can be done with the folder. */
+export function FolderView(props: { tools?: ComponentChildren; client: DocsworthClient; path: string; view?: string; collection: (shown: Parameters<typeof CollectionPages>[0]) => ComponentChildren; knowledgeRoot: string | null; navigate: Navigate; attachments: (id: string) => LoadAttachment } & Scrolls) {
   const { client, path, navigate, target } = props;
   // Kept while "Show them" asks again, so the index page's text stays as it is.
-  const list = useKept<FolderPage>(client, "ui_folder", { path });
+  const view = isView(props.view ?? "") ? props.view : undefined;
+  const list = useKept<FolderPage>(client, "ui_folder", { path, view });
+  // The address has another view, by Back or a link: asked for unless it has been. From its start: how many were asked for was of the one before.
+  useEffect(() => {
+    if (list.args.view !== view) list.ask({ ...list.args, view, limit: undefined });
+  }, [view]);
   const parts = path === "." ? [] : path.split("/").filter(Boolean);
   const name = parts.at(-1) ?? "The root folder";
   const crumbs = <Crumbs folders={parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"))} title={name} newIn={parts.join("/") || "."} navigate={navigate} />;
@@ -91,6 +100,24 @@ export function FolderView(props: { tools?: ComponentChildren; client: Docsworth
           <IndexText client={client} index={f.index} knowledgeRoot={props.knowledgeRoot} navigate={navigate} attachments={props.attachments} target={target?.page === folderTarget(path) ? target : null} onTargetSettled={props.onTargetSettled} />
         </>
       )}
+      {f.collection && (
+        <section aria-labelledby="dw-folder-pages">
+          <h2 id="dw-folder-pages">Pages</h2>
+          {props.collection({
+            list,
+            path,
+            navigate,
+            more: (
+              <p class="dw-muted">
+                <Link href={pagesHref({ path: parts.join("/") })} navigate={navigate}>
+                  Every page here
+                </Link>
+                , by type, state and review date.
+              </p>
+            ),
+          })}
+        </section>
+      )}
       {f.dirs.length > 0 && (
         <section aria-labelledby="dw-folder-dirs">
           <h2 id="dw-folder-dirs">Folders</h2>
@@ -105,39 +132,41 @@ export function FolderView(props: { tools?: ComponentChildren; client: Docsworth
           </ul>
         </section>
       )}
-      <section aria-labelledby="dw-folder-pages">
-        <h2 id="dw-folder-pages">Pages</h2>
-        {f.pages.length === 0 && <p class="dw-muted">No {f.index ? "other " : ""}page here{f.others ? " is for everyone" : ""}.</p>}
-        <ul class="dw-folder-pages">
-          {f.pages.map((p) => (
-            <li key={p.id}>
-              <Link href={pageRoute(p.id)} navigate={navigate}>
-                {p.title}
-              </Link>
-              {p.status !== "canonical" && <span class="dw-muted"> · {p.status === "deprecated" ? "retired" : p.status}</span>}
-              {p.description && <Description text={p.description} />}
-            </li>
-          ))}
-        </ul>
-        {f.total > f.pages.length && (
+      {!f.collection && (
+        <section aria-labelledby="dw-folder-pages">
+          <h2 id="dw-folder-pages">Pages</h2>
+          {f.pages.length === 0 && <p class="dw-muted">No {f.index ? "other " : ""}page here{f.others ? " is for everyone" : ""}.</p>}
+          <ul class="dw-folder-pages">
+            {f.pages.map((p) => (
+              <li key={p.id}>
+                <Link href={pageRoute(p.id)} navigate={navigate}>
+                  {p.title}
+                </Link>
+                {p.status !== "canonical" && <span class="dw-muted"> · {p.status === "deprecated" ? "retired" : p.status}</span>}
+                {p.description && <Description text={p.description} />}
+              </li>
+            ))}
+          </ul>
+          {f.total > f.pages.length && (
+            <p class="dw-muted">
+              The first {f.pages.length} of {f.total}.{" "}
+              {f.pages.length < ALL && (
+                <button type="button" class="secondary" disabled={list.busy} onClick={() => list.ask({ ...list.args, limit: ALL })}>
+                  Show all {f.total}
+                </button>
+              )}
+            </p>
+          )}
+          <Others n={f.others} one="Another page or folder is here" many="more pages and folders are here" onShow={() => list.ask({ ...list.args, all: true })} />
+          {Boolean(list.error) && <ErrorNotice error={list.error} />}
           <p class="dw-muted">
-            The first {f.pages.length} of {f.total}.{" "}
-            {f.pages.length < ALL && (
-              <button type="button" class="secondary" disabled={list.busy} onClick={() => list.ask({ ...list.args, limit: ALL })}>
-                Show all {f.total}
-              </button>
-            )}
+            <Link href={pagesHref({ path: parts.join("/") })} navigate={navigate}>
+              As a table
+            </Link>
+            , with every page in the folders below, to filter and sort.
           </p>
-        )}
-        <Others n={f.others} one="Another page or folder is here" many="more pages and folders are here" onShow={() => list.ask({ ...list.args, all: true })} />
-        {Boolean(list.error) && <ErrorNotice error={list.error} />}
-        <p class="dw-muted">
-          <Link href={pagesHref({ path: parts.join("/") })} navigate={navigate}>
-            As a table
-          </Link>
-          , with every page in the folders below, to filter and sort.
-        </p>
-      </section>
+        </section>
+      )}
     </article>
   );
 }

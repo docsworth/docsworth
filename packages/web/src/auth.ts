@@ -202,8 +202,8 @@ export async function readMode(fetchFn: typeof fetch = fetch): Promise<Mode> {
   }
 }
 
-/** A claimed invite: the person's token and login, or why not. */
-export type Claimed = { ok: true; token: string; login: string } | { ok: false; why: "used" | "limited" | "failed" };
+/** A claimed invite: the person's token and login (null for a guest, who has none), or why not. */
+export type Claimed = { ok: true; token: string; login: string | null } | { ok: false; why: "used" | "limited" | "failed" };
 
 /**
  * Claims an invite for this browser (`POST /invite/claim`, as `client: "web"`). As claimCode, the
@@ -216,9 +216,10 @@ export async function claimInvite(code: string, label: string, fetchFn: typeof f
     if (res.status === 404) return { ok: false, why: "used" };
     if (res.status === 429) return { ok: false, why: "limited" };
     if (!res.ok) return { ok: false, why: "failed" };
-    const body = (await res.json()) as { token?: unknown; login?: unknown };
-    if (typeof body.token !== "string" || !PERSONAL_TOKEN_RE.test(body.token) || typeof body.login !== "string") return { ok: false, why: "failed" };
-    return { ok: true, token: body.token, login: body.login };
+    const body = (await res.json()) as { token?: unknown; login?: unknown; guest?: unknown };
+    const guest = body.login === null && typeof body.guest === "string";
+    if (typeof body.token !== "string" || !PERSONAL_TOKEN_RE.test(body.token) || (typeof body.login !== "string" && !guest)) return { ok: false, why: "failed" };
+    return { ok: true, token: body.token, login: guest ? null : (body.login as string) };
   } catch {
     return { ok: false, why: "failed" };
   }

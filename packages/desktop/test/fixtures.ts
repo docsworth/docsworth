@@ -278,15 +278,18 @@ export class Service {
     };
   }
 
-  /** Another program on this test's port, noting what it's sent since it started. */
+  /** Another program on this test's port, noting what it's sent since it started. `held`: it answers a call, but not a request for proof, that many ms after it came, and says which came on a connection it had answered. */
   impostor(): Record<string, Command> {
     const seen: string[] = [];
     return {
-      "impostor-start": async () => {
+      "impostor-start": async (held) => {
         seen.length = 0;
+        const answered = new WeakSet<object>();
         const server = (this.pretending = createServer((req, res) => {
-          seen.push(`${req.method} ${req.url}, ${req.headers.authorization ? "WITH AUTHORIZATION" : "no authorization"}`);
-          res.setHeader("access-control-allow-origin", "*").end("{}");
+          seen.push(`${req.method} ${req.url}, ${req.headers.authorization ? "WITH AUTHORIZATION" : "no authorization"}${answered.has(req.socket) ? ", after an answer" : ""}`);
+          res.setHeader("access-control-allow-origin", "*");
+          if (!held || req.url === "/pair/prove") return void res.end("{}");
+          setTimeout(() => (answered.add(req.socket), res.end("{}")), Number(held));
         }));
         // launchd may still be ending the service, which has the port until then. And where the service closed
         // the page's connections itself, macOS keeps the port from another user's program than launchd's for 30 s.

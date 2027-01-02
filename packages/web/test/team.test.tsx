@@ -564,8 +564,8 @@ describe("against a team server (R29)", () => {
     });
   });
 
-  /** Asks the server: an invite link for `login`, the tokens it holds, or to revoke `login`. */
-  async function ask<T>(m: { invite: string } | { tokens: true } | { revoke: string }, key: "link" | "tokens" | "revoked"): Promise<T> {
+  /** Asks the server: an invite link for `login`, or for a guest of that name, the tokens it holds, or to revoke `login`. */
+  async function ask<T>(m: { invite: string } | { guest: string } | { tokens: true } | { revoke: string }, key: "link" | "tokens" | "revoked"): Promise<T> {
     const before = replies.length;
     child.send(m);
     return vi.waitFor(() => {
@@ -588,8 +588,8 @@ describe("against a team server (R29)", () => {
   }
 
   /** Connects a browser through an invite opened in it; its token, as the browser keeps it. */
-  async function connected(login: string, path = "/") {
-    const link = await ask<string>({ invite: login }, "link");
+  async function connected(login: string, path = "/", who: { invite: string } | { guest: string } = { invite: login }) {
+    const link = await ask<string>(who, "link");
     const at = new URL(link);
     const { root, browser } = await boot(`${path}${at.hash}`, "Connect this browser to");
     button(root, "Connect").click();
@@ -753,6 +753,112 @@ describe("against a team server (R29)", () => {
     await vi.waitFor(() => expect(root.textContent).toContain("This browser's token no longer works."), { timeout: 8000 });
     expect(root.textContent).toContain("It was revoked, or went unused too long. Ask this server's admin for a new invite");
     expect(root.textContent).not.toContain("docsworth serve");
+  });
+
+  describe("as a guest, who has no GitHub account", () => {
+    /** Each tool the app calls from now on, with what was wrong with its answer. */
+    function watchCalls() {
+      const calls: { tool: string; wrong?: string }[] = [];
+      const real = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await real(input, init);
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        if (body?.method !== "tools/call") return res;
+        const text = await res.text();
+        const said = JSON.parse(/^data: (.*)$/m.exec(text)?.[1] ?? text);
+        const wrong = said.error?.message ?? (said.result?.isError ? JSON.stringify(said.result.structuredContent ?? said.result.content) : undefined);
+        calls.push({ tool: body.params.name, ...(wrong ? { wrong } : {}) });
+        return new Response(text, { status: res.status, headers: res.headers });
+      });
+      return calls;
+    }
+    const shut = (root: HTMLElement) => (render(null, root), root.remove());
+    const links = (root: HTMLElement) => [...root.querySelectorAll("a, button")].map((a) => a.textContent!.trim());
+
+    it("every screen asks only for what they're answered, and offers no change to a page", async () => {
+      const browser = await connected("", "/", { guest: "Sam Lee" });
+      const calls = watchCalls();
+      for (const [path, text] of [
+        ["/", "Knowledge repositories"],
+        ["/r/alpha/", /the \d+ pages Sam Lee \(guest\) can see/],
+        ["/r/alpha/pages", "All pages"],
+        ["/r/alpha/search?q=deploy", "Deploy to production"],
+        ["/r/alpha/p/rb-deploy-prod", "Deploy to production"],
+        ["/r/alpha/p/rb-deploy-prod/graph", "Deploy to production"],
+        ["/r/alpha/p/svc-payments", "Payments API"],
+        ["/r/alpha/folder?path=runbooks", "Deploy to production"],
+        ["/r/alpha/t/platform", "platform"],
+        ["/r/alpha/graph", "graph"],
+      ] as const) {
+        const { root } = await boot(path, text, browser);
+        // What's asked for once who this is, and the page, are known.
+        for (let n = -1; n !== calls.length; await new Promise((r) => setTimeout(r, 150))) n = calls.length;
+        expect(links(root).filter((l) => /^(Edit|New page here|Capture|Retire.*|Verify.*|I followed this.*|It worked.*|Move.*|Make a copy.*|\+|Go through.*)$/.test(l)), path).toEqual([]);
+        expect(root.textContent, path).not.toMatch(/@null|undefined|Docsworth pro adds/);
+        shut(root);
+      }
+      expect(calls.filter((c) => c.wrong)).toEqual([]);
+      expect(calls.length).toBeGreaterThan(20);
+    }, 90_000);
+
+    it("says in Settings who they are and until when, and how another browser is connected", async () => {
+      const browser = await connected("", "/", { guest: "Ana" });
+      const { root } = await boot("/r/alpha/settings", "Connected as Ana, a guest until", browser);
+      await vi.waitFor(() => expect(root.textContent).toContain("a guest, as Ana: the pages everyone here may read"), { timeout: 8000 });
+      expect(root.textContent).toMatch(/a guest until \d{4}-\d\d-\d\d\. Ask whoever invited you to renew it\./);
+      expect([...root.querySelectorAll("h3")].map((h) => h.textContent)).toContain("Connect another browser");
+      expect(root.textContent).not.toMatch(/extension|Docsworth pro|In the editor|Editing or writing/);
+      button(root, "Make a link").click();
+      await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('input[aria-label="The link"]')?.value).toMatch(/#i=/), { timeout: 8000 });
+    }, 30_000);
+
+    it("finds at an address that changes a page, or makes one, that guests don't", async () => {
+      const browser = await connected("", "/", { guest: "Sam Lee" });
+      const calls = watchCalls();
+      for (const path of ["/r/alpha/p/rb-deploy-prod/edit", "/r/alpha/capture", "/r/alpha/capture?from=rb-deploy-prod"]) shut((await boot(path, "Guests don't change pages", browser)).root);
+      expect(calls.filter((c) => c.wrong)).toEqual([]);
+    }, 30_000);
+
+    /** A policy that refuses them `ui_capabilities`, as one that gives `list` to a team alone does. */
+    const refuseCapabilities = () => {
+      const real = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = typeof init?.body === "string" ? JSON.parse(init.body) : null;
+        if (body?.params?.name !== "ui_capabilities") return real(input, init);
+        const error = { error: { code: "forbidden", message: "policy allows `list` only for @acme/platform" } };
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: JSON.stringify(error) }], structuredContent: error } }), { status: 200, headers: { "content-type": "application/json" } });
+      });
+    };
+
+    it("is known for one where the server won't say who they are with the rest: nothing is drawn or asked that's refused them", async () => {
+      const browser = await connected("", "/", { guest: "Sam Lee" });
+      refuseCapabilities();
+      const calls = watchCalls();
+      const { root } = await boot("/r/alpha/p/rb-deploy-prod", "Deploy to production", browser);
+      for (let n = -1; n !== calls.length; await new Promise((r) => setTimeout(r, 150))) n = calls.length;
+      expect(calls.map((c) => c.tool)).not.toContain("ui_gone");
+      expect(links(root).filter((l) => /^(Edit|New page here|Retire.*|Verify.*|Move.*)$/.test(l))).toEqual([]);
+      shut(root);
+      await boot("/r/alpha/p/rb-deploy-prod/edit", "Guests don't change pages", browser);
+    }, 30_000);
+
+    it("isn't what someone on GitHub is taken for where the server won't say who they are: a policy can refuse them that", async () => {
+      const browser = await connected("alice");
+      refuseCapabilities();
+      const calls = watchCalls();
+      const { root } = await boot("/r/alpha/p/rb-deploy-prod", "Deploy to production", browser);
+      await vi.waitFor(() => expect(calls.map((c) => c.tool)).toContain("ui_gone"), { timeout: 8000 });
+      expect(links(root)).toContain("Edit");
+      shut(root);
+      await boot("/r/alpha/p/rb-deploy-prod/edit", /Checking for your open pull request|Loading the page|Edit/, browser);
+      expect(document.body.textContent).not.toContain("Guests don't change pages");
+    }, 30_000);
+
+    it("keeps their lists by their own id, apart from a person's", async () => {
+      const browser = await connected("", "/", { guest: "Sam Lee" });
+      await boot("/r/alpha/p/rb-deploy-prod", "Deploy to production", browser);
+      await vi.waitFor(() => expect(Array.from({ length: browser.length }, (_, i) => browser.key(i)!).filter((k) => k.startsWith("docsworth.personal:"))).toEqual([expect.stringMatching(/^docsworth\.personal:alpha:guest-[0-9a-f]{16}$/)]), { timeout: 8000 });
+    }, 30_000);
   });
 
   it("shows a refused token's screen in team words, with no pairing", async () => {

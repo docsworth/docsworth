@@ -139,13 +139,20 @@ describe("everyone is offered the same templates, which name only what everyone 
   it("nor one whose directory holds only pages not everyone can see; a new directory, or one with a page for all, is fine", () => {
     put("t.md", template({ dir: "security" }));
     put("new.md", template({ dir: "incidents/2026/" }));
+    put("top.md", template({ dir: "knowledge/security" })); // the same one, from the repository's top
     // Every page in acme's security directory is the security team's, until its index isn't.
     const at = join(acme.root, "knowledge/security/index.md");
     writeFileSync(at, page({ id: "pol-secrets", type: "policy", title: "Secrets", owner_team: "security", acl: "security" }));
     expect(refused("t.md")).toBe("`dir` names a directory whose pages not everyone can see");
+    expect(refused("top.md")).toBe("`dir` names a directory whose pages not everyone can see");
     expect(read().templates.map((t) => [t.name, t.dir])).toEqual([["new", "incidents/2026"]]);
     writeFileSync(at, page({ id: "pol-secrets", type: "policy", title: "Secrets", owner_team: "security" }));
-    expect(read().templates.map((t) => t.name)).toEqual(["new", "t"]);
+    const paths = () => read().templates.map((t) => [t.name, t.path]);
+    expect(paths()).toEqual([["new", "knowledge/incidents/2026/new.md"], ["t", "knowledge/security/t.md"], ["top", "knowledge/security/top.md"]]);
+    // Whatever folders are there: one in the root with the root's own name is given in full.
+    mkdirSync(join(acme.root, "knowledge/knowledge"));
+    writeFileSync(join(acme.root, "knowledge/knowledge/x.md"), page({ id: "gd-x", title: "X", owner_team: "devex" }));
+    expect(paths()[2]).toEqual(["top", "knowledge/security/top.md"]);
   });
 
   it("ui_templates answers a reader on no team and one on every team alike, and taints neither", async () => {

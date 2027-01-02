@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { LOCAL_DIR } from "../src/core/comment-store.js";
-import { COMMENTS_BRANCH, noComments, serializeComments } from "../src/core/comments.js";
+import { COMMENTS_BRANCH, noComments, serializeComments, type StoredComment } from "../src/core/comments.js";
 
 // Comments left where Docsworth keeps them, for a test that something doesn't read them.
 
@@ -16,12 +16,13 @@ export function asClone(root: string, slug: string): void {
   gitIn(root, ["config", `url.${join(root, "no-such-remote")}/.insteadOf`, "https://github.com/"]);
 }
 
-/** A comment saying `text` on each page of `ids`, wherever comments are kept: the folder's files, and the branch as the clone at `root` (`asClone`) last fetched it. */
-export function commentIn(root: string, ids: readonly string[], text: string): void {
-  const files = ids.map((id) => ({ id, content: serializeComments({ ...noComments(id), comments: [{ id: "0".repeat(16), by: { login: "sam", id: 3 }, at: "2026-11-01T12:00:00.000Z", acl: "internal", text }] }) }));
+/** A comment saying `text` (and `over`) on each page of `ids`, wherever comments are kept: the folder's files, and the branch as the clone at `root` (`asClone`) last fetched it. */
+export function commentIn(root: string, ids: readonly string[], text: string, over: Partial<StoredComment> = {}): void {
+  const files = ids.map((id) => ({ id, content: serializeComments({ ...noComments(id), comments: [{ id: "0".repeat(16), by: { login: "sam", id: 3 }, at: "2026-11-01T12:00:00.000Z", acl: "internal", text, ...over }] }) }));
   mkdirSync(join(root, LOCAL_DIR), { recursive: true });
   for (const f of files) writeFileSync(join(root, LOCAL_DIR, `${f.id}.json`), f.content);
-  const pages = gitIn(root, ["mktree"], files.map((f) => `100644 blob ${gitIn(root, ["hash-object", "-w", "--stdin"], f.content)}\t${f.id}.json\n`).join(""));
+  // By its path, not on stdin: a long stdin once hung here, git waiting to read what Node never wrote (a Mac at a load of 400, 2026-12-30).
+  const pages = gitIn(root, ["mktree"], files.map((f) => `100644 blob ${gitIn(root, ["hash-object", "-w", "--no-filters", join(root, LOCAL_DIR, `${f.id}.json`)])}\t${f.id}.json\n`).join(""));
   const tree = gitIn(root, ["mktree"], `040000 tree ${pages}\tpages\n`);
   gitIn(root, ["update-ref", `refs/remotes/origin/${COMMENTS_BRANCH}`, gitIn(root, ["commit-tree", tree, "-m", "comment"])]);
 }

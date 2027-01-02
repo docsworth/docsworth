@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { afterEach, describe, expect, it } from "vitest";
-import { stateDir } from "../src/core/audit-log.js";
+import { parse, stringify } from "yaml";
+import { defaultAuditDir, stateDir } from "../src/core/audit-log.js";
 import { TOKEN_FILE } from "../src/core/serve/token.js";
-import { acmeOnGitHub, copyAcme } from "./helpers.js";
+import { acmeOnGitHub, copyAcme, exitOf, stoppedAt } from "./helpers.js";
 
 // The real `docsworth serve` entry point: argument parsing, identity, the token file, the
 // listener and shutdown. The token goes to a temporary state dir. Node runs the CLI itself,
@@ -58,7 +59,7 @@ describe("docsworth serve (CLI)", () => {
     await client.connect(transport);
     const caps = await client.callTool({ name: "ui_capabilities", arguments: {} });
     // Local mode writes to the folder, as its local person, whose web app also discards a waiting change.
-    expect(caps.structuredContent).toMatchObject({ mode: "local", writes: true, write_tools: ["draft_page", "propose_edit", "ui_comment", "ui_discard", "ui_move_folder", "ui_restore", "verify"] });
+    expect(caps.structuredContent).toMatchObject({ mode: "local", writes: true, write_tools: ["draft_page", "propose_edit", "report_problem", "ui_comment", "ui_discard", "ui_followed", "ui_move_folder", "ui_restore", "verify"] });
     await client.close();
 
     const file = join(stateDir(acme.root, { XDG_STATE_HOME: e.XDG_STATE_HOME }), TOKEN_FILE);
@@ -69,6 +70,21 @@ describe("docsworth serve (CLI)", () => {
     const exited = new Promise<number | null>((r) => child.on("exit", r));
     child.kill("SIGTERM");
     expect(await exited).toBe(0);
+  }, 60_000);
+
+  it("stops cleanly from the moment it says it's serving", async () => {
+    const acme = copyAcme();
+    cleanups.push(acme.cleanup);
+    const cfg = join(acme.root, ".knowledge/config.yaml");
+    writeFileSync(cfg, stringify({ ...(parse(readFileSync(cfg, "utf8")) as object), audit_log: { enabled: true, required: true } }));
+    const e = env();
+    const child = spawn(process.execPath, [...stoppedAt("docsworth: serving "), ...CLI, acme.root, "--port", "0"], { env: e, stdio: "ignore" });
+    cleanups.push(() => void child.kill("SIGKILL"));
+    expect(await exitOf(child)).toEqual({ code: 0, signal: null });
+    // Killed instead, it would have recorded that it started, and never that it stopped.
+    const dir = defaultAuditDir(acme.root, e);
+    const kinds = readdirSync(dir).filter((f) => f.endsWith(".jsonl")).flatMap((f) => readFileSync(join(dir, f), "utf8").trim().split("\n").map((l) => (JSON.parse(l) as { kind: string }).kind));
+    expect(kinds).toEqual(["server_start", "server_stop"]);
   }, 60_000);
 
   it("takes --no-open, and from source with its output piped opens nothing (the conditions themselves are shouldOpen's tests)", async () => {

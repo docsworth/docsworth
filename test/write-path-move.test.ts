@@ -242,13 +242,31 @@ describe("the destination, checked before anything is written (R4)", () => {
   it.each([
     ["outside the shape", "../escape.md", MOVE_TO_SHAPE],
     ["the page's own path", "runbooks/deploy-production.md", "`move_to` is the page's own path"],
-    ["a path CODEOWNERS gives another team", "security/deploy.md", "CODEOWNERS assigns @acme/security `security/deploy.md`, not @acme/platform: move it where @acme/platform owns"],
+    ["a path CODEOWNERS gives another team", "security/deploy.md", "CODEOWNERS assigns @acme/security `knowledge/security/deploy.md`, not @acme/platform: move it where @acme/platform owns"],
+    ["the page's own path, as `read` gives it", "knowledge/runbooks/deploy-production.md", "`move_to` is the page's own path"],
+    ["a path CODEOWNERS gives another team, as `read` gives one", "knowledge/security/deploy.md", "CODEOWNERS assigns @acme/security `knowledge/security/deploy.md`, not @acme/platform: move it where @acme/platform owns"],
+    ["a page that's there, as `read` gives it", "knowledge/runbooks/rollback-deploy.md", "`runbooks/rollback-deploy.md` already exists on main"],
     ["a page that's there", "runbooks/rollback-deploy.md", "`runbooks/rollback-deploy.md` already exists on main"],
     ["under a file", "runbooks/hotfix-branch.md/x.md", "`runbooks/hotfix-branch.md` on main is a file, so `runbooks/hotfix-branch.md/x.md` can't go under it"],
   ])("refuses %s", async (_, moveTo, message) => {
     const { service } = setup();
     await expect(service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: moveTo, reason: "r" })).rejects.toThrow(refusal(message));
     nothingWritten();
+  });
+
+  it("reads a path from the repository's top where it begins with the knowledge root, as `read` gives a page's", async () => {
+    const { service } = setup();
+    const r = asPr(await service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "knowledge/runbooks/deploy/production.md", reason: "r" }));
+    expect(r).toMatchObject({ moved: { from: DEPLOY, to: MOVED } });
+    expect(gh.file(MOVED, r.branch)).toContain("id: rb-deploy-prod");
+  });
+
+  it("whatever folders are there: one in the root with the root's own name is given in full", async () => {
+    const inside = { "knowledge/knowledge/runbooks/x.md": page({ id: "rb-x", title: "X", owner_team: "devex" }, "# X\n") };
+    const r = asPr(await setup(inside).service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "knowledge/runbooks/deploy/production.md", reason: "r" }));
+    expect(r).toMatchObject({ moved: { to: MOVED } });
+    // CODEOWNERS gives platform `/knowledge/runbooks/` alone, so the refusal says which of the two places was meant.
+    await expect(setup(inside).service("alice").proposeEdit({ id: "rb-deploy-prod", move_to: "knowledge/knowledge/runbooks/deploy.md", reason: "r" })).rejects.toThrow(/ `knowledge\/knowledge\/runbooks\/deploy\.md`, not @acme\/platform/);
   });
 
   it("refuses a file there on main that the checkout doesn't have yet", async () => {

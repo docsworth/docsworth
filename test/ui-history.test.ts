@@ -172,7 +172,7 @@ describe.each(MODES)("ui_history: a change's sides (%s)", (m) => {
     const e = await sides(local(g.root), edit);
     expect(e.before.body).toContain("v1");
     expect(e.after.body).toContain("v2");
-    expect(e.after.fields).toEqual({ type: "guide", status: "draft", owner_team: "platform", acl: "internal", review_every: "90d", last_verified: "2026-10-15", applies_to: [], description: null, supersedes: [], sources: 0 });
+    expect(e.after.fields).toEqual({ type: "guide", status: "draft", owner_team: "platform", acl: "internal", review_every: "90d", last_verified: "2026-10-15", applies_to: [], description: null, supersedes: [], sources: 0, source_of_truth: null });
     expect(e.before.fields).toMatchObject({ status: "canonical", applies_to: ["service:payments"] });
   });
 

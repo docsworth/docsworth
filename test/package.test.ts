@@ -274,6 +274,35 @@ describe("the packed CLI, installed from its tarball", () => {
     }
   });
 
+  it("lists the pages a pull request affects in its summary and notes them on its files, by the steps `init --ci` writes, whatever its base is called", () => {
+    const repo = join(work, "kb-affected");
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]);
+    execFileSync("git", ["init", "-q", repo]);
+    expect(docsworth(["init", repo, "--org", "acme", "--team", "platform", "--ci"]).status).toBe(0);
+    writeFileSync(join(repo, "deploy.sh"), "echo 1\n");
+    appendFileSync(join(repo, "knowledge/glossary.md"), "\nRun [deploy](../deploy.sh).\n");
+    git("add", "-A");
+    git("commit", "-qm", "before");
+    git("update-ref", "refs/remotes/origin/a`id`$(id)", "HEAD");
+    writeFileSync(join(repo, "deploy.sh"), "echo 2\n");
+    git("commit", "-qam", "change");
+    const wf = parseYaml(readFileSync(join(repo, ".github/workflows/affected.yml"), "utf8")) as { jobs: Record<string, { steps: { run?: string }[] }> };
+    const runs = wf.jobs.affected!.steps.flatMap((s) => s.run ?? []);
+    const npx = `npx -y "${PUBLISHED_PACKAGE}" `;
+    const summary = join(work, "summary.md");
+    // As a runner runs each, the installed CLI in place of npx's.
+    const said = runs.map((run) => {
+      expect(run.startsWith(npx)).toBe(true);
+      const r = spawnSync("bash", ["-e", "-c", `"${join(bin(), "docsworth")}" ${run.slice(npx.length)}`], { cwd: repo, encoding: "utf8", env: { ...ENV, BASE: "a`id`$(id)", GITHUB_STEP_SUMMARY: summary } });
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+    });
+    expect(said).toEqual([
+      { status: 0, stdout: "", stderr: "" },
+      { status: 0, stdout: expect.stringMatching(/^::notice file=deploy\.sh,line=1,title=Docsworth%3A 1 page to check::Glossary: mentions it in its text, so check it's still right \(knowledge\/glossary\.md, verified \d{4}-\d\d-\d\d\)\n$/), stderr: "" },
+    ]);
+    expect(readFileSync(summary, "utf8")).toMatch(/^### Pages that describe what this change touches\n\nCheck it's still right:\n\n- `Glossary`, `knowledge\/glossary\.md` \(`platform`, verified \d{4}-\d\d-\d\d\)\n {2}- `deploy\.sh`: changed, mentioned in its text\n$/);
+  });
+
   /** Talk to the installed `docsworth mcp` over stdio, the way Claude Code does. */
   async function serve(repo: string): Promise<{ tools: string[]; stderr: string }> {
     const transport = new StdioClientTransport({ command: join(bin(), "docsworth"), args: ["mcp", repo], env: ENV, stderr: "pipe" });
@@ -304,6 +333,7 @@ describe("the packed CLI, installed from its tarball", () => {
   // DOCSWORTH_BIN, the link npm made, and run it in their own process: no second node.
   it("the plugin it carries: the launcher serves MCP in its own process, and the hook says what the repo holds", async () => {
     const plugin = join(project, "node_modules", PACKAGE_NAME, "plugin");
+    expect(readdirSync(join(plugin, "skills")).sort()).toEqual(readdirSync("plugin/skills").sort());
     const env = { ...ENV, DOCSWORTH_BIN: join(bin(), "docsworth"), DOCSWORTH_KNOWLEDGE_DIR: kb };
     const transport = new StdioClientTransport({ command: process.execPath, args: [join(plugin, "scripts/docsworth-mcp.mjs")], env, stderr: "pipe" });
     const client = new Client({ name: "docsworth-packed", version: "0" });
@@ -322,6 +352,19 @@ describe("the packed CLI, installed from its tarball", () => {
     const out = JSON.parse(hook.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
     expect(out.hookSpecificOutput.hookEventName).toBe("SessionStart");
     expect(out.hookSpecificOutput.additionalContext).toMatch(/^A team knowledge base is connected through the Docsworth plugin \(its `docsworth` MCP server\): \d+ canonical page/);
+  });
+
+  it("the plugin's hook on Claude's edits finds what it needs in this install, and says that a page describes the file", () => {
+    const repo = join(work, "kb-edited");
+    execFileSync("git", ["init", "-q", repo]);
+    expect(docsworth(["init", repo, "--org", "acme", "--team", "platform", "--local"]).status).toBe(0);
+    appendFileSync(join(repo, "knowledge/glossary.md"), "\nRun [deploy](../deploy.sh).\n");
+    const tmp = join(work, "edited-tmp");
+    mkdirSync(tmp);
+    const env = { ...ENV, TMPDIR: tmp, DOCSWORTH_BIN: join(bin(), "docsworth"), CLAUDE_PROJECT_DIR: repo };
+    const hook = spawnSync(process.execPath, [join(project, "node_modules", PACKAGE_NAME, "plugin/scripts/docsworth-file-edited.mjs")], { env, input: JSON.stringify({ session_id: "s", cwd: repo, tool_name: "Write", tool_input: { file_path: join(repo, "deploy.sh"), content: "echo 1\n" } }), encoding: "utf8" });
+    expect({ status: hook.status, stderr: hook.stderr }).toEqual({ status: 0, stderr: "" });
+    expect(JSON.parse(hook.stdout)).toEqual({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: expect.stringMatching(/^1 page in your team's knowledge base describes `deploy\.sh`\. /) } });
   });
 
   it("an optional audit_http sink (required absent or false) warns once and serves without it", async () => {

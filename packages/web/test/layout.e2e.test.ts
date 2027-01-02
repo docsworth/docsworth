@@ -136,8 +136,6 @@ describe.skipIf(!CHROME)("the edit and capture screens, laid out", () => {
     try {
       await run(`${TEXT}.focus()`);
       await chrome.send("Input.insertText", { text: "New " }, tab);
-      await run(`document.querySelector("input[name=reason]").focus()`);
-      await chrome.send("Input.insertText", { text: "a reason" }, tab);
       await until("a change to save", async () => ((await run(`!document.querySelector("button[type=submit]").matches(":disabled, [aria-disabled=true]")`)) ? true : undefined));
       writeFileSync(file, was.replace("Production deploys go", "All production deploys go"));
       await run(`${TEXT}.focus({ preventScroll: true }), scrollTo(0, 0)`);
@@ -157,6 +155,31 @@ describe.skipIf(!CHROME)("the edit and capture screens, laid out", () => {
 
   /** All of it on screen. */
   const whole = (b: Box) => b.bottom > b.top && Math.abs(b.seen - (b.bottom - b.top)) < 1;
+
+  it("the header: the logo by the name, alone where a repository switch needs the name's room, and all of it in one row", async () => {
+    await open("/p/gd-long/edit", 1400, 800);
+    const logo = await run<{ type: string | null; svg: string }>(`fetch(/url\\("(.+)"\\)/.exec(getComputedStyle(document.querySelector(".dw-brand"), "::before").backgroundImage)[1]).then(async (r) => ({ type: r.headers.get("content-type"), svg: await r.text() }))`);
+    expect(logo).toEqual({ type: "image/svg+xml", svg: readFileSync(join(WEB, "../ui/src/logo-small.svg"), "utf8") });
+    // This server has one repository, so the switch is put in by hand, where the app has it.
+    const header = async (width: number, several: boolean) => {
+      await chrome.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false }, tab);
+      return run<{ brand: number; over: string[] }>(`(() => {
+        const header = document.querySelector(".dw-header"), brand = header.querySelector(".dw-brand");
+        header.querySelector(".dw-repo-switch")?.remove();
+        if (${several}) {
+          const choice = Object.assign(document.createElement("select"), { className: "dw-repo-switch" });
+          choice.add(new Option("engineering-knowledge-base"));
+          brand.after(choice);
+        }
+        const parts = [...header.children].map((e) => ({ name: e.className, at: e.getBoundingClientRect() })).filter((p) => p.at.width);
+        return { brand: brand.getBoundingClientRect().width, over: parts.filter((p, i) => p.at.right > (parts[i + 1]?.at.left ?? innerWidth) + 0.5).map((p) => p.name) };
+      })()`);
+    };
+    for (const [width, several, shows] of [[1400, false, "both"], [1000, false, "both"], [800, false, "both"], [1400, true, "both"], [1199, true, "logo"], [1000, true, "logo"], [999, true, "neither"], [800, true, "neither"]] as const) {
+      const { brand, over } = await header(width, several);
+      expect([brand > 90 ? "both" : brand === 24 ? "logo" : brand === 0 ? "neither" : brand, over], `${width} px, ${several ? "several repositories" : "one"}`).toEqual([shows, []]);
+    }
+  }, 60_000);
 
   it("editing on a desktop: the text and its preview take most of the window, side by side, and nothing scrolls to Save", async () => {
     await open("/p/rb-deploy-prod/edit", 1440, 900);
@@ -254,8 +277,6 @@ describe.skipIf(!CHROME)("the edit and capture screens, laid out", () => {
       await open("/p/rb-deploy-prod/edit", 1440, 900);
       await run(`${TEXT}.focus()`);
       await chrome.send("Input.insertText", { text: "New " }, tab);
-      await run(`document.querySelector("input[name=reason]").focus()`);
-      await chrome.send("Input.insertText", { text: "a reason" }, tab);
       writeFileSync(file, was.replace("# Deploy to production\n", "# Deploying to production\n"));
       await until("a change to save", async () => ((await run(`!document.querySelector("button[type=submit]").disabled`)) ? true : undefined));
       await run(`${TEXT}.focus()`);
@@ -403,72 +424,79 @@ describe.skipIf(!CHROME)("the edit and capture screens, laid out", () => {
     expect((await paste(cell("inset-inline-start: 0px; position: relative; offset-path: none"), "A\nB\n1\n2")).trim()).toBe("| A | B |\n| --- | --- |\n| 1 | **2** |");
   }, 90_000);
 
-  // Here too: happy-dom's own cost would hide the paste's.
-  it("reads HTML made to be slow in about the time as much of any takes", async () => {
+  // Here too: happy-dom's own cost would hide the paste's. Each on a page of its own, with a time limit of its own: all in one
+  // test took 125 of its 150 seconds on CI, and a slow runner ran out (2026-12-31).
+  const took = (html: string, plain: string) =>
+    run<number>(`new Promise((done) => {
+      const data = new DataTransfer();
+      data.setData("text/html", ${html});
+      data.setData("text/plain", ${plain});
+      ${TEXT}.focus();
+      const from = performance.now();
+      ${TEXT}.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      done(performance.now() - from);
+    })`);
+  /** What some 115,000 tags of any kind take, which is nearly all that's read: these, as many side by side as are joined. */
+  let any = 0;
+  it("reads as much HTML of any kind, to hold the slow kinds to", async () => {
+    const ANY = [`"<p><b>x</b> y</p>".repeat(28000)`, `"x y\\n".repeat(28000)`] as const;
     await open("/p/gd-long/edit", 1440, 900);
-    const took = (html: string, plain: string) =>
-      run<number>(`new Promise((done) => {
-        const data = new DataTransfer();
-        data.setData("text/html", ${html});
-        data.setData("text/plain", ${plain});
-        ${TEXT}.focus();
-        const from = performance.now();
-        ${TEXT}.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
-        done(performance.now() - from);
-      })`);
-    // Some 115,000 tags each, which is nearly all that's read; the first, as many side by side as are joined.
-    const any = Math.min(await took(`"<p><b>x</b> y</p>".repeat(28000)`, `"x y\\n".repeat(28000)`), await took(`"<p><b>x</b> y</p>".repeat(28000)`, `"x y\\n".repeat(28000)`));
-    const slow = {
-      "looks with nothing in them": await took(`"<p><b>x</b>" + "<b></b><i></i>".repeat(8000) + "y</p>"`, `"xy"`),
-      "looks inside words": await took(`"<b>x</b>a".repeat(28000)`, `"xa".repeat(28000)`),
-      "links in one line": await took(`'<a href="https://example.com/a">x</a> '.repeat(28000)`, `"x ".repeat(28000)`),
-      "a word in many texts, before many words": await took(`"<p><b>" + "<i>x</i>".repeat(20000) + "</b>" + " y".repeat(900000) + "</p>"`, `"x ".repeat(20000) + "y ".repeat(900000)`),
-      "tables in captions": await took(`"<table><caption>".repeat(30) + "c" + "</caption><tr><td>x</td></tr></table>".repeat(30)`, `"c" + " x".repeat(30)`),
-      "spaces of another kind": await took(`"<b>x</b><table><tr><td>a" + "\\u2003".repeat(300000) + "b</td></tr></table>"`, `"x a b"`),
-      "lines in code": await took(`"<b>x</b><pre>a" + "\\n".repeat(300000) + "b</pre>"`, `"x\\na" + "\\n".repeat(300000) + "b"`),
-      "long numbered lists": await took(`("<ol>" + "<li>x</li>".repeat(7000) + "</ol>").repeat(8)`, `"x\\n".repeat(56000)`),
-      "drawings in drawings": await took(`"<b>y</b>" + "<svg>".repeat(70) + "<text>x</text>".repeat(50000) + "</svg>".repeat(70)`, `"y"`),
-      "headings in a line": await took(`"<b><h1 style='display:inline'></h1></b>".repeat(28000)`, `"x"`),
-      "headings in a line after a word": await took(`"x" + "<h1 style='display:inline'></h1>".repeat(55000)`, `"x"`),
-      "headings far from a long gap": await took(`(function t(d) { return d ? "<span>" + t(d - 1) + t(d - 1) + "</span>" : "<span><h1 style='display:inline'></h1></span>" })(13) + "<span>" + " ".repeat(3000000) + "</span>"`, `"x"`),
-      "comments before lists": await took(`"<b>x</b><ul data-indent='0'><li>x</li>" + "<!---->".repeat(58000) + "</ul>" + "<ul data-indent='1'><li>x</li></ul>".repeat(14000)`, `"x\\n".repeat(14002)`),
-      "lists apart": await took(`"<b>x</b>" + "<ul data-indent=0></ul> ".repeat(59000)`, `"x"`),
-      "line breaks far in": await took(`"<b>".repeat(70) + "<br>".repeat(118000) + "x" + "</b>".repeat(70)`, `"x"`),
-      "tags left open": await took(`"<b>x</b>" + "<div title='</div>'>".repeat(58000)`, `"x"`),
-      "a choice with thousands in it": await took(`"<b>x</b><option title='</option>'>" + "<select></select>".repeat(28000) + "</option>"`, `"x"`),
-      "a wide cell, then rows": await took(`"<b>x</b><table><tr><td colspan=49000>y</td></tr>" + "<tr></tr>".repeat(49000) + "</table>"`, `"x y"`),
-      "code in a long name": await took(`"<b>x</b><div class='" + " ".repeat(20000000) + "'>" + "<pre>y</pre>".repeat(5000) + "</div>"`, `"x"`),
-      "code in a tag with thousands of attributes": await took(`"<b>x</b><div " + Array.from({ length: 200000 }, (_, i) => "a" + i).join(" ") + ">" + "<pre>y</pre>".repeat(28000) + "</div>"`, `"x"`),
-      "spaces in a line's code": await took(`"<p><b>x</b> <code>a" + " ".repeat(300000) + "b</code></p>"`, `"x a b"`),
-      "pieces of code in one line": await took(`"<p>" + "<code>x</code> ".repeat(28000) + "</p>"`, `"x ".repeat(28000)`),
-      "pieces of code in one word, each a word": await took(`"<p>" + "<code>x</code>".repeat(50000) + "</p>"`, `"x ".repeat(50000)`),
-      "pieces of code in one word": await took(`"<b>x</b> " + "<code>x</code>".repeat(28000)`, `"x " + "x".repeat(28000)`),
-      "lists one after another": await took(`"<b>w</b> " + " <ol data-indent=2><img alt=x>|</ol> ".repeat(28000)`, `"w " + "| ".repeat(28000)`),
-      "elements far in": await took(`"<b>x</b>" + "<div>".repeat(70) + "<details open></details><p></p>".repeat(25000) + "</div>".repeat(70)`, `"x"`),
-      "looks that touch": await took(`"<p>" + "<b>x</b>".repeat(28000) + "</p>"`, `"x".repeat(28000)`),
-      "lines that show": await took(`"<b>x</b>" + ('<div style="white-space:pre">' + "y\\n".repeat(100) + "</div>").repeat(1150)`, `"x\\n" + "y\\n".repeat(115000)`),
-      "summaries far in": await took(`"<b>x</b>" + "<summary>".repeat(75) + "<input type=checkbox>".repeat(30000) + "</summary>".repeat(75)`, `"x"`),
-      "long addresses": await took(`"<b>x</b>" + ('<p><a href="https://example.com/?' + "a&".repeat(3900) + '">y</a></p>').repeat(3700)`, `"x\\n" + "y\\n".repeat(3700)`),
-      "texts before lists": await took(`"<ul data-indent=0><li>x</li>" + "a<wbr>".repeat(39000) + "</ul>" + "<ul data-indent=1></ul>".repeat(39000)`, `"x"`),
-      "a table's cells, each with a style": await took(`'<b>x</b><table>' + ('<tr>' + '<td style="border: 1px solid; padding: 6px">y</td>'.repeat(8) + "</tr>").repeat(5000) + "</table>"`, `"x\\n" + "y\\n".repeat(40000)`),
-      "a heading's long style": await took(`'<table><tr><th style="--x:' + "a".repeat(5000000) + '">x</th></tr>' + "<tr><td>y</td></tr>".repeat(10000) + "</table>"`, `"x\\n" + "y\\n".repeat(10000)`),
-      "lines far in boxes": await took(`'<div style="white-space:pre">'.repeat(75) + "<b>x</b>" + "\\n".repeat(1200000) + "</div>".repeat(75)`, `"x"`),
-      "styles": await took(`"<b>x</b>" + "<font><style>y</style></font>".repeat(28000)`, `"x"`),
-      "a table's heads": await took(`"<b>x</b><table>" + "<thead></thead>".repeat(57000) + "</table>"`, `"x"`),
-      "lines far in code": await took(`"<b>x</b>" + "<code>".repeat(75) + "\\n<wbr>".repeat(115000) + "</code>".repeat(75)`, `"x"`),
-      "a line's long code after a space": await took(`'<b>y</b><p style="white-space:pre"><code> ' + "x".repeat(300000) + "</code></p>"`, `"y\\n " + "x".repeat(300000)`),
-      "lines before a line's code": await took(`'<p style="white-space:pre-wrap"><b>x</b><code>' + "\\n".repeat(300000) + "a</code></p>"`, `"x" + "\\n".repeat(300000) + "a"`),
-      "lines before a word": await took(`"<b>x</b>"`, `"\\n".repeat(300000) + "x "`),
-      "lines in a line's code": await took(`"<b>x</b><code>a" + "\\n".repeat(300000) + "</code>"`, `"x a"`),
-      "line breaks apart": await took(`"<b>x</b>" + " <br>".repeat(110000)`, `"x"`),
-      "a long address in many looks": await took(`"<b><i>".repeat(35) + "<a href='https://example.com/" + "a".repeat(2000000) + "'>x</a>" + "</i></b>".repeat(35) + "a"`, `"xa"`),
-      "texts side by side": await took(`"<b>y</b> " + "<span>word word word word word word </span>".repeat(50000)`, `"y " + "word ".repeat(300000)`),
-      "a cell far in": await took(`"<b>y</b><table><tr><td>" + "<div>".repeat(70) + "<i>x</i> ".repeat(40000) + "</td></tr></table>"`, `"y " + "x ".repeat(40000)`),
-      "blocks before the code": await took(`"<b>x</b><pre>" + "<div></div>".repeat(50000) + "<code>x</code>y</pre>"`, `"x xy"`),
-      "lists that say how far in they are": await took(`Array.from({ length: 28000 }, (_, i) => '<ul data-indent="' + i + '"><li>x</li></ul>').join("")`, `"x\\n".repeat(28000)`),
-    };
-    for (const [what, ms] of Object.entries(slow)) expect(ms, `${what}: ${JSON.stringify({ any, ...slow })}`).toBeLessThan(10 * Math.max(any, 100));
-  }, 150_000);
+    any = Math.min(await took(...ANY), await took(...ANY));
+    expect(any).toBeGreaterThan(0);
+  }, 60_000);
+  it.each([
+    ["looks with nothing in them", `"<p><b>x</b>" + "<b></b><i></i>".repeat(8000) + "y</p>"`, `"xy"`],
+    ["looks inside words", `"<b>x</b>a".repeat(28000)`, `"xa".repeat(28000)`],
+    ["links in one line", `'<a href="https://example.com/a">x</a> '.repeat(28000)`, `"x ".repeat(28000)`],
+    ["a word in many texts, before many words", `"<p><b>" + "<i>x</i>".repeat(20000) + "</b>" + " y".repeat(900000) + "</p>"`, `"x ".repeat(20000) + "y ".repeat(900000)`],
+    ["tables in captions", `"<table><caption>".repeat(30) + "c" + "</caption><tr><td>x</td></tr></table>".repeat(30)`, `"c" + " x".repeat(30)`],
+    ["spaces of another kind", `"<b>x</b><table><tr><td>a" + "\\u2003".repeat(300000) + "b</td></tr></table>"`, `"x a b"`],
+    ["lines in code", `"<b>x</b><pre>a" + "\\n".repeat(300000) + "b</pre>"`, `"x\\na" + "\\n".repeat(300000) + "b"`],
+    ["long numbered lists", `("<ol>" + "<li>x</li>".repeat(7000) + "</ol>").repeat(8)`, `"x\\n".repeat(56000)`],
+    ["drawings in drawings", `"<b>y</b>" + "<svg>".repeat(70) + "<text>x</text>".repeat(50000) + "</svg>".repeat(70)`, `"y"`],
+    ["headings in a line", `"<b><h1 style='display:inline'></h1></b>".repeat(28000)`, `"x"`],
+    ["headings in a line after a word", `"x" + "<h1 style='display:inline'></h1>".repeat(55000)`, `"x"`],
+    ["headings far from a long gap", `(function t(d) { return d ? "<span>" + t(d - 1) + t(d - 1) + "</span>" : "<span><h1 style='display:inline'></h1></span>" })(13) + "<span>" + " ".repeat(3000000) + "</span>"`, `"x"`],
+    ["comments before lists", `"<b>x</b><ul data-indent='0'><li>x</li>" + "<!---->".repeat(58000) + "</ul>" + "<ul data-indent='1'><li>x</li></ul>".repeat(14000)`, `"x\\n".repeat(14002)`],
+    ["lists apart", `"<b>x</b>" + "<ul data-indent=0></ul> ".repeat(59000)`, `"x"`],
+    ["line breaks far in", `"<b>".repeat(70) + "<br>".repeat(118000) + "x" + "</b>".repeat(70)`, `"x"`],
+    ["tags left open", `"<b>x</b>" + "<div title='</div>'>".repeat(58000)`, `"x"`],
+    ["a choice with thousands in it", `"<b>x</b><option title='</option>'>" + "<select></select>".repeat(28000) + "</option>"`, `"x"`],
+    ["a wide cell, then rows", `"<b>x</b><table><tr><td colspan=49000>y</td></tr>" + "<tr></tr>".repeat(49000) + "</table>"`, `"x y"`],
+    ["code in a long name", `"<b>x</b><div class='" + " ".repeat(20000000) + "'>" + "<pre>y</pre>".repeat(5000) + "</div>"`, `"x"`],
+    ["code in a tag with thousands of attributes", `"<b>x</b><div " + Array.from({ length: 200000 }, (_, i) => "a" + i).join(" ") + ">" + "<pre>y</pre>".repeat(28000) + "</div>"`, `"x"`],
+    ["spaces in a line's code", `"<p><b>x</b> <code>a" + " ".repeat(300000) + "b</code></p>"`, `"x a b"`],
+    ["pieces of code in one line", `"<p>" + "<code>x</code> ".repeat(28000) + "</p>"`, `"x ".repeat(28000)`],
+    ["pieces of code in one word, each a word", `"<p>" + "<code>x</code>".repeat(50000) + "</p>"`, `"x ".repeat(50000)`],
+    ["pieces of code in one word", `"<b>x</b> " + "<code>x</code>".repeat(28000)`, `"x " + "x".repeat(28000)`],
+    ["lists one after another", `"<b>w</b> " + " <ol data-indent=2><img alt=x>|</ol> ".repeat(28000)`, `"w " + "| ".repeat(28000)`],
+    ["elements far in", `"<b>x</b>" + "<div>".repeat(70) + "<details open></details><p></p>".repeat(25000) + "</div>".repeat(70)`, `"x"`],
+    ["looks that touch", `"<p>" + "<b>x</b>".repeat(28000) + "</p>"`, `"x".repeat(28000)`],
+    ["lines that show", `"<b>x</b>" + ('<div style="white-space:pre">' + "y\\n".repeat(100) + "</div>").repeat(1150)`, `"x\\n" + "y\\n".repeat(115000)`],
+    ["summaries far in", `"<b>x</b>" + "<summary>".repeat(75) + "<input type=checkbox>".repeat(30000) + "</summary>".repeat(75)`, `"x"`],
+    ["long addresses", `"<b>x</b>" + ('<p><a href="https://example.com/?' + "a&".repeat(3900) + '">y</a></p>').repeat(3700)`, `"x\\n" + "y\\n".repeat(3700)`],
+    ["texts before lists", `"<ul data-indent=0><li>x</li>" + "a<wbr>".repeat(39000) + "</ul>" + "<ul data-indent=1></ul>".repeat(39000)`, `"x"`],
+    ["a table's cells, each with a style", `'<b>x</b><table>' + ('<tr>' + '<td style="border: 1px solid; padding: 6px">y</td>'.repeat(8) + "</tr>").repeat(5000) + "</table>"`, `"x\\n" + "y\\n".repeat(40000)`],
+    ["a heading's long style", `'<table><tr><th style="--x:' + "a".repeat(5000000) + '">x</th></tr>' + "<tr><td>y</td></tr>".repeat(10000) + "</table>"`, `"x\\n" + "y\\n".repeat(10000)`],
+    ["lines far in boxes", `'<div style="white-space:pre">'.repeat(75) + "<b>x</b>" + "\\n".repeat(1200000) + "</div>".repeat(75)`, `"x"`],
+    ["styles", `"<b>x</b>" + "<font><style>y</style></font>".repeat(28000)`, `"x"`],
+    ["a table's heads", `"<b>x</b><table>" + "<thead></thead>".repeat(57000) + "</table>"`, `"x"`],
+    ["lines far in code", `"<b>x</b>" + "<code>".repeat(75) + "\\n<wbr>".repeat(115000) + "</code>".repeat(75)`, `"x"`],
+    ["a line's long code after a space", `'<b>y</b><p style="white-space:pre"><code> ' + "x".repeat(300000) + "</code></p>"`, `"y\\n " + "x".repeat(300000)`],
+    ["lines before a line's code", `'<p style="white-space:pre-wrap"><b>x</b><code>' + "\\n".repeat(300000) + "a</code></p>"`, `"x" + "\\n".repeat(300000) + "a"`],
+    ["lines before a word", `"<b>x</b>"`, `"\\n".repeat(300000) + "x "`],
+    ["lines in a line's code", `"<b>x</b><code>a" + "\\n".repeat(300000) + "</code>"`, `"x a"`],
+    ["line breaks apart", `"<b>x</b>" + " <br>".repeat(110000)`, `"x"`],
+    ["a long address in many looks", `"<b><i>".repeat(35) + "<a href='https://example.com/" + "a".repeat(2000000) + "'>x</a>" + "</i></b>".repeat(35) + "a"`, `"xa"`],
+    ["texts side by side", `"<b>y</b> " + "<span>word word word word word word </span>".repeat(50000)`, `"y " + "word ".repeat(300000)`],
+    ["a cell far in", `"<b>y</b><table><tr><td>" + "<div>".repeat(70) + "<i>x</i> ".repeat(40000) + "</td></tr></table>"`, `"y " + "x ".repeat(40000)`],
+    ["blocks before the code", `"<b>x</b><pre>" + "<div></div>".repeat(50000) + "<code>x</code>y</pre>"`, `"x xy"`],
+    ["lists that say how far in they are", `Array.from({ length: 28000 }, (_, i) => '<ul data-indent="' + i + '"><li>x</li></ul>').join("")`, `"x\\n".repeat(28000)`],
+  ])("reads HTML made to be slow in about the time as much of any takes: %s", async (_what, html, plain) => {
+    await open("/p/gd-long/edit", 1440, 900);
+    expect(any, "the test before these measures it").toBeGreaterThan(0);
+    expect(await took(html, plain)).toBeLessThan(10 * Math.max(any, 100));
+  }, 60_000);
 
   it("writing a new page: the text and its preview keep a height of their own, and Cmd-S brings what's missing into view", async () => {
     await open("/capture", 1440, 900);
@@ -476,7 +504,7 @@ describe.skipIf(!CHROME)("the edit and capture screens, laid out", () => {
     // 70% of the window, whatever the edit screen's are.
     expect([at.text.bottom - at.text.top, at.preview.bottom - at.preview.top].map(Math.round)).toEqual([expect.closeTo(630, -1), expect.closeTo(630, -1)]);
     expect(at.line.seen).toBe(0);
-    const needs = "A title is needed. Say why it's needed.";
+    const needs = "A title is needed.";
     await until("the owning teams, one picked", async () => ((await run<string>(`document.querySelector("#dw-capture-why").textContent`)) === needs ? true : undefined));
     await run(`${TEXT}.focus()`);
     await pressSave();
