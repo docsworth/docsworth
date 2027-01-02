@@ -113,7 +113,7 @@ export function Panel({ env }: { env: PanelEnv }) {
     // Nothing from a page is shown here: no capture, no tab title, only the panel's own words.
     return (
       <main class="dw-main">
-        <h1>Docsworth</h1>
+        <h1 class="dw-logo">Docsworth</h1>
         {env.notice ? (
           <p class="dw-error" role="alert">
             {env.notice}

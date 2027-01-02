@@ -88,6 +88,11 @@
 /* Layout */
 .dw-header { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; padding: 12px 20px; border-bottom: 1px solid var(--dw-line); background: var(--dw-surface); }
 .dw-brand { font-weight: 650; letter-spacing: -0.01em; color: var(--dw-fg) !important; }
+/* The logo, by the name: in a header, and on the screens that connect, where it makes the name's line no taller, since a few
+   pixels push Connect out of a short window. Drawn here, so the name stays the only words. */
+.dw-brand::before { content: ""; display: inline-block; flex: none; width: 24px; height: 24px; margin-right: 8px; vertical-align: -6px; background: url("./logo-small.svg") center / contain no-repeat; }
+.dw h1.dw-logo { display: flex; align-items: center; gap: 12px; }
+.dw-logo::before { content: ""; flex: none; width: 36px; height: 36px; margin: -3px 0; background: url("./logo.svg") center / contain no-repeat; }
 .dw-nav { display: flex; gap: 4px; flex-wrap: wrap; }
 .dw-nav a { padding: 6px 10px; border-radius: 6px; color: var(--dw-muted); }
 .dw-nav a[aria-current="page"] { color: var(--dw-fg); background: var(--dw-track); }
@@ -545,13 +550,16 @@
   .dw-rail { position: static; max-height: none; border-top: 1px solid var(--dw-line); padding-top: 16px; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 28px; }
   .dw-rail-section { border-bottom: 0; }
   /* A narrower header leaves out the repo's name and mode (Settings says both) and Find's key, and
-     with several repos their switch stands in for the brand (Overview goes home too). */
+     with several repos the brand is the logo alone (its name is kept for a reader). */
   .dw-app > .dw-header { gap: 12px; padding-inline: 16px; }
   .dw-app .dw-who > :is(.dw-repo, .dw-badge), .dw-app .dw-header .dw-qo-open kbd { display: none; }
   /* Left with the theme and Settings only, the who gives nothing: the switch gives way instead. */
   .dw-app > .dw-header > .dw-who { flex-shrink: 0; }
-  .dw-app .dw-header:has(> .dw-repo-switch) > .dw-brand { display: none; }
+  .dw-app .dw-header:has(> .dw-repo-switch) > .dw-brand { font-size: 0; }
+  .dw-app .dw-header:has(> .dw-repo-switch) > .dw-brand::before { margin-right: 0; vertical-align: middle; }
 }
+/* Then the switch needs the logo's room too, and stands in for it (Overview goes home too). */
+@media (max-width: 999px) { .dw-app .dw-header:has(> .dw-repo-switch) > .dw-brand { display: none; } }
 @media (max-width: 899px) {
   .dw-body.dw-tree-open { grid-template-columns: minmax(0, 1fr); }
   /* The tree's overlay starts just below the header and runs to the bottom (stretch: the sticky

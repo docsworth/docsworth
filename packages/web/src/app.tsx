@@ -243,7 +243,7 @@ function TeamConnect({ reason = "none", onInvite, here = location, unrevoked, on
   };
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">{headline(reason === "expired" ? "none" : reason)}</p>
       {reason === "refused" && <p>It was revoked, or went unused too long. Ask this server's admin for a new invite{at.system === "ios" ? "" : ", then open it in this browser"}.</p>}
       {unrevoked && <Unrevoked onRevoke={onRevoke} />}
@@ -312,7 +312,7 @@ export function Invite({ origin, code, onConnect, onKeep }: { origin: string; co
   };
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">
         Connect {twoWays ? "" : `${thisOne()} `}to {new URL(origin).host}.
       </p>
@@ -376,7 +376,7 @@ function LocalConnect({
   };
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">{headline(reason)}</p>
       {reason === "refused" && (
         <p>
@@ -556,7 +556,7 @@ function RepoSwitch({ repos }: { repos: RepoInfo[] }) {
 export function ConnectingExtension() {
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">This tab is connecting the Docsworth extension. You can close it.</p>
       <p>
         <a href="/">Open Docsworth</a>
@@ -569,7 +569,7 @@ export function ConnectingExtension() {
 export function Connecting() {
   return (
     <main class="dw-main dw-connect">
-      <h1>Docsworth</h1>
+      <h1 class="dw-logo">Docsworth</h1>
       <p class="dw-sub">Connecting…</p>
     </main>
   );
@@ -2154,7 +2154,7 @@ function Shell({ client, onToken, onPaired, onInvite, onRefused, onDisconnect, t
   if (caps.error instanceof DocsworthError && caps.error.code === "unknown_repo")
     return (
       <main class="dw-main dw-connect">
-        <h1>Docsworth</h1>
+        <h1 class="dw-logo">Docsworth</h1>
         <p class="dw-sub">There's no repository named {appRepo() ?? "that"} on this server.</p>
         <p>
           <a href="/">See the repositories it serves</a>

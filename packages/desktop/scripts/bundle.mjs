@@ -14,7 +14,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, 
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { ACCENT, icon } from "../../ui/scripts/draw-icon.mjs";
+import { icon } from "../../ui/scripts/draw-icon.mjs";
 import { writeNotices } from "./notices.mjs";
 import { shipped, shippedSbom } from "./shipped.mjs";
 
@@ -86,7 +86,7 @@ function drawIcon(resources, scratch) {
   const set = join(scratch, "AppIcon.iconset");
   mkdirSync(set);
   // macOS's own grid: a square of 824 points in 1024.
-  for (const size of [16, 32, 128, 256, 512]) for (const scale of [1, 2]) writeFileSync(join(set, `icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`), icon(size * scale, ACCENT, 100 / 1024));
+  for (const size of [16, 32, 128, 256, 512]) for (const scale of [1, 2]) writeFileSync(join(set, `icon_${size}x${size}${scale === 2 ? "@2x" : ""}.png`), icon(size * scale, { margin: 100 / 1024 }));
   run("iconutil", "-c", "icns", set, "-o", join(resources, "AppIcon.icns"));
 }
 

@@ -156,6 +156,31 @@ describe.skipIf(!CHROME)("the edit and capture screens, laid out", () => {
   /** All of it on screen. */
   const whole = (b: Box) => b.bottom > b.top && Math.abs(b.seen - (b.bottom - b.top)) < 1;
 
+  it("the header: the logo by the name, alone where a repository switch needs the name's room, and all of it in one row", async () => {
+    await open("/p/gd-long/edit", 1400, 800);
+    const logo = await run<{ type: string | null; svg: string }>(`fetch(/url\\("(.+)"\\)/.exec(getComputedStyle(document.querySelector(".dw-brand"), "::before").backgroundImage)[1]).then(async (r) => ({ type: r.headers.get("content-type"), svg: await r.text() }))`);
+    expect(logo).toEqual({ type: "image/svg+xml", svg: readFileSync(join(WEB, "../ui/src/logo-small.svg"), "utf8") });
+    // This server has one repository, so the switch is put in by hand, where the app has it.
+    const header = async (width: number, several: boolean) => {
+      await chrome.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false }, tab);
+      return run<{ brand: number; over: string[] }>(`(() => {
+        const header = document.querySelector(".dw-header"), brand = header.querySelector(".dw-brand");
+        header.querySelector(".dw-repo-switch")?.remove();
+        if (${several}) {
+          const choice = Object.assign(document.createElement("select"), { className: "dw-repo-switch" });
+          choice.add(new Option("engineering-knowledge-base"));
+          brand.after(choice);
+        }
+        const parts = [...header.children].map((e) => ({ name: e.className, at: e.getBoundingClientRect() })).filter((p) => p.at.width);
+        return { brand: brand.getBoundingClientRect().width, over: parts.filter((p, i) => p.at.right > (parts[i + 1]?.at.left ?? innerWidth) + 0.5).map((p) => p.name) };
+      })()`);
+    };
+    for (const [width, several, shows] of [[1400, false, "both"], [1000, false, "both"], [800, false, "both"], [1400, true, "both"], [1199, true, "logo"], [1000, true, "logo"], [999, true, "neither"], [800, true, "neither"]] as const) {
+      const { brand, over } = await header(width, several);
+      expect([brand > 90 ? "both" : brand === 24 ? "logo" : brand === 0 ? "neither" : brand, over], `${width} px, ${several ? "several repositories" : "one"}`).toEqual([shows, []]);
+    }
+  }, 60_000);
+
   it("editing on a desktop: the text and its preview take most of the window, side by side, and nothing scrolls to Save", async () => {
     await open("/p/rb-deploy-prod/edit", 1440, 900);
     const at = await layout();

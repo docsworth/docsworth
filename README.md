@@ -1,25 +1,65 @@
+<img src="docs/logo.png" width="96" height="96" alt="">
+
 # Docsworth
 
 [![docsworth/docsworth MCP server](https://glama.ai/mcp/servers/docsworth/docsworth/badges/score.svg)](https://glama.ai/mcp/servers/docsworth/docsworth)
 
-**Your coding agent knows the repo it's in. Docsworth gives it what that repo doesn't
-hold.**
+**A lightweight wiki for your team and its coding agents. It says when a page may be wrong.**
 
-Another team's runbook, a procedure that spans repositories, the ops knowledge kept outside
-the code: Docsworth keeps it as markdown pages in a git repo of your own. Every page has
-exactly one owning team in CODEOWNERS and a review date. Agents reach the pages through an
-MCP server that cites only pages a team has verified within their review window. Everything
-else comes back from `search` and `read` without its text, as *excluded: past review date,
-owned by platform*, unless an agent asks for it to update the page. So the agent names the
-team to ask, rather than following steps that may have gone stale.
+Docsworth keeps runbooks, decisions and service docs as markdown in a git repo of your own. People read and edit them in
+a web app. Claude Code and other agents read the same pages through an MCP server. Every page has exactly one owning
+team, a review date and, if you name them, the files it describes: when one of those changes, the page says so.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/page-dark.webp">
+  <img alt="A runbook in the web app, with its diagram, its owner, the day it was verified and the file it was checked against" src="docs/images/page-light.webp">
+</picture>
+
+*The web app on example data. This page was checked against `deploy/rollout.yaml`, in another repo, which hasn't
+changed since.*
+
+### Pages are checked against what they describe
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/source-dark.webp">
+  <img alt="The rollback runbook, marked as changed since, with the lines that changed in the script it follows" src="docs/images/source-light.webp">
+</picture>
+
+This runbook follows a script in another repo. Three lines were added to the script after the runbook was verified, so
+the page says "changed since" and shows them. An agent that reads the page is told too. It's a warning, not a verdict: the
+page can still be cited, and its team decides whether it's still right. Files in other repos are checked where your
+pages are on GitHub. See [Sources](docs/format-spec.md#sources).
+
+### Agents read it natively, and cite only what's verified
 
 ![Claude Code in the checkout service's repo, answering from another team's runbooks](docs/demo.gif)
 
-*Claude Code with the Docsworth plugin, in the repo of a service called checkout; the pages
-are this repo's [example](examples/acme). Asked how to roll back a deploy, it answers from
-platform's runbooks and cites them. Asked how to scale up the cluster, it finds platform's
-runbook past its review date, so it won't give the steps, and names platform as the team to
-ask. A real session, with only the idle time cut.*
+*Claude Code with the Docsworth plugin, in the repo of a service called checkout. Asked how to roll back a deploy, it
+answers from platform's runbooks and cites them. Asked how to scale up the cluster, it finds platform's runbook past its
+review date, so it won't give the steps, and names platform as the team to ask. A real session on the
+[example](examples/acme) pages, with only the idle time cut.*
+
+A page that's a draft, or past its review date, comes back from `search` and `read` without its text, with the reason and
+its team (*past review date, owned by platform*), unless an agent asks for it to update the page. So the agent names the
+team to ask, rather than following steps that may have gone stale.
+
+### People write in it like any wiki
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/editor-dark.webp">
+  <img alt="Editing a runbook: markdown with an insert menu on the left, a live preview on the right" src="docs/images/editor-light.webp">
+</picture>
+
+Type `/` for a table, a warning or a diagram, and see the page as you write. Saving opens a pull request for the team
+that owns it. Describe the fields a folder's pages have, such as an incident's severity and state, and the folder opens as
+a table or a board. See [Collections](docs/format-spec.md#collections).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/docsworth/docsworth/main/docs/images/board-dark.webp">
+  <img alt="A folder of incidents as a board, grouped into open, fixing and closed" src="docs/images/board-light.webp">
+</picture>
+
+### What you get
 
 - **Customer-owned git.** Plain markdown in your GitHub repo; no lock-in, and it reviews
   like code.
